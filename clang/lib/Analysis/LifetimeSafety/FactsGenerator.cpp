@@ -3169,9 +3169,7 @@ void FactsGenerator::handleLifetimeCaptureBy(const FunctionDecl *FD,
       // argument) so a capture into a base-subobject view is keyed on the
       // derived class's fields too.
       if (CapturingArgIdx == LifetimeCaptureByAttr::This) {
-        // Same notion as the capture destination above, so the two cannot
-        // disagree about which object the receiver designates.
-        if (OriginNode *Recv = getOriginNode(*peelDerivedToBase(Args[0])))
+        if (OriginNode *Recv = getOriginNode(*Args[0]->IgnoreImpCasts()))
           CurrentBlockFacts.push_back(FactMgr.createFact<FieldStoreFact>(
               Args[I], CapturedOriginNode->getOriginID(), Recv->getOriginID()));
         // The capture is an escape *out of the analyzed function* only when the
