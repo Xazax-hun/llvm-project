@@ -75,6 +75,16 @@ static llvm::BitVector computePersistentOrigins(const FactManager &FactMgr,
         // check (e.g. a conditional store of a stack address to a global).
         CheckOrigin(F->getAs<OriginEscapesFact>()->getEscapedOriginID());
         break;
+      case Fact::Kind::DynamicStore: {
+        // The destinations of a dynamic store are the loans its lvalue holds,
+        // which this static prepass cannot know -- so it cannot tell which
+        // origins the store writes, and a destination misclassified as
+        // block-local would have the stored loans discarded at the next block
+        // boundary. Treat every origin as persistent in a function that
+        // contains one. Conservative and slower, never wrong.
+        PersistentOrigins.set();
+        break;
+      }
       case Fact::Kind::MovedOrigin:
       case Fact::Kind::Expire:
       case Fact::Kind::TestPoint:
@@ -206,6 +216,56 @@ public:
       ProjectedLoans = LoanSetFactory.add(ProjectedLoans, Projected->getID());
     }
     return setLoans(In, OID, ProjectedLoans);
+  }
+
+  /// A store whose destinations are named by the loans its lvalue holds.
+  ///
+  /// Routing happens here, not in the fact generator, because the destinations
+  /// ARE those loans and they only exist once propagation has run. Every
+  /// destination is MERGED into: with more than one candidate the analysis
+  /// cannot tell which was written, so a destination's earlier loans must
+  /// survive.
+  ///
+  /// Only a loan that names a declaration's storage with no further path
+  /// elements is routed -- that is the storage whose origin is exactly the
+  /// declaration's. A loan naming a subobject, an unknown borrow, or a
+  /// caller-scope placeholder designates storage this transfer cannot resolve
+  /// to an origin; those are left alone here and reported by the checker, so
+  /// the store is refused rather than silently dropped.
+  Lattice transfer(Lattice In, const DynamicStoreFact &F) {
+    LoanSet SrcLoans = getLoans(In, F.getSrcOrigin());
+    if (SrcLoans.isEmpty())
+      return In;
+    const auto &DeclOrigins = FactMgr.getOriginMgr().getDeclOriginLists();
+    Lattice Out = In;
+    for (LoanID LID : getLoans(In, F.getDestLValueOrigin())) {
+      const AccessPath &AP = FactMgr.getLoanMgr().getLoan(LID)->getAccessPath();
+      if (!AP.getElements().empty())
+        continue;
+      // A loan names its storage by a declaration, or -- for caller-provided
+      // storage -- by a placeholder standing for a parameter or the implicit
+      // object. All three have an origin to store into.
+      const OriginNode *Dest = nullptr;
+      if (const auto *VD = dyn_cast_or_null<ValueDecl>(AP.getAsValueDecl())) {
+        auto It = DeclOrigins.find(VD);
+        if (It != DeclOrigins.end())
+          Dest = It->second;
+      } else if (const ParmVarDecl *PVD = AP.getAsPlaceholderParam()) {
+        auto It = DeclOrigins.find(PVD);
+        if (It != DeclOrigins.end())
+          Dest = It->second;
+      } else if (AP.getAsPlaceholderThis()) {
+        if (auto ThisOrigins = FactMgr.getOriginMgr().getThisOrigins())
+          Dest = *ThisOrigins;
+      }
+      if (!Dest)
+        continue;
+      OriginID DestOID = Dest->getOriginID();
+      Out = setLoans(
+          Out, DestOID,
+          utils::join(getLoans(Out, DestOID), SrcLoans, LoanSetFactory));
+    }
+    return Out;
   }
 
   Lattice transfer(Lattice In, const KillOriginFact &F) {
