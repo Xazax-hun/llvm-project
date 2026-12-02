@@ -24,6 +24,7 @@
 
 #include "clang/ScalableStaticAnalysis/Core/Model/SummaryName.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/EntitySummary.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include <cstdint>
 #include <optional>
@@ -91,10 +92,27 @@ enum class Mechanism : uint8_t {
   /// a violation, shows that the pointer only holds addresses of local
   /// storage that has not ended.
   LifetimeSafety,
+  /// WebKit's rules for raw pointers and references to ref-counted objects,
+  /// which the WebKit "Uncounted" static analyzer checkers enforce, keep the
+  /// object alive. Conditional: the checkers run in a separate build, and
+  /// files with known violations are excluded by expectations files.
+  WebKitRefCounted,
+  /// Likewise for CheckedPtr-capable objects and the "Unchecked" checkers. A
+  /// CheckedPtr does not keep its object alive: WebKit's CanMakeCheckedPtr
+  /// stops the program (or, in its zombie mode, keeps the memory from being
+  /// reused) when an object is destroyed while CheckedPtrs to it exist, so
+  /// the violation is trapped rather than proven impossible.
+  WebKitChecked,
 };
 
 /// \returns the verdict that \p M decides.
 Verdict getVerdict(Mechanism M);
+
+/// \returns whether \p M is conditional: whether it is in force cannot be
+/// known when the summary is extracted, e.g. because it is a checker that runs
+/// in a separate build, so it decides verdicts only through
+/// Obligation::Conditional, once a report knows whether it is in force.
+bool isConditional(Mechanism M);
 
 /// \returns the stable name of the enumerator used in serialized summaries
 /// and reports.
@@ -105,6 +123,22 @@ llvm::StringRef toString(Mechanism M);
 /// \returns the enumerator named \p Name, or std::nullopt if there is none.
 std::optional<ObligationCategory> categoryFromString(llvm::StringRef Name);
 std::optional<Mechanism> mechanismFromString(llvm::StringRef Name);
+
+/// What a conditional mechanism decides about an obligation if it is in force.
+struct ConditionalVerdict {
+  Mechanism By;
+  /// The developer suppressed the warning that \c By would give about the
+  /// operation, so the obligation is suppressed rather than decided by it.
+  bool Suppressed = false;
+
+  Verdict getVerdict() const {
+    return Suppressed ? Verdict::Suppressed : ssaf::getVerdict(By);
+  }
+
+  bool operator==(const ConditionalVerdict &Other) const {
+    return By == Other.By && Suppressed == Other.Suppressed;
+  }
+};
 
 /// One obligation: a category at the location of an operation.
 struct Obligation {
@@ -118,14 +152,30 @@ struct Obligation {
   /// `#define MACRO(x) (*x + *x)`. Assigned in traversal order, so it is
   /// stable across translation units that see the same code.
   unsigned Ordinal = 0;
+  /// The mechanism that decides the verdict whatever the configuration of
+  /// the report. Never a conditional mechanism.
   Mechanism By = Mechanism::None;
+  /// What conditional mechanisms would decide if they were in force, at
+  /// most one entry per mechanism, sorted by mechanism. Only consulted when
+  /// \c By is None.
+  std::vector<ConditionalVerdict> Conditional = {};
 
+  /// \returns the verdict when no conditional mechanism is in force.
   Verdict getVerdict() const { return ssaf::getVerdict(By); }
 
+  /// \returns the verdict when the conditional mechanisms for which
+  /// \p InForce returns true are in force: the most favorable of what they
+  /// decide, so one mechanism that discharges the obligation is enough.
+  Verdict getVerdict(llvm::function_ref<bool(Mechanism)> InForce) const;
+
+  /// Records what the conditional mechanism \p M, not yet recorded,
+  /// decides, keeping \c Conditional sorted.
+  void addConditional(Mechanism M, bool Suppressed);
+
   bool operator==(const Obligation &Other) const {
-    return std::tie(Category, File, Line, Column, Ordinal, By) ==
+    return std::tie(Category, File, Line, Column, Ordinal, By, Conditional) ==
            std::tie(Other.Category, Other.File, Other.Line, Other.Column,
-                    Other.Ordinal, Other.By);
+                    Other.Ordinal, Other.By, Other.Conditional);
   }
 };
 

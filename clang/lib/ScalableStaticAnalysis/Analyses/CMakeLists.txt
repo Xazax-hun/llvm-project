@@ -28,6 +28,7 @@ add_clang_library(clangScalableStaticAnalysisAnalyses
   UnsafetyScore/UnsafetyScoreNonNull.cpp
   UnsafetyScore/UnsafetyScoreSafeBuffers.cpp
   UnsafetyScore/UnsafetyScoreToolchain.cpp
+  UnsafetyScore/UnsafetyScoreWebKit.cpp
   VirtualMethodFamily/VirtualMethodEntityExtractor.cpp
   VirtualMethodFamily/VirtualMethodFamilyAnalysis.cpp
   VirtualMethodFamily/VirtualMethodFamilyFormat.cpp
@@ -39,6 +40,7 @@ add_clang_library(clangScalableStaticAnalysisAnalyses
   clangBasic
   clangLex
   clangScalableStaticAnalysisCore
+  clangStaticAnalyzerWebKitSupport
 
   DEPENDS
   )

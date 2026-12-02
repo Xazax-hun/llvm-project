@@ -65,8 +65,9 @@ struct UnsafetyScoreExtractorTest : TestFixture {
   }
 
   /// \returns the obligations of the non-template entity named \p Name as
-  /// "category@line:column", followed by "#ordinal" when it is not zero and
-  /// by "=mechanism" when the obligation is discharged.
+  /// "category@line:column", followed by "#ordinal" when it is not zero, by
+  /// "=mechanism" when the obligation is discharged, and by "?if:mechanism"
+  /// or "?suppressed-if:mechanism" for each conditional mechanism.
   std::vector<std::string> obligationsOf(StringRef Name) {
     using namespace ast_matchers;
     auto Matches =
@@ -108,6 +109,9 @@ struct UnsafetyScoreExtractorTest : TestFixture {
         Str += "#" + std::to_string(O.Ordinal);
       if (O.By != Mechanism::None)
         Str += "=" + toString(O.By).str();
+      for (const ConditionalVerdict &C : O.Conditional)
+        Str +=
+            (C.Suppressed ? "?suppressed-if:" : "?if:") + toString(C.By).str();
       Result.push_back(Str);
     }
     return Result;
@@ -1842,6 +1846,401 @@ int byReference() {
   // `later` may end `x` through `global`, and `l` through its capture.
   EXPECT_NOT_PROVEN("toGlobal");
   EXPECT_NOT_PROVEN("byReference");
+}
+
+/// \returns \p Obligations without their locations, e.g. "null" or
+/// "lifetime?if:webkit-ref-counted".
+std::vector<std::string>
+withoutLocations(const std::vector<std::string> &Obligations) {
+  std::vector<std::string> Result;
+  for (StringRef O : Obligations) {
+    auto [Category, Rest] = O.split('@');
+    Result.push_back((Category + Rest.drop_until([](char C) {
+                       return C == '?' || C == '=';
+                     })).str());
+  }
+  return Result;
+}
+
+/// Mocks of WebKit's smart pointers and of classes using them, as the WebKit
+/// checkers recognize them.
+constexpr const char *WebKitMocks = R"cpp(
+template <typename T> struct RefPtr {
+  RefPtr(T *p);
+  ~RefPtr();
+  T *get() const { return t; }
+  T *t;
+};
+template <typename T> struct CheckedPtr {
+  CheckedPtr(T *p);
+  ~CheckedPtr();
+  T *get() const { return t; }
+  T *t;
+};
+struct RefCounted {
+  void ref() const;
+  void deref() const;
+};
+struct CanMakeCheckedPtr {
+  void incrementCheckedPtrCount() const;
+  void decrementCheckedPtrCount() const;
+};
+struct Node : RefCounted {
+  int x;
+  void update();
+  void take(int);
+  int trivial() const { return x; }
+};
+struct Checked : CanMakeCheckedPtr {
+  int x;
+  void update();
+};
+struct Plain {
+  int x;
+  void update();
+};
+void sideEffect();
+int sideEffectInt();
+int clear(RefPtr<Node> &);
+Node *getNode();
+Checked *getChecked();
+)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, WebKitTemporaries) {
+  extract(std::string(WebKitMocks) + R"cpp(
+void call() { RefPtr<Node>(getNode()).get()->update(); }
+int field() { return RefPtr<Node>(getNode()).get()->x + sideEffectInt(); }
+)cpp");
+  // A temporary smart pointer lives until the end of the full-expression.
+  EXPECT_THAT(withoutLocations(obligationsOf("call")),
+              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
+  EXPECT_THAT(
+      withoutLocations(obligationsOf("field")),
+      ElementsAre("overflow", "null", "lifetime?if:webkit-ref-counted"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, WebKitSmartPointerLocals) {
+  extract(std::string(WebKitMocks) + R"cpp(
+int field() {
+  RefPtr<Node> p = getNode();
+  sideEffect();
+  return p.get()->x;
+}
+void call() {
+  RefPtr<Node> p = getNode();
+  p.get()->update();
+}
+void resetByArgument() {
+  RefPtr<Node> p = getNode();
+  p.get()->take(clear(p));
+}
+void resetThroughDereference() {
+  RefPtr<Node> p = getNode();
+  (*p.get()).take(clear(p));
+}
+void nonTrivialArgument() {
+  RefPtr<Node> p = getNode();
+  p.get()->take(sideEffectInt());
+}
+int nonTrivialOperand() {
+  RefPtr<Node> p = getNode();
+  return p.get()->x + sideEffectInt();
+}
+void parameter(RefPtr<Node> p) { p.get()->update(); }
+)cpp");
+  // Nothing but trivial code runs between `p.get()` and the dereference, and
+  // the callee cannot reach `p`.
+  EXPECT_THAT(withoutLocations(obligationsOf("field")),
+              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
+  EXPECT_THAT(withoutLocations(obligationsOf("call")),
+              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
+  // Non-trivial code may reset `p` after the raw pointer is taken, though
+  // the checkers accept it.
+  for (const char *Name :
+       {"resetByArgument", "resetThroughDereference", "nonTrivialArgument"})
+    EXPECT_THAT(withoutLocations(obligationsOf(Name)),
+                ElementsAre("null", "lifetime"))
+        << Name;
+  EXPECT_THAT(withoutLocations(obligationsOf("nonTrivialOperand")),
+              ElementsAre("overflow", "null", "lifetime"));
+  // Parameters are protected by the callers.
+  EXPECT_THAT(withoutLocations(obligationsOf("parameter")),
+              ElementsAre("null", "lifetime"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, WebKitSmartPointerMembersAndGlobals) {
+  extract(std::string(WebKitMocks) + R"cpp(
+RefPtr<Node> global = getNode();
+extern const RefPtr<Node> constGlobal;
+struct Holder {
+  RefPtr<Node> m;
+  void call() { m.get()->update(); }
+  int field() { return m.get()->x; }
+  int fieldThenCall() { return m.get()->x + sideEffectInt(); }
+};
+void globalCall() { global.get()->update(); }
+int globalField() { return global.get()->x; }
+void constGlobalCall() { constGlobal.get()->update(); }
+)cpp");
+  // The callee may reset a member or a global: the CallArgs checker
+  // reports `m->update()` but not `m.get()->update()`.
+  EXPECT_THAT(withoutLocations(obligationsOf("call")),
+              ElementsAre("null", "lifetime"));
+  EXPECT_THAT(withoutLocations(obligationsOf("globalCall")),
+              ElementsAre("null", "lifetime"));
+  EXPECT_THAT(withoutLocations(obligationsOf("fieldThenCall")),
+              ElementsAre("overflow", "null", "lifetime"));
+  // Nothing may reset them in a trivial full-expression.
+  EXPECT_THAT(withoutLocations(obligationsOf("field")),
+              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
+  EXPECT_THAT(withoutLocations(obligationsOf("globalField")),
+              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
+  // A const global smart pointer is never reset.
+  EXPECT_THAT(withoutLocations(obligationsOf("constGlobalCall")),
+              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, WebKitRawLocals) {
+  extract(std::string(WebKitMocks) + R"cpp(
+int guarded() {
+  RefPtr<Node> protector = getNode();
+  {
+    Node *n = protector.get();
+    sideEffect();
+    n->update();
+    return n->x;
+  }
+}
+int reassigned() {
+  RefPtr<Node> first = getNode();
+  RefPtr<Node> second = getNode();
+  {
+    Node *n = first.get();
+    sideEffect();
+    n = second.get();
+    return n->x;
+  }
+}
+int unprotected() {
+  Node *n = getNode();
+  sideEffect();
+  return n->x;
+}
+int unprotectedStore() {
+  RefPtr<Node> protector = getNode();
+  {
+    Node *n = protector.get();
+    n = getNode();
+    sideEffect();
+    return n->x;
+  }
+}
+int sameScope() {
+  RefPtr<Node> protector = getNode();
+  Node *n = protector.get();
+  sideEffect();
+  return n->x;
+}
+int byParameter(RefPtr<Node> &owner) {
+  {
+    Node *n = owner.get();
+    sideEffect();
+    return n->x;
+  }
+}
+int aliasedGuardian() {
+  RefPtr<Node> protector = getNode();
+  RefPtr<Node> &alias = protector;
+  {
+    Node *n = protector.get();
+    clear(alias);
+    return n->x;
+  }
+}
+int addressTaken(Node **out) {
+  RefPtr<Node> protector = getNode();
+  {
+    Node *n = protector.get();
+    out = &n;
+    sideEffect();
+    return n->x;
+  }
+}
+int rawParameter(Node *n) {
+  sideEffect();
+  return n->x;
+}
+)cpp");
+  // A local smart pointer in an enclosing scope guards `n`.
+  EXPECT_THAT(withoutLocations(obligationsOf("guarded")),
+              ElementsAre("null", "lifetime?if:webkit-ref-counted",
+                          "null=known-non-null",
+                          "lifetime?if:webkit-ref-counted"));
+  EXPECT_THAT(withoutLocations(obligationsOf("reassigned")),
+              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
+  // The LocalVars checker would report `n`, but whether it does or not, the
+  // object may be freed: nothing decides these.
+  for (const char *Name :
+       {"unprotected", "unprotectedStore", "sameScope", "byParameter",
+        "aliasedGuardian", "addressTaken", "rawParameter"})
+    EXPECT_THAT(withoutLocations(obligationsOf(Name)),
+                ElementsAre("null", "lifetime"))
+        << Name;
+}
+
+TEST_F(UnsafetyScoreExtractorTest, WebKitReportedCalls) {
+  extract(std::string(WebKitMocks) + R"cpp(
+struct Holder {
+  Node *raw;
+  int field() { sideEffect(); return raw->x; }
+  void call() { raw->update(); }
+  int trivialCall() { sideEffect(); return raw->trivial(); }
+};
+void returnedCall() { getNode()->update(); }
+void derefCall() { (*getNode()).update(); }
+void parameterCall(Node *n) { n->update(); }
+)cpp");
+  // The CallArgs checker reports calling a non-trivial member function on an
+  // unprotected object, at the call.
+  EXPECT_THAT(withoutLocations(obligationsOf("call")),
+              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
+  EXPECT_THAT(withoutLocations(obligationsOf("returnedCall")),
+              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
+  EXPECT_THAT(withoutLocations(obligationsOf("derefCall")),
+              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
+  // It does not report a field access, a trivial member function, or a
+  // parameter, which the callers protect.
+  EXPECT_THAT(withoutLocations(obligationsOf("field")),
+              ElementsAre("null", "lifetime"));
+  EXPECT_THAT(withoutLocations(obligationsOf("trivialCall")),
+              ElementsAre("null", "lifetime"));
+  EXPECT_THAT(withoutLocations(obligationsOf("parameterCall")),
+              ElementsAre("null", "lifetime"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, WebKitSuppressions) {
+  extract(std::string(WebKitMocks) + R"cpp(
+void suppressedCall() {
+  [[clang::suppress]] getNode()->update();
+}
+int suppressedLocal() {
+  RefPtr<Node> protector = getNode();
+  {
+    [[clang::suppress]] Node *n = protector.get();
+    sideEffect();
+    return n->x;
+  }
+}
+[[clang::suppress]] void suppressedFunction() { getNode()->update(); }
+void otherRule() {
+  [[clang::suppress("type")]] getNode()->update();
+}
+)cpp");
+  EXPECT_THAT(withoutLocations(obligationsOf("suppressedCall")),
+              ElementsAre("null", "lifetime?suppressed-if:webkit-ref-counted"));
+  EXPECT_THAT(withoutLocations(obligationsOf("suppressedLocal")),
+              ElementsAre("null", "lifetime?suppressed-if:webkit-ref-counted"));
+  EXPECT_THAT(withoutLocations(obligationsOf("suppressedFunction")),
+              ElementsAre("null", "lifetime?suppressed-if:webkit-ref-counted"));
+  // The analyzer ignores a suppression naming rules.
+  EXPECT_THAT(withoutLocations(obligationsOf("otherRule")),
+              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, WebKitFamilies) {
+  extract(std::string(WebKitMocks) + R"cpp(
+Plain *getPlain();
+void plain() { getPlain()->update(); }
+void checkedLocal() {
+  CheckedPtr<Checked> c = getChecked();
+  c.get()->update();
+}
+void checkedReported() { getChecked()->update(); }
+)cpp");
+  EXPECT_THAT(withoutLocations(obligationsOf("plain")),
+              ElementsAre("null", "lifetime"));
+  EXPECT_THAT(withoutLocations(obligationsOf("checkedLocal")),
+              ElementsAre("null", "lifetime?if:webkit-checked"));
+  EXPECT_THAT(withoutLocations(obligationsOf("checkedReported")),
+              ElementsAre("null", "lifetime?if:webkit-checked"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, WebKitIndexingAndArithmetic) {
+  extract(std::string(WebKitMocks) + R"cpp(
+int arithmetic() {
+  RefPtr<Node> p = getNode();
+  return (p.get() + 1)->x;
+}
+int subscript() {
+  RefPtr<Node> p = getNode();
+  return p.get()[0].x;
+}
+)cpp");
+  // Pointer arithmetic and indexing reach another object.
+  EXPECT_THAT(withoutLocations(obligationsOf("arithmetic")),
+              ElementsAre("null", "lifetime", "bounds"));
+  EXPECT_THAT(withoutLocations(obligationsOf("subscript")),
+              ElementsAre("bounds", "null", "lifetime"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, WebKitTemplatesAndNullObligations) {
+  extract(std::string(WebKitMocks) + R"cpp(
+template <typename T> void pattern() {
+  RefPtr<T> p = getNode();
+  p.get()->update();
+}
+void instantiate() { pattern<Node>(); }
+int nulls() {
+  RefPtr<Node> protector = getNode();
+  {
+    Node *n = protector.get();
+    if (!n)
+      return 0;
+    return n->x;
+  }
+}
+)cpp");
+  // The instantiation is checked; the pattern is not.
+  using namespace ast_matchers;
+  auto Matches = match(
+      functionDecl(hasName("pattern"), isTemplateInstantiation()).bind("f"),
+      AST->getASTContext());
+  ASSERT_EQ(Matches.size(), 1u);
+  EXPECT_THAT(
+      withoutLocations(obligationsOf(Matches[0].getNodeAs<NamedDecl>("f"))),
+      ElementsAre("null", "lifetime?if:webkit-ref-counted"));
+  // Protected pointers may be null: the Null obligation is decided by other
+  // means only.
+  EXPECT_THAT(
+      withoutLocations(obligationsOf("nulls")),
+      ElementsAre("null=known-non-null", "lifetime?if:webkit-ref-counted"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ConditionalVerdicts) {
+  Obligation O{ObligationCategory::Lifetime, 0, 1, 1};
+  auto None = [](Mechanism) { return false; };
+  auto All = [](Mechanism) { return true; };
+  auto Checked = [](Mechanism M) { return M == Mechanism::WebKitChecked; };
+  EXPECT_EQ(O.getVerdict(All), Verdict::Unsafe);
+  O.addConditional(Mechanism::WebKitChecked, /*Suppressed=*/false);
+  EXPECT_EQ(O.getVerdict(Checked), Verdict::Trapped);
+  O.addConditional(Mechanism::WebKitRefCounted, /*Suppressed=*/true);
+  EXPECT_THAT(O.Conditional,
+              ElementsAre(ConditionalVerdict{Mechanism::WebKitRefCounted, true},
+                          ConditionalVerdict{Mechanism::WebKitChecked, false}));
+  EXPECT_EQ(O.getVerdict(), Verdict::Unsafe);
+  EXPECT_EQ(O.getVerdict(None), Verdict::Unsafe);
+  EXPECT_EQ(O.getVerdict(All), Verdict::Trapped);
+  EXPECT_EQ(O.getVerdict(
+                [](Mechanism M) { return M == Mechanism::WebKitRefCounted; }),
+            Verdict::Suppressed);
+  // An unconditional mechanism decides whatever is in force.
+  O.By = Mechanism::SafeBuffersOptOut;
+  EXPECT_EQ(O.getVerdict(All), Verdict::Suppressed);
+  EXPECT_TRUE(isConditional(Mechanism::WebKitRefCounted));
+  EXPECT_FALSE(isConditional(Mechanism::LifetimeSafety));
+  EXPECT_EQ(getVerdict(Mechanism::WebKitRefCounted), Verdict::Discharged);
+  EXPECT_EQ(getVerdict(Mechanism::WebKitChecked), Verdict::Trapped);
 }
 
 } // namespace

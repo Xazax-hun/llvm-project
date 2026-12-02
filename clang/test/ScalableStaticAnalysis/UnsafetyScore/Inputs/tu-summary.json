@@ -43,6 +43,25 @@
                 "column": 4,
                 "file": 0,
                 "line": 5
+              },
+              {
+                "category": "lifetime",
+                "column": 6,
+                "file": 0,
+                "if": {
+                  "webkit-checked": "trapped",
+                  "webkit-ref-counted": "suppressed"
+                },
+                "line": 6
+              },
+              {
+                "category": "lifetime",
+                "column": 6,
+                "file": 0,
+                "if": {
+                  "webkit-ref-counted": "discharged"
+                },
+                "line": 7
               }
             ]
           }

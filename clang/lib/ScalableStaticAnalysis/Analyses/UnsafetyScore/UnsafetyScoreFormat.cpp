@@ -15,11 +15,20 @@
 // "ordinal" is omitted when it is zero, and "by" when nothing decided the
 // verdict, i.e. the obligation is unsafe.
 //
+// What conditional mechanisms would decide, if they are in force, is listed
+// (when "by" is omitted and there is any) as
+//
+//   "if": {"webkit-checked": "trapped", "webkit-ref-counted": "suppressed"}
+//
+// mapping each mechanism to the verdict it decides, or to "suppressed" when
+// the developer suppressed the warning it would give about the operation.
+//
 //===----------------------------------------------------------------------===//
 
 #include "SSAFAnalysesCommon.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
 #include "clang/ScalableStaticAnalysis/Core/Serialization/JSONFormat.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/JSON.h"
 #include <limits>
@@ -44,6 +53,11 @@ static Object serialize(const EntitySummary &S, JSONFormat::EntityIdToJSONFn) {
       Obj["ordinal"] = O.Ordinal;
     if (O.By != Mechanism::None)
       Obj["by"] = toString(O.By);
+    Object If;
+    for (const ConditionalVerdict &C : O.Conditional)
+      If[toString(C.By)] = toString(C.getVerdict());
+    if (!If.empty())
+      Obj["if"] = std::move(If);
     Obligations.push_back(std::move(Obj));
   }
   return Object{{"files", std::move(Files)},
@@ -114,9 +128,35 @@ deserialize(const Object &Data, EntityIdTable &,
       std::optional<llvm::StringRef> Name = By->getAsString();
       std::optional<Mechanism> M =
           Name ? mechanismFromString(*Name) : std::nullopt;
-      if (!M)
+      if (!M || isConditional(*M))
         return makeSawButExpectedError(*By, "a mechanism");
       O.By = *M;
+    }
+    if (const llvm::json::Value *If = Obj->get("if")) {
+      const Object *Verdicts = If->getAsObject();
+      if (!Verdicts)
+        return makeSawButExpectedError(*If, "an object at key 'if'");
+      if (O.By != Mechanism::None)
+        return makeSawButExpectedError(*If, "no key 'if' with a key 'by'");
+      // Sorted, so that the summary is the same whatever the key order.
+      std::vector<std::pair<llvm::StringRef, const llvm::json::Value *>>
+          Entries;
+      for (const auto &[Key, Value] : *Verdicts)
+        Entries.push_back({Key, &Value});
+      llvm::sort(Entries, llvm::less_first());
+      for (auto [Name, Value] : Entries) {
+        std::optional<Mechanism> M = mechanismFromString(Name);
+        if (!M || !isConditional(*M))
+          return makeSawButExpectedError(
+              *If, "a conditional mechanism, not '%s'", Name.str().c_str());
+        std::optional<llvm::StringRef> Decided = Value->getAsString();
+        bool Suppressed = Decided && *Decided == toString(Verdict::Suppressed);
+        if (!Suppressed && Decided != toString(getVerdict(*M)))
+          return makeSawButExpectedError(
+              *Value, "'%s' or '%s'", toString(getVerdict(*M)).str().c_str(),
+              toString(Verdict::Suppressed).str().c_str());
+        O.addConditional(*M, Suppressed);
+      }
     }
     if (O.File >= Summary->Files.size())
       return makeSawButExpectedError(*Obj->get("file"),

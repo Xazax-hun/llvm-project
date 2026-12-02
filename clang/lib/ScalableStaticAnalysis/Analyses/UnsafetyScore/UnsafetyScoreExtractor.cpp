@@ -16,6 +16,7 @@
 #include "UnsafetyScoreNonNull.h"
 #include "UnsafetyScoreSafeBuffers.h"
 #include "UnsafetyScoreToolchain.h"
+#include "UnsafetyScoreWebKit.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
@@ -131,10 +132,11 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
 public:
   ObligationCollector(ASTContext &Ctx, TrapOracle &Traps,
                       LibraryChecks &Library, SafeBuffersModel &SafeBuffers,
-                      LifetimeSafetyModel &Lifetimes,
+                      LifetimeSafetyModel &Lifetimes, SaferCppModel &SaferCpp,
                       UnsafetyScoreEntitySummary &Out)
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
-        SafeBuffers(SafeBuffers), Lifetimes(Lifetimes), Out(Out) {
+        SafeBuffers(SafeBuffers), Lifetimes(Lifetimes), SaferCpp(SaferCpp),
+        Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
   }
@@ -155,6 +157,8 @@ public:
     Traps.enter(Contributor);
     NullObligations.clear();
     LifetimeObligations.clear();
+    FullExpressionOf.clear();
+    CallOn.clear();
     TraverseDecl(Contributor);
     if (!FD)
       return;
@@ -175,6 +179,30 @@ public:
     for (auto [Site, Pointer, Index] : LifetimeObligations)
       if (Proven.contains(Site))
         Out.Obligations[Index].By = Mechanism::LifetimeSafety;
+
+    // What WebKit's checkers would decide matters only for what nothing
+    // else decides.
+    for (auto [Site, Pointer, Index] : LifetimeObligations)
+      if (Out.Obligations[Index].By == Mechanism::None)
+        SaferCpp.decide(
+            *FD,
+            {Site, Pointer, FullExpressionOf.lookup(Site), CallOn.lookup(Site)},
+            Out.Obligations[Index]);
+  }
+
+  // Tracks the full-expression being traversed: an expression whose parent
+  // is not an expression.
+  bool TraverseStmt(const Stmt *S) override {
+    if (!S)
+      return true;
+    const Expr *Saved = FullExpression;
+    if (!isa<Expr>(S))
+      FullExpression = nullptr;
+    else if (!FullExpression)
+      FullExpression = cast<Expr>(S);
+    bool Result = ConstDynamicRecursiveASTVisitor::TraverseStmt(S);
+    FullExpression = Saved;
+    return Result;
   }
 
   bool TraverseDecl(const Decl *D) override {
@@ -480,6 +508,25 @@ public:
     return true;
   }
 
+  // Remembers the dereference whose object a member call is called on, as
+  // in `p->f()` and `(*p).f()`.
+  bool VisitCXXMemberCallExpr(const CXXMemberCallExpr *Call) override {
+    const auto *Callee =
+        dyn_cast<MemberExpr>(Call->getCallee()->IgnoreParens());
+    if (!Callee)
+      return true;
+    const Expr *Site = Callee;
+    if (!Callee->isArrow()) {
+      const auto *UO =
+          dyn_cast<UnaryOperator>(Callee->getBase()->IgnoreParenImpCasts());
+      if (!UO || UO->getOpcode() != UO_Deref)
+        return true;
+      Site = UO;
+    }
+    CallOn[Site] = Call;
+    return true;
+  }
+
   bool VisitCallExpr(const CallExpr *Call) override {
     // The location of an overloaded operator is that of the built-in one,
     // e.g. the `]` of a subscript, so the same template code has the same
@@ -683,9 +730,11 @@ private:
       NullObligations.push_back({Site, Pointer, Out.Obligations.size() - 1});
     // Blocks are analyzed on their own, so the analysis of the contributor
     // does not prove what they dereference.
-    if (add(ObligationCategory::Lifetime, Loc) && !EmittedElsewhere)
+    if (add(ObligationCategory::Lifetime, Loc) && !EmittedElsewhere) {
+      FullExpressionOf[Site] = FullExpression;
       LifetimeObligations.push_back(
           {Site, Pointer, Out.Obligations.size() - 1});
+    }
   }
 
   /// Adds the Overflow obligation of signed addition, subtraction,
@@ -788,6 +837,7 @@ private:
   LibraryChecks &Library;
   SafeBuffersModel &SafeBuffers;
   LifetimeSafetyModel &Lifetimes;
+  SaferCppModel &SaferCpp;
   UnsafetyScoreEntitySummary &Out;
   const NamedDecl *Root = nullptr;
   /// The Null obligations of the current contributor: the dereference, the
@@ -796,6 +846,13 @@ private:
   /// The Lifetime obligations of the current contributor, likewise.
   std::vector<std::tuple<const Expr *, const Expr *, size_t>>
       LifetimeObligations;
+  /// The full-expression containing each dereference with a Lifetime
+  /// obligation.
+  llvm::DenseMap<const Expr *, const Expr *> FullExpressionOf;
+  /// The member call each dereference is the object of, if any.
+  llvm::DenseMap<const Expr *, const CXXMemberCallExpr *> CallOn;
+  /// The full-expression being traversed, if any.
+  const Expr *FullExpression = nullptr;
   /// Dereferences that do not access the object, as `*p` in C's `&*p`.
   llvm::DenseSet<const Expr *> NotAccessed;
   /// Expressions whose value is loaded, or that are stored to.
@@ -819,12 +876,13 @@ private:
     LibraryChecks Library(Ctx);
     SafeBuffersModel SafeBuffers(Ctx, SummaryBuilder.getPreprocessor());
     LifetimeSafetyModel Lifetimes(Ctx);
+    SaferCppModel SaferCpp(Ctx);
     extractAndAddSummaries(
         *this, SummaryBuilder, Ctx,
         [&](const std::vector<const NamedDecl *> &Decls) {
           auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
           ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers,
-                                        Lifetimes, *Summary);
+                                        Lifetimes, SaferCpp, *Summary);
           for (const NamedDecl *D : Decls)
             Collector.collect(D);
           return Summary;

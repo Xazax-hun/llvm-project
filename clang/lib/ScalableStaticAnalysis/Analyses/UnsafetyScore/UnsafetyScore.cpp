@@ -7,8 +7,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ErrorHandling.h"
+#include <cassert>
 
 using namespace clang;
 using namespace ssaf;
@@ -44,7 +46,9 @@ Verdict ssaf::getVerdict(Mechanism M) {
   case Mechanism::KnownNonNull:
   case Mechanism::ConstantIndex:
   case Mechanism::LifetimeSafety:
+  case Mechanism::WebKitRefCounted:
     return Verdict::Discharged;
+  case Mechanism::WebKitChecked:
   case Mechanism::Sanitizer:
   case Mechanism::Trapv:
   case Mechanism::Hardening:
@@ -53,6 +57,46 @@ Verdict ssaf::getVerdict(Mechanism M) {
     return Verdict::Suppressed;
   }
   llvm_unreachable("unknown Mechanism");
+}
+
+bool ssaf::isConditional(Mechanism M) {
+  return M == Mechanism::WebKitRefCounted || M == Mechanism::WebKitChecked;
+}
+
+/// \returns how favorable \p V is to the code: a discharged or trapped
+/// obligation has no undefined behavior, a suppressed one is at least known.
+static unsigned rank(Verdict V) {
+  switch (V) {
+  case Verdict::Unsafe:
+    return 0;
+  case Verdict::Suppressed:
+    return 1;
+  case Verdict::Trapped:
+  case Verdict::Discharged:
+    return 2;
+  }
+  llvm_unreachable("unknown Verdict");
+}
+
+Verdict
+Obligation::getVerdict(llvm::function_ref<bool(Mechanism)> InForce) const {
+  Verdict Result = getVerdict();
+  if (By != Mechanism::None)
+    return Result;
+  for (const ConditionalVerdict &C : Conditional)
+    if (InForce(C.By) && rank(C.getVerdict()) > rank(Result))
+      Result = C.getVerdict();
+  return Result;
+}
+
+void Obligation::addConditional(Mechanism M, bool Suppressed) {
+  auto It = llvm::lower_bound(
+      Conditional, M,
+      [](const ConditionalVerdict &C, Mechanism M) { return C.By < M; });
+  assert(isConditional(M) && "only conditional mechanisms are recorded");
+  assert((It == Conditional.end() || It->By != M) &&
+         "a mechanism decides an obligation once");
+  Conditional.insert(It, ConditionalVerdict{M, Suppressed});
 }
 
 llvm::StringRef ssaf::toString(Verdict V) {
@@ -87,6 +131,10 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "safe-buffers-opt-out";
   case Mechanism::LifetimeSafety:
     return "lifetime-safety";
+  case Mechanism::WebKitRefCounted:
+    return "webkit-ref-counted";
+  case Mechanism::WebKitChecked:
+    return "webkit-checked";
   }
   llvm_unreachable("unknown Mechanism");
 }
@@ -116,5 +164,7 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("hardening", Mechanism::Hardening)
       .Case("safe-buffers-opt-out", Mechanism::SafeBuffersOptOut)
       .Case("lifetime-safety", Mechanism::LifetimeSafety)
+      .Case("webkit-ref-counted", Mechanism::WebKitRefCounted)
+      .Case("webkit-checked", Mechanism::WebKitChecked)
       .Default(std::nullopt);
 }
