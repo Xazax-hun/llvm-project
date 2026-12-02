@@ -15,6 +15,10 @@
 #include <memory>
 #include <utility>
 
+namespace clang {
+class CodeGenOptions;
+} // namespace clang
+
 namespace clang::ssaf {
 
 class EntityName;
@@ -40,9 +44,18 @@ public:
   /// \returns the \c SSAFOptions of this builder.
   const SSAFOptions &getOptions() const { return Options; }
 
+  /// Records the code generation options of the compilation the summary is
+  /// extracted from. They are null when the summary is extracted from an AST
+  /// that is not being compiled.
+  void setCodeGenOptions(const CodeGenOptions *CodeGenOpts) {
+    this->CodeGenOpts = CodeGenOpts;
+  }
+  const CodeGenOptions *getCodeGenOptions() const { return CodeGenOpts; }
+
 private:
   TUSummary &Summary;
   const SSAFOptions &Options;
+  const CodeGenOptions *CodeGenOpts = nullptr;
 
   std::pair<EntitySummary *, bool>
   addSummaryImpl(EntityId Entity, std::unique_ptr<EntitySummary> &&Data);

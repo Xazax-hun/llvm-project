@@ -134,8 +134,10 @@ std::unique_ptr<TUSummaryRunner> TUSummaryRunner::create(CompilerInstance &CI) {
   if (reportUnrecognizedExtractorNames(Diags, Opts.ExtractSummaries))
     return nullptr;
 
-  return std::unique_ptr<TUSummaryRunner>{new TUSummaryRunner{
+  std::unique_ptr<TUSummaryRunner> Runner{new TUSummaryRunner{
       CI.getTarget().getTriple(), makeFormat(FormatName), Opts}};
+  Runner->Builder.setCodeGenOptions(&CI.getCodeGenOpts());
+  return Runner;
 }
 
 TUSummaryRunner::TUSummaryRunner(llvm::Triple TargetTriple,
