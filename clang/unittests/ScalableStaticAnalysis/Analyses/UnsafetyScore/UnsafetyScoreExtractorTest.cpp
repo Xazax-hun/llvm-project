@@ -22,6 +22,7 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include <map>
 
 using namespace clang;
 using namespace ssaf;
@@ -48,9 +49,15 @@ struct UnsafetyScoreExtractorTest : TestFixture {
 
   void compiled() { Builder.setCodeGenOptions(&CodeGenOpts); }
 
+  /// Whether the builder is given the preprocessor of the AST, as it is when
+  /// the AST is being compiled.
+  bool WithPreprocessor = false;
+
   void extract(StringRef Code, std::vector<std::string> Args = {"-std=c++20"}) {
     AST = tooling::buildASTFromCodeWithArgs(Code, Args);
     ASSERT_TRUE(AST);
+    if (WithPreprocessor)
+      Builder.setPreprocessor(&AST->getPreprocessor());
     auto Extractor =
         makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
     ASSERT_TRUE(Extractor);
@@ -73,9 +80,14 @@ struct UnsafetyScoreExtractorTest : TestFixture {
       return {};
     }
     const auto *D = Matches[0].getNodeAs<NamedDecl>("d");
+    return obligationsOf(D);
+  }
+
+  /// \returns the obligations of \p D as obligationsOf(StringRef) does.
+  std::vector<std::string> obligationsOf(const NamedDecl *D) {
     std::optional<EntityName> EN = getEntityName(D);
     if (!EN) {
-      ADD_FAILURE() << "no entity name for " << Name.str();
+      ADD_FAILURE() << "no entity name for " << D->getNameAsString();
       return {};
     }
     std::vector<std::string> Result;
@@ -857,6 +869,320 @@ TEST_F(UnsafetyScoreExtractorTest, TrapvHandlerMayReturn) {
   EXPECT_THAT(obligationsOf("add"), ElementsAre("overflow@1:27"));
 }
 
+// The C library functions the Safe Buffers model knows to be unsafe.
+constexpr StringRef LibcDecls = R"cpp(
+extern "C" {
+void *memcpy(void *, const void *, unsigned long);
+char *strcpy(char *, const char *);
+int sprintf(char *, const char *, ...);
+unsigned long strlen(const char *);
+}
+)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, UnsafeLibcCalls) {
+  extract((LibcDecls + R"cpp(
+void libc(char *d, const char *s, unsigned long n) {
+  memcpy(d, s, n);
+  strcpy(d, s);
+  sprintf(d, "%s", s);
+  strlen("literal");
+}
+)cpp")
+              .str());
+  // `sprintf` is both a libc function and one with the format attribute; it
+  // is charged once. A string literal is null-terminated.
+  EXPECT_THAT(
+      obligationsOf("libc"),
+      UnorderedElementsAre("bounds@10:3", "bounds@11:3", "bounds@12:3"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, UnsafeBufferUsageAttribute) {
+  extract(R"cpp(
+[[clang::unsafe_buffer_usage]] void unsafeFn(int *);
+struct UnsafeCtor {
+  [[clang::unsafe_buffer_usage]] UnsafeCtor(int *, int);
+};
+struct WithField {
+  [[clang::unsafe_buffer_usage]] int *ptr;
+  int *safe;
+};
+int *attrs(int *p, WithField &w) {
+  unsafeFn(p);
+  UnsafeCtor u(p, 1);
+  w.safe = w.ptr;
+  return w.safe;
+}
+)cpp");
+  // Accessing the annotated field has no undefined behavior of its own.
+  EXPECT_THAT(obligationsOf("attrs"),
+              UnorderedElementsAre("bounds@11:3", "bounds@12:14"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SafeBuffersKeysMatchTheBuiltinOperation) {
+  extract(R"cpp(
+struct Buf { [[clang::unsafe_buffer_usage]] int &operator[](int); };
+template <typename T> int &get(T &t, int i) { return t[i]; }
+int use(int *p, Buf &b, int i) { return get(p, i) + get(b, i); }
+)cpp");
+  // The annotated operator and the raw subscript are charged at the `]`.
+  using namespace ast_matchers;
+  std::vector<std::vector<std::string>> Bounds;
+  for (const auto &M :
+       match(functionDecl(hasName("get"), isTemplateInstantiation()).bind("f"),
+             AST->getASTContext())) {
+    std::vector<std::string> B;
+    for (const std::string &O : obligationsOf(M.getNodeAs<NamedDecl>("f")))
+      if (StringRef(O).starts_with("bounds"))
+        B.push_back(O);
+    Bounds.push_back(B);
+  }
+  EXPECT_THAT(Bounds, ElementsAre(ElementsAre("bounds@3:57"),
+                                  ElementsAre("bounds@3:57")));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, RawPointerOperationsChargedOnce) {
+  extract(R"cpp(
+int raw(int *p, int i) {
+  p++;
+  return p[i] + *(p + i);
+}
+)cpp");
+  // The Safe Buffers model reports the same three operations.
+  EXPECT_THAT(obligationsOf("raw"),
+              UnorderedElementsAre("bounds@3:4", "bounds@4:13", "null@4:13",
+                                   "lifetime@4:13", "bounds@4:21", "null@4:17",
+                                   "lifetime@4:17", "overflow@4:15"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SafeBuffersInLambdas) {
+  extract((LibcDecls + R"cpp(
+void outer(char *d, const char *s) {
+  auto l = [&] {
+    memcpy(d, s, 1);
+    auto nested = [&] { strcpy(d, s); };
+    nested();
+  };
+  l();
+  memcpy(d, s, 2);
+}
+)cpp")
+              .str());
+  // The analysis looks at lambdas with the enclosing function, but their
+  // bodies are charged to their call operators.
+  EXPECT_THAT(obligationsOf("outer"), ElementsAre("bounds@16:3"));
+  using namespace ast_matchers;
+  std::map<unsigned, std::vector<std::string>> ByLine;
+  for (const auto &M : match(cxxMethodDecl(hasName("operator()")).bind("m"),
+                             AST->getASTContext())) {
+    const auto *MD = M.getNodeAs<CXXMethodDecl>("m");
+    ByLine[AST->getSourceManager().getPresumedLineNumber(MD->getLocation())] =
+        obligationsOf(MD);
+  }
+  EXPECT_THAT(
+      ByLine,
+      ElementsAre(std::pair{10u, std::vector<std::string>{"bounds@11:5"}},
+                  std::pair{12u, std::vector<std::string>{"bounds@12:25"}}));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SafeBuffersInBlocksAndMemberInitializers) {
+  extract((LibcDecls + R"cpp(
+void withBlock(char *d, const char *s) {
+  void (^b)(void) = ^{ memcpy(d, s, 1); };
+  void (^c)(void) = ^{ [&] { strcpy(d, s); }(); };
+}
+struct WithInit {
+  void *p = memcpy(nullptr, nullptr, 0);
+};
+)cpp")
+              .str(),
+          {"-std=c++20", "-fblocks"});
+  // Blocks are analyzed on their own, but charged to the enclosing function.
+  // A lambda in a block is analyzed and charged on its own.
+  EXPECT_THAT(obligationsOf("withBlock"), ElementsAre("bounds@10:24"));
+  EXPECT_THAT(obligationsOf("operator()"), ElementsAre("bounds@11:30"));
+  EXPECT_THAT(obligationsOf("WithInit"), ElementsAre("bounds@14:13"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SafeBuffersInGenericLambdas) {
+  extract((LibcDecls + R"cpp(
+void generic(char *d, const char *s) {
+  auto g = [](char *x, auto y) { memcpy(x, y, 1); };
+  g(d, s);
+}
+)cpp")
+              .str());
+  // FIXME: The analysis analyzes a lambda in a function only with the
+  // function, which has the body of a generic lambda's template rather than
+  // of its specializations, so the call to `memcpy` is not charged.
+  EXPECT_THAT(obligationsOf("operator()"), IsEmpty());
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NoLibcCallsInC) {
+  AST = tooling::buildASTFromCodeWithArgs(R"c(
+void *memcpy(void *, const void *, unsigned long);
+void c(char *d, const char *s) { memcpy(d, s, 1); }
+)c",
+                                          {"-std=c11"}, "input.c");
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  // The Safe Buffers model only reports calls to libc functions in C++.
+  EXPECT_THAT(obligationsOf("c"), IsEmpty());
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOut) {
+  WithPreprocessor = true;
+  extract(R"cpp(
+void *memcpy(void *, const void *, unsigned long);
+void optOut(char *d, const char *s, int i) {
+#pragma clang unsafe_buffer_usage begin
+  memcpy(d, s, 4);
+  d[i] = 0;
+  d[0] = 0;
+#pragma clang unsafe_buffer_usage end
+  d[i] = 0;
+}
+)cpp",
+          {"-std=c++20", "-Wunsafe-buffer-usage"});
+  // The model does not report `d[0]`, so no suppression hides it. `d[i]`
+  // after the region is warned about.
+  EXPECT_THAT(obligationsOf("optOut"),
+              UnorderedElementsAre(
+                  "bounds@5:3=safe-buffers-opt-out",
+                  "bounds@6:6=safe-buffers-opt-out", "null@6:6", "lifetime@6:6",
+                  "bounds@7:6", "null@7:6=known-non-null", "lifetime@7:6",
+                  "bounds@9:6", "null@9:6=known-non-null", "lifetime@9:6"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutNeedsTheWarning) {
+  constexpr StringRef Code = R"cpp(
+void *memcpy(void *, const void *, unsigned long);
+void optOut(char *d, const char *s, int i) {
+#pragma clang unsafe_buffer_usage begin
+  memcpy(d, s, 4);
+  d[i] = 0;
+#pragma clang unsafe_buffer_usage end
+}
+)cpp";
+  WithPreprocessor = true;
+  // Only the libc call is warned about, so only its warning is suppressed.
+  extract(Code, {"-std=c++20", "-Wunsafe-buffer-usage-in-libc-call"});
+  EXPECT_THAT(obligationsOf("optOut"),
+              UnorderedElementsAre("bounds@5:3=safe-buffers-opt-out",
+                                   "bounds@6:6", "null@6:6", "lifetime@6:6"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutWithoutWarning) {
+  WithPreprocessor = true;
+  extract(R"cpp(
+void *memcpy(void *, const void *, unsigned long);
+void optOut(char *d, const char *s) {
+#pragma clang unsafe_buffer_usage begin
+  memcpy(d, s, 4);
+#pragma clang unsafe_buffer_usage end
+}
+)cpp");
+  EXPECT_THAT(obligationsOf("optOut"), ElementsAre("bounds@5:3"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutNeedsThePreprocessor) {
+  extract(R"cpp(
+void *memcpy(void *, const void *, unsigned long);
+void optOut(char *d, const char *s) {
+#pragma clang unsafe_buffer_usage begin
+  memcpy(d, s, 4);
+#pragma clang unsafe_buffer_usage end
+}
+)cpp",
+          {"-std=c++20", "-Wunsafe-buffer-usage"});
+  EXPECT_THAT(obligationsOf("optOut"), ElementsAre("bounds@5:3"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutOfStaticSizedArrays) {
+  constexpr StringRef Code = R"cpp(
+void array(int i) {
+  int a[4] = {};
+#pragma clang unsafe_buffer_usage begin
+  a[i] = 0;
+#pragma clang unsafe_buffer_usage end
+}
+)cpp";
+  WithPreprocessor = true;
+  extract(Code, {"-std=c++20", "-Wunsafe-buffer-usage"});
+  EXPECT_THAT(obligationsOf("array"),
+              ElementsAre("bounds@5:6=safe-buffers-opt-out"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SafeBuffersIgnoringStaticSizedArrays) {
+  constexpr StringRef Code = R"cpp(
+void array(int i) {
+  int a[4] = {};
+#pragma clang unsafe_buffer_usage begin
+  a[i] = 0;
+#pragma clang unsafe_buffer_usage end
+}
+)cpp";
+  WithPreprocessor = true;
+  // Sema does not warn about indexing an array of known size, so no warning
+  // is suppressed; the obligation is the same.
+  extract(Code, {"-std=c++20", "-Wunsafe-buffer-usage",
+                 "-Wno-unsafe-buffer-usage-in-static-sized-array"});
+  EXPECT_THAT(obligationsOf("array"), ElementsAre("bounds@5:6"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutWhereSemaDoesNotWarn) {
+  WithPreprocessor = true;
+  extract((LibcDecls + R"cpp(
+[[clang::unsafe_buffer_usage]] void annotated(char *d, const char *s) {
+#pragma clang unsafe_buffer_usage begin
+  memcpy(d, s, 1);
+  [&] { strcpy(d, s); }();
+#pragma clang unsafe_buffer_usage end
+}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
+void ignoredAtStart(char *d, const char *s) {
+#pragma clang diagnostic pop
+#pragma clang unsafe_buffer_usage begin
+  memcpy(d, s, 1);
+#pragma clang unsafe_buffer_usage end
+}
+#pragma clang unsafe_buffer_usage begin
+struct WithInit {
+  void *p = memcpy(nullptr, nullptr, 0);
+};
+void *global = memcpy(nullptr, nullptr, 0);
+#pragma clang unsafe_buffer_usage end
+)cpp")
+              .str(),
+          {"-std=c++20", "-Wunsafe-buffer-usage"});
+  // Sema analyzes neither functions annotated [[clang::unsafe_buffer_usage]],
+  // nor those where its warnings are ignored where they start, nor default
+  // member initializers and global variables on their own.
+  EXPECT_THAT(obligationsOf("annotated"), ElementsAre("bounds@11:3"));
+  EXPECT_THAT(obligationsOf("operator()"), ElementsAre("bounds@12:9"));
+  EXPECT_THAT(obligationsOf("ignoredAtStart"), ElementsAre("bounds@20:3"));
+  EXPECT_THAT(obligationsOf("WithInit"), ElementsAre("bounds@25:13"));
+  EXPECT_THAT(obligationsOf("global"), ElementsAre("bounds@27:16"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutAfterErrors) {
+  WithPreprocessor = true;
+  extract(R"cpp(
+void *memcpy(void *, const void *, unsigned long);
+void optOut(char *d, const char *s) {
+#pragma clang unsafe_buffer_usage begin
+  memcpy(d, s, 4);
+#pragma clang unsafe_buffer_usage end
+}
+int error = undeclared;
+)cpp",
+          {"-std=c++20", "-Wunsafe-buffer-usage"});
+  // Sema does not run analyses once there are errors.
+  EXPECT_THAT(obligationsOf("optOut"), ElementsAre("bounds@5:3"));
+}
+
 // A stand-in for the parts of the standard library the tests use, in a
 // system header. `ASSERT` checks the preconditions as configured: not at all,
 // stopping the program (CHECKED), logging and continuing (OBSERVE), or only
@@ -984,6 +1310,54 @@ TEST_F(UnsafetyScoreLibraryTest, OnlySystemHeadersAreTrusted) {
               .str());
   for (const std::string &O : obligationsOf("library"))
     EXPECT_THAT(O, testing::Not(testing::HasSubstr("hardening")));
+}
+
+// Views and smart pointers the Safe Buffers model and the library
+// preconditions both know about.
+constexpr StringRef ViewsHeader = R"cpp(
+#pragma clang system_header
+namespace std {
+template <typename T> struct wrap_iter { T *p; };
+template <typename T> struct span {
+  span(T *p, unsigned long n);
+  span(wrap_iter<T> it, unsigned long n);
+};
+template <typename C> struct basic_string_view {
+  basic_string_view(const C *p, unsigned long n);
+};
+using string_view = basic_string_view<char>;
+template <typename T> struct unique_ptr;
+template <typename T> struct unique_ptr<T[]> {
+  T &operator[](unsigned long i) const;
+};
+} // namespace std
+)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, SafeBuffersContainersChargedOnce) {
+  AST = tooling::buildASTFromCodeWithArgs(
+      R"cpp(
+#include "views.h"
+unsigned views(unsigned *p, std::wrap_iter<unsigned> it, unsigned long n,
+               const char *s, std::unique_ptr<unsigned[]> &u) {
+  std::span<unsigned> a(p, n);
+  std::span<unsigned> b(it, n);
+  std::string_view v(s, n);
+  return u[n];
+}
+)cpp",
+      {"-std=c++20", "-I/sys"}, "input.cc", "clang-tool",
+      std::make_shared<PCHContainerOperations>(),
+      tooling::getClangStripDependencyFileAdjuster(),
+      {{"/sys/views.h", ViewsHeader.str()}});
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  // The constructions from a pointer and the subscript are library
+  // preconditions; only the span built from an iterator is not.
+  EXPECT_THAT(obligationsOf("views"),
+              UnorderedElementsAre("bounds@5:23", "bounds@6:23", "bounds@7:20",
+                                   "bounds@8:13"));
 }
 
 } // namespace
