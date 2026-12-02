@@ -1,0 +1,518 @@
+//===- UnsafetyScoreExtractor.cpp -----------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Collects the obligations of every contributor in a translation unit.
+//
+//===----------------------------------------------------------------------===//
+
+#include "SSAFAnalysesCommon.h"
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
+#include "clang/AST/DeclCXX.h"
+#include "clang/AST/DeclTemplate.h"
+#include "clang/AST/DynamicRecursiveASTVisitor.h"
+#include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
+#include "clang/AST/ExprConcepts.h"
+#include "clang/AST/TypeLoc.h"
+#include "clang/Basic/Builtins.h"
+#include "clang/Basic/SourceManager.h"
+#include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
+#include "clang/ScalableStaticAnalysis/Core/TUSummary/ExtractorRegistry.h"
+#include "clang/ScalableStaticAnalysis/Core/TUSummary/TUSummaryExtractor.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/Support/Path.h"
+#include <algorithm>
+#include <memory>
+#include <tuple>
+
+using namespace clang;
+using namespace ssaf;
+
+namespace {
+
+/// \returns whether \p E is an array, i.e. a pointer that is known to point to
+/// a live object of known extent before it decays.
+bool isArray(const Expr *E) {
+  return E->IgnoreParenImpCasts()->getType()->isArrayType();
+}
+
+bool isThis(const Expr *E) {
+  return isa<CXXThisExpr>(E->IgnoreParenBaseCasts());
+}
+
+/// \returns whether \p E is `p->` where `->` is an overloaded operator, whose
+/// safety is that of the class providing it, as for an overloaded `*`.
+bool isOverloadedArrow(const Expr *E) {
+  const auto *Call = dyn_cast<CXXOperatorCallExpr>(E->IgnoreParenImpCasts());
+  return Call && Call->getOperator() == OO_Arrow;
+}
+
+/// \returns whether evaluating \p VD's initializer is guaranteed to happen at
+/// compile time, where undefined behavior is an error.
+bool isConstantInitialized(const VarDecl *VD) {
+  return VD->isConstexpr() || VD->hasAttr<ConstInitAttr>();
+}
+
+/// \returns whether the explicit cast \p CE removes a qualifier at any level
+/// of indirection, as `const_cast<T *>(cp)` does.
+bool castsAwayQualifiers(const ExplicitCastExpr *CE, const ASTContext &Ctx) {
+  QualType From = CE->getSubExprAsWritten()->getType();
+  QualType To = CE->getTypeAsWritten();
+  // A cast to a reference type views its operand as an object of the
+  // referenced type, so compare pointers to both.
+  if (const auto *Ref = To->getAs<ReferenceType>()) {
+    From = Ctx.getPointerType(From);
+    To = Ctx.getPointerType(Ref->getPointeeType());
+  } else if (From->isArrayType()) {
+    From = Ctx.getArrayDecayedType(From);
+  }
+  From = Ctx.getCanonicalType(From);
+  To = Ctx.getCanonicalType(To);
+  while (Ctx.UnwrapSimilarTypes(From, To))
+    if (!To.getQualifiers().compatiblyIncludes(From.getQualifiers(), Ctx))
+      return true;
+  return false;
+}
+
+/// \returns whether accessing an object of type \p From through a glvalue of
+/// type \p To is allowed by the aliasing rules, as for the signed and
+/// unsigned variants of the same integer type.
+bool mayAlias(QualType To, QualType From, const ASTContext &Ctx) {
+  if (To->isVoidType() || To->isCharType() || To->isStdByteType())
+    return true;
+  if (Ctx.hasSameUnqualifiedType(To, From))
+    return true;
+  auto IsPlainInteger = [](QualType T) {
+    return T->isIntegerType() && !T->isEnumeralType() && !T->isBooleanType();
+  };
+  return IsPlainInteger(To) && IsPlainInteger(From) &&
+         Ctx.getIntWidth(To) == Ctx.getIntWidth(From);
+}
+
+/// \returns whether a step of an explicit cast reinterprets the bits of its
+/// operand or converts to a derived class without a check.
+bool isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx) {
+  switch (CE->getCastKind()) {
+  case CK_BitCast: {
+    // Objective-C object and block pointers are not PointerTypes; messages to
+    // them are checked by the runtime.
+    QualType To = CE->getType();
+    QualType From = CE->getSubExpr()->getType();
+    if (!To->isPointerType() || !From->isPointerType())
+      return false;
+    return !mayAlias(To->getPointeeType(), From->getPointeeType(), Ctx);
+  }
+  case CK_LValueBitCast:
+  case CK_IntegralToPointer:
+  case CK_BaseToDerived:
+  case CK_BaseToDerivedMemberPointer:
+  case CK_ReinterpretMemberPointer:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// Collects the obligations of one contributor.
+class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
+public:
+  ObligationCollector(const ASTContext &Ctx, UnsafetyScoreEntitySummary &Out)
+      : Ctx(Ctx), SM(Ctx.getSourceManager()), Out(Out) {
+    ShouldVisitTemplateInstantiations = true;
+    ShouldVisitImplicitCode = false;
+  }
+
+  void collect(const NamedDecl *Contributor) {
+    // A local variable is charged in its enclosing function.
+    if (const auto *VD = dyn_cast<VarDecl>(Contributor);
+        VD && VD->isLocalVarDecl())
+      return;
+    if (const auto *FD = dyn_cast<FunctionDecl>(Contributor);
+        FD && FD->isImmediateFunction())
+      return;
+    Root = Contributor;
+    TraverseDecl(Contributor);
+  }
+
+  bool TraverseDecl(const Decl *D) override {
+    if (!D)
+      return true;
+    // Nested functions, records and global variables (static data members)
+    // are contributors of their own. Blocks are not, so they are charged to
+    // the enclosing contributor.
+    if (D != Root) {
+      if (isa<FunctionDecl, RecordDecl, VarTemplateDecl>(D))
+        return true;
+      if (const auto *VD = dyn_cast<VarDecl>(D);
+          VD && !VD->isLocalVarDeclOrParm())
+        return true;
+    }
+    if (const auto *VD = dyn_cast<VarDecl>(D); VD && isConstantInitialized(VD))
+      return true;
+    return ConstDynamicRecursiveASTVisitor::TraverseDecl(D);
+  }
+
+  // The body of a lambda belongs to its call operator, which is a contributor
+  // of its own. Only the captures are initialized where the lambda appears.
+  bool TraverseLambdaExpr(const LambdaExpr *L) override {
+    for (const Expr *Init : L->capture_inits())
+      if (!TraverseStmt(Init))
+        return false;
+    return true;
+  }
+
+  // An implicit loop copying an array (into a lambda capture or a structured
+  // binding) stays within the bounds of the array.
+  bool TraverseArrayInitLoopExpr(const ArrayInitLoopExpr *E) override {
+    return TraverseStmt(E->getCommonExpr()->getSourceExpr());
+  }
+
+  // Unevaluated operands and constant expressions cannot have undefined
+  // behavior at run time.
+  bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool) override { return true; }
+  bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool) override {
+    return true;
+  }
+  bool TraverseConstantArrayTypeLoc(ConstantArrayTypeLoc TL, bool) override {
+    return TraverseTypeLoc(TL.getElementLoc());
+  }
+  // The parameters are traversed for their default arguments, but the
+  // exception specification is a constant expression.
+  bool TraverseFunctionProtoTypeLoc(FunctionProtoTypeLoc TL, bool) override {
+    for (const ParmVarDecl *Param : TL.getParams())
+      if (!TraverseDecl(Param))
+        return false;
+    return TraverseTypeLoc(TL.getReturnLoc());
+  }
+  bool TraverseTemplateArgumentLoc(const TemplateArgumentLoc &) override {
+    return true;
+  }
+  bool TraverseStaticAssertDecl(const StaticAssertDecl *) override {
+    return true;
+  }
+  bool
+  TraverseUnaryExprOrTypeTraitExpr(const UnaryExprOrTypeTraitExpr *) override {
+    return true;
+  }
+  bool TraverseCXXNoexceptExpr(const CXXNoexceptExpr *) override {
+    return true;
+  }
+  bool TraverseCXXTypeidExpr(const CXXTypeidExpr *E) override {
+    return !E->isPotentiallyEvaluated() ||
+           ConstDynamicRecursiveASTVisitor::TraverseCXXTypeidExpr(E);
+  }
+  bool TraverseRequiresExpr(const RequiresExpr *) override { return true; }
+  bool TraverseConceptSpecializationExpr(
+      const ConceptSpecializationExpr *) override {
+    return true;
+  }
+  bool TraverseConstantExpr(const ConstantExpr *) override { return true; }
+  bool TraverseGenericSelectionExpr(const GenericSelectionExpr *E) override {
+    if (E->isResultDependent())
+      return true;
+    return TraverseStmt(E->getResultExpr());
+  }
+  bool TraverseCallExpr(const CallExpr *E) override {
+    if (E->getBuiltinCallee() == Builtin::BI__builtin_constant_p)
+      return true;
+    return ConstDynamicRecursiveASTVisitor::TraverseCallExpr(E);
+  }
+
+  // Only one branch of `if constexpr` and of `if consteval` runs at run time.
+  bool TraverseIfStmt(const IfStmt *S) override {
+    if (S->isConsteval())
+      return TraverseStmt(S->isNegatedConsteval() ? S->getThen()
+                                                  : S->getElse());
+    std::optional<const Stmt *> Taken = S->getNondiscardedCase(Ctx);
+    if (!Taken)
+      return ConstDynamicRecursiveASTVisitor::TraverseIfStmt(S);
+    return TraverseStmt(S->getInit()) && TraverseStmt(*Taken);
+  }
+
+  bool VisitUnaryOperator(const UnaryOperator *UO) override {
+    const Expr *Sub = UO->getSubExpr();
+    SourceLocation Loc = UO->getOperatorLoc();
+    switch (UO->getOpcode()) {
+    case UO_Deref:
+      if (Sub->getType()->isObjectPointerType() && !isArray(Sub) &&
+          !isThis(Sub))
+        addDereference(Loc);
+      break;
+    case UO_PreInc:
+    case UO_PreDec:
+    case UO_PostInc:
+    case UO_PostDec: {
+      QualType T = Sub->getType();
+      if (T->isObjectPointerType()) {
+        add(ObligationCategory::Bounds, Loc);
+        break;
+      }
+      // An operand narrower than int is incremented after promotion and
+      // converted back, which does not overflow.
+      if (!T->isSignedIntegerType())
+        break;
+      unsigned Computation =
+          std::max(Ctx.getIntWidth(T), Ctx.getIntWidth(Ctx.IntTy));
+      if (signedWidth(Sub) >= Computation)
+        add(ObligationCategory::Overflow, Loc);
+      break;
+    }
+    case UO_Minus:
+      if (UO->getType()->isSignedIntegerType() &&
+          signedWidth(Sub) >= Ctx.getIntWidth(UO->getType()))
+        add(ObligationCategory::Overflow, Loc);
+      break;
+    default:
+      break;
+    }
+    return true;
+  }
+
+  bool VisitBinaryOperator(const BinaryOperator *BO) override {
+    const Expr *LHS = BO->getLHS();
+    const Expr *RHS = BO->getRHS();
+    // The type the operation is computed in, after promotions and the usual
+    // arithmetic conversions.
+    QualType Computation = BO->getType();
+    if (const auto *CAO = dyn_cast<CompoundAssignOperator>(BO)) {
+      Computation = CAO->getComputationResultType();
+      // The result is converted back to the type of the left-hand side.
+      if (Computation->isRealFloatingType() && LHS->getType()->isIntegerType())
+        add(ObligationCategory::Conversion, BO->getOperatorLoc());
+    }
+    bool IsSigned = Computation->isSignedIntegerType();
+    unsigned Width = IsSigned ? Ctx.getIntWidth(Computation) : 0;
+    SourceLocation Loc = BO->getOperatorLoc();
+
+    switch (BO->getOpcode()) {
+    case BO_Add:
+    case BO_Sub:
+    case BO_AddAssign:
+    case BO_SubAssign:
+      if (LHS->getType()->isObjectPointerType() ||
+          RHS->getType()->isObjectPointerType())
+        add(ObligationCategory::Bounds, Loc);
+      else if (IsSigned &&
+               std::max(signedWidth(LHS), signedWidth(RHS)) >= Width)
+        add(ObligationCategory::Overflow, Loc);
+      break;
+    case BO_Mul:
+    case BO_MulAssign:
+      if (IsSigned && signedWidth(LHS) + signedWidth(RHS) > Width)
+        add(ObligationCategory::Overflow, Loc);
+      break;
+    case BO_Div:
+    case BO_Rem:
+    case BO_DivAssign:
+    case BO_RemAssign:
+      if (!Computation->isIntegerType())
+        break;
+      {
+        std::optional<llvm::APSInt> Divisor = constantValue(RHS);
+        if (!Divisor || Divisor->isZero())
+          add(ObligationCategory::DivByZero, Loc);
+        // INT_MIN / -1 overflows.
+        if (IsSigned && signedWidth(LHS) >= Width &&
+            (Divisor ? Divisor->isAllOnes() && Divisor->isSigned()
+                     : RHS->IgnoreParenImpCasts()
+                           ->getType()
+                           ->isSignedIntegerType()))
+          add(ObligationCategory::Overflow, Loc);
+        break;
+      }
+    case BO_Shl:
+    case BO_Shr:
+    case BO_ShlAssign:
+    case BO_ShrAssign:
+      if (Computation->isIntegerType() && mayShiftBadly(BO, Computation))
+        add(ObligationCategory::Shift, Loc);
+      break;
+    case BO_PtrMemI:
+      if (!isThis(LHS))
+        addDereference(Loc);
+      [[fallthrough]];
+    case BO_PtrMemD:
+      // The member pointer may be null.
+      add(ObligationCategory::Null, Loc);
+      break;
+    default:
+      break;
+    }
+    return true;
+  }
+
+  bool VisitArraySubscriptExpr(const ArraySubscriptExpr *E) override {
+    const Expr *Base = E->getBase();
+    if (!Base->getType()->isObjectPointerType())
+      return true;
+    add(ObligationCategory::Bounds, E->getRBracketLoc());
+    if (!isArray(Base))
+      addDereference(E->getRBracketLoc());
+    return true;
+  }
+
+  bool VisitMemberExpr(const MemberExpr *E) override {
+    const Expr *Base = E->getBase();
+    // Naming a static member does not access the object.
+    const ValueDecl *Member = E->getMemberDecl();
+    const auto *Method = dyn_cast<CXXMethodDecl>(Member);
+    bool AccessesObject = isa<FieldDecl, IndirectFieldDecl>(Member) ||
+                          (Method && Method->isInstance());
+    if (E->isArrow() && AccessesObject &&
+        Base->getType()->isObjectPointerType() && !isArray(Base) &&
+        !isThis(Base) && !isOverloadedArrow(Base))
+      addDereference(E->getOperatorLoc());
+    return true;
+  }
+
+  bool VisitCastExpr(const CastExpr *CE) override {
+    if (CE->getCastKind() == CK_FloatingToIntegral)
+      add(ObligationCategory::Conversion, CE->getExprLoc());
+    return true;
+  }
+
+  bool VisitExplicitCastExpr(const ExplicitCastExpr *CE) override {
+    // An explicit cast may be represented as a chain of implicit casts below
+    // the one that is written, e.g. a C-style cast that also removes const.
+    bool Unchecked = castsAwayQualifiers(CE, Ctx);
+    const Expr *Written = CE->getSubExprAsWritten();
+    for (const Expr *E = CE; !Unchecked && E != Written;) {
+      const auto *Step = dyn_cast<CastExpr>(E);
+      if (!Step)
+        break;
+      Unchecked = isUncheckedCastKind(Step, Ctx);
+      E = Step->getSubExpr();
+    }
+    if (Unchecked)
+      add(ObligationCategory::Cast, CE->getExprLoc());
+    return true;
+  }
+
+private:
+  /// \returns the value of the integer constant expression \p E, if it is one.
+  std::optional<llvm::APSInt> constantValue(const Expr *E) const {
+    Expr::EvalResult Result;
+    if (E->isValueDependent() || !E->EvaluateAsInt(Result, Ctx))
+      return std::nullopt;
+    return Result.Val.getInt();
+  }
+
+  /// \returns the number of bits needed to represent every value the integer
+  /// operand \p E may have as a signed integer, before it is promoted.
+  unsigned signedWidth(const Expr *E) const {
+    E = E->IgnoreParenImpCasts();
+    QualType T = E->getType();
+    if (!T->isIntegerType())
+      return ~0u / 2;
+    if (std::optional<llvm::APSInt> Value = constantValue(E))
+      return Value->isSigned() ? Value->getSignificantBits()
+                               : Value->getActiveBits() + 1;
+    unsigned Width = Ctx.getIntWidth(T);
+    if (const FieldDecl *BitField = E->getSourceBitField())
+      Width = std::min(Width, BitField->getBitWidthValue());
+    return T->isSignedIntegerOrEnumerationType() ? Width : Width + 1;
+  }
+
+  /// \returns whether the shift \p BO, computed in \p Computation, may shift
+  /// by a negative amount or by at least the bit width, or, before C++20, may
+  /// shift a signed value left into or past the sign bit.
+  bool mayShiftBadly(const BinaryOperator *BO, QualType Computation) const {
+    std::optional<llvm::APSInt> Amount = constantValue(BO->getRHS());
+    if (!Amount || Amount->isNegative() ||
+        Amount->getLimitedValue() >= Ctx.getIntWidth(Computation))
+      return true;
+    bool IsLeft = BO->getOpcode() == BO_Shl || BO->getOpcode() == BO_ShlAssign;
+    return IsLeft && Computation->isSignedIntegerType() &&
+           !Ctx.getLangOpts().CPlusPlus20;
+  }
+
+  void addDereference(SourceLocation Loc) {
+    add(ObligationCategory::Null, Loc);
+    add(ObligationCategory::Lifetime, Loc);
+  }
+
+  void add(ObligationCategory Category, SourceLocation Loc) {
+    // Code written in a macro argument is attributed to where the argument
+    // is written, and code in a macro body to where the macro is expanded,
+    // so every expansion counts.
+    Loc = SM.getFileLoc(Loc);
+    if (Loc.isInvalid())
+      return;
+    auto [FID, Offset] = SM.getDecomposedLoc(Loc);
+    Obligation O{Category, fileIndex(FID), SM.getLineNumber(FID, Offset),
+                 SM.getColumnNumber(FID, Offset)};
+    O.Ordinal = Ordinals[{O.Category, O.File, O.Line, O.Column}]++;
+    Out.Obligations.push_back(O);
+  }
+
+  /// \returns the index of the file \p FID in Out.Files. A file included
+  /// more than once has a single index, so its obligations are numbered by
+  /// one ordinal sequence and stay distinct.
+  unsigned fileIndex(FileID FID) {
+    auto [It, Inserted] = FileIndices.try_emplace(FID, 0);
+    if (!Inserted)
+      return It->second;
+    SmallString<256> Path;
+    if (OptionalFileEntryRef FE = SM.getFileEntryRefForID(FID)) {
+      Path = FE->getFileEntry().tryGetRealPathName();
+      if (Path.empty()) {
+        Path = FE->getName();
+        llvm::sys::fs::make_absolute(Path);
+      }
+    } else {
+      Path = SM.getBufferName(SM.getLocForStartOfFile(FID));
+    }
+    auto [PathIt, NewPath] = PathIndices.try_emplace(Path, Out.Files.size());
+    if (NewPath)
+      Out.Files.push_back(Path.str().str());
+    return It->second = PathIt->second;
+  }
+
+  const ASTContext &Ctx;
+  const SourceManager &SM;
+  UnsafetyScoreEntitySummary &Out;
+  const NamedDecl *Root = nullptr;
+  llvm::DenseMap<FileID, unsigned> FileIndices;
+  llvm::StringMap<unsigned> PathIndices;
+  llvm::DenseMap<std::tuple<ObligationCategory, unsigned, unsigned, unsigned>,
+                 unsigned>
+      Ordinals;
+};
+
+class UnsafetyScoreExtractor final : public TUSummaryExtractor {
+public:
+  using TUSummaryExtractor::TUSummaryExtractor;
+
+private:
+  void HandleTranslationUnit(ASTContext &Ctx) override {
+    extractAndAddSummaries(
+        *this, SummaryBuilder, Ctx,
+        [&Ctx](const std::vector<const NamedDecl *> &Decls) {
+          auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
+          ObligationCollector Collector(Ctx, *Summary);
+          for (const NamedDecl *D : Decls)
+            Collector.collect(D);
+          return Summary;
+        },
+        UnsafetyScoreEntitySummary::Name);
+  }
+};
+
+} // namespace
+
+static TUSummaryExtractorRegistry::Add<UnsafetyScoreExtractor>
+    RegisterExtractor(UnsafetyScoreEntitySummary::Name,
+                      "Extract operations that may have undefined behavior");
+
+namespace clang::ssaf {
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+volatile int UnsafetyScoreExtractorAnchorSource = 0;
+} // namespace clang::ssaf

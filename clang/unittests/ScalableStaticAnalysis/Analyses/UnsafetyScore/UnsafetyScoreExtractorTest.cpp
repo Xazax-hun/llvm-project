@@ -1,0 +1,523 @@
+//===- UnsafetyScoreExtractorTest.cpp -------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "TestFixture.h"
+#include "clang/AST/ASTContext.h"
+#include "clang/ASTMatchers/ASTMatchFinder.h"
+#include "clang/ASTMatchers/ASTMatchers.h"
+#include "clang/Frontend/ASTUnit.h"
+#include "clang/Frontend/SSAFOptions.h"
+#include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
+#include "clang/ScalableStaticAnalysis/Core/ASTEntityMapping.h"
+#include "clang/ScalableStaticAnalysis/Core/TUSummary/ExtractorRegistry.h"
+#include "clang/ScalableStaticAnalysis/Core/TUSummary/TUSummary.h"
+#include "clang/ScalableStaticAnalysis/Core/TUSummary/TUSummaryBuilder.h"
+#include "clang/Tooling/Tooling.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "gmock/gmock.h"
+#include "gtest/gtest.h"
+
+using namespace clang;
+using namespace ssaf;
+using testing::ElementsAre;
+using testing::IsEmpty;
+using testing::UnorderedElementsAre;
+
+namespace {
+
+AST_MATCHER(FunctionDecl, isPrimaryTemplate) {
+  return Node.getDescribedFunctionTemplate() != nullptr;
+}
+
+struct UnsafetyScoreExtractorTest : TestFixture {
+  SSAFOptions Opts;
+  TUSummary Summary{
+      llvm::Triple("arm64-apple-macosx"),
+      BuildNamespace(BuildNamespaceKind::CompilationUnit, "Mock.cpp")};
+  TUSummaryBuilder Builder{Summary, Opts};
+  std::unique_ptr<ASTUnit> AST;
+
+  void extract(StringRef Code, std::vector<std::string> Args = {"-std=c++20"}) {
+    AST = tooling::buildASTFromCodeWithArgs(Code, Args);
+    ASSERT_TRUE(AST);
+    auto Extractor =
+        makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+    ASSERT_TRUE(Extractor);
+    Extractor->HandleTranslationUnit(AST->getASTContext());
+  }
+
+  /// \returns the obligations of the non-template entity named \p Name as
+  /// "category@line:column", followed by "#ordinal" when it is not zero.
+  std::vector<std::string> obligationsOf(StringRef Name) {
+    using namespace ast_matchers;
+    auto Matches =
+        match(namedDecl(hasName(Name),
+                        unless(anyOf(isImplicit(), functionTemplateDecl(),
+                                     functionDecl(isPrimaryTemplate()))))
+                  .bind("d"),
+              AST->getASTContext());
+    if (Matches.empty()) {
+      ADD_FAILURE() << "no declaration named " << Name.str();
+      return {};
+    }
+    const auto *D = Matches[0].getNodeAs<NamedDecl>("d");
+    std::optional<EntityName> EN = getEntityName(D);
+    if (!EN) {
+      ADD_FAILURE() << "no entity name for " << Name.str();
+      return {};
+    }
+    std::vector<std::string> Result;
+    auto &Entities = getEntities(getIdTable(Summary));
+    auto IdIt = Entities.find(*EN);
+    if (IdIt == Entities.end())
+      return Result;
+    auto &Data = getData(Summary)[UnsafetyScoreEntitySummary::summaryName()];
+    auto It = Data.find(IdIt->second);
+    if (It == Data.end())
+      return Result;
+    const auto &S =
+        static_cast<const UnsafetyScoreEntitySummary &>(*It->second);
+    for (const Obligation &O : S.Obligations) {
+      std::string Str =
+          llvm::formatv("{0}@{1}:{2}", toString(O.Category), O.Line, O.Column);
+      if (O.Ordinal)
+        Str += "#" + std::to_string(O.Ordinal);
+      Result.push_back(Str);
+    }
+    return Result;
+  }
+};
+
+TEST_F(UnsafetyScoreExtractorTest, Dereference) {
+  extract(R"cpp(
+int deref(int *p) {
+  return *p;
+}
+)cpp");
+  EXPECT_THAT(obligationsOf("deref"),
+              UnorderedElementsAre("null@3:10", "lifetime@3:10"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, DereferencesPlusOverflow) {
+  extract(R"cpp(
+int sum(int *p, int *d) {
+  return *p + *d;
+}
+)cpp");
+  EXPECT_THAT(obligationsOf("sum"),
+              UnorderedElementsAre("null@3:10", "lifetime@3:10", "null@3:15",
+                                   "lifetime@3:15", "overflow@3:13"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, MemberAccess) {
+  extract(R"cpp(
+struct S {
+  unsigned x;
+  unsigned self() { return x + this->x + (*this).x; }
+};
+unsigned viaPointer(S *s) {
+  return s->x;
+}
+)cpp");
+  // Accesses through `this` are charged where the member function is called.
+  EXPECT_THAT(obligationsOf("self"), IsEmpty());
+  EXPECT_THAT(obligationsOf("viaPointer"),
+              UnorderedElementsAre("null@7:11", "lifetime@7:11"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, Subscript) {
+  extract(R"cpp(
+int pointer(int *p, unsigned i) {
+  return p[i];
+}
+int array(unsigned i) {
+  int arr[4] = {};
+  return arr[i] + *arr;
+}
+)cpp");
+  EXPECT_THAT(
+      obligationsOf("pointer"),
+      UnorderedElementsAre("bounds@3:13", "null@3:13", "lifetime@3:13"));
+  // An array is never null and lives as long as its name is in scope.
+  EXPECT_THAT(obligationsOf("array"),
+              UnorderedElementsAre("bounds@7:15", "overflow@7:17"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, PointerArithmetic) {
+  extract(R"cpp(
+long arith(int *p, int *q) {
+  p = p + 1;
+  ++p;
+  p += 2;
+  return p - q;
+}
+)cpp");
+  EXPECT_THAT(obligationsOf("arith"),
+              UnorderedElementsAre("bounds@3:9", "bounds@4:3", "bounds@5:5",
+                                   "bounds@6:12"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SignedOverflow) {
+  extract(R"cpp(
+void overflow(int i, unsigned u, short s, short t, char c) {
+  i = i * 2;
+  u = u + 1;
+  ++s;
+  c--;
+  ++i;
+  i = -i;
+  s += 1;
+  u = -u;
+  i = s * t;
+  i = i + 1;
+}
+)cpp");
+  // Unsigned arithmetic does not overflow, and neither does arithmetic on
+  // values too narrow to overflow int after promotion.
+  EXPECT_THAT(obligationsOf("overflow"),
+              UnorderedElementsAre("overflow@3:9", "overflow@7:3",
+                                   "overflow@8:7", "overflow@12:9"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NarrowOperands) {
+  extract(R"cpp(
+struct BitField { int x : 3; };
+void narrow(unsigned short us, BitField bf, bool b, long long ll) {
+  int i = us * us;
+  i = bf.x * bf.x;
+  bf.x++;
+  i = b + b;
+  ll++;
+}
+)cpp");
+  // `us * us` may exceed INT_MAX; a 3-bit field squared may not.
+  EXPECT_THAT(obligationsOf("narrow"),
+              UnorderedElementsAre("overflow@4:14", "overflow@8:5"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, DivisionAndShift) {
+  extract(R"cpp(
+void div(int i, int j, unsigned u, double d) {
+  i = i / j;
+  u %= u;
+  d = d / 0.0;
+  u = u << i;
+  i = i / 3;
+  i = i % -1;
+  i = i / 0;
+  u = u << 3;
+  u = u << 32;
+  i = i >> 31;
+}
+)cpp");
+  // A constant operand rules out the cases it cannot produce.
+  EXPECT_THAT(obligationsOf("div"),
+              UnorderedElementsAre("div-by-zero@3:9", "overflow@3:9",
+                                   "div-by-zero@4:5", "shift@6:9",
+                                   "overflow@8:9", "div-by-zero@9:9",
+                                   "shift@11:9"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SignedLeftShiftBeforeCXX20) {
+  extract(R"cpp(
+int shl(int i) { return i << 3; }
+)cpp",
+          {"-std=c++17"});
+  EXPECT_THAT(obligationsOf("shl"), ElementsAre("shift@2:27"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, Casts) {
+  extract(R"cpp(
+struct B { virtual ~B(); };
+struct D : B {};
+void casts(int *p, const int *cp, B *b, long l) {
+  (void)reinterpret_cast<long *>(p);
+  (void)static_cast<D *>(b);
+  (void)const_cast<int *>(cp);
+  (void)(int *)cp;
+  (void)(int *)l;
+  (void)(char *)p;
+  (void)static_cast<void *>(p);
+  (void)dynamic_cast<D *>(b);
+  (void)static_cast<B *>(static_cast<D *>(nullptr));
+  (void)const_cast<const int *>(p);
+  (void)(unsigned *)p;
+  (void)static_cast<D &>(*b);
+}
+)cpp");
+  EXPECT_THAT(obligationsOf("casts"),
+              UnorderedElementsAre("cast@5:9", "cast@6:9", "cast@7:9",
+                                   "cast@8:9", "cast@9:9", "cast@16:9",
+                                   "null@16:26", "lifetime@16:26"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, CastsAwayQualifiersAtAnyLevel) {
+  extract(R"cpp(
+const int carr[3] = {};
+volatile int varr[2];
+void quals(const int **cpp, int *const pc, volatile int *vp, const int *cp,
+           int *p) {
+  (void)const_cast<int **>(cpp);
+  (void)const_cast<int *&>(pc);
+  (void)(int *)carr;
+  (void)const_cast<int *>(varr);
+  (void)static_cast<volatile int *&&>(vp);
+  (void)static_cast<const int *&&>(cp);
+  (void)static_cast<const int *const *>(&p);
+}
+)cpp");
+  EXPECT_THAT(
+      obligationsOf("quals"),
+      UnorderedElementsAre("cast@6:9", "cast@7:9", "cast@8:9", "cast@9:9"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, FloatToIntConversion) {
+  extract(R"cpp(
+int conv(double d, float f, int i) {
+  double e = f;
+  i += 1.5;
+  return d;
+}
+)cpp");
+  // `i += 1.5` is computed in double and converted back.
+  EXPECT_THAT(obligationsOf("conv"),
+              UnorderedElementsAre("conversion@4:5", "conversion@5:10"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, UnevaluatedOperands) {
+  extract(R"cpp(
+namespace std { class type_info; }
+struct NonPolymorphic {};
+int unevaluated(int *p, NonPolymorphic *np) {
+  decltype(*p + 1) x = 0;
+  static_assert(sizeof(int) + 1 > 0);
+  (void)typeid(*np);
+  if constexpr (sizeof(int) < 2)
+    return *p;
+  bool b = noexcept(*p);
+  return sizeof(*p) + alignof(int) + x * b;
+}
+)cpp");
+  // Only `x * b` (computed in int) remains.
+  EXPECT_THAT(obligationsOf("unevaluated"), ElementsAre("overflow@11:40"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, MacroExpansionsCountSeparately) {
+  extract(R"cpp(
+#define TWICE(x) (*x + *x)
+unsigned macro(unsigned *p, unsigned *q) {
+  return TWICE(p) +
+         TWICE(q);
+}
+)cpp");
+  // The body of the macro is attributed to each expansion; the dereferences
+  // of one expansion share a location and are told apart by ordinal.
+  EXPECT_THAT(obligationsOf("macro"),
+              UnorderedElementsAre("null@4:10", "lifetime@4:10", "null@4:10#1",
+                                   "lifetime@4:10#1", "null@5:10",
+                                   "lifetime@5:10", "null@5:10#1",
+                                   "lifetime@5:10#1"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, MacroArgumentsAttributedToTheirSpelling) {
+  extract(R"cpp(
+#define ID(x) (x)
+unsigned macroArg(unsigned *p) {
+  return ID(
+      *p);
+}
+)cpp");
+  EXPECT_THAT(obligationsOf("macroArg"),
+              UnorderedElementsAre("null@5:7", "lifetime@5:7"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, FunctionPointerDereference) {
+  extract(R"cpp(
+void call(void (*fp)()) {
+  (*fp)();
+}
+)cpp");
+  EXPECT_THAT(obligationsOf("call"), IsEmpty());
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LambdaBodyBelongsToCallOperator) {
+  extract(R"cpp(
+unsigned outer(unsigned *p) {
+  auto l = [v = *p](unsigned *q) { return v + *q; };
+  return l(p);
+}
+)cpp");
+  // The init-capture is evaluated in `outer`; the body in `operator()`.
+  EXPECT_THAT(obligationsOf("outer"),
+              UnorderedElementsAre("null@3:17", "lifetime@3:17"));
+  EXPECT_THAT(obligationsOf("operator()"),
+              UnorderedElementsAre("null@3:47", "lifetime@3:47"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, TemplateInstantiations) {
+  extract(R"cpp(
+template <typename T> T get(T *p) { return *p; }
+int use(int *p) { return get(p); }
+)cpp");
+  // The primary template is skipped; the instantiation is summarized.
+  EXPECT_THAT(obligationsOf("get"),
+              UnorderedElementsAre("null@2:44", "lifetime@2:44"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, GlobalInitializer) {
+  extract(R"cpp(
+extern int *gp;
+int g = *gp;
+)cpp");
+  EXPECT_THAT(obligationsOf("g"),
+              UnorderedElementsAre("null@3:9", "lifetime@3:9"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, DefaultMemberInitializerBelongsToRecord) {
+  extract(R"cpp(
+extern int *gp;
+struct WithInit {
+  int x = *gp;
+  int get() { return x; }
+};
+)cpp");
+  EXPECT_THAT(obligationsOf("WithInit"),
+              UnorderedElementsAre("null@4:11", "lifetime@4:11"));
+  EXPECT_THAT(obligationsOf("get"), IsEmpty());
+}
+
+TEST_F(UnsafetyScoreExtractorTest, CompileTimeEvaluation) {
+  extract(R"cpp(
+consteval int ce(int a, int b) { return a / b; }
+constexpr int kc = 4 / 2;
+constinit int ki = 1 << 2;
+int runtime(int *p) {
+  constexpr int lc = 3 * 7;
+  int arr[2 * 3] = {};
+  if consteval {
+    return *p;
+  } else {
+    return arr[lc % 6] + ce(1, 1);
+  }
+}
+template <typename T> int spec(T t) noexcept(int(sizeof(T)) * 2 > 0) {
+  return 0;
+}
+int useSpec() { return spec(1); }
+int constantP(int *p) { return __builtin_constant_p(*p); }
+)cpp");
+  EXPECT_THAT(obligationsOf("ce"), IsEmpty());
+  EXPECT_THAT(obligationsOf("kc"), IsEmpty());
+  EXPECT_THAT(obligationsOf("ki"), IsEmpty());
+  // Only the run-time branch remains, where `lc % 6` divides by a constant.
+  EXPECT_THAT(obligationsOf("runtime"),
+              UnorderedElementsAre("bounds@11:22", "overflow@11:24"));
+  EXPECT_THAT(obligationsOf("spec"), IsEmpty());
+  EXPECT_THAT(obligationsOf("constantP"), IsEmpty());
+}
+
+TEST_F(UnsafetyScoreExtractorTest, StaticDataMembersAreTheirOwnContributors) {
+  extract(R"cpp(
+extern int *gp;
+struct WithStatics {
+  static inline int si = *gp;
+  template <class T> static inline T vt = T(*gp);
+};
+int use() { return WithStatics::vt<int>; }
+)cpp");
+  EXPECT_THAT(obligationsOf("WithStatics"), IsEmpty());
+  EXPECT_THAT(obligationsOf("si"),
+              UnorderedElementsAre("null@4:26", "lifetime@4:26"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ArrayCopiesStayInBounds) {
+  extract(R"cpp(
+int copies() {
+  int arr[3] = {};
+  auto [x, y, z] = arr;
+  auto l = [arr] { return arr[0]; };
+  return x + l();
+}
+)cpp");
+  // Only `x + l()` remains; the implicit copy loops are in bounds.
+  EXPECT_THAT(obligationsOf("copies"), ElementsAre("overflow@6:12"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, MemberPointers) {
+  extract(R"cpp(
+struct S { int m; int get(); };
+int mp(S *p, S &r, int S::*field, int (S::*method)()) {
+  return p->*field + (r.*method)();
+}
+)cpp");
+  EXPECT_THAT(obligationsOf("mp"),
+              UnorderedElementsAre("null@4:11", "lifetime@4:11", "null@4:11#1",
+                                   "null@4:24", "overflow@4:20"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OverloadedArrowAndStaticMembers) {
+  extract(R"cpp(
+struct T { int m; static int s; };
+struct Ptr { T *operator->(); };
+int arrow(Ptr p, T *t) {
+  return p->m + t->s;
+}
+)cpp");
+  // The overloaded `->` is accounted for by `Ptr`, and naming a static member
+  // through a pointer does not access the object.
+  EXPECT_THAT(obligationsOf("arrow"), ElementsAre("overflow@5:15"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, GenericLambda) {
+  extract(R"cpp(
+int generic(int *p) {
+  auto g = [](auto *q) { return *q; };
+  return g(p);
+}
+)cpp");
+  EXPECT_THAT(obligationsOf("operator()"),
+              UnorderedElementsAre("null@3:33", "lifetime@3:33"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, FileIncludedTwice) {
+  AST = tooling::buildASTFromCodeWithArgs(
+      R"cpp(
+int twice(int r) {
+#define OP r = r + 1;
+#include "ops.def"
+#undef OP
+#define OP r = r * 2;
+#include "ops.def"
+  return r;
+}
+)cpp",
+      {"-std=c++20"}, "input.cc", "clang-tool",
+      std::make_shared<PCHContainerOperations>(),
+      tooling::getClangStripDependencyFileAdjuster(), {{"ops.def", "OP\n"}});
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  // Both inclusions refer to one file, so the obligations they produce at the
+  // same location are told apart by ordinal.
+  EXPECT_THAT(obligationsOf("twice"),
+              UnorderedElementsAre("overflow@1:1", "overflow@1:1#1"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, DefaultArgumentsBelongToTheCallee) {
+  extract(R"cpp(
+extern int *gp;
+int defaulted(int x = *gp) noexcept(sizeof(int) * 2 > 0) { return x; }
+int caller() { return defaulted(); }
+)cpp");
+  EXPECT_THAT(obligationsOf("defaulted"),
+              UnorderedElementsAre("null@3:23", "lifetime@3:23"));
+  EXPECT_THAT(obligationsOf("caller"), IsEmpty());
+}
+
+} // namespace

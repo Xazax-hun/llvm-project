@@ -1,0 +1,43 @@
+// RUN: rm -rf %t
+// RUN: mkdir -p %t
+
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary.json -o %t/tu-summary.json
+// RUN: diff %S/Inputs/tu-summary.json %t/tu-summary.json
+
+// Negative tests:
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-files.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-NO-FILES
+// CHECK-NO-FILES: saw an object of 1 key(s) but expected an array at key 'files'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-file.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-BAD-FILE
+// CHECK-BAD-FILE: saw 7 but expected a string
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-obligations.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-NO-OBLIGATIONS
+// CHECK-NO-OBLIGATIONS: saw an object of 1 key(s) but expected an array at key 'obligations'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-not-object.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-NOT-OBJECT
+// CHECK-NOT-OBJECT: saw 42 but expected an object
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-category.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-NO-CATEGORY
+// CHECK-NO-CATEGORY: saw an object of 3 key(s) but expected an object with a key 'category'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-category.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-BAD-CATEGORY
+// CHECK-BAD-CATEGORY: saw "nope" but expected an obligation category
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-negative-line.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-NEGATIVE-LINE
+// CHECK-NEGATIVE-LINE: saw -3 but expected an unsigned integer at key 'line'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-ordinal.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-BAD-ORDINAL
+// CHECK-BAD-ORDINAL: saw "x" but expected an unsigned integer at key 'ordinal'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-file-index.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-BAD-FILE-INDEX
+// CHECK-BAD-FILE-INDEX: saw 1 but expected a file index less than 1
