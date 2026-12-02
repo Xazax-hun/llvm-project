@@ -44,3 +44,7 @@
 int add(int i) { return i + 1; }
 int load(int *p) { return *p; }
 void increment(unsigned *p) { (*p)++; }
+
+// Deduction guides are not emitted; looking up their names must not crash.
+template <typename T> struct Wrapper { Wrapper(T); };
+Wrapper(long) -> Wrapper<long>;

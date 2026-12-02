@@ -51,6 +51,9 @@ enum class ObligationCategory : uint8_t {
   Cast,
   /// A floating-point to integer conversion whose value may not fit.
   Conversion,
+  /// A library operation whose other precondition may not hold, e.g.
+  /// accessing the value of an empty `std::optional`.
+  Precondition,
 };
 
 /// What is known about whether an obligation holds.
@@ -76,6 +79,8 @@ enum class Mechanism : uint8_t {
   Sanitizer,
   /// -ftrapv checks the signed arithmetic.
   Trapv,
+  /// The hardened standard library checks the precondition.
+  Hardening,
 };
 
 /// \returns the verdict that \p M decides.

@@ -50,8 +50,9 @@ void TrapOracle::enter(const Decl *D) {
   StoppingInDecl = EnabledInDecl = {};
   Function = nullptr;
   FunctionNames.clear();
+  // Deduction guides are not emitted, and cannot be mangled.
   const auto *FD = dyn_cast<FunctionDecl>(D);
-  if (!FD)
+  if (!FD || isa<CXXDeductionGuideDecl>(FD))
     return;
 
   // The names of the functions code generation emits for FD.

@@ -31,6 +31,8 @@ llvm::StringRef ssaf::toString(ObligationCategory C) {
     return "cast";
   case ObligationCategory::Conversion:
     return "conversion";
+  case ObligationCategory::Precondition:
+    return "precondition";
   }
   llvm_unreachable("unknown ObligationCategory");
 }
@@ -44,6 +46,7 @@ Verdict ssaf::getVerdict(Mechanism M) {
     return Verdict::Discharged;
   case Mechanism::Sanitizer:
   case Mechanism::Trapv:
+  case Mechanism::Hardening:
     return Verdict::Trapped;
   }
   llvm_unreachable("unknown Mechanism");
@@ -73,6 +76,8 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "sanitizer";
   case Mechanism::Trapv:
     return "trapv";
+  case Mechanism::Hardening:
+    return "hardening";
   }
   llvm_unreachable("unknown Mechanism");
 }
@@ -88,6 +93,7 @@ ssaf::categoryFromString(llvm::StringRef Name) {
       .Case("shift", ObligationCategory::Shift)
       .Case("cast", ObligationCategory::Cast)
       .Case("conversion", ObligationCategory::Conversion)
+      .Case("precondition", ObligationCategory::Precondition)
       .Default(std::nullopt);
 }
 
@@ -98,5 +104,6 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("constant-index", Mechanism::ConstantIndex)
       .Case("sanitizer", Mechanism::Sanitizer)
       .Case("trapv", Mechanism::Trapv)
+      .Case("hardening", Mechanism::Hardening)
       .Default(std::nullopt);
 }

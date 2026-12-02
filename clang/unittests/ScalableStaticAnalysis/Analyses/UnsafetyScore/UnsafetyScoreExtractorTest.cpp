@@ -857,4 +857,133 @@ TEST_F(UnsafetyScoreExtractorTest, TrapvHandlerMayReturn) {
   EXPECT_THAT(obligationsOf("add"), ElementsAre("overflow@1:27"));
 }
 
+// A stand-in for the parts of the standard library the tests use, in a
+// system header. `ASSERT` checks the preconditions as configured: not at all,
+// stopping the program (CHECKED), logging and continuing (OBSERVE), or only
+// during constant evaluation (CONSTEVAL_ONLY).
+constexpr StringRef StdLibHeader = R"cpp(
+#pragma clang system_header
+[[noreturn]] void __verbose_abort(const char *);
+void __log(const char *);
+#if defined(CHECKED)
+#define ASSERT(c) \
+  (__builtin_expect(static_cast<bool>(c), 1) ? (void)0 : __verbose_abort(""))
+#elif defined(OBSERVE)
+#define ASSERT(c) (static_cast<bool>(c) ? (void)0 : __log(""))
+#elif defined(CONSTEVAL_ONLY)
+#define ASSERT(c) \
+  do { if (__builtin_is_constant_evaluated()) if (!(c)) __verbose_abort(""); } while (0)
+#else
+#define ASSERT(c) ((void)0)
+#endif
+namespace std {
+inline namespace __1 {
+template <typename T> struct vector {
+  T *data_;
+  unsigned long size_;
+  T &operator[](unsigned long n) { ASSERT(n < size_); return data_[n]; }
+  T &front() { ASSERT(size_ != 0); return data_[0]; }
+  T &at(unsigned long n);
+};
+template <typename T, unsigned long N> struct array {
+  T elems[N];
+  T &operator[](unsigned long n) { ASSERT(n < N); return elems[n]; }
+};
+template <typename T> struct span {
+  T *data_;
+  unsigned long size_;
+  span(T *p, unsigned long n) : data_(p), size_(n) {}
+  T &operator[](unsigned long n) { ASSERT(n < size_); return data_[n]; }
+};
+template <typename T> struct optional {
+  T value_;
+  bool engaged_;
+  T &operator*() { ASSERT(engaged_); return value_; }
+  T *operator->() { ASSERT(engaged_); return &value_; }
+};
+template <typename T> struct unique_ptr {
+  T *p_;
+  T &operator*() const { return *p_; }
+  T *operator->() const { return p_; }
+};
+} // namespace __1
+} // namespace std
+)cpp";
+
+constexpr StringRef StdLibUse = R"cpp(
+#include "std.h"
+struct S { unsigned m; };
+unsigned library(std::vector<unsigned> &v, std::array<unsigned, 3> &a,
+                 std::optional<S> &o, std::unique_ptr<S> &u, unsigned *p,
+                 unsigned i) {
+  std::span<unsigned> s(p, i);
+  return v[i] + v.front() + v.at(i) + a[i] + a[2] + s[i] + (*o).m + o->m +
+         (*u).m + u->m;
+}
+)cpp";
+
+struct UnsafetyScoreLibraryTest : UnsafetyScoreExtractorTest {
+  /// Extracts StdLibUse with the library configured by \p Define.
+  std::vector<std::string> library(StringRef Define = "") {
+    std::vector<std::string> Args = {"-std=c++20", "-I/sys"};
+    if (!Define.empty())
+      Args.push_back(("-D" + Define).str());
+    AST = tooling::buildASTFromCodeWithArgs(
+        StdLibUse, Args, "input.cc", "clang-tool",
+        std::make_shared<PCHContainerOperations>(),
+        tooling::getClangStripDependencyFileAdjuster(),
+        {{"/sys/std.h", StdLibHeader.str()}});
+    if (!AST) {
+      ADD_FAILURE() << "failed to build the AST";
+      return {};
+    }
+    auto Extractor =
+        makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+    Extractor->HandleTranslationUnit(AST->getASTContext());
+    return obligationsOf("library");
+  }
+};
+
+TEST_F(UnsafetyScoreLibraryTest, UncheckedLibrary) {
+  // `at` throws instead. Only the constant index into `std::array` is known
+  // to be within bounds.
+  EXPECT_THAT(library(), UnorderedElementsAre(
+                             "bounds@7:23", "bounds@8:13", "bounds@8:19",
+                             "bounds@8:42", "bounds@8:49=constant-index",
+                             "bounds@8:56", "precondition@8:61",
+                             "precondition@8:70", "null@9:11", "null@9:20"));
+}
+
+TEST_F(UnsafetyScoreLibraryTest, CheckingLibraryTraps) {
+  // Smart pointers check nothing, and a span built from a pointer cannot
+  // check the extent it is given.
+  EXPECT_THAT(library("CHECKED"),
+              UnorderedElementsAre(
+                  "bounds@7:23", "bounds@8:13=hardening",
+                  "bounds@8:19=hardening", "bounds@8:42=hardening",
+                  "bounds@8:49=constant-index", "bounds@8:56=hardening",
+                  "precondition@8:61=hardening", "precondition@8:70=hardening",
+                  "null@9:11", "null@9:20"));
+}
+
+TEST_F(UnsafetyScoreLibraryTest, ObservingLibraryDoesNotTrap) {
+  for (const std::string &O : library("OBSERVE"))
+    EXPECT_THAT(O, testing::Not(testing::HasSubstr("hardening")));
+}
+
+TEST_F(UnsafetyScoreLibraryTest, CheckingOnlyConstantEvaluationDoesNotTrap) {
+  for (const std::string &O : library("CONSTEVAL_ONLY"))
+    EXPECT_THAT(O, testing::Not(testing::HasSubstr("hardening")));
+}
+
+TEST_F(UnsafetyScoreLibraryTest, OnlySystemHeadersAreTrusted) {
+  // The same classes in the main file are not trusted to check anything, and
+  // the library's own code is not scored.
+  extract(("#define CHECKED\n" + StdLibHeader +
+           StdLibUse.substr(StdLibUse.find("struct S")))
+              .str());
+  for (const std::string &O : obligationsOf("library"))
+    EXPECT_THAT(O, testing::Not(testing::HasSubstr("hardening")));
+}
+
 } // namespace
