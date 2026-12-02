@@ -1,0 +1,334 @@
+//===- UnsafetyScoreNonNull.cpp -------------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// A forward must-analysis over the CFG of one function: which pointer
+// variables are non-null at each point. Only automatic variables that are
+// read, or assigned by a full expression, are tracked, so neither aliasing
+// nor the order of evaluation within an expression has to be considered.
+//
+// The CFG has no exception edges, so catch handlers are unreachable and
+// nothing is discharged in them.
+//
+//===----------------------------------------------------------------------===//
+
+#include "UnsafetyScoreNonNull.h"
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/DynamicRecursiveASTVisitor.h"
+#include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
+#include "clang/AST/StmtCXX.h"
+#include "clang/Analysis/Analyses/PostOrderCFGView.h"
+#include "clang/Analysis/CFG.h"
+#include "clang/Analysis/FlowSensitive/DataflowWorklist.h"
+#include "clang/Basic/Builtins.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/MapVector.h"
+#include <optional>
+#include <vector>
+
+using namespace clang;
+using namespace ssaf;
+
+namespace {
+
+/// Finds the automatic object pointers whose every reference reads them or is
+/// the left-hand side of an assignment that is a full expression. Any other
+/// reference (taking the address, binding a reference, capturing,
+/// incrementing, assigning within a larger expression) disqualifies the
+/// variable.
+class TrackableVariableFinder : public ConstDynamicRecursiveASTVisitor {
+public:
+  /// The candidate variables, mapped to whether they can be tracked.
+  llvm::MapVector<const VarDecl *, bool> Variables;
+
+  bool VisitDeclRefExpr(const DeclRefExpr *DRE) override {
+    const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+    if (!VD || !VD->hasLocalStorage() ||
+        !VD->getType()->isObjectPointerType() ||
+        VD->getType().isVolatileQualified())
+      return true;
+    bool &Trackable = Variables.try_emplace(VD, true).first->second;
+    // A lambda or block body may change the variable behind our back.
+    if (DRE->refersToEnclosingVariableOrCapture() || !Allowed.contains(DRE))
+      Trackable = false;
+    return true;
+  }
+
+  bool VisitImplicitCastExpr(const ImplicitCastExpr *ICE) override {
+    if (ICE->getCastKind() == CK_LValueToRValue)
+      allow(ICE->getSubExpr());
+    return true;
+  }
+
+  bool VisitBinaryOperator(const BinaryOperator *BO) override {
+    if (BO->getOpcode() == BO_Assign && FullAssignments.contains(BO))
+      allow(BO->getLHS());
+    return true;
+  }
+
+  // Parents are visited before their children, so the full expressions are
+  // known when their assignments are reached.
+  bool VisitCompoundStmt(const CompoundStmt *CS) override {
+    for (const Stmt *S : CS->body())
+      markFullExpression(S);
+    return true;
+  }
+  bool VisitForStmt(const ForStmt *S) override {
+    markFullExpression(S->getInit());
+    markFullExpression(S->getInc());
+    return true;
+  }
+  bool VisitLabelStmt(const LabelStmt *S) override {
+    markFullExpression(S->getSubStmt());
+    return true;
+  }
+  bool VisitSwitchCase(const SwitchCase *S) override {
+    markFullExpression(S->getSubStmt());
+    return true;
+  }
+
+private:
+  void markFullExpression(const Stmt *S) {
+    const auto *E = dyn_cast_or_null<Expr>(S);
+    if (!E)
+      return;
+    E = E->IgnoreParens();
+    if (const auto *Cleanups = dyn_cast<ExprWithCleanups>(E))
+      E = Cleanups->getSubExpr()->IgnoreParens();
+    const auto *BO = dyn_cast<BinaryOperator>(E);
+    if (!BO)
+      return;
+    if (BO->getOpcode() == BO_Comma) {
+      markFullExpression(BO->getLHS());
+      markFullExpression(BO->getRHS());
+    } else if (BO->getOpcode() == BO_Assign) {
+      FullAssignments.insert(BO);
+    }
+  }
+
+  void allow(const Expr *E) {
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParens()))
+      Allowed.insert(DRE);
+  }
+
+  llvm::DenseSet<const BinaryOperator *> FullAssignments;
+  llvm::DenseSet<const DeclRefExpr *> Allowed;
+};
+
+/// \returns whether \p E names a weak declaration, whose address may be null.
+bool refersToWeak(const Expr *E) {
+  const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
+  return DRE && DRE->getDecl()->isWeak();
+}
+
+class NonNullAnalysis {
+public:
+  NonNullAnalysis(const FunctionDecl &FD, const DereferenceSites &Sites,
+                  ASTContext &Ctx)
+      : FD(FD), Sites(Sites), Ctx(Ctx) {}
+
+  llvm::DenseSet<const Expr *> run() {
+    TrackableVariableFinder Finder;
+    Finder.TraverseDecl(&FD);
+    for (auto [VD, Trackable] : Finder.Variables)
+      if (Trackable)
+        Index.try_emplace(VD, Index.size());
+    if (llvm::none_of(Sites, [this](const auto &Site) {
+          return tracked(Site.second).has_value();
+        }))
+      return {};
+
+    CFG::BuildOptions Options;
+    Options.setAllAlwaysAdd();
+    std::unique_ptr<CFG> Graph =
+        CFG::buildCFG(&FD, FD.getBody(), &Ctx, Options);
+    if (!Graph)
+      return {};
+
+    std::vector<std::optional<llvm::BitVector>> In(Graph->getNumBlockIDs());
+    In[Graph->getEntry().getBlockID()] = llvm::BitVector(Index.size());
+    PostOrderCFGView PostOrder(Graph.get());
+    ForwardDataflowWorklist Worklist(*Graph, &PostOrder);
+    Worklist.enqueueBlock(&Graph->getEntry());
+    while (const CFGBlock *B = Worklist.dequeue()) {
+      llvm::BitVector State = *In[B->getBlockID()];
+      for (const CFGElement &Elem : *B)
+        if (std::optional<CFGStmt> S = Elem.getAs<CFGStmt>())
+          transfer(State, S->getStmt(), /*Record=*/false);
+      for (auto [I, Succ] : llvm::enumerate(B->succs())) {
+        if (!Succ)
+          continue;
+        llvm::BitVector Out = State;
+        refine(Out, *B, /*TrueBranch=*/I == 0);
+        std::optional<llvm::BitVector> &SuccIn = In[Succ->getBlockID()];
+        if (!SuccIn) {
+          SuccIn = std::move(Out);
+          Worklist.enqueueBlock(Succ);
+        } else if (SuccIn->test(Out)) {
+          *SuccIn &= Out;
+          Worklist.enqueueBlock(Succ);
+        }
+      }
+    }
+
+    for (const CFGBlock *B : *Graph) {
+      if (!In[B->getBlockID()])
+        continue;
+      llvm::BitVector State = *In[B->getBlockID()];
+      for (const CFGElement &Elem : *B)
+        if (std::optional<CFGStmt> S = Elem.getAs<CFGStmt>())
+          transfer(State, S->getStmt(), /*Record=*/true);
+    }
+    // A site that appears more than once must be non-null at each.
+    for (const Expr *E : MaybeNull)
+      NonNull.erase(E);
+    return std::move(NonNull);
+  }
+
+private:
+  std::optional<unsigned> tracked(const Expr *E) const {
+    const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
+    if (!DRE)
+      return std::nullopt;
+    auto It = Index.find(dyn_cast<VarDecl>(DRE->getDecl()));
+    if (It == Index.end())
+      return std::nullopt;
+    return It->second;
+  }
+
+  bool isNonNull(const Expr *E, const llvm::BitVector &State) const {
+    while (true) {
+      E = E->IgnoreParens();
+      const auto *Cast = dyn_cast<ImplicitCastExpr>(E);
+      if (!Cast)
+        break;
+      switch (Cast->getCastKind()) {
+      case CK_ArrayToPointerDecay:
+      case CK_FunctionToPointerDecay:
+        return !refersToWeak(Cast->getSubExpr());
+      case CK_NoOp:
+      case CK_LValueToRValue:
+      case CK_BitCast:
+      case CK_DerivedToBase:
+      case CK_UncheckedDerivedToBase:
+        E = Cast->getSubExpr();
+        continue;
+      default:
+        return false;
+      }
+    }
+    // Placement new returns its argument, which may be null.
+    if (const auto *New = dyn_cast<CXXNewExpr>(E))
+      return New->getNumPlacementArgs() == 0 &&
+             !New->shouldNullCheckAllocation();
+    // `&*p` and `&p[i]` are only as non-null as `p`; in C they are not even
+    // dereferences that would have been undefined.
+    if (const auto *UO = dyn_cast<UnaryOperator>(E)) {
+      const Expr *Operand = UO->getSubExpr()->IgnoreParens();
+      return UO->getOpcode() == UO_AddrOf && !refersToWeak(Operand) &&
+             !isa<UnaryOperator, ArraySubscriptExpr>(Operand);
+    }
+    if (const auto *CO = dyn_cast<ConditionalOperator>(E))
+      return isNonNull(CO->getTrueExpr(), State) &&
+             isNonNull(CO->getFalseExpr(), State);
+    if (isa<CXXThisExpr>(E))
+      return true;
+    std::optional<unsigned> Var = tracked(E);
+    return Var && State.test(*Var);
+  }
+
+  void transfer(llvm::BitVector &State, const Stmt *S, bool Record) {
+    if (const auto *E = dyn_cast<Expr>(S)) {
+      auto Site = Sites.find(E);
+      if (Site != Sites.end())
+        if (std::optional<unsigned> Var = tracked(Site->second)) {
+          if (Record)
+            (State.test(*Var) ? NonNull : MaybeNull).insert(E);
+          // Had it been null, the dereference would have been undefined.
+          State.set(*Var);
+        }
+    }
+    if (const auto *BO = dyn_cast<BinaryOperator>(S);
+        BO && BO->getOpcode() == BO_Assign)
+      if (std::optional<unsigned> Var = tracked(BO->getLHS()))
+        State[*Var] = isNonNull(BO->getRHS(), State);
+    if (const auto *DS = dyn_cast<DeclStmt>(S))
+      for (const Decl *D : DS->decls())
+        if (const auto *VD = dyn_cast<VarDecl>(D)) {
+          auto It = Index.find(VD);
+          if (It != Index.end())
+            State[It->second] =
+                VD->getInit() && isNonNull(VD->getInit(), State);
+        }
+  }
+
+  /// Applies what taking the true or false branch of \p B tells about the
+  /// pointer tested by its condition.
+  void refine(llvm::BitVector &State, const CFGBlock &B, bool TrueBranch) {
+    // Only these terminators branch on the truth of their condition; a
+    // switch, for one, does not.
+    if (!isa_and_nonnull<IfStmt, WhileStmt, DoStmt, ForStmt,
+                         AbstractConditionalOperator, BinaryOperator>(
+            B.getTerminatorStmt()))
+      return;
+    const Expr *Cond = B.getLastCondition();
+    if (!Cond)
+      return;
+    // The branch on which the tested pointer is non-null.
+    bool NonNullBranch = true;
+    while (true) {
+      Cond = Cond->IgnoreParenImpCasts();
+      if (const auto *UO = dyn_cast<UnaryOperator>(Cond);
+          UO && UO->getOpcode() == UO_LNot) {
+        NonNullBranch = !NonNullBranch;
+        Cond = UO->getSubExpr();
+        continue;
+      }
+      if (const auto *Call = dyn_cast<CallExpr>(Cond);
+          Call && Call->getBuiltinCallee() == Builtin::BI__builtin_expect) {
+        Cond = Call->getArg(0);
+        continue;
+      }
+      break;
+    }
+    std::optional<unsigned> Var;
+    if (const auto *BO = dyn_cast<BinaryOperator>(Cond);
+        BO && BO->isEqualityOp()) {
+      auto IsNull = [this](const Expr *E) {
+        return E->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull);
+      };
+      if (IsNull(BO->getRHS()))
+        Var = tracked(BO->getLHS());
+      else if (IsNull(BO->getLHS()))
+        Var = tracked(BO->getRHS());
+      if (BO->getOpcode() == BO_EQ)
+        NonNullBranch = !NonNullBranch;
+    } else {
+      Var = tracked(Cond);
+    }
+    if (Var && TrueBranch == NonNullBranch)
+      State.set(*Var);
+  }
+
+  const FunctionDecl &FD;
+  const DereferenceSites &Sites;
+  ASTContext &Ctx;
+  llvm::DenseMap<const VarDecl *, unsigned> Index;
+  llvm::DenseSet<const Expr *> NonNull;
+  llvm::DenseSet<const Expr *> MaybeNull;
+};
+
+} // namespace
+
+llvm::DenseSet<const Expr *>
+ssaf::findNonNullDereferences(const FunctionDecl &FD,
+                              const DereferenceSites &Sites, ASTContext &Ctx) {
+  if (Sites.empty() || !FD.doesThisDeclarationHaveABody())
+    return {};
+  return NonNullAnalysis(FD, Sites, Ctx).run();
+}

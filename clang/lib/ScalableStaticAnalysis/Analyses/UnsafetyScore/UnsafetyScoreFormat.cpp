@@ -10,9 +10,11 @@
 //
 //   {"files": ["/path/a.cpp"],
 //    "obligations": [{"category": "null", "file": 0, "line": 3, "column": 5,
-//                     "ordinal": 1}]}
+//                     "ordinal": 1, "verdict": "discharged",
+//                     "by": "known-non-null"}]}
 //
-// "ordinal" is omitted when it is zero.
+// "ordinal" is omitted when it is zero, "verdict" when it is "unsafe", and
+// "by" when it is "none".
 //
 //===----------------------------------------------------------------------===//
 
@@ -41,6 +43,10 @@ static Object serialize(const EntitySummary &S, JSONFormat::EntityIdToJSONFn) {
                {"column", O.Column}};
     if (O.Ordinal)
       Obj["ordinal"] = O.Ordinal;
+    if (O.Result != Verdict::Unsafe)
+      Obj["verdict"] = toString(O.Result);
+    if (O.By != Mechanism::None)
+      Obj["by"] = toString(O.By);
     Obligations.push_back(std::move(Obj));
   }
   return Object{{"files", std::move(Files)},
@@ -58,6 +64,23 @@ static llvm::Expected<unsigned> readUnsigned(const Object &Obj,
     return makeSawButExpectedError(*V, "an unsigned integer at key '%s'",
                                    Key.str().c_str());
   return static_cast<unsigned>(*Int);
+}
+
+/// Reads the optional enumerator at \p Key of \p Obj into \p Out.
+template <typename EnumT>
+static llvm::Error
+readOptionalEnum(const Object &Obj, llvm::StringRef Key, EnumT &Out,
+                 std::optional<EnumT> (*FromString)(llvm::StringRef),
+                 llvm::StringRef Description) {
+  const llvm::json::Value *V = Obj.get(Key);
+  if (!V)
+    return llvm::Error::success();
+  std::optional<llvm::StringRef> Name = V->getAsString();
+  std::optional<EnumT> Value = Name ? FromString(*Name) : std::nullopt;
+  if (!Value)
+    return makeSawButExpectedError(*V, "%s", Description.str().c_str());
+  Out = *Value;
+  return llvm::Error::success();
 }
 
 static llvm::Expected<std::unique_ptr<EntitySummary>>
@@ -107,6 +130,16 @@ deserialize(const Object &Data, EntityIdTable &,
         return Ordinal.takeError();
       O.Ordinal = *Ordinal;
     }
+    if (llvm::Error Err = readOptionalEnum(*Obj, "verdict", O.Result,
+                                           verdictFromString, "a verdict"))
+      return std::move(Err);
+    if (llvm::Error Err = readOptionalEnum(*Obj, "by", O.By,
+                                           mechanismFromString, "a mechanism"))
+      return std::move(Err);
+    if ((O.Result == Verdict::Discharged) != (O.By != Mechanism::None))
+      return makeSawButExpectedError(
+          *Obj, "an obligation with a \"by\" key exactly when its "
+                "\"verdict\" is \"discharged\"");
     if (O.File >= Summary->Files.size())
       return makeSawButExpectedError(*Obj->get("file"),
                                      "a file index less than %zu",
