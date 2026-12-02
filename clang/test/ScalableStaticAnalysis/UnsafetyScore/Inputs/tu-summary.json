@@ -10,10 +10,12 @@
             ],
             "obligations": [
               {
+                "by": "known-non-null",
                 "category": "null",
                 "column": 5,
                 "file": 0,
-                "line": 3
+                "line": 3,
+                "verdict": "discharged"
               },
               {
                 "category": "lifetime",

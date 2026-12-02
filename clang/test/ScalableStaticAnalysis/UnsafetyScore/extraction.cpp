@@ -40,6 +40,13 @@
 // CHECK-NEXT: "column": 29,
 // CHECK-NEXT: "file": 0,
 // CHECK-NEXT: "line": 2
+// CHECK:      "entity_id": 2,
+// CHECK:      "by": "known-non-null",
+// CHECK-NEXT: "category": "null",
+// CHECK-NEXT: "column": 34,
+// CHECK-NEXT: "file": 0,
+// CHECK-NEXT: "line": 3,
+// CHECK-NEXT: "verdict": "discharged"
 // CHECK:      "id": 0,
 // CHECK-NEXT: "name": {
 // CHECK-NEXT:   "suffix": "",
@@ -58,6 +65,7 @@ inline int deref(const int *p) { return *p; }
 //--- tu1.cpp
 #include "header.h"
 int twice(int x) { return x + x; }
+int checked(int *p) { return p ? *p : 0; }
 
 //--- tu2.cpp
 #include "header.h"

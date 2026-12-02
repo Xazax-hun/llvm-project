@@ -53,11 +53,35 @@ enum class ObligationCategory : uint8_t {
   Conversion,
 };
 
+/// What is known about whether an obligation holds. Unlike the mechanism, it
+/// tells apart outcomes that matter for the score, e.g. an obligation that
+/// is discharged from one whose violation is made to trap, which the
+/// toolchain oracles will add.
+enum class Verdict : uint8_t {
+  /// Nothing shows that the obligation holds.
+  Unsafe,
+  /// The obligation is shown to hold, by Obligation::By.
+  Discharged,
+};
+
+/// What discharged an obligation.
+enum class Mechanism : uint8_t {
+  None,
+  /// The pointer is non-null on every path reaching the dereference.
+  KnownNonNull,
+  /// The index is a constant within the bounds of the array.
+  ConstantIndex,
+};
+
 /// \returns the stable name of \p C used in serialized summaries.
 llvm::StringRef toString(ObligationCategory C);
+llvm::StringRef toString(Verdict V);
+llvm::StringRef toString(Mechanism M);
 
-/// \returns the category named \p Name, or std::nullopt if there is none.
+/// \returns the enumerator named \p Name, or std::nullopt if there is none.
 std::optional<ObligationCategory> categoryFromString(llvm::StringRef Name);
+std::optional<Verdict> verdictFromString(llvm::StringRef Name);
+std::optional<Mechanism> mechanismFromString(llvm::StringRef Name);
 
 /// One obligation: a category at the location of an operation.
 struct Obligation {
@@ -71,11 +95,13 @@ struct Obligation {
   /// `#define MACRO(x) (*x + *x)`. Assigned in traversal order, so it is
   /// stable across translation units that see the same code.
   unsigned Ordinal = 0;
+  Verdict Result = Verdict::Unsafe;
+  Mechanism By = Mechanism::None;
 
   bool operator==(const Obligation &Other) const {
-    return std::tie(Category, File, Line, Column, Ordinal) ==
+    return std::tie(Category, File, Line, Column, Ordinal, Result, By) ==
            std::tie(Other.Category, Other.File, Other.Line, Other.Column,
-                    Other.Ordinal);
+                    Other.Ordinal, Other.Result, Other.By);
   }
 };
 

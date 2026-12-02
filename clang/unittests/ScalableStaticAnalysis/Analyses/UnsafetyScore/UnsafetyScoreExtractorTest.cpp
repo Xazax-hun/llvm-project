@@ -52,7 +52,8 @@ struct UnsafetyScoreExtractorTest : TestFixture {
   }
 
   /// \returns the obligations of the non-template entity named \p Name as
-  /// "category@line:column", followed by "#ordinal" when it is not zero.
+  /// "category@line:column", followed by "#ordinal" when it is not zero and
+  /// by "=mechanism" when the obligation is discharged.
   std::vector<std::string> obligationsOf(StringRef Name) {
     using namespace ast_matchers;
     auto Matches =
@@ -87,6 +88,8 @@ struct UnsafetyScoreExtractorTest : TestFixture {
           llvm::formatv("{0}@{1}:{2}", toString(O.Category), O.Line, O.Column);
       if (O.Ordinal)
         Str += "#" + std::to_string(O.Ordinal);
+      if (O.Result != Verdict::Unsafe)
+        Str += "=" + toString(O.By).str();
       Result.push_back(Str);
     }
     return Result;
@@ -316,12 +319,13 @@ unsigned macro(unsigned *p, unsigned *q) {
 }
 )cpp");
   // The body of the macro is attributed to each expansion; the dereferences
-  // of one expansion share a location and are told apart by ordinal.
+  // of one expansion share a location and are told apart by ordinal. The
+  // second dereference of a pointer cannot be the first to find it null.
   EXPECT_THAT(obligationsOf("macro"),
-              UnorderedElementsAre("null@4:10", "lifetime@4:10", "null@4:10#1",
-                                   "lifetime@4:10#1", "null@5:10",
-                                   "lifetime@5:10", "null@5:10#1",
-                                   "lifetime@5:10#1"));
+              UnorderedElementsAre(
+                  "null@4:10", "lifetime@4:10", "null@4:10#1=known-non-null",
+                  "lifetime@4:10#1", "null@5:10", "lifetime@5:10",
+                  "null@5:10#1=known-non-null", "lifetime@5:10#1"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, MacroArgumentsAttributedToTheirSpelling) {
@@ -414,9 +418,11 @@ int constantP(int *p) { return __builtin_constant_p(*p); }
   EXPECT_THAT(obligationsOf("ce"), IsEmpty());
   EXPECT_THAT(obligationsOf("kc"), IsEmpty());
   EXPECT_THAT(obligationsOf("ki"), IsEmpty());
-  // Only the run-time branch remains, where `lc % 6` divides by a constant.
-  EXPECT_THAT(obligationsOf("runtime"),
-              UnorderedElementsAre("bounds@11:22", "overflow@11:24"));
+  // Only the run-time branch remains, where `lc % 6` divides by a constant
+  // and indexes within the array.
+  EXPECT_THAT(
+      obligationsOf("runtime"),
+      UnorderedElementsAre("bounds@11:22=constant-index", "overflow@11:24"));
   EXPECT_THAT(obligationsOf("spec"), IsEmpty());
   EXPECT_THAT(obligationsOf("constantP"), IsEmpty());
 }
@@ -518,6 +524,222 @@ int caller() { return defaulted(); }
   EXPECT_THAT(obligationsOf("defaulted"),
               UnorderedElementsAre("null@3:23", "lifetime@3:23"));
   EXPECT_THAT(obligationsOf("caller"), IsEmpty());
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullChecks) {
+  extract(R"cpp(
+void abort() __attribute__((noreturn));
+struct S { int m; };
+int checks(S *a, S *b, S *c, S *d, S *e) {
+  int r = 0;
+  if (a)
+    r += a->m;
+  if (b != nullptr && b->m)
+    r += 1;
+  if (!c)
+    abort();
+  r += c->m;
+  if (d == 0)
+    return r;
+  r += e ? e->m : d->m;
+  return r;
+}
+)cpp");
+  EXPECT_THAT(obligationsOf("checks"),
+              UnorderedElementsAre(
+                  "overflow@7:7", "null@7:11=known-non-null", "lifetime@7:11",
+                  "null@8:24=known-non-null", "lifetime@8:24", "overflow@9:7",
+                  "overflow@12:5", "null@12:9=known-non-null", "lifetime@12:9",
+                  "overflow@15:5", "null@15:13=known-non-null",
+                  "lifetime@15:13", "null@15:20=known-non-null",
+                  "lifetime@15:20"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NonNullValues) {
+  extract(R"cpp(
+namespace std { struct nothrow_t {}; extern const nothrow_t nothrow; }
+void *operator new(unsigned long, const std::nothrow_t &) noexcept;
+struct S { int m; };
+unsigned values(S *p, S *q, unsigned u) {
+  S local;
+  p = &local;
+  u = u + p->m;
+  S *n = new S;
+  u = u + n->m;
+  S *t = new (std::nothrow) S;
+  u = u + t->m;
+  p = q;
+  return u + p->m;
+}
+)cpp");
+  // `new (std::nothrow)` may return null, and `p = q` forgets what was known.
+  EXPECT_THAT(obligationsOf("values"),
+              UnorderedElementsAre(
+                  "null@8:12=known-non-null", "lifetime@8:12",
+                  "null@10:12=known-non-null", "lifetime@10:12", "null@12:12",
+                  "lifetime@12:12", "null@14:15", "lifetime@14:15"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullChecksOnlyTrackUnaliasedLocals) {
+  extract(R"cpp(
+struct S { int m; };
+void reset(S **pp);
+unsigned aliased(S *p, S *q, S *r) {
+  unsigned u = 0;
+  if (!p || !q || !r)
+    return u;
+  reset(&p);
+  u = u + p->m;
+  auto l = [&q] { q = nullptr; };
+  l();
+  u = u + q->m;
+  S *&ref = r;
+  return u + r->m + ref->m;
+}
+)cpp");
+  // Each pointer may have changed through an alias since it was checked.
+  EXPECT_THAT(obligationsOf("aliased"),
+              UnorderedElementsAre("null@9:12", "lifetime@9:12", "null@12:12",
+                                   "lifetime@12:12", "null@14:15",
+                                   "lifetime@14:15", "null@14:24",
+                                   "lifetime@14:24"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullChecksInLoops) {
+  extract(R"cpp(
+struct Node { Node *next; unsigned v; };
+unsigned loops(Node *n) {
+  unsigned sum = 0;
+  while (n) {
+    sum = sum + n->v;
+    n = n->next;
+  }
+  for (Node *i = n; i; i = i->next)
+    sum = sum + i->v;
+  return sum;
+}
+)cpp");
+  EXPECT_THAT(obligationsOf("loops"),
+              UnorderedElementsAre("null@6:18=known-non-null", "lifetime@6:18",
+                                   "null@7:10=known-non-null", "lifetime@7:10",
+                                   "null@9:29=known-non-null", "lifetime@9:29",
+                                   "null@10:18=known-non-null",
+                                   "lifetime@10:18"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ConstantIndexWithinArray) {
+  extract(R"cpp(
+int index(unsigned i, int (*pa)[3]) {
+  int arr[4] = {};
+  int m[2][3] = {};
+  int *last = arr + 3;
+  int *end = arr + 4;
+  int *back = (arr + 3) - 2;
+  return arr[0] + arr[4] + arr[-1] + arr[i] + 3[arr] + m[1][2] + m[0][3] +
+         (*pa)[2] + "abc"[3] + arr[4294967296LL];
+}
+)cpp");
+  // The pointer one past the end is not accepted, since dereferencing it
+  // would not be charged a Bounds obligation.
+  std::vector<std::string> Bounds;
+  for (std::string &O : obligationsOf("index"))
+    if (StringRef(O).starts_with("bounds"))
+      Bounds.push_back(O);
+  EXPECT_THAT(Bounds,
+              UnorderedElementsAre(
+                  "bounds@5:19=constant-index", "bounds@6:18",
+                  "bounds@7:20=constant-index", "bounds@7:25",
+                  "bounds@8:15=constant-index", "bounds@8:24", "bounds@8:34",
+                  "bounds@8:43", "bounds@8:52=constant-index",
+                  "bounds@8:59=constant-index", "bounds@8:62=constant-index",
+                  "bounds@8:69=constant-index", "bounds@8:72",
+                  "bounds@9:17=constant-index", "bounds@9:28=constant-index",
+                  "bounds@9:48"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullCheckDischargeSites) {
+  extract(R"cpp(
+struct B { int b; };
+struct S : B { int m; };
+S *make();
+int sites(S *p, int *a, int S::*mp) {
+  int r = 0;
+  if (__builtin_expect(p != nullptr, 1)) {
+    B *base = p;
+    r = base->b + (p->*mp);
+  }
+  if (a)
+    r = a[r];
+  if (S *q = make())
+    r = q->m;
+  return r;
+}
+)cpp");
+  EXPECT_THAT(obligationsOf("sites"),
+              UnorderedElementsAre(
+                  "null@9:13=known-non-null", "lifetime@9:13", "overflow@9:17",
+                  "null@9:21=known-non-null", "lifetime@9:21", "null@9:21#1",
+                  "bounds@12:12", "null@12:12=known-non-null", "lifetime@12:12",
+                  "null@14:10=known-non-null", "lifetime@14:10"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullCheckSoundness) {
+  extract(R"cpp(
+void abort() __attribute__((noreturn));
+struct S { int m; static int s; static void sf(); };
+void use(int *, int);
+int x;
+extern int weak __attribute__((weak));
+void *operator new(unsigned long, void *p) noexcept;
+void soundness(int *p, int *q, int *r, S *s, int *volatile v, void *buf) {
+  static int *st;
+  if (!st)
+    abort();
+  *st = 1;
+  switch (p != nullptr) {
+  case false:
+    *p = 1;
+    break;
+  default:
+    break;
+  }
+  s->sf();
+  s->s = 1;
+  s->m = 1;
+  (void)__builtin_constant_p(*q);
+  *q = 1;
+  if (v)
+    *v = 1;
+  use(r = &x, *r);
+  int *w = &weak;
+  *w = 1;
+  int *n = new (buf) int;
+  *n = 1;
+}
+)cpp");
+  // None of these pointers is known to be non-null where it is dereferenced.
+  for (const std::string &O : obligationsOf("soundness"))
+    EXPECT_THAT(O, testing::Not(testing::HasSubstr("known-non-null")));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, AddressOfDereferenceInC) {
+  AST = tooling::buildASTFromCodeWithArgs(R"c(
+int c(int *p) {
+  int *q = &*p;
+  int *r = &p[1];
+  return *q;
+}
+)c",
+                                          {"-std=c11"}, "input.c");
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  // In C, `&*p` is `p` and `&p[1]` is `p + 1`: neither accesses the object,
+  // and neither shows that `p` is non-null.
+  EXPECT_THAT(
+      obligationsOf("c"),
+      UnorderedElementsAre("bounds@4:16", "null@5:10", "lifetime@5:10"));
 }
 
 } // namespace

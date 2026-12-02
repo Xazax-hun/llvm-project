@@ -41,3 +41,23 @@
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-file-index.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-BAD-FILE-INDEX
 // CHECK-BAD-FILE-INDEX: saw 1 but expected a file index less than 1
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-verdict.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-BAD-VERDICT
+// CHECK-BAD-VERDICT: saw "maybe" but expected a verdict
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-mechanism.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-BAD-MECHANISM
+// CHECK-BAD-MECHANISM: saw "magic" but expected a mechanism
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-discharged-without-mechanism.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-NO-MECHANISM
+// CHECK-NO-MECHANISM: saw an object of 5 key(s) but expected an obligation with a "by" key exactly when its "verdict" is "discharged"
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-mechanism-without-verdict.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-NO-VERDICT
+// CHECK-NO-VERDICT: saw an object of 5 key(s) but expected an obligation with a "by" key exactly when its "verdict" is "discharged"
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-verdict-not-string.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-VERDICT-NOT-STRING
+// CHECK-VERDICT-NOT-STRING: saw 1 but expected a verdict

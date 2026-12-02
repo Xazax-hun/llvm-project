@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "SSAFAnalysesCommon.h"
+#include "UnsafetyScoreNonNull.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
@@ -124,7 +125,7 @@ bool isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx) {
 /// Collects the obligations of one contributor.
 class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
 public:
-  ObligationCollector(const ASTContext &Ctx, UnsafetyScoreEntitySummary &Out)
+  ObligationCollector(ASTContext &Ctx, UnsafetyScoreEntitySummary &Out)
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
@@ -135,11 +136,22 @@ public:
     if (const auto *VD = dyn_cast<VarDecl>(Contributor);
         VD && VD->isLocalVarDecl())
       return;
-    if (const auto *FD = dyn_cast<FunctionDecl>(Contributor);
-        FD && FD->isImmediateFunction())
+    const auto *FD = dyn_cast<FunctionDecl>(Contributor);
+    if (FD && FD->isImmediateFunction())
       return;
     Root = Contributor;
+    NullObligations.clear();
     TraverseDecl(Contributor);
+    if (!FD)
+      return;
+    DereferenceSites Sites;
+    for (auto [Site, Pointer, Index] : NullObligations)
+      Sites.try_emplace(Site, Pointer);
+    llvm::DenseSet<const Expr *> NonNull =
+        findNonNullDereferences(*FD, Sites, Ctx);
+    for (auto [Site, Pointer, Index] : NullObligations)
+      if (NonNull.contains(Site))
+        discharge(Out.Obligations[Index], Mechanism::KnownNonNull);
   }
 
   bool TraverseDecl(const Decl *D) override {
@@ -241,10 +253,20 @@ public:
     const Expr *Sub = UO->getSubExpr();
     SourceLocation Loc = UO->getOperatorLoc();
     switch (UO->getOpcode()) {
+    case UO_AddrOf:
+      // In C, `&*p` and `&p[i]` do not access the object.
+      if (!Ctx.getLangOpts().CPlusPlus) {
+        const Expr *Operand = Sub->IgnoreParens();
+        if (isa<ArraySubscriptExpr>(Operand) ||
+            (isa<UnaryOperator>(Operand) &&
+             cast<UnaryOperator>(Operand)->getOpcode() == UO_Deref))
+          NotAccessed.insert(Operand);
+      }
+      break;
     case UO_Deref:
       if (Sub->getType()->isObjectPointerType() && !isArray(Sub) &&
           !isThis(Sub))
-        addDereference(Loc);
+        addDereference(UO, Sub, Loc);
       break;
     case UO_PreInc:
     case UO_PreDec:
@@ -299,7 +321,7 @@ public:
     case BO_SubAssign:
       if (LHS->getType()->isObjectPointerType() ||
           RHS->getType()->isObjectPointerType())
-        add(ObligationCategory::Bounds, Loc);
+        add(ObligationCategory::Bounds, Loc, arithmeticStaysInArray(BO));
       else if (IsSigned &&
                std::max(signedWidth(LHS), signedWidth(RHS)) >= Width)
         add(ObligationCategory::Overflow, Loc);
@@ -337,7 +359,7 @@ public:
       break;
     case BO_PtrMemI:
       if (!isThis(LHS))
-        addDereference(Loc);
+        addDereference(BO, LHS, Loc);
       [[fallthrough]];
     case BO_PtrMemD:
       // The member pointer may be null.
@@ -353,9 +375,10 @@ public:
     const Expr *Base = E->getBase();
     if (!Base->getType()->isObjectPointerType())
       return true;
-    add(ObligationCategory::Bounds, E->getRBracketLoc());
+    add(ObligationCategory::Bounds, E->getRBracketLoc(),
+        indexesWithinArray(Base, E->getIdx(), /*Negate=*/false));
     if (!isArray(Base))
-      addDereference(E->getRBracketLoc());
+      addDereference(E, Base, E->getRBracketLoc());
     return true;
   }
 
@@ -369,7 +392,7 @@ public:
     if (E->isArrow() && AccessesObject &&
         Base->getType()->isObjectPointerType() && !isArray(Base) &&
         !isThis(Base) && !isOverloadedArrow(Base))
-      addDereference(E->getOperatorLoc());
+      addDereference(E, Base, E->getOperatorLoc());
     return true;
   }
 
@@ -434,23 +457,80 @@ private:
            !Ctx.getLangOpts().CPlusPlus20;
   }
 
-  void addDereference(SourceLocation Loc) {
-    add(ObligationCategory::Null, Loc);
+  /// \returns the type of \p E before it decays, if it is an array of known
+  /// size.
+  const ConstantArrayType *arrayTypeOf(const Expr *E) const {
+    return Ctx.getAsConstantArrayType(E->IgnoreParenImpCasts()->getType());
+  }
+
+  /// \returns ConstantIndex if \p Base is an array of known size and
+  /// \p Index (negated if \p Negate) is a constant that selects one of its
+  /// elements. The bounds of the array are those of its type, which the cast
+  /// and lifetime obligations of \p Base vouch for.
+  Mechanism indexesWithinArray(const Expr *Base, const Expr *Index,
+                               bool Negate) const {
+    const ConstantArrayType *Array = arrayTypeOf(Base);
+    std::optional<llvm::APSInt> Value = constantValue(Index);
+    if (!Array || !Value)
+      return Mechanism::None;
+    // One more bit, so that it can be negated and compared as signed.
+    llvm::APSInt Offset = Value->extend(Value->getBitWidth() + 1);
+    Offset.setIsSigned(true);
+    if (Negate)
+      Offset = -Offset;
+    llvm::APSInt Size(llvm::APInt(64, Array->getLimitedSize()),
+                      /*isUnsigned=*/true);
+    return !Offset.isNegative() && llvm::APSInt::compareValues(Offset, Size) < 0
+               ? Mechanism::ConstantIndex
+               : Mechanism::None;
+  }
+
+  /// \returns ConstantIndex if the pointer arithmetic \p BO offsets an array
+  /// to one of its elements. The pointer one past the end is not accepted,
+  /// since a dereference of it would not be charged a Bounds obligation.
+  Mechanism arithmeticStaysInArray(const BinaryOperator *BO) const {
+    const Expr *Ptr = BO->getLHS(), *Offset = BO->getRHS();
+    if (!Ptr->getType()->isObjectPointerType())
+      std::swap(Ptr, Offset);
+    if (!Offset->getType()->isIntegerType())
+      return Mechanism::None;
+    return indexesWithinArray(Ptr, Offset,
+                              /*Negate=*/BO->getOpcode() == BO_Sub ||
+                                  BO->getOpcode() == BO_SubAssign);
+  }
+
+  /// Adds the obligations of \p Site dereferencing \p Pointer.
+  void addDereference(const Expr *Site, const Expr *Pointer,
+                      SourceLocation Loc) {
+    if (NotAccessed.contains(Site))
+      return;
+    if (add(ObligationCategory::Null, Loc))
+      NullObligations.push_back({Site, Pointer, Out.Obligations.size() - 1});
     add(ObligationCategory::Lifetime, Loc);
   }
 
-  void add(ObligationCategory Category, SourceLocation Loc) {
+  static void discharge(Obligation &O, Mechanism By) {
+    O.Result = Verdict::Discharged;
+    O.By = By;
+  }
+
+  /// \returns whether the obligation was added, i.e. it has a location.
+  bool add(ObligationCategory Category, SourceLocation Loc,
+           Mechanism By = Mechanism::None) {
     // Code written in a macro argument is attributed to where the argument
     // is written, and code in a macro body to where the macro is expanded,
     // so every expansion counts.
     Loc = SM.getFileLoc(Loc);
     if (Loc.isInvalid())
-      return;
+      return false;
     auto [FID, Offset] = SM.getDecomposedLoc(Loc);
     Obligation O{Category, fileIndex(FID), SM.getLineNumber(FID, Offset),
                  SM.getColumnNumber(FID, Offset)};
     O.Ordinal = Ordinals[{O.Category, O.File, O.Line, O.Column}]++;
+    if (By != Mechanism::None)
+      discharge(O, By);
     Out.Obligations.push_back(O);
+    return true;
   }
 
   /// \returns the index of the file \p FID in Out.Files. A file included
@@ -476,10 +556,15 @@ private:
     return It->second = PathIt->second;
   }
 
-  const ASTContext &Ctx;
+  ASTContext &Ctx;
   const SourceManager &SM;
   UnsafetyScoreEntitySummary &Out;
   const NamedDecl *Root = nullptr;
+  /// The Null obligations of the current contributor: the dereference, the
+  /// pointer it dereferences, and the index of the obligation in Out.
+  std::vector<std::tuple<const Expr *, const Expr *, size_t>> NullObligations;
+  /// Dereferences that do not access the object, as `*p` in C's `&*p`.
+  llvm::DenseSet<const Expr *> NotAccessed;
   llvm::DenseMap<FileID, unsigned> FileIndices;
   llvm::StringMap<unsigned> PathIndices;
   llvm::DenseMap<std::tuple<ObligationCategory, unsigned, unsigned, unsigned>,
