@@ -6,8 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "ASTUtils.h"
-#include "PtrTypesSemantics.h"
+#include "clang/StaticAnalyzer/Checkers/WebKit/ASTUtils.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
@@ -15,6 +14,7 @@
 #include "clang/AST/ExprObjC.h"
 #include "clang/AST/StmtVisitor.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
+#include "clang/StaticAnalyzer/Checkers/WebKit/PtrTypesSemantics.h"
 #include <optional>
 #include <utility>
 

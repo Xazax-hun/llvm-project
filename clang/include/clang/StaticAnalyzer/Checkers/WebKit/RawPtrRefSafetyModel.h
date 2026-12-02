@@ -6,12 +6,12 @@
 //
 //===----------------------------------------------------------------------===//
 
-#ifndef LLVM_CLANG_ANALYZER_WEBKIT_RAWPTRREFSAFETYMODEL_H
-#define LLVM_CLANG_ANALYZER_WEBKIT_RAWPTRREFSAFETYMODEL_H
+#ifndef LLVM_CLANG_STATICANALYZER_CHECKERS_WEBKIT_RAWPTRREFSAFETYMODEL_H
+#define LLVM_CLANG_STATICANALYZER_CHECKERS_WEBKIT_RAWPTRREFSAFETYMODEL_H
 
-#include "DiagOutputUtils.h"
-#include "PtrTypesSemantics.h"
 #include "clang/AST/Type.h"
+#include "clang/StaticAnalyzer/Checkers/WebKit/DiagOutputUtils.h"
+#include "clang/StaticAnalyzer/Checkers/WebKit/PtrTypesSemantics.h"
 #include "llvm/Support/raw_ostream.h"
 #include <memory>
 #include <optional>

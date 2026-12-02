@@ -6,9 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "RawPtrRefSafetyModel.h"
-#include "ASTUtils.h"
-#include "DiagOutputUtils.h"
+#include "clang/StaticAnalyzer/Checkers/WebKit/RawPtrRefSafetyModel.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
@@ -16,6 +14,8 @@
 #include "clang/AST/Type.h"
 #include "clang/Analysis/DomainSpecific/CocoaConventions.h"
 #include "clang/Basic/SourceManager.h"
+#include "clang/StaticAnalyzer/Checkers/WebKit/ASTUtils.h"
+#include "clang/StaticAnalyzer/Checkers/WebKit/DiagOutputUtils.h"
 #include "llvm/ADT/STLExtras.h"
 
 using namespace clang;

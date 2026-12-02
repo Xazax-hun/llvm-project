@@ -6,14 +6,14 @@
 //
 //===----------------------------------------------------------------------===//
 
-#ifndef LLVM_CLANG_ANALYZER_WEBKIT_DIAGPRINTUTILS_H
-#define LLVM_CLANG_ANALYZER_WEBKIT_DIAGPRINTUTILS_H
+#ifndef LLVM_CLANG_STATICANALYZER_CHECKERS_WEBKIT_DIAGPRINTUTILS_H
+#define LLVM_CLANG_STATICANALYZER_CHECKERS_WEBKIT_DIAGPRINTUTILS_H
 
-#include "ASTUtils.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclObjC.h"
+#include "clang/StaticAnalyzer/Checkers/WebKit/ASTUtils.h"
 #include "llvm/Support/raw_ostream.h"
 
 namespace clang {

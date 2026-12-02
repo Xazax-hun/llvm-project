@@ -6,8 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 
-#ifndef LLVM_CLANG_ANALYZER_WEBKIT_PTRTYPESEMANTICS_H
-#define LLVM_CLANG_ANALYZER_WEBKIT_PTRTYPESEMANTICS_H
+#ifndef LLVM_CLANG_STATICANALYZER_CHECKERS_WEBKIT_PTRTYPESEMANTICS_H
+#define LLVM_CLANG_STATICANALYZER_CHECKERS_WEBKIT_PTRTYPESEMANTICS_H
 
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"

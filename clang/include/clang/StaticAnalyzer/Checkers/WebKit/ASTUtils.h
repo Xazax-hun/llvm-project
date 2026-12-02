@@ -6,8 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 
-#ifndef LLVM_CLANG_ANALYZER_WEBKIT_ASTUTILS_H
-#define LLVM_CLANG_ANALYZER_WEBKIT_ASTUTILS_H
+#ifndef LLVM_CLANG_STATICANALYZER_CHECKERS_WEBKIT_ASTUTILS_H
+#define LLVM_CLANG_STATICANALYZER_CHECKERS_WEBKIT_ASTUTILS_H
 
 #include "clang/AST/Decl.h"
 #include "llvm/ADT/APInt.h"
