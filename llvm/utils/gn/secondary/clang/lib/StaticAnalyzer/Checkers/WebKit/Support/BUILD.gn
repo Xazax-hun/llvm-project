@@ -11,6 +11,7 @@ static_library("Support") {
   sources = [
     "ASTUtils.cpp",
     "PtrTypesSemantics.cpp",
+    "RawPtrRefCheckerRules.cpp",
     "RawPtrRefSafetyModel.cpp",
   ]
 }

@@ -17,6 +17,7 @@
 #include "clang/StaticAnalyzer/Checkers/WebKit/ASTUtils.h"
 #include "clang/StaticAnalyzer/Checkers/WebKit/DiagOutputUtils.h"
 #include "clang/StaticAnalyzer/Checkers/WebKit/PtrTypesSemantics.h"
+#include "clang/StaticAnalyzer/Checkers/WebKit/RawPtrRefCheckerRules.h"
 #include "clang/StaticAnalyzer/Checkers/WebKit/RawPtrRefSafetyModel.h"
 #include "clang/StaticAnalyzer/Core/BugReporter/BugReporter.h"
 #include "clang/StaticAnalyzer/Core/BugReporter/BugType.h"
@@ -233,15 +234,6 @@ public:
     }
   }
 
-  static bool isRefCountingOperation(const CXXMethodDecl *MD) {
-    if (!MD)
-      return false;
-    auto name = safeGetName(MD);
-    return name == "ref" || name == "deref" ||
-           name == "incrementCheckedPtrCount" ||
-           name == "decrementCheckedPtrCount";
-  }
-
   void checkThisArg(const NamedDecl *Callee,
                     const CXXMemberCallExpr *MemberCallExpr,
                     const Decl *DeclWithIssue) const {
@@ -302,30 +294,11 @@ public:
         [&](const clang::Expr *ArgOrigin, bool IsSafe,
             bool /*OriginDependsOnFullExpressionTemporary*/,
             bool PtrIsLifetimeBoundToOrigin) {
-          if (IsSafe)
-            return true;
-          if (isNullPtr(ArgOrigin))
-            return true;
-          if (isa<IntegerLiteral>(ArgOrigin)) {
-            // FIXME: Check the value.
-            // foo(123)
-            return true;
-          }
-          if (isa<CXXBoolLiteralExpr>(ArgOrigin))
-            return true;
-          if (isa<ObjCStringLiteral>(ArgOrigin))
-            return true;
-          if (!Model->checksForInteriorDestruction() &&
-              originOutlivesCall(ArgOrigin))
-            return true;
-          if (EFA.isACallToEnsureFn(ArgOrigin)) {
-            auto *MCE = dyn_cast<CXXMemberCallExpr>(ArgOrigin);
-            assert(MCE);
-            if (isPtrOriginSafe(MCE->getImplicitObjectArgument()))
-              return true;
-          }
-          if (Model->isSafeExpr(ArgOrigin, PtrIsLifetimeBoundToOrigin, SinkType,
-                                /*SinkMayEscape=*/false))
+          if (classifyCallArgOrigin(ArgOrigin, IsSafe,
+                                    PtrIsLifetimeBoundToOrigin, SinkType,
+                                    *Model, EFA, [&](const Expr *Object) {
+                                      return isPtrOriginSafe(Object);
+                                    }) != CallArgOriginKind::Unsafe)
             return true;
           if (Origin && !*Origin)
             *Origin = ArgOrigin;
@@ -336,97 +309,8 @@ public:
   template <typename CallOrConstruct>
   bool shouldSkipCall(const CallOrConstruct *CE,
                       const FunctionDecl *Callee) const {
-    if (BR->getSourceManager().isInSystemHeader(CE->getExprLoc()))
-      return true;
-
-    if (Callee && TFA.isTrivial(Callee))
-      return true;
-
-    if (isTrivialBuiltinFunction(Callee))
-      return true;
-
-    if (CE->getNumArgs() == 0)
-      return false;
-
-    // If an assignment is problematic we should warn about the sole existence
-    // of object on LHS.
-    if (auto *MemberOp = dyn_cast<CXXOperatorCallExpr>(CE)) {
-      // Note: assignemnt to built-in type isn't derived from CallExpr.
-      if (MemberOp->getOperator() ==
-          OO_Equal) { // Ignore assignment to Ref/RefPtr.
-        auto *callee = MemberOp->getDirectCallee();
-        if (auto *calleeDecl = dyn_cast<CXXMethodDecl>(callee)) {
-          if (const CXXRecordDecl *classDecl = calleeDecl->getParent()) {
-            if (Model->isSafePtr(classDecl))
-              return true;
-          }
-        }
-      }
-      if (MemberOp->isAssignmentOp())
-        return false;
-    }
-
-    if (!Callee)
-      return false;
-
-    if (isMethodOnWTFContainerType(Callee))
-      return true;
-
-    auto overloadedOperatorType = Callee->getOverloadedOperator();
-    if (overloadedOperatorType == OO_EqualEqual ||
-        overloadedOperatorType == OO_ExclaimEqual ||
-        overloadedOperatorType == OO_LessEqual ||
-        overloadedOperatorType == OO_GreaterEqual ||
-        overloadedOperatorType == OO_Spaceship ||
-        overloadedOperatorType == OO_AmpAmp ||
-        overloadedOperatorType == OO_PipePipe)
-      return true;
-
-    if (isCtorOfSafePtr(Callee) || isPtrConversion(Callee))
-      return true;
-
-    auto name = safeGetName(Callee);
-    if (name == "adoptRef" || name == "getPtr" || name == "WeakPtr" ||
-        name == "is" || name == "equal" || name == "hash" || name == "isType" ||
-        // FIXME: Most/all of these should be implemented via attributes.
-        name == "CFEqual" || name == "equalIgnoringASCIICase" ||
-        name == "equalIgnoringASCIICaseCommon" ||
-        name == "equalIgnoringNullity" || name == "toString")
-      return true;
-
-    return false;
-  }
-
-  bool isMethodOnWTFContainerType(const FunctionDecl *Decl) const {
-    if (!isa<CXXMethodDecl>(Decl))
-      return false;
-    auto *ClassDecl = Decl->getParent();
-    if (!ClassDecl || !isa<CXXRecordDecl>(ClassDecl))
-      return false;
-
-    auto *NsDecl = ClassDecl->getParent();
-    if (!NsDecl || !isa<NamespaceDecl>(NsDecl))
-      return false;
-
-    auto MethodName = safeGetName(Decl);
-    auto ClsNameStr = safeGetName(ClassDecl);
-    StringRef ClsName = ClsNameStr; // FIXME: Make safeGetName return StringRef.
-    auto NamespaceName = safeGetName(NsDecl);
-    // FIXME: These should be implemented via attributes.
-    return NamespaceName == "WTF" &&
-           (MethodName == "find" || MethodName == "findIf" ||
-            MethodName == "reverseFind" || MethodName == "reverseFindIf" ||
-            MethodName == "findIgnoringASCIICase" || MethodName == "get" ||
-            MethodName == "inlineGet" || MethodName == "contains" ||
-            MethodName == "containsIf" ||
-            MethodName == "containsIgnoringASCIICase" ||
-            MethodName == "startsWith" || MethodName == "endsWith" ||
-            MethodName == "startsWithIgnoringASCIICase" ||
-            MethodName == "endsWithIgnoringASCIICase" ||
-            MethodName == "substring") &&
-           (ClsName.ends_with("Vector") || ClsName.ends_with("Set") ||
-            ClsName.ends_with("Map") || ClsName == "StringImpl" ||
-            ClsName.ends_with("String"));
+    return shouldSkipCallArgs(CE, CE->getNumArgs(), Callee, *Model, TFA,
+                              BR->getSourceManager());
   }
 
   void reportBug(const NamedDecl *Callee, const Expr *CallArg,
