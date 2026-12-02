@@ -34,6 +34,8 @@
 #include <memory>
 
 namespace clang {
+class DiagnosticsEngine;
+class LangOptions;
 class LifetimeCaptureByAttr;
 } // namespace clang
 
@@ -206,6 +208,23 @@ public:
   virtual void addLifetimeBoundToImplicitThis(const CXXMethodDecl *MD) {}
 };
 
+/// \returns whether the analysis runs on \p D to warn: \p D is a function
+/// analyzed on its own, or the translation unit in translation-unit mode, and
+/// the language and the warnings enabled at \p D call for it. Shared by Sema
+/// and by other clients that need to know where Sema warns.
+bool isLifetimeSafetyEnabled(const DiagnosticsEngine &Diags,
+                             const LangOptions &LangOpts, const Decl *D);
+
+/// \returns the options the analysis of \p D runs with, given the language
+/// and the warnings enabled at \p D.
+LifetimeSafetyOpts getLifetimeSafetyOpts(const DiagnosticsEngine &Diags,
+                                         const LangOptions &LangOpts,
+                                         const Decl *D);
+
+/// Sets the CFG build options the analysis needs. A client that builds one
+/// CFG for several analyses may set others in addition.
+void setLifetimeSafetyCFGBuildOptions(CFG::BuildOptions &Options);
+
 /// The main entry point for the analysis.
 void runLifetimeSafetyAnalysis(AnalysisDeclContext &AC,
                                LifetimeSafetySemaHelper *SemaHelper,
@@ -240,12 +259,25 @@ public:
 
   void run();
 
-  /// \note These are provided only for testing purposes.
+  /// \returns whether run() analyzed the function. It skips functions whose
+  /// CFG has more than LifetimeSafetyOpts::MaxCFGBlocks blocks.
+  bool hasRun() const { return FactMgr != nullptr; }
+
+  /// The results of the analysis, to query after it has run: the facts it
+  /// generated (with the origins and loans they refer to) and which loans
+  /// each origin may hold at each of them.
   LoanPropagationAnalysis &getLoanPropagation() const {
+    assert(hasRun() && "the analysis has not run");
     return *LoanPropagation;
   }
-  LiveOriginsAnalysis &getLiveOrigins() const { return *LiveOrigins; }
-  FactManager &getFactManager() { return *FactMgr; }
+  LiveOriginsAnalysis &getLiveOrigins() const {
+    assert(hasRun() && "the analysis has not run");
+    return *LiveOrigins;
+  }
+  FactManager &getFactManager() {
+    assert(hasRun() && "the analysis has not run");
+    return *FactMgr;
+  }
 
 private:
   AnalysisDeclContext &AC;
