@@ -4,8 +4,11 @@ static_library("Analyses") {
   deps = [
     "//clang/lib/AST",
     "//clang/lib/Analysis",
+    "//clang/lib/Analysis/LifetimeSafety",
     "//clang/lib/Basic",
+    "//clang/lib/Lex",
     "//clang/lib/ScalableStaticAnalysis/Core",
+    "//clang/lib/StaticAnalyzer/Checkers/WebKit/Support",
     "//llvm/lib/Support",
   ]
   include_dirs = [ "." ]
@@ -26,6 +29,15 @@ static_library("Analyses") {
     "UnsafeBufferUsage/UnsafeBufferUsageAnalysis.cpp",
     "UnsafeBufferUsage/UnsafeBufferUsageExtractor.cpp",
     "UnsafeBufferUsage/UnsafeBufferUsageFormat.cpp",
+    "UnsafetyScore/UnsafetyScore.cpp",
+    "UnsafetyScore/UnsafetyScoreExtractor.cpp",
+    "UnsafetyScore/UnsafetyScoreFormat.cpp",
+    "UnsafetyScore/UnsafetyScoreLibrary.cpp",
+    "UnsafetyScore/UnsafetyScoreLifetime.cpp",
+    "UnsafetyScore/UnsafetyScoreNonNull.cpp",
+    "UnsafetyScore/UnsafetyScoreSafeBuffers.cpp",
+    "UnsafetyScore/UnsafetyScoreToolchain.cpp",
+    "UnsafetyScore/UnsafetyScoreWebKit.cpp",
     "VirtualMethodFamily/VirtualMethodEntityExtractor.cpp",
     "VirtualMethodFamily/VirtualMethodFamilyAnalysis.cpp",
     "VirtualMethodFamily/VirtualMethodFamilyFormat.cpp",

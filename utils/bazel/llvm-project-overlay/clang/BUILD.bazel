@@ -3055,7 +3055,9 @@ cc_library(
         ":ast",
         ":basic",
         ":frontend",
+        ":lex",
         ":scalable_static_analysis_core",
+        ":static_analyzer_webkit_support",
         "//llvm:Support",
     ],
 )

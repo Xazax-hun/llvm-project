@@ -49,3 +49,23 @@
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-mechanism-not-string.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-MECHANISM-NOT-STRING
 // CHECK-MECHANISM-NOT-STRING: saw 1 but expected a mechanism
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-conditional-not-object.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-CONDITIONAL-NOT-OBJECT
+// CHECK-CONDITIONAL-NOT-OBJECT: but expected an object at key 'if'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-unconditional-in-if.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-UNCONDITIONAL-IN-IF
+// CHECK-UNCONDITIONAL-IN-IF: but expected a conditional mechanism, not 'sanitizer'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-conditional-bad-verdict.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-CONDITIONAL-BAD-VERDICT
+// CHECK-CONDITIONAL-BAD-VERDICT: saw "discharged" but expected 'trapped' or 'suppressed'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-conditional-in-by.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-CONDITIONAL-IN-BY
+// CHECK-CONDITIONAL-IN-BY: saw "webkit-checked" but expected a mechanism
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-conditional-with-by.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-CONDITIONAL-WITH-BY
+// CHECK-CONDITIONAL-WITH-BY: but expected no key 'if' with a key 'by'
