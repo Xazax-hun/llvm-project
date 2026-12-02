@@ -8,6 +8,7 @@ set(LLVM_LINK_COMPONENTS
 add_clang_library(clangStaticAnalyzerWebKitSupport
   ASTUtils.cpp
   PtrTypesSemantics.cpp
+  RawPtrRefCheckerRules.cpp
   RawPtrRefSafetyModel.cpp
 
   LINK_LIBS
