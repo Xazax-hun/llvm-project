@@ -20,6 +20,7 @@
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/TUSummaryBuilder.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/TUSummaryExtractor.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/Error.h"
@@ -77,7 +78,8 @@ inline void logWarningFromError(llvm::Error Err) {
 
 /// Find all contributors in an AST. The found contributors are organized as a
 /// map from the canonical declaration of each entity to all of its
-/// declarations.
+/// declarations, in the order they are first seen in the AST, so summaries are
+/// emitted deterministically.
 ///
 /// \p Options controls which declarations qualify as contributors. By default
 /// the visitor preserves the original SSAF behavior of skipping block-scope
@@ -87,7 +89,7 @@ inline void logWarningFromError(llvm::Error Err) {
 /// function's USR).
 void findContributors(
     ASTContext &Ctx, const SSAFOptions &Options,
-    llvm::DenseMap<const NamedDecl *, std::vector<const NamedDecl *>>
+    llvm::MapVector<const NamedDecl *, std::vector<const NamedDecl *>>
         &Contributors,
     bool ExtractFromSystemHeaders = true);
 
@@ -116,7 +118,7 @@ void extractAndAddSummaries(TUSummaryExtractor &Extractor,
                             TUSummaryBuilder &Builder, ASTContext &Ctx,
                             ExtractorFnT ExtractFn,
                             llvm::StringRef ExtractorName = "") {
-  llvm::DenseMap<const NamedDecl *, std::vector<const NamedDecl *>>
+  llvm::MapVector<const NamedDecl *, std::vector<const NamedDecl *>>
       Contributors;
   findContributors(Ctx, Extractor.getOptions(), Contributors,
                    Extractor.getOptions().ExtractFromSystemHeaders);

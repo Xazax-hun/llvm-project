@@ -87,6 +87,13 @@ public:
   }
 
   bool VisitLambdaExpr(LambdaExpr *L) override {
+    // The call operator of a generic lambda is a template; its
+    // specializations hold the code that runs.
+    if (FunctionTemplateDecl *Template = L->getDependentCallOperator()) {
+      for (FunctionDecl *Spec : Template->specializations())
+        VisitFunctionDecl(Spec);
+      return true;
+    }
     return VisitFunctionDecl(L->getCallOperator());
   }
 
@@ -162,7 +169,7 @@ public:
 
 void ssaf::findContributors(
     ASTContext &Ctx, const SSAFOptions &Options,
-    llvm::DenseMap<const NamedDecl *, std::vector<const NamedDecl *>>
+    llvm::MapVector<const NamedDecl *, std::vector<const NamedDecl *>>
         &Contributors,
     bool ExtractFromSystemHeaders) {
   ContributorFinder Finder{Ctx, Options, ExtractFromSystemHeaders};
