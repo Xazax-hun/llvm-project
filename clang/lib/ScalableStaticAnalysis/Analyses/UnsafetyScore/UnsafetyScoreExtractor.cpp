@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "SSAFAnalysesCommon.h"
+#include "UnsafetyScoreLibrary.h"
 #include "UnsafetyScoreNonNull.h"
 #include "UnsafetyScoreToolchain.h"
 #include "clang/AST/ASTContext.h"
@@ -127,13 +128,18 @@ bool isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx) {
 class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
 public:
   ObligationCollector(ASTContext &Ctx, TrapOracle &Traps,
-                      UnsafetyScoreEntitySummary &Out)
-      : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Out(Out) {
+                      LibraryChecks &Library, UnsafetyScoreEntitySummary &Out)
+      : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
+        Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
   }
 
   void collect(const NamedDecl *Contributor) {
+    // The standard library and other system headers are not the code being
+    // scored; their preconditions are charged where they are used.
+    if (SM.isInSystemHeader(Contributor->getLocation()))
+      return;
     // A local variable is charged in its enclosing function.
     if (const auto *VD = dyn_cast<VarDecl>(Contributor);
         VD && VD->isLocalVarDecl())
@@ -455,6 +461,21 @@ public:
     return true;
   }
 
+  bool VisitCallExpr(const CallExpr *Call) override {
+    // The location of an overloaded operator is that of the built-in one,
+    // e.g. the `]` of a subscript, so the same template code has the same
+    // keys whichever operator it instantiates with.
+    const auto *Op = dyn_cast<CXXOperatorCallExpr>(Call);
+    addLibraryPrecondition(Call,
+                           Op ? Op->getOperatorLoc() : Call->getExprLoc());
+    return true;
+  }
+
+  bool VisitCXXConstructExpr(const CXXConstructExpr *Construct) override {
+    addLibraryPrecondition(Construct, Construct->getExprLoc());
+    return true;
+  }
+
   bool VisitCastExpr(const CastExpr *CE) override {
     if (CE->getCastKind() == CK_LValueToRValue)
       LoadedOrStored.insert(CE->getSubExpr()->IgnoreParens());
@@ -558,6 +579,45 @@ private:
     return indexesWithinArray(Ptr, Offset,
                               /*Negate=*/BO->getOpcode() == BO_Sub ||
                                   BO->getOpcode() == BO_SubAssign);
+  }
+
+  /// Adds the obligation of \p E if it uses a standard library operation
+  /// with a precondition.
+  void addLibraryPrecondition(const Expr *E, SourceLocation Loc) {
+    std::optional<LibraryPrecondition> Pre = getLibraryPrecondition(E);
+    if (!Pre)
+      return;
+    Mechanism By = Mechanism::None;
+    if (Pre->Category == ObligationCategory::Bounds)
+      By = stdArrayIndexWithinBounds(E);
+    if (By == Mechanism::None && Pre->Checkable &&
+        Library.stopsOnViolation(Pre->Callee))
+      By = Mechanism::Hardening;
+    add(Pre->Category, Loc, By);
+  }
+
+  /// \returns ConstantIndex if \p E indexes a `std::array` by a constant
+  /// that selects one of its elements.
+  Mechanism stdArrayIndexWithinBounds(const Expr *E) const {
+    const auto *Op = dyn_cast<CXXOperatorCallExpr>(E);
+    if (!Op || Op->getOperator() != OO_Subscript || Op->getNumArgs() != 2)
+      return Mechanism::None;
+    const auto *Spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
+        Op->getArg(0)->getType()->getAsCXXRecordDecl());
+    if (!Spec || getStdClassName(Spec) != "array" ||
+        Spec->getTemplateArgs().size() != 2 ||
+        Spec->getTemplateArgs()[1].getKind() != TemplateArgument::Integral)
+      return Mechanism::None;
+    std::optional<llvm::APSInt> Index = constantValue(Op->getArg(1));
+    llvm::APSInt Size = Spec->getTemplateArgs()[1].getAsIntegral();
+    return Index && !Index->isNegative() &&
+                   llvm::APSInt::compareValues(*Index, Size) < 0
+               ? Mechanism::ConstantIndex
+               : Mechanism::None;
+  }
+
+  static StringRef getStdClassName(const CXXRecordDecl *RD) {
+    return RD->isInStdNamespace() && RD->getIdentifier() ? RD->getName() : "";
   }
 
   /// Adds the obligations of \p Site dereferencing \p Pointer. \p Trapped
@@ -669,6 +729,7 @@ private:
   ASTContext &Ctx;
   const SourceManager &SM;
   TrapOracle &Traps;
+  LibraryChecks &Library;
   UnsafetyScoreEntitySummary &Out;
   const NamedDecl *Root = nullptr;
   /// The Null obligations of the current contributor: the dereference, the
@@ -694,11 +755,12 @@ public:
 private:
   void HandleTranslationUnit(ASTContext &Ctx) override {
     TrapOracle Traps(Ctx, SummaryBuilder.getCodeGenOptions());
+    LibraryChecks Library(Ctx);
     extractAndAddSummaries(
         *this, SummaryBuilder, Ctx,
-        [&Ctx, &Traps](const std::vector<const NamedDecl *> &Decls) {
+        [&](const std::vector<const NamedDecl *> &Decls) {
           auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
-          ObligationCollector Collector(Ctx, Traps, *Summary);
+          ObligationCollector Collector(Ctx, Traps, Library, *Summary);
           for (const NamedDecl *D : Decls)
             Collector.collect(D);
           return Summary;

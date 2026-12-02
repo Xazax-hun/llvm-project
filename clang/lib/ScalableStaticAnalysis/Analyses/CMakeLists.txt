@@ -23,6 +23,7 @@ add_clang_library(clangScalableStaticAnalysisAnalyses
   UnsafetyScore/UnsafetyScore.cpp
   UnsafetyScore/UnsafetyScoreExtractor.cpp
   UnsafetyScore/UnsafetyScoreFormat.cpp
+  UnsafetyScore/UnsafetyScoreLibrary.cpp
   UnsafetyScore/UnsafetyScoreNonNull.cpp
   UnsafetyScore/UnsafetyScoreToolchain.cpp
   VirtualMethodFamily/VirtualMethodEntityExtractor.cpp
