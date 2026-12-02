@@ -1,0 +1,151 @@
+{
+  "data": [
+    {
+      "summary_data": [
+        {
+          "entity_id": 0,
+          "entity_summary": {
+            "files": [
+              "/src/a.cpp"
+            ],
+            "obligations": [
+              {
+                "by": "exported",
+                "category": "null",
+                "column": 10,
+                "file": 0,
+                "line": 2,
+                "param": 0
+              },
+              {
+                "by": "exported",
+                "category": "bounds",
+                "column": 12,
+                "export": "contract",
+                "file": 0,
+                "line": 3
+              },
+              {
+                "by": "exported",
+                "category": "lifetime",
+                "column": 10,
+                "export": "opaque",
+                "file": 0,
+                "line": 2,
+                "param": 0
+              }
+            ]
+          }
+        },
+        {
+          "entity_id": 1,
+          "entity_summary": {
+            "address_taken": [
+              {
+                "@": 0
+              }
+            ],
+            "calls": [
+              {
+                "args": [
+                  {
+                    "forwards": 1,
+                    "lifetime": "lifetime-safety",
+                    "null": "known-non-null",
+                    "param": 0,
+                    "unprotected": 1
+                  },
+                  {
+                    "if": {
+                      "webkit-ref-counted": "discharged"
+                    },
+                    "null": "sanitizer",
+                    "param": 2
+                  }
+                ],
+                "callee": {
+                  "@": 0
+                },
+                "column": 3,
+                "contract": 0,
+                "file": 0,
+                "kind": "direct",
+                "line": 6,
+                "ordinal": 1
+              },
+              {
+                "callee": {
+                  "@": 0
+                },
+                "column": 5,
+                "file": 0,
+                "kind": "virtual",
+                "line": 7
+              },
+              {
+                "args": [
+                  {
+                    "param": 0,
+                    "unprotected": 2
+                  }
+                ],
+                "column": 4,
+                "file": 0,
+                "kind": "indirect",
+                "line": 8
+              }
+            ],
+            "files": [
+              "/src/a.cpp"
+            ],
+            "obligations": [
+              {
+                "category": "bounds",
+                "column": 3,
+                "file": 0,
+                "line": 6
+              }
+            ]
+          }
+        }
+      ],
+      "summary_name": "UnsafetyScore"
+    }
+  ],
+  "id_table": [
+    {
+      "id": 1,
+      "name": {
+        "suffix": "",
+        "usr": "c:@F@f#"
+      }
+    },
+    {
+      "id": 0,
+      "name": {
+        "suffix": "",
+        "usr": "c:@F@g#"
+      }
+    }
+  ],
+  "linkage_table": [
+    {
+      "id": 0,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 1,
+      "linkage": {
+        "type": "External"
+      }
+    }
+  ],
+  "target_triple": "arm64-apple-macosx",
+  "tu_namespace": {
+    "kind": "CompilationUnit",
+    "name": "tu"
+  },
+  "type": "TUSummary"
+}

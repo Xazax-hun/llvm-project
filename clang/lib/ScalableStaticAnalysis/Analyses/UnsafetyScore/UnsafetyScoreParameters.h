@@ -1,0 +1,111 @@
+//===- UnsafetyScoreParameters.h --------------------------------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Finds which parameters of a function the value of a pointer expression in
+// it depends on, so that the obligations of dereferencing it can be exported
+// to the callers.
+//
+// The analysis is flow-insensitive and syntactic: a variable has every value
+// it is ever initialized or assigned with. Running the lifetime safety
+// analysis (whose placeholder loans stand for the parameters) on every
+// function was measured to cost about as much as the extraction itself, and
+// its loan sets drop the values it does not model, so they cannot tell that
+// a value merely depends on a parameter; that is what decides, conservatively,
+// to charge an obligation at every call rather than once in the body.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREPARAMETERS_H
+#define LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREPARAMETERS_H
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallBitVector.h"
+#include "llvm/ADT/SmallVector.h"
+#include <memory>
+#include <optional>
+
+namespace clang {
+class Expr;
+class FunctionDecl;
+class VarDecl;
+
+namespace ssaf {
+
+/// What the value of an expression depends on, as far as the parameters of
+/// the function are concerned. A lattice, from Bottom (no value) up.
+struct ParameterOrigin {
+  enum Kind : uint8_t {
+    /// No value: a variable that is never given one.
+    Bottom,
+    /// Nothing the caller provides.
+    Independent,
+    /// Every value is that of one pointer parameter, as the caller passed it,
+    /// possibly offset by pointer arithmetic, copied, or chosen by a
+    /// conditional: what the caller knows about the argument (whether it is
+    /// null, whether it dangles) holds for the value.
+    Exact,
+    /// Some value is computed from parameters (or, in a lambda, from its
+    /// captures) in another way, e.g. loaded through them, or chosen among
+    /// them and other values: what the caller knows does not decide it, but
+    /// the caller provides it.
+    Derived,
+  };
+  Kind K = Bottom;
+  /// The parameters it depends on: one for Exact.
+  llvm::SmallBitVector Params;
+  /// Whether it depends on the captures of the lambda the function is the
+  /// call operator of.
+  bool Closure = false;
+
+  static ParameterOrigin independent() { return {Independent, {}, false}; }
+  static ParameterOrigin exact(unsigned Param, unsigned NumParams);
+  static ParameterOrigin closure() { return {Derived, {}, true}; }
+
+  void join(const ParameterOrigin &Other);
+  /// Makes an Exact origin Derived: the value may have changed in a way that
+  /// is not seen.
+  void downgrade();
+
+  /// \returns the one parameter it depends on, if there is one.
+  std::optional<unsigned> getParam() const;
+
+  bool dependsOnCaller() const { return K == Exact || K == Derived; }
+
+  bool operator==(const ParameterOrigin &Other) const {
+    return K == Other.K && Params == Other.Params && Closure == Other.Closure;
+  }
+};
+
+/// The origins of the values in the body of a function.
+class ParameterOrigins {
+public:
+  /// Analyzes \p FD, which may be null for code that is not in a function.
+  explicit ParameterOrigins(const FunctionDecl *FD);
+  ~ParameterOrigins();
+  ParameterOrigins(ParameterOrigins &&);
+
+  /// \returns the origin of the value of the pointer expression \p E.
+  ParameterOrigin trace(const Expr *E) const;
+
+  /// \returns the origin of the object the glvalue \p E designates: of the
+  /// pointer it is reached through, if any.
+  ParameterOrigin traceObject(const Expr *E) const;
+
+private:
+  class Impl;
+  std::unique_ptr<Impl> I;
+};
+
+/// \returns whether \p FD is `std::move`, `std::forward` or a function like
+/// them (`WTF::move`), which return a reference to their argument.
+bool isReferenceCast(const FunctionDecl *FD);
+
+} // namespace ssaf
+} // namespace clang
+
+#endif // LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREPARAMETERS_H

@@ -17,11 +17,39 @@
 // operation seen in several translation units (e.g. an inline function in a
 // header) can be counted once after linking.
 //
+// The score must not drop when code is moved into a helper function: wrapping
+// `*p` in `T &deref(T *p) { return *p; }` must not hide the dereference. So an
+// obligation whose operand depends on what the callers provide (a parameter,
+// or a capture of a lambda), and that nothing in the function decides, is
+// exported: it is not counted in the body, but charged at each call of the
+// function, unless the call decides it for the argument it passes. When in
+// doubt, an obligation is exported rather than charged once in the body:
+// charging every call costs at least as much as the body (which is charged
+// instead when there is no known call). The summary records what each call
+// knows about its arguments for that (CallSite), and the functions that may
+// be called where no call shows it (AddressTaken). Whether all the callers of
+// a function are known (its linkage, whether it is virtual or overrides a
+// method of a system header) is recorded by other summaries: the linkage
+// table and the VirtualMethod summaries.
+//
+// Deduplication: an obligation seen in several translation units (an inline
+// function, a template instantiated with the same arguments) is deduplicated
+// by (file, line, column, category, ordinal), keeping the worst verdict. An
+// exported obligation must not be merged that way with one charged in a body:
+// its charges are the calls. A whole-program step charges an exported
+// obligation once per (call location, parameter, callee entity) after the
+// calls are themselves deduplicated by location, so the same call seen in
+// several translation units is charged once.
+//
+// Objective-C message sends are not recorded as calls; methods are not
+// contributors whose obligations are exported.
+//
 //===----------------------------------------------------------------------===//
 
 #ifndef LLVM_CLANG_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORE_H
 #define LLVM_CLANG_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORE_H
 
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityId.h"
 #include "clang/ScalableStaticAnalysis/Core/Model/SummaryName.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/EntitySummary.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
@@ -69,6 +97,10 @@ enum class Verdict : uint8_t {
   /// Nothing shows that the obligation holds, and the developer suppressed
   /// the warning that would say so. It counts as unsafe.
   Suppressed,
+  /// Nothing in the function shows that the obligation holds, and whether it
+  /// does is up to the callers, which are charged instead (see
+  /// Mechanism::Exported).
+  Exported,
 };
 
 /// What decided the verdict of an obligation.
@@ -103,7 +135,39 @@ enum class Mechanism : uint8_t {
   /// reused) when an object is destroyed while CheckedPtrs to it exist, so
   /// the violation is trapped rather than proven impossible.
   WebKitChecked,
+  /// The obligation is charged at the calls of the function instead, as its
+  /// Obligation::Export says. It is charged in the body instead when the
+  /// callers of the function cannot all be known.
+  Exported,
 };
+
+/// How an exported obligation is charged at the calls of the function.
+enum class ExportKind : uint8_t {
+  /// A Null or Lifetime obligation of a dereference (`*p`, `p->m`, `p[i]`,
+  /// `p->*m`), or a Bounds obligation of indexing or of arithmetic (`p[i]`,
+  /// `p + i`), of a pointer whose every value is that of the parameter
+  /// Obligation::Param as the caller passed it (possibly copied, offset or
+  /// chosen by a conditional; see ParameterOrigin). A call is charged it
+  /// unless what the call knows about the argument decides it
+  /// (CallArgument), or it forwards it to a parameter of the caller.
+  Argument,
+  /// Likewise, but what the call knows about the argument does not decide
+  /// it: the pointer is computed from the parameter in another way (loaded
+  /// through it, say), or from a capture of the lambda (no parameter), or,
+  /// for a Lifetime obligation, the function is a coroutine or may end the
+  /// object before the dereference. A call is charged it unless it forwards
+  /// it.
+  Opaque,
+  /// A Bounds obligation, without a parameter, of a function annotated
+  /// `[[clang::unsafe_buffer_usage]]`. The attribute is the contract that
+  /// callers check the bounds: each call is charged one Bounds obligation
+  /// by the Safe Buffers model already, which stands for all of them
+  /// (CallSite::ContractOrdinal), so they are not charged again at calls.
+  Contract,
+};
+
+llvm::StringRef toString(ExportKind K);
+std::optional<ExportKind> exportKindFromString(llvm::StringRef Name);
 
 /// \returns the verdict that \p M decides.
 Verdict getVerdict(Mechanism M);
@@ -159,6 +223,12 @@ struct Obligation {
   /// most one entry per mechanism, sorted by mechanism. Only consulted when
   /// \c By is None.
   std::vector<ConditionalVerdict> Conditional = {};
+  /// How an exported obligation is charged at the calls.
+  ExportKind Export = ExportKind::Argument;
+  /// The index of the parameter of the function on which an exported
+  /// obligation depends: always one for Argument, never one for Contract,
+  /// and for Opaque, unless it depends on several or on lambda captures.
+  std::optional<unsigned> Param = std::nullopt;
 
   /// \returns the verdict when no conditional mechanism is in force.
   Verdict getVerdict() const { return ssaf::getVerdict(By); }
@@ -173,9 +243,133 @@ struct Obligation {
   void addConditional(Mechanism M, bool Suppressed);
 
   bool operator==(const Obligation &Other) const {
-    return std::tie(Category, File, Line, Column, Ordinal, By, Conditional) ==
+    return std::tie(Category, File, Line, Column, Ordinal, By, Conditional,
+                    Export, Param) ==
            std::tie(Other.Category, Other.File, Other.Line, Other.Column,
-                    Other.Ordinal, Other.By, Other.Conditional);
+                    Other.Ordinal, Other.By, Other.Conditional, Other.Export,
+                    Other.Param);
+  }
+};
+
+/// How a call reaches its callee. Unlike the CallGraph summary, which calls
+/// every call of a virtual function virtual, a call that names its callee
+/// with a qualified name, or that clang devirtualizes (the object's dynamic
+/// type is known, or the method or class is final), is Direct.
+enum class CallKind : uint8_t {
+  /// A call of a function, or of a member function that is not virtual or
+  /// that the call names with a qualified name or devirtualizes.
+  Direct,
+  /// A call of a virtual member function that may reach any of its
+  /// overriders, found from the VirtualMethod summaries.
+  Virtual,
+  /// As Direct, for an overloaded operator written as an operator (`a + b`,
+  /// `f(x)` for an object `f`): its location is that of the operator, so
+  /// that template code has the same keys whichever operator it calls.
+  Operator,
+  /// As Direct, for the constructor of a construction (an inheriting
+  /// constructor stands for the constructor it inherits). The calls an
+  /// implicit constructor makes are recorded at the construction instead.
+  Constructor,
+  /// A call through a pointer to a function or to a member function, a
+  /// block, or a type-erased callable (`std::function` and the like): the
+  /// callee is not known.
+  Indirect,
+};
+
+llvm::StringRef toString(CallKind K);
+std::optional<CallKind> callKindFromString(llvm::StringRef Name);
+
+/// What a call knows about one of its arguments, which decides the
+/// obligations the callee exports for the parameter it initializes. An
+/// exported obligation of category C for parameter k is, at a call:
+///  - for an Argument export, decided by what the argument for k decides
+///    about C (Null, Lifetime and Conditional; nothing decides Bounds), if
+///    anything;
+///  - otherwise, exported by the caller for its own parameter, if the
+///    argument forwards it (Forwards), as an Opaque export if it was one;
+///  - otherwise, charged at the call.
+/// An argument about which nothing is known is not recorded. What is known
+/// is known where the call is made: once the callee runs, it is the callee's
+/// obligations that say what it does with the argument.
+///
+/// For a parameter that is a reference to a pointer (`T *&`, `T *&&`,
+/// `T *const &`, as forwarding functions take them), what is known is about
+/// the pointer the argument designates.
+struct CallArgument {
+  /// The index of the parameter of the callee (of the type of the callee, for
+  /// an indirect call) that the argument initializes. The implicit object
+  /// argument initializes none: the callee does not export obligations
+  /// about `this`, they are charged where the call names the object, as the
+  /// dereference in `p->f()`.
+  unsigned Param;
+  /// What decides the Null obligations: KnownNonNull, or Sanitizer when the
+  /// parameter is declared non-null and passing null stops the program.
+  Mechanism Null = Mechanism::None;
+  /// What decides the Lifetime obligations: LifetimeSafety when every value
+  /// the argument may have is the address of an object of the caller's own
+  /// automatic storage that has not ended.
+  Mechanism Lifetime = Mechanism::None;
+  /// What conditional mechanisms would decide about the Lifetime
+  /// obligations, as Obligation::Conditional. Only consulted when
+  /// \c Lifetime is None. They are in force where they are in force for the
+  /// file of the call, not of the obligations.
+  std::vector<ConditionalVerdict> Conditional = {};
+  /// The index of the caller's own parameter whose value the argument has
+  /// exactly (as for ExportKind::Argument): an obligation the call does not
+  /// decide is exported by the caller for it. Never set for an indirect call,
+  /// whose callee exports nothing known.
+  std::optional<unsigned> Forwards = std::nullopt;
+  /// For an indirect call, whose callee's obligations are not known: how many
+  /// levels of indirection of the argument the call does not show to be
+  /// valid. They are its pointers, references and views (gsl::Pointer
+  /// types), and those of the fields of a class it holds by value (including
+  /// bases and nested classes held by value, not what a pointer or view
+  /// points to). The outer level is valid when the call decides both its Null
+  /// (references are never null) and Lifetime obligations; the others never
+  /// are. EntityPointerLevel describes entities, not types, so it is not
+  /// used here.
+  unsigned Unprotected = 0;
+
+  void addConditional(Mechanism M, bool Suppressed);
+
+  bool operator==(const CallArgument &Other) const {
+    return std::tie(Param, Null, Lifetime, Conditional, Forwards,
+                    Unprotected) == std::tie(Other.Param, Other.Null,
+                                             Other.Lifetime, Other.Conditional,
+                                             Other.Forwards, Other.Unprotected);
+  }
+};
+
+/// A call made by a contributor.
+struct CallSite {
+  CallKind Kind;
+  /// The function called: for a virtual call, the one the call names. None
+  /// for an indirect call.
+  std::optional<EntityId> Callee;
+  /// Where the call is, as for Obligation: an index into
+  /// UnsafetyScoreEntitySummary::Files, and the location of the operation
+  /// (the operator of an overloaded operator, the name of a member function).
+  unsigned File;
+  unsigned Line;
+  unsigned Column;
+  /// Distinguishes calls at the same location within one contributor.
+  unsigned Ordinal = 0;
+  /// For a call of a function annotated `[[clang::unsafe_buffer_usage]]`, the
+  /// ordinal of the Bounds obligation, at the location of the call, that the
+  /// Safe Buffers model charges for the call. It is the charge of the call
+  /// for the Contract exports of the callee, which the call is not charged
+  /// again. A location and an ordinal stay valid when obligations are
+  /// deduplicated.
+  std::optional<unsigned> ContractOrdinal = std::nullopt;
+  /// The arguments about which something is known, sorted by parameter.
+  std::vector<CallArgument> Arguments = {};
+
+  bool operator==(const CallSite &Other) const {
+    return std::tie(Kind, Callee, File, Line, Column, Ordinal, ContractOrdinal,
+                    Arguments) == std::tie(Other.Kind, Other.Callee, Other.File,
+                                           Other.Line, Other.Column,
+                                           Other.Ordinal, Other.ContractOrdinal,
+                                           Other.Arguments);
   }
 };
 
@@ -186,15 +380,43 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
 
   SummaryName getSummaryName() const override { return summaryName(); }
 
-  /// The files obligations refer to, by real path when it is known.
+  /// The files obligations and calls refer to, by real path when it is
+  /// known.
   std::vector<std::string> Files;
 
   std::vector<Obligation> Obligations;
 
-  bool empty() const { return Obligations.empty(); }
+  /// The calls the contributor makes, in traversal order: only those whose
+  /// callee may export obligations (it has a pointer parameter or a
+  /// reference to one, is annotated `[[clang::unsafe_buffer_usage]]`, or is
+  /// the call operator of a lambda), or that are virtual or indirect.
+  std::vector<CallSite> Calls;
+
+  /// The functions that may export obligations and that may be called where
+  /// no call of the contributor shows it, so that their callers cannot all
+  /// be known:
+  ///  - those it names other than to call them, e.g. to take their address;
+  ///  - the call operators of the lambdas it creates other than to call them
+  ///    at once, and those of the objects (of classes outside system headers)
+  ///    it passes to code in system headers;
+  ///  - those called (or named) by the code of system headers it calls, as
+  ///    `std::sort` calls a comparator, `std::unordered_map` a user
+  ///    specialization of `std::hash`, or an algorithm an operator found by
+  ///    argument-dependent lookup.
+  /// The rule is conservative: a lambda stored in a variable and only called
+  /// through it is taken to escape. Overriders of virtual methods declared
+  /// in system headers are known from the VirtualMethod summaries. Sorted and
+  /// unique.
+  std::vector<EntityId> AddressTaken;
+
+  bool empty() const {
+    return Obligations.empty() && Calls.empty() && AddressTaken.empty();
+  }
 
   bool operator==(const UnsafetyScoreEntitySummary &Other) const {
-    return Files == Other.Files && Obligations == Other.Obligations;
+    return std::tie(Files, Obligations, Calls, AddressTaken) ==
+           std::tie(Other.Files, Other.Obligations, Other.Calls,
+                    Other.AddressTaken);
   }
 };
 

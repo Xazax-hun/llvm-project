@@ -7,13 +7,14 @@
 //===----------------------------------------------------------------------===//
 //
 // Finds the dereferences whose pointer is known to be non-null, so their Null
-// obligation is discharged.
+// obligation is discharged, and the values (call arguments) that are.
 //
 //===----------------------------------------------------------------------===//
 
 #ifndef LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORENONNULL_H
 #define LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORENONNULL_H
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 
@@ -28,14 +29,28 @@ namespace ssaf {
 /// `p->*m`) to the pointer it dereferences.
 using DereferenceSites = llvm::DenseMap<const Expr *, const Expr *>;
 
-/// \returns the dereferences among \p Sites in the body of \p FD whose
-/// pointer is a local variable or parameter that is non-null on every path
-/// reaching them: it was compared against null, assigned a non-null value, or
-/// dereferenced at an earlier site (where it being null would already have
-/// been undefined).
-llvm::DenseSet<const Expr *>
-findNonNullDereferences(const FunctionDecl &FD, const DereferenceSites &Sites,
-                        ASTContext &Ctx);
+struct NonNullResults {
+  /// The dereferences whose pointer is known to be non-null.
+  llvm::DenseSet<const Expr *> Dereferences;
+  /// The values that are known to be non-null.
+  llvm::DenseSet<const Expr *> Values;
+};
+
+/// Analyzes the body of \p FD, which may be null for code that is not in a
+/// function (e.g. the initializer of a global variable), to find:
+///  - the dereferences among \p Sites whose pointer is a local variable or
+///    parameter that is non-null on every path reaching them: it was
+///    compared against null, assigned a non-null value, or dereferenced at an
+///    earlier site (where it being null would already have been undefined);
+///  - the expressions among \p Values that are non-null wherever they are
+///    evaluated: such a variable, or a value that is never null, as `&x`,
+///    `this`, an array or a function, or a non-placement `new`. The body is
+///    only analyzed if a dereference or value depends on a variable it
+///    tracks.
+NonNullResults analyzeNonNull(const FunctionDecl *FD,
+                              const DereferenceSites &Sites,
+                              llvm::ArrayRef<const Expr *> Values,
+                              ASTContext &Ctx);
 
 } // namespace ssaf
 } // namespace clang

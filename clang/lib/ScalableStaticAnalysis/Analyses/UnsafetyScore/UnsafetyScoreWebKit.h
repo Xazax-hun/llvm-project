@@ -8,22 +8,24 @@
 //
 // Finds the dereferences whose Lifetime obligation WebKit's SaferCpp rules
 // would decide, if the WebKit static analyzer checkers enforcing them run on
-// the file and report nothing in it.
+// the file and report nothing in it, and likewise the call arguments, which
+// decide the Lifetime obligations the callee exports for them.
 //
 //===----------------------------------------------------------------------===//
 
 #ifndef LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREWEBKIT_H
 #define LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREWEBKIT_H
 
+#include "clang/AST/Type.h"
 #include <memory>
 
 namespace clang {
 class ASTContext;
-class CXXMemberCallExpr;
 class Expr;
 class FunctionDecl;
 
 namespace ssaf {
+struct CallArgument;
 struct Obligation;
 
 /// A dereference with a Lifetime obligation.
@@ -34,8 +36,9 @@ struct Dereference {
   const Expr *Pointer;
   /// The full-expression containing it.
   const Expr *FullExpression;
-  /// The member call it is the object of, as in `p->f()` or `(*p).f()`.
-  const CXXMemberCallExpr *Call;
+  /// The member call it is the object of, as in `p->f()` or `(*p).f()`; for
+  /// an argument, the call or construction it is passed to.
+  const Expr *Call;
 };
 
 /// WebKit requires that a raw pointer or reference to a ref-counted (or
@@ -85,6 +88,15 @@ struct Dereference {
 ///   Parameters and `this` are not origins it decides: they are protected by
 ///   the callers, where the arguments are checked.
 ///
+/// An argument of a call that RawPtrRefCallArgsChecker checks, for a
+/// parameter the family considers unsafe to hold raw, is decided by the family
+/// for the Lifetime obligations the callee exports for the parameter when the
+/// checker would report it, or every origin of the argument is one it
+/// accepts and that keeps the object alive during the call, as for the
+/// object of a member call above. The locations it relies on must then be in
+/// the file of the call, not of the obligations: it is the file the checker
+/// would report.
+///
 /// The obligation is recorded as suppressed instead if `[[clang::suppress]]`
 /// (WebKit's SUPPRESS_* macros) covers the dereference or another location
 /// the verdict relies on.
@@ -96,6 +108,14 @@ public:
   /// Records in \p O, the Lifetime obligation of \p D in the body of \p FD,
   /// what each WebKit family would decide.
   void decide(const FunctionDecl &FD, const Dereference &D, Obligation &O);
+
+  /// Records in \p A what each WebKit family would decide about the argument
+  /// \p Arg, for a parameter of type \p ParamType, of the call or
+  /// construction \p Call in the full-expression \p FullExpression in the
+  /// body of \p FD.
+  void decideArgument(const FunctionDecl &FD, const Expr *Call, const Expr *Arg,
+                      QualType ParamType, const Expr *FullExpression,
+                      CallArgument &A);
 
 private:
   class Impl;

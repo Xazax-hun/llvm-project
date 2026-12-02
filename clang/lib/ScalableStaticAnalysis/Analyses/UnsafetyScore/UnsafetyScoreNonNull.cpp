@@ -28,6 +28,7 @@
 #include "clang/Basic/Builtins.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SetVector.h"
 #include <optional>
 #include <vector>
 
@@ -128,27 +129,51 @@ bool refersToWeak(const Expr *E) {
 
 class NonNullAnalysis {
 public:
-  NonNullAnalysis(const FunctionDecl &FD, const DereferenceSites &Sites,
-                  ASTContext &Ctx)
-      : FD(FD), Sites(Sites), Ctx(Ctx) {}
+  NonNullAnalysis(const FunctionDecl *FD, const DereferenceSites &Sites,
+                  llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx)
+      : FD(FD), Sites(Sites), Values(Values.begin(), Values.end()), Ctx(Ctx) {}
 
-  llvm::DenseSet<const Expr *> run() {
-    TrackableVariableFinder Finder;
-    Finder.TraverseDecl(&FD);
-    for (auto [VD, Trackable] : Finder.Variables)
-      if (Trackable)
-        Index.try_emplace(VD, Index.size());
-    if (llvm::none_of(Sites, [this](const auto &Site) {
-          return tracked(Site.second).has_value();
-        }))
-      return {};
+  NonNullResults run() {
+    if (FD && FD->doesThisDeclarationHaveABody()) {
+      TrackableVariableFinder Finder;
+      Finder.TraverseDecl(FD);
+      for (auto [VD, Trackable] : Finder.Variables)
+        if (Trackable)
+          Index.try_emplace(VD, Index.size());
+    }
+    analyzeBody();
+    // What is not evaluated in the body analyzed (in a block, a default
+    // argument, unreachable code) is only known to be non-null if it is
+    // whatever the state.
+    llvm::BitVector Unknown(Index.size());
+    for (const Expr *E : Values)
+      if (!Evaluated.contains(E) && isNonNull(E, Unknown))
+        Result.Values.insert(E);
+    // A site that appears more than once must be non-null at each.
+    for (const Expr *E : MaybeNull)
+      Result.Dereferences.erase(E);
+    for (const Expr *E : MaybeNullValues)
+      Result.Values.erase(E);
+    return std::move(Result);
+  }
+
+private:
+  void analyzeBody() {
+    // Without a tracked variable to know about, the state does not matter.
+    if (Index.empty() ||
+        (llvm::none_of(Values,
+                       [this](const Expr *E) { return mentionsTracked(E); }) &&
+         llvm::none_of(Sites, [this](const auto &Site) {
+           return tracked(Site.second).has_value();
+         })))
+      return;
 
     CFG::BuildOptions Options;
     Options.setAllAlwaysAdd();
     std::unique_ptr<CFG> Graph =
-        CFG::buildCFG(&FD, FD.getBody(), &Ctx, Options);
+        CFG::buildCFG(FD, FD->getBody(), &Ctx, Options);
     if (!Graph)
-      return {};
+      return;
 
     std::vector<std::optional<llvm::BitVector>> In(Graph->getNumBlockIDs());
     In[Graph->getEntry().getBlockID()] = llvm::BitVector(Index.size());
@@ -184,13 +209,24 @@ public:
         if (std::optional<CFGStmt> S = Elem.getAs<CFGStmt>())
           transfer(State, S->getStmt(), /*Record=*/true);
     }
-    // A site that appears more than once must be non-null at each.
-    for (const Expr *E : MaybeNull)
-      NonNull.erase(E);
-    return std::move(NonNull);
   }
 
-private:
+  /// \returns whether whether \p E is non-null may depend on the state: it
+  /// names a tracked variable.
+  bool mentionsTracked(const Expr *E) const {
+    llvm::SmallVector<const Stmt *, 8> Worklist{E};
+    while (!Worklist.empty()) {
+      const Stmt *S = Worklist.pop_back_val();
+      if (const auto *DRE = dyn_cast_or_null<DeclRefExpr>(S))
+        if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+            VD && Index.contains(VD))
+          return true;
+      if (S)
+        llvm::append_range(Worklist, S->children());
+    }
+    return false;
+  }
+
   std::optional<unsigned> tracked(const Expr *E) const {
     const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
     if (!DRE)
@@ -244,11 +280,15 @@ private:
 
   void transfer(llvm::BitVector &State, const Stmt *S, bool Record) {
     if (const auto *E = dyn_cast<Expr>(S)) {
+      if (Record && Values.contains(E)) {
+        Evaluated.insert(E);
+        (isNonNull(E, State) ? Result.Values : MaybeNullValues).insert(E);
+      }
       auto Site = Sites.find(E);
       if (Site != Sites.end())
         if (std::optional<unsigned> Var = tracked(Site->second)) {
           if (Record)
-            (State.test(*Var) ? NonNull : MaybeNull).insert(E);
+            (State.test(*Var) ? Result.Dereferences : MaybeNull).insert(E);
           // Had it been null, the dereference would have been undefined.
           State.set(*Var);
         }
@@ -315,20 +355,23 @@ private:
       State.set(*Var);
   }
 
-  const FunctionDecl &FD;
+  const FunctionDecl *FD;
   const DereferenceSites &Sites;
+  llvm::SmallSetVector<const Expr *, 8> Values;
   ASTContext &Ctx;
   llvm::DenseMap<const VarDecl *, unsigned> Index;
-  llvm::DenseSet<const Expr *> NonNull;
+  NonNullResults Result;
   llvm::DenseSet<const Expr *> MaybeNull;
+  llvm::DenseSet<const Expr *> MaybeNullValues;
+  /// The values evaluated in the body analyzed.
+  llvm::DenseSet<const Expr *> Evaluated;
 };
 
 } // namespace
 
-llvm::DenseSet<const Expr *>
-ssaf::findNonNullDereferences(const FunctionDecl &FD,
-                              const DereferenceSites &Sites, ASTContext &Ctx) {
-  if (Sites.empty() || !FD.doesThisDeclarationHaveABody())
-    return {};
-  return NonNullAnalysis(FD, Sites, Ctx).run();
+NonNullResults ssaf::analyzeNonNull(const FunctionDecl *FD,
+                                    const DereferenceSites &Sites,
+                                    llvm::ArrayRef<const Expr *> Values,
+                                    ASTContext &Ctx) {
+  return NonNullAnalysis(FD, Sites, Values, Ctx).run();
 }

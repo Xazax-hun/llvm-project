@@ -10,10 +10,23 @@
 //
 //   {"files": ["/path/a.cpp"],
 //    "obligations": [{"category": "null", "file": 0, "line": 3, "column": 5,
-//                     "ordinal": 1, "by": "known-non-null"}]}
+//                     "ordinal": 1, "by": "known-non-null"}],
+//    "calls": [{"kind": "direct", "callee": <entity id>, "file": 0,
+//               "line": 4, "column": 3, "ordinal": 1, "contract": 0,
+//               "args": [{"param": 0, "null": "known-non-null",
+//                         "lifetime": "lifetime-safety", "forwards": 1,
+//                         "unprotected": 2}]}],
+//    "address_taken": [<entity id>]}
 //
 // "ordinal" is omitted when it is zero, and "by" when nothing decided the
-// verdict, i.e. the obligation is unsafe.
+// verdict, i.e. the obligation is unsafe. An exported obligation has
+// "by": "exported", how it is exported as "export" unless it is "argument",
+// and the parameter it depends on, if any, as "param".
+//
+// A call is located as an obligation is. (An array, "at": [file, line,
+// column], was measured to be larger as the summaries are pretty-printed,
+// one element per line.) Its "contract" is the ordinal of the Bounds
+// obligation at the same location that charges it.
 //
 // What conditional mechanisms would decide, if they are in force, is listed
 // (when "by" is omitted and there is any) as
@@ -22,6 +35,12 @@
 //
 // mapping each mechanism to the verdict it decides, or to "suppressed" when
 // the developer suppressed the warning it would give about the operation.
+// An argument lists them likewise when "lifetime" is omitted.
+//
+// "calls" and "address_taken" are omitted when empty; so are, in a call,
+// "callee" for an indirect call, "contract" and "args", and in an argument
+// every key but "param" that has its default value. Entity ids are written
+// as the JSON format writes them, so the linker can rewrite them.
 //
 //===----------------------------------------------------------------------===//
 
@@ -38,7 +57,17 @@ using namespace ssaf;
 using Array = llvm::json::Array;
 using Object = llvm::json::Object;
 
-static Object serialize(const EntitySummary &S, JSONFormat::EntityIdToJSONFn) {
+static void serializeConditional(Object &Obj,
+                                 const std::vector<ConditionalVerdict> &C) {
+  Object If;
+  for (const ConditionalVerdict &V : C)
+    If[toString(V.By)] = toString(V.getVerdict());
+  if (!If.empty())
+    Obj["if"] = std::move(If);
+}
+
+static Object serialize(const EntitySummary &S,
+                        JSONFormat::EntityIdToJSONFn ToJSON) {
   const auto &Summary = static_cast<const UnsafetyScoreEntitySummary &>(S);
   Array Files;
   for (const std::string &F : Summary.Files)
@@ -53,15 +82,55 @@ static Object serialize(const EntitySummary &S, JSONFormat::EntityIdToJSONFn) {
       Obj["ordinal"] = O.Ordinal;
     if (O.By != Mechanism::None)
       Obj["by"] = toString(O.By);
-    Object If;
-    for (const ConditionalVerdict &C : O.Conditional)
-      If[toString(C.By)] = toString(C.getVerdict());
-    if (!If.empty())
-      Obj["if"] = std::move(If);
+    if (O.By == Mechanism::Exported && O.Export != ExportKind::Argument)
+      Obj["export"] = toString(O.Export);
+    if (O.Param)
+      Obj["param"] = *O.Param;
+    serializeConditional(Obj, O.Conditional);
     Obligations.push_back(std::move(Obj));
   }
-  return Object{{"files", std::move(Files)},
+  Object Result{{"files", std::move(Files)},
                 {"obligations", std::move(Obligations)}};
+
+  Array Calls;
+  for (const CallSite &C : Summary.Calls) {
+    Object Obj{{"kind", toString(C.Kind)},
+               {"file", C.File},
+               {"line", C.Line},
+               {"column", C.Column}};
+    if (C.Callee)
+      Obj["callee"] = ToJSON(*C.Callee);
+    if (C.Ordinal)
+      Obj["ordinal"] = C.Ordinal;
+    if (C.ContractOrdinal)
+      Obj["contract"] = *C.ContractOrdinal;
+    Array Args;
+    for (const CallArgument &A : C.Arguments) {
+      Object Arg{{"param", A.Param}};
+      if (A.Null != Mechanism::None)
+        Arg["null"] = toString(A.Null);
+      if (A.Lifetime != Mechanism::None)
+        Arg["lifetime"] = toString(A.Lifetime);
+      serializeConditional(Arg, A.Conditional);
+      if (A.Forwards)
+        Arg["forwards"] = *A.Forwards;
+      if (A.Unprotected)
+        Arg["unprotected"] = A.Unprotected;
+      Args.push_back(std::move(Arg));
+    }
+    if (!Args.empty())
+      Obj["args"] = std::move(Args);
+    Calls.push_back(std::move(Obj));
+  }
+  if (!Calls.empty())
+    Result["calls"] = std::move(Calls);
+
+  Array AddressTaken;
+  for (EntityId Id : Summary.AddressTaken)
+    AddressTaken.push_back(ToJSON(Id));
+  if (!AddressTaken.empty())
+    Result["address_taken"] = std::move(AddressTaken);
+  return Result;
 }
 
 static llvm::Expected<unsigned> readUnsigned(const Object &Obj,
@@ -77,9 +146,261 @@ static llvm::Expected<unsigned> readUnsigned(const Object &Obj,
   return static_cast<unsigned>(*Int);
 }
 
+/// Reads the unsigned integer at \p Key into \p Out, if there is one.
+static llvm::Error readOptionalUnsigned(const Object &Obj, llvm::StringRef Key,
+                                        std::optional<unsigned> &Out) {
+  if (!Obj.get(Key))
+    return llvm::Error::success();
+  llvm::Expected<unsigned> Value = readUnsigned(Obj, Key);
+  if (!Value)
+    return Value.takeError();
+  Out = *Value;
+  return llvm::Error::success();
+}
+
+/// Reads the mechanism at \p Key into \p Out, if there is one. It must be one
+/// of \p Allowed.
+static llvm::Error readMechanism(const Object &Obj, llvm::StringRef Key,
+                                 std::initializer_list<Mechanism> Allowed,
+                                 Mechanism &Out) {
+  const llvm::json::Value *V = Obj.get(Key);
+  if (!V)
+    return llvm::Error::success();
+  std::optional<llvm::StringRef> Name = V->getAsString();
+  std::optional<Mechanism> M = Name ? mechanismFromString(*Name) : std::nullopt;
+  if (!M || !llvm::is_contained(Allowed, *M))
+    return makeSawButExpectedError(*V, "a mechanism at key '%s'",
+                                   Key.str().c_str());
+  Out = *M;
+  return llvm::Error::success();
+}
+
+/// Reads what conditional mechanisms decide from the key "if" of \p Obj, if
+/// it has one. \p Decided is whether the verdict is decided unconditionally,
+/// which excludes it.
+template <typename T>
+static llvm::Error readConditional(const Object &Obj, bool Decided,
+                                   llvm::StringRef DecidedKey, T &Out) {
+  const llvm::json::Value *If = Obj.get("if");
+  if (!If)
+    return llvm::Error::success();
+  const Object *Verdicts = If->getAsObject();
+  if (!Verdicts)
+    return makeSawButExpectedError(*If, "an object at key 'if'");
+  if (Decided)
+    return makeSawButExpectedError(*If, "no key 'if' with a key '%s'",
+                                   DecidedKey.str().c_str());
+  // Sorted, so that the summary is the same whatever the key order.
+  std::vector<std::pair<llvm::StringRef, const llvm::json::Value *>> Entries;
+  for (const auto &[Key, Value] : *Verdicts)
+    Entries.push_back({Key, &Value});
+  llvm::sort(Entries, llvm::less_first());
+  for (auto [Name, Value] : Entries) {
+    std::optional<Mechanism> M = mechanismFromString(Name);
+    if (!M || !isConditional(*M))
+      return makeSawButExpectedError(*If, "a conditional mechanism, not '%s'",
+                                     Name.str().c_str());
+    std::optional<llvm::StringRef> Verdict = Value->getAsString();
+    bool Suppressed = Verdict && *Verdict == toString(Verdict::Suppressed);
+    if (!Suppressed && Verdict != toString(getVerdict(*M)))
+      return makeSawButExpectedError(
+          *Value, "'%s' or '%s'", toString(getVerdict(*M)).str().c_str(),
+          toString(Verdict::Suppressed).str().c_str());
+    Out.addConditional(*M, Suppressed);
+  }
+  return llvm::Error::success();
+}
+
+static llvm::Expected<Obligation> readObligation(const llvm::json::Value &V,
+                                                 size_t NumFiles) {
+  const Object *Obj = V.getAsObject();
+  if (!Obj)
+    return makeSawButExpectedError(V, "an object");
+
+  const llvm::json::Value *CategoryValue = Obj->get("category");
+  if (!CategoryValue)
+    return makeSawButExpectedError(*Obj, "an object with a key 'category'");
+  std::optional<llvm::StringRef> CategoryName = CategoryValue->getAsString();
+  std::optional<ObligationCategory> Category =
+      CategoryName ? categoryFromString(*CategoryName) : std::nullopt;
+  if (!Category)
+    return makeSawButExpectedError(*CategoryValue, "an obligation category");
+
+  Obligation O{*Category, 0, 0, 0};
+  for (auto [Field, Key] :
+       {std::pair{&O.File, "file"}, std::pair{&O.Line, "line"},
+        std::pair{&O.Column, "column"}}) {
+    llvm::Expected<unsigned> Value = readUnsigned(*Obj, Key);
+    if (!Value)
+      return Value.takeError();
+    *Field = *Value;
+  }
+  if (Obj->get("ordinal")) {
+    llvm::Expected<unsigned> Ordinal = readUnsigned(*Obj, "ordinal");
+    if (!Ordinal)
+      return Ordinal.takeError();
+    O.Ordinal = *Ordinal;
+  }
+  if (const llvm::json::Value *By = Obj->get("by")) {
+    std::optional<llvm::StringRef> Name = By->getAsString();
+    std::optional<Mechanism> M =
+        Name ? mechanismFromString(*Name) : std::nullopt;
+    if (!M || isConditional(*M))
+      return makeSawButExpectedError(*By, "a mechanism");
+    O.By = *M;
+  }
+  if (llvm::Error Err = readOptionalUnsigned(*Obj, "param", O.Param))
+    return std::move(Err);
+  if (O.Param && O.By != Mechanism::Exported)
+    return makeSawButExpectedError(*Obj->get("param"),
+                                   "no key 'param' unless 'by' is '%s'",
+                                   toString(Mechanism::Exported).str().c_str());
+  if (const llvm::json::Value *Export = Obj->get("export")) {
+    std::optional<llvm::StringRef> Name = Export->getAsString();
+    std::optional<ExportKind> K =
+        Name ? exportKindFromString(*Name) : std::nullopt;
+    if (!K || O.By != Mechanism::Exported)
+      return makeSawButExpectedError(
+          *Export, "an export kind, with 'by' being '%s'",
+          toString(Mechanism::Exported).str().c_str());
+    O.Export = *K;
+  }
+  // An argument export is about a parameter; a contract is the callers'
+  // checking the bounds, whatever the parameters.
+  if (O.By == Mechanism::Exported &&
+      ((O.Export == ExportKind::Argument && !O.Param) ||
+       (O.Export == ExportKind::Contract &&
+        (O.Param || O.Category != ObligationCategory::Bounds))))
+    return makeSawButExpectedError(
+        *Obj, "an argument export with a parameter, or a bounds contract "
+              "export without one");
+  if (llvm::Error Err = readConditional(*Obj, O.By != Mechanism::None, "by", O))
+    return std::move(Err);
+  if (O.File >= NumFiles)
+    return makeSawButExpectedError(*Obj->get("file"),
+                                   "a file index less than %zu", NumFiles);
+  return O;
+}
+
+static llvm::Expected<CallArgument> readArgument(const llvm::json::Value &V,
+                                                 CallKind Kind) {
+  const Object *Obj = V.getAsObject();
+  if (!Obj)
+    return makeSawButExpectedError(V, "an object");
+  llvm::Expected<unsigned> Param = readUnsigned(*Obj, "param");
+  if (!Param)
+    return Param.takeError();
+  CallArgument A{*Param};
+  if (llvm::Error Err = readMechanism(
+          *Obj, "null", {Mechanism::KnownNonNull, Mechanism::Sanitizer},
+          A.Null))
+    return std::move(Err);
+  if (llvm::Error Err = readMechanism(*Obj, "lifetime",
+                                      {Mechanism::LifetimeSafety}, A.Lifetime))
+    return std::move(Err);
+  if (llvm::Error Err =
+          readConditional(*Obj, A.Lifetime != Mechanism::None, "lifetime", A))
+    return std::move(Err);
+  if (llvm::Error Err = readOptionalUnsigned(*Obj, "forwards", A.Forwards))
+    return std::move(Err);
+  if (A.Forwards && Kind == CallKind::Indirect)
+    return makeSawButExpectedError(*Obj->get("forwards"),
+                                   "no key 'forwards' in an indirect call");
+  std::optional<unsigned> Unprotected;
+  if (llvm::Error Err = readOptionalUnsigned(*Obj, "unprotected", Unprotected))
+    return std::move(Err);
+  if (Unprotected && Kind != CallKind::Indirect)
+    return makeSawButExpectedError(*Obj->get("unprotected"),
+                                   "no key 'unprotected' in a call that is "
+                                   "not indirect");
+  A.Unprotected = Unprotected.value_or(0);
+  return A;
+}
+
+static llvm::Expected<CallSite>
+readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
+         JSONFormat::EntityIdFromJSONFn FromJSON) {
+  const Object *Obj = V.getAsObject();
+  if (!Obj)
+    return makeSawButExpectedError(V, "an object");
+
+  const llvm::json::Value *KindValue = Obj->get("kind");
+  if (!KindValue)
+    return makeSawButExpectedError(*Obj, "an object with a key 'kind'");
+  std::optional<llvm::StringRef> KindName = KindValue->getAsString();
+  std::optional<CallKind> Kind =
+      KindName ? callKindFromString(*KindName) : std::nullopt;
+  if (!Kind)
+    return makeSawButExpectedError(*KindValue, "a call kind");
+
+  CallSite C{*Kind, std::nullopt, 0, 0, 0};
+  for (auto [Field, Key] :
+       {std::pair{&C.File, "file"}, std::pair{&C.Line, "line"},
+        std::pair{&C.Column, "column"}}) {
+    llvm::Expected<unsigned> Value = readUnsigned(*Obj, Key);
+    if (!Value)
+      return Value.takeError();
+    *Field = *Value;
+  }
+  if (C.File >= Summary.Files.size())
+    return makeSawButExpectedError(
+        *Obj->get("file"), "a file index less than %zu", Summary.Files.size());
+  std::optional<unsigned> Ordinal;
+  if (llvm::Error Err = readOptionalUnsigned(*Obj, "ordinal", Ordinal))
+    return std::move(Err);
+  C.Ordinal = Ordinal.value_or(0);
+
+  const llvm::json::Value *Callee = Obj->get("callee");
+  if (Callee) {
+    if (*Kind == CallKind::Indirect)
+      return makeSawButExpectedError(*Callee,
+                                     "no key 'callee' in an indirect call");
+    const Object *CalleeObj = Callee->getAsObject();
+    if (!CalleeObj)
+      return makeSawButExpectedError(*Callee, "an entity id at key 'callee'");
+    llvm::Expected<EntityId> Id = FromJSON(*CalleeObj);
+    if (!Id)
+      return Id.takeError();
+    C.Callee = *Id;
+  } else if (*Kind != CallKind::Indirect) {
+    return makeSawButExpectedError(*Obj, "an object with a key 'callee'");
+  }
+
+  if (llvm::Error Err =
+          readOptionalUnsigned(*Obj, "contract", C.ContractOrdinal))
+    return std::move(Err);
+  if (C.ContractOrdinal &&
+      (!C.Callee ||
+       llvm::none_of(Summary.Obligations, [&](const Obligation &O) {
+         return O.Category == ObligationCategory::Bounds && O.File == C.File &&
+                O.Line == C.Line && O.Column == C.Column &&
+                O.Ordinal == *C.ContractOrdinal;
+       })))
+    return makeSawButExpectedError(
+        *Obj->get("contract"), "the ordinal of a bounds obligation at the "
+                               "location of the call, in a call with a callee");
+
+  if (const llvm::json::Value *ArgsValue = Obj->get("args")) {
+    const Array *Args = ArgsValue->getAsArray();
+    if (!Args)
+      return makeSawButExpectedError(*ArgsValue, "an array at key 'args'");
+    for (const llvm::json::Value &ArgValue : *Args) {
+      llvm::Expected<CallArgument> A = readArgument(ArgValue, *Kind);
+      if (!A)
+        return A.takeError();
+      if (!C.Arguments.empty() && C.Arguments.back().Param >= A->Param)
+        return makeSawButExpectedError(ArgValue,
+                                       "an argument for a parameter after %u",
+                                       C.Arguments.back().Param);
+      C.Arguments.push_back(std::move(*A));
+    }
+  }
+  return C;
+}
+
 static llvm::Expected<std::unique_ptr<EntitySummary>>
 deserialize(const Object &Data, EntityIdTable &,
-            JSONFormat::EntityIdFromJSONFn) {
+            JSONFormat::EntityIdFromJSONFn FromJSON) {
   auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
 
   const Array *Files = Data.getArray("files");
@@ -96,73 +417,41 @@ deserialize(const Object &Data, EntityIdTable &,
   if (!Obligations)
     return makeSawButExpectedError(Data, "an array at key 'obligations'");
   for (const llvm::json::Value &V : *Obligations) {
-    const Object *Obj = V.getAsObject();
-    if (!Obj)
-      return makeSawButExpectedError(V, "an object");
+    llvm::Expected<Obligation> O = readObligation(V, Summary->Files.size());
+    if (!O)
+      return O.takeError();
+    Summary->Obligations.push_back(std::move(*O));
+  }
 
-    const llvm::json::Value *CategoryValue = Obj->get("category");
-    if (!CategoryValue)
-      return makeSawButExpectedError(*Obj, "an object with a key 'category'");
-    std::optional<llvm::StringRef> CategoryName = CategoryValue->getAsString();
-    std::optional<ObligationCategory> Category =
-        CategoryName ? categoryFromString(*CategoryName) : std::nullopt;
-    if (!Category)
-      return makeSawButExpectedError(*CategoryValue, "an obligation category");
+  if (const llvm::json::Value *CallsValue = Data.get("calls")) {
+    const Array *Calls = CallsValue->getAsArray();
+    if (!Calls)
+      return makeSawButExpectedError(*CallsValue, "an array at key 'calls'");
+    for (const llvm::json::Value &V : *Calls) {
+      llvm::Expected<CallSite> C = readCall(V, *Summary, FromJSON);
+      if (!C)
+        return C.takeError();
+      Summary->Calls.push_back(std::move(*C));
+    }
+  }
 
-    Obligation O{*Category, 0, 0, 0};
-    for (auto [Field, Key] :
-         {std::pair{&O.File, "file"}, std::pair{&O.Line, "line"},
-          std::pair{&O.Column, "column"}}) {
-      llvm::Expected<unsigned> Value = readUnsigned(*Obj, Key);
-      if (!Value)
-        return Value.takeError();
-      *Field = *Value;
+  if (const llvm::json::Value *TakenValue = Data.get("address_taken")) {
+    const Array *Taken = TakenValue->getAsArray();
+    if (!Taken)
+      return makeSawButExpectedError(*TakenValue,
+                                     "an array at key 'address_taken'");
+    for (const llvm::json::Value &V : *Taken) {
+      const Object *Obj = V.getAsObject();
+      if (!Obj)
+        return makeSawButExpectedError(V, "an entity id");
+      llvm::Expected<EntityId> Id = FromJSON(*Obj);
+      if (!Id)
+        return Id.takeError();
+      Summary->AddressTaken.push_back(*Id);
     }
-    if (Obj->get("ordinal")) {
-      llvm::Expected<unsigned> Ordinal = readUnsigned(*Obj, "ordinal");
-      if (!Ordinal)
-        return Ordinal.takeError();
-      O.Ordinal = *Ordinal;
-    }
-    if (const llvm::json::Value *By = Obj->get("by")) {
-      std::optional<llvm::StringRef> Name = By->getAsString();
-      std::optional<Mechanism> M =
-          Name ? mechanismFromString(*Name) : std::nullopt;
-      if (!M || isConditional(*M))
-        return makeSawButExpectedError(*By, "a mechanism");
-      O.By = *M;
-    }
-    if (const llvm::json::Value *If = Obj->get("if")) {
-      const Object *Verdicts = If->getAsObject();
-      if (!Verdicts)
-        return makeSawButExpectedError(*If, "an object at key 'if'");
-      if (O.By != Mechanism::None)
-        return makeSawButExpectedError(*If, "no key 'if' with a key 'by'");
-      // Sorted, so that the summary is the same whatever the key order.
-      std::vector<std::pair<llvm::StringRef, const llvm::json::Value *>>
-          Entries;
-      for (const auto &[Key, Value] : *Verdicts)
-        Entries.push_back({Key, &Value});
-      llvm::sort(Entries, llvm::less_first());
-      for (auto [Name, Value] : Entries) {
-        std::optional<Mechanism> M = mechanismFromString(Name);
-        if (!M || !isConditional(*M))
-          return makeSawButExpectedError(
-              *If, "a conditional mechanism, not '%s'", Name.str().c_str());
-        std::optional<llvm::StringRef> Decided = Value->getAsString();
-        bool Suppressed = Decided && *Decided == toString(Verdict::Suppressed);
-        if (!Suppressed && Decided != toString(getVerdict(*M)))
-          return makeSawButExpectedError(
-              *Value, "'%s' or '%s'", toString(getVerdict(*M)).str().c_str(),
-              toString(Verdict::Suppressed).str().c_str());
-        O.addConditional(*M, Suppressed);
-      }
-    }
-    if (O.File >= Summary->Files.size())
-      return makeSawButExpectedError(*Obj->get("file"),
-                                     "a file index less than %zu",
-                                     Summary->Files.size());
-    Summary->Obligations.push_back(O);
+    llvm::sort(Summary->AddressTaken);
+    Summary->AddressTaken.erase(llvm::unique(Summary->AddressTaken),
+                                Summary->AddressTaken.end());
   }
   return std::move(Summary);
 }

@@ -17,7 +17,7 @@
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=cu \
 // RUN:   --ssaf-tu-summary-file=%t/plain.json
 // RUN: FileCheck %s --check-prefixes=CHECK --input-file=%t/plain.json
-// RUN: not grep '"by"' %t/plain.json
+// RUN: not grep '"by": "safe-buffers-opt-out"' %t/plain.json
 
 void *memcpy(void *, const void *, unsigned long);
 #define COPY(d, s) memcpy(d, s, 1)

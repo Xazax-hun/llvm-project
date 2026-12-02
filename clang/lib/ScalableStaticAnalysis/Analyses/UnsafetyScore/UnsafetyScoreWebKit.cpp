@@ -232,13 +232,14 @@ public:
     if (Applicable.empty() || !visitedByCheckers(FD))
       return;
     FileID File = fileOf(D.Site->getBeginLoc());
+    const auto *MemberCall = dyn_cast_or_null<CXXMemberCallExpr>(D.Call);
     for (const Family *F : Applicable) {
       Locations Relied{D.Site->getBeginLoc()};
       bool Holds;
       if (QualType ThisType;
-          D.Call && callArgsChecksThis(D.Call, *F, ThisType)) {
+          MemberCall && callArgsChecksThis(MemberCall, *F, ThisType)) {
         // The checker reports the object of the call unless it accepts it.
-        const Expr *Object = D.Call->getImplicitObjectArgument();
+        const Expr *Object = MemberCall->getImplicitObjectArgument();
         Relied.push_back(Object->getBeginLoc());
         Locations Accepted;
         Context C{FD, D, *F, Accepted, /*ObjectOfCheckedCall=*/true};
@@ -263,7 +264,58 @@ public:
     }
   }
 
+  void decideArgument(const FunctionDecl &FD, const Expr *Call, const Expr *Arg,
+                      QualType ParamType, const Expr *FullExpression,
+                      CallArgument &A) {
+    // The checker checks the default argument where it is written, in the
+    // declaration of the callee.
+    if (isa<CXXDefaultArgExpr>(Arg))
+      return;
+    llvm::SmallVector<const Family *, 2> Applicable;
+    for (const Family &F : Families)
+      if (F.Model->isUnsafePtr(ParamType).value_or(false))
+        Applicable.push_back(&F);
+    if (Applicable.empty() || !visitedByCheckers(FD))
+      return;
+    const FunctionDecl *Callee = nullptr;
+    if (const auto *CE = dyn_cast<CallExpr>(Call))
+      Callee = CE->getDirectCallee();
+    else
+      Callee = cast<CXXConstructExpr>(Call)->getConstructor();
+    FileID File = fileOf(Call->getExprLoc());
+    Dereference D{Arg, Arg, FullExpression, Call};
+    for (const Family *F : Applicable) {
+      if (shouldSkipCallArgs(Call, argumentsOf(Call).size(), Callee, *F->Model,
+                             TFA, SM))
+        continue;
+      Locations Relied{Arg->getBeginLoc()};
+      Locations Accepted;
+      // The callee runs while the object must be alive, as for the object of
+      // a member call.
+      Context C{FD, D, *F, Accepted, /*ObjectOfCheckedCall=*/true};
+      Trace T = traceArgument(Arg, ParamType, C);
+      // The checker reports the argument unless it accepts it.
+      if (T.Accepted && !T.Sound)
+        continue;
+      if (T.Accepted)
+        Relied.append(Accepted);
+      if (llvm::any_of(Relied,
+                       [&](SourceLocation L) { return fileOf(L) != File; }))
+        continue;
+      bool Suppressed = llvm::any_of(
+          Relied, [&](SourceLocation L) { return isSuppressed(L); });
+      A.addConditional(F->By, Suppressed);
+    }
+  }
+
 private:
+  static llvm::ArrayRef<const Expr *> argumentsOf(const Expr *Call) {
+    if (const auto *CE = dyn_cast<CallExpr>(Call))
+      return {CE->getArgs(), CE->getNumArgs()};
+    const auto *Construct = cast<CXXConstructExpr>(Call);
+    return {Construct->getArgs(), Construct->getNumArgs()};
+  }
+
   /// What a trace is about.
   struct Context {
     const FunctionDecl &FD;
@@ -271,7 +323,8 @@ private:
     const Family &F;
     Locations &Relied;
     /// The dereference is the object of a call the CallArgs checker checks,
-    /// so a non-trivial callee runs while the object must be alive.
+    /// or the pointer is an argument of one, so a non-trivial callee runs
+    /// while the object must be alive.
     bool ObjectOfCheckedCall;
   };
 
@@ -450,7 +503,7 @@ private:
       return false;
     if (!C.ObjectOfCheckedCall)
       return TFA.isTrivial(Full);
-    for (const Expr *Arg : C.D.Call->arguments())
+    for (const Expr *Arg : argumentsOf(C.D.Call))
       if (!TFA.isTrivial(Arg))
         return false;
     llvm::SmallVector<const Stmt *, 8> Path;
@@ -581,4 +634,11 @@ SaferCppModel::~SaferCppModel() = default;
 void SaferCppModel::decide(const FunctionDecl &FD, const Dereference &D,
                            Obligation &O) {
   I->decide(FD, D, O);
+}
+
+void SaferCppModel::decideArgument(const FunctionDecl &FD, const Expr *Call,
+                                   const Expr *Arg, QualType ParamType,
+                                   const Expr *FullExpression,
+                                   CallArgument &A) {
+  I->decideArgument(FD, Call, Arg, ParamType, FullExpression, A);
 }

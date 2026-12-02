@@ -73,8 +73,8 @@ void checked() {
 void suppressed() { [[clang::suppress]] getNode()->update(); }
 
 // Not decided, though the checkers are silent: `clear` frees the object, the
-// callee may reset the member, the callers protect the parameter, and `clear`
-// resets the guardian through a reference.
+// callee may reset the member, and `clear` resets the guardian through a
+// reference. The callers protect the parameter: it is exported to them.
 void resetByArgument() {
   RefPtr<Node> p = getNode();
   p.get()->take(clear(p));
@@ -115,6 +115,8 @@ int guardianInOtherFile() {
 // Not decided.
 // CHECK-DAG: {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 80{{$}}
 // CHECK-DAG: {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 24,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 84{{$}}
-// CHECK-DAG: {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 28,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 86{{$}}
 // CHECK-DAG: {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 93{{$}}
-// CHECK-DAG: {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 104{{$}}
+// CHECK-DAG: {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}"file": {{[0-9]+}},{{[[:space:]]+}}"line": 104{{$}}
+// Exported; `update` may end the object, so what the callers know about
+// its lifetime does not decide it.
+// CHECK-DAG: {{[{][[:space:]]+}}"by": "exported",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 28,{{[[:space:]]+}}"export": "opaque",{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 86,{{[[:space:]]+}}"param": 0{{$}}
