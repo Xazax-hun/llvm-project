@@ -1,0 +1,1048 @@
+//===- UnsafetyScoreLifetime.cpp ------------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// The lifetime safety analysis tracks which loans (borrows of storage) each
+// origin (a level of indirection of a pointer-like value) may hold. Its loan
+// sets are may-sets over the values it models: a value it does not model,
+// e.g. the result of an unannotated call, contributes no loan, rather than an
+// unknown one. So to know that every value a pointer may hold is modeled, a
+// forward must-analysis over the facts the analysis generated computes which
+// origins are "exact": every value they may hold is the address of an object
+// of the function's own automatic storage, and that object has not ended (or
+// been invalidated, destroyed, or had its storage reused) on any path since.
+//
+// The state of the must-analysis has one bit per origin (is it exact) and one
+// bit per borrowed object ("base": a variable or a lifetime-extended
+// temporary; is it still alive). A base whose object a call may have ended is
+// dead from then on: a borrow of it issued later is not exact either.
+//
+//===----------------------------------------------------------------------===//
+
+#include "UnsafetyScoreLifetime.h"
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
+#include "clang/AST/Decl.h"
+#include "clang/AST/DeclCXX.h"
+#include "clang/AST/DynamicRecursiveASTVisitor.h"
+#include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
+#include "clang/AST/StmtCXX.h"
+#include "clang/AST/TypeLoc.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/Facts.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/LifetimeSafety.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/LoanPropagation.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/Loans.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/Origins.h"
+#include "clang/Analysis/AnalysisDeclContext.h"
+#include "clang/Analysis/CFG.h"
+#include "clang/Analysis/FlowSensitive/DataflowWorklist.h"
+#include "clang/Basic/Builtins.h"
+#include "clang/Basic/DiagnosticSema.h"
+#include "clang/Basic/SourceManager.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
+#include <optional>
+#include <vector>
+
+using namespace clang;
+using namespace ssaf;
+using namespace clang::lifetimes;
+using namespace clang::lifetimes::internal;
+
+namespace {
+
+/// \returns whether \p VD is an automatic variable of \p FD itself, not of a
+/// lambda, block or function enclosing it. Parameters are included.
+bool isOwnAutomaticVariable(const ValueDecl *D, const FunctionDecl &FD) {
+  const auto *VD = dyn_cast_or_null<VarDecl>(D);
+  return VD && VD->hasLocalStorage() &&
+         VD->getParentFunctionOrMethod() ==
+             static_cast<const DeclContext *>(&FD);
+}
+
+/// \returns whether \p VD is a local pointer variable (not a parameter) of
+/// \p FD that may be dereferenced.
+bool isLocalPointer(const VarDecl *VD, const FunctionDecl &FD) {
+  return isOwnAutomaticVariable(VD, FD) && !isa<ParmVarDecl>(VD) &&
+         VD->getType()->isPointerType() && !VD->getType().isVolatileQualified();
+}
+
+/// \returns the load of the variable that \p Pointer reads, as the implicit
+/// cast of `p` in `*p`, if it reads one.
+const ImplicitCastExpr *getVariableLoad(const Expr *Pointer) {
+  const Expr *E = Pointer->IgnoreParens();
+  while (const auto *Cast = dyn_cast<ImplicitCastExpr>(E)) {
+    if (Cast->getCastKind() == CK_LValueToRValue)
+      return isa<DeclRefExpr>(Cast->getSubExpr()->IgnoreParens()) ? Cast
+                                                                  : nullptr;
+    if (Cast->getCastKind() != CK_NoOp)
+      return nullptr;
+    E = Cast->getSubExpr()->IgnoreParens();
+  }
+  return nullptr;
+}
+
+const DeclRefExpr *getLoadedReference(const ImplicitCastExpr *Load) {
+  return cast<DeclRefExpr>(Load->getSubExpr()->IgnoreParens());
+}
+
+const VarDecl *getLoadedVariable(const ImplicitCastExpr *Load) {
+  return dyn_cast<VarDecl>(getLoadedReference(Load)->getDecl());
+}
+
+/// \returns whether a callee given an argument of type \p T may end the
+/// lifetime of the object it designates: \p T is a pointer or reference to a
+/// non-const object, at any level of indirection.
+bool mayEndThrough(QualType T) {
+  while (true) {
+    QualType Pointee;
+    if (const auto *Ref = T->getAs<ReferenceType>())
+      Pointee = Ref->getPointeeType();
+    else if (T->isAnyPointerType() || T->isBlockPointerType())
+      Pointee = T->getPointeeType();
+    else
+      return false;
+    if (!Pointee.isConstQualified())
+      return true;
+    T = Pointee;
+  }
+}
+
+/// \returns whether \p E computes a pointer from another by arithmetic.
+bool isPointerArithmetic(const Expr *E) {
+  if (!E)
+    return false;
+  if (isa<ArraySubscriptExpr>(E))
+    return true;
+  if (const auto *UO = dyn_cast<UnaryOperator>(E))
+    return UO->isIncrementDecrementOp() &&
+           UO->getSubExpr()->getType()->isPointerType();
+  if (const auto *BO = dyn_cast<BinaryOperator>(E))
+    return (BO->isAdditiveOp() || BO->getOpcode() == BO_AddAssign ||
+            BO->getOpcode() == BO_SubAssign) &&
+           BO->getType()->isPointerType();
+  return false;
+}
+
+/// Looks at the code of a function (not of the lambdas and blocks in it,
+/// which are analyzed on their own, nor of default arguments, which cannot
+/// name its variables) for:
+///  - control flow the CFG does not model: exceptions, indirect gotos, `asm
+///    goto`, functions that return twice, coroutines;
+///  - the local pointer variables whose value only changes by an assignment
+///    to them, which the analysis sees: every reference to them reads them,
+///    assigns them, or increments or decrements them. Taking their address,
+///    binding a reference to them, or capturing them by reference
+///    disqualifies them, as their value could then change through the alias;
+///  - the expressions designating objects whose lifetime an operation may
+///    end, or whose storage it may reuse: arguments of calls through which a
+///    non-const object is reachable, objects of non-const member calls,
+///    placement arguments of `new`, objects of pseudo-destructor calls;
+///  - the variables lambdas and blocks capture by reference, which they may
+///    end behind the analysis' back.
+class FunctionScanner : public ConstDynamicRecursiveASTVisitor {
+public:
+  explicit FunctionScanner(const FunctionDecl &FD) : FD(FD) {
+    ShouldVisitImplicitCode = true;
+  }
+
+  /// Whether the function has control flow the CFG does not model.
+  bool Refused = false;
+  /// The local pointer variables, mapped to whether they are unaliased.
+  llvm::MapVector<const VarDecl *, bool> Pointers;
+  /// An expression designating an object an operation may end, and whether
+  /// the operation may end the object itself, rather than only what is
+  /// reachable through it (it only sees it through a const path).
+  llvm::SmallVector<std::pair<const Expr *, bool>> Endings;
+  /// Variables captured by reference.
+  llvm::SmallPtrSet<const ValueDecl *, 4> CapturedByReference;
+
+  bool VisitDeclRefExpr(const DeclRefExpr *DRE) override {
+    const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+    if (!isLocalPointer(VD, FD))
+      return true;
+    bool &Unaliased = Pointers.try_emplace(VD, true).first->second;
+    // In the body of a lambda that captures the variable by copy, it names
+    // the copy. The capture itself reads the variable.
+    if (DRE->refersToEnclosingVariableOrCapture() && !Lambdas.empty() &&
+        capturesByCopy(*Lambdas.front(), VD))
+      return true;
+    if (DRE->refersToEnclosingVariableOrCapture() || !Allowed.contains(DRE))
+      Unaliased = false;
+    return true;
+  }
+
+  // Parents are visited before their children.
+  bool VisitImplicitCastExpr(const ImplicitCastExpr *ICE) override {
+    if (ICE->getCastKind() == CK_LValueToRValue)
+      allow(ICE->getSubExpr());
+    return true;
+  }
+  bool VisitBinaryOperator(const BinaryOperator *BO) override {
+    switch (BO->getOpcode()) {
+    case BO_Assign:
+    case BO_AddAssign:
+    case BO_SubAssign:
+      allow(BO->getLHS());
+      break;
+    default:
+      break;
+    }
+    return true;
+  }
+  bool VisitUnaryOperator(const UnaryOperator *UO) override {
+    if (UO->isIncrementDecrementOp())
+      allow(UO->getSubExpr());
+    return true;
+  }
+
+  bool TraverseLambdaExpr(const LambdaExpr *L) override {
+    for (const LambdaCapture &C : L->captures())
+      if (C.capturesVariable() && C.getCaptureKind() == LCK_ByRef)
+        CapturedByReference.insert(C.getCapturedVar());
+    // An init-capture by reference refers to what its initializer does.
+    for (const LambdaCapture &C : L->captures())
+      if (C.capturesVariable() && C.getCaptureKind() == LCK_ByRef)
+        if (const auto *VD = dyn_cast<VarDecl>(C.getCapturedVar());
+            VD && VD->isInitCapture())
+          Refused = true;
+    for (const Expr *Init : L->capture_inits())
+      if (Init && !TraverseStmt(Init))
+        return false;
+    Lambdas.push_back(L);
+    ++Nested;
+    bool Result = TraverseStmt(L->getBody());
+    --Nested;
+    Lambdas.pop_back();
+    return Result;
+  }
+  bool TraverseBlockDecl(const BlockDecl *BD) override {
+    for (const BlockDecl::Capture &C : BD->captures())
+      if (C.isByRef())
+        CapturedByReference.insert(C.getVariable());
+    ++Nested;
+    bool Result = ConstDynamicRecursiveASTVisitor::TraverseBlockDecl(BD);
+    --Nested;
+    return Result;
+  }
+  bool TraverseCXXDefaultArgExpr(const CXXDefaultArgExpr *E) override {
+    ++Nested;
+    bool Result = ConstDynamicRecursiveASTVisitor::TraverseCXXDefaultArgExpr(E);
+    --Nested;
+    return Result;
+  }
+  bool TraverseParmVarDecl(const ParmVarDecl *D) override {
+    ++Nested;
+    bool Result = ConstDynamicRecursiveASTVisitor::TraverseParmVarDecl(D);
+    --Nested;
+    return Result;
+  }
+
+  bool VisitCXXTryStmt(const CXXTryStmt *) override { return refuse(); }
+  bool VisitSEHTryStmt(const SEHTryStmt *) override { return refuse(); }
+  bool VisitIndirectGotoStmt(const IndirectGotoStmt *) override {
+    return refuse();
+  }
+  bool VisitGCCAsmStmt(const GCCAsmStmt *S) override {
+    return S->isAsmGoto() ? refuse() : true;
+  }
+  bool VisitCoroutineBodyStmt(const CoroutineBodyStmt *) override {
+    return refuse();
+  }
+
+  bool VisitCallExpr(const CallExpr *CE) override {
+    if (Nested)
+      return true;
+    const FunctionDecl *Callee = CE->getDirectCallee();
+    if (Callee && (Callee->hasAttr<ReturnsTwiceAttr>() ||
+                   (Callee->getBuiltinID() &&
+                    FD.getASTContext().BuiltinInfo.isReturnsTwice(
+                        Callee->getBuiltinID()))))
+      Refused = true;
+    if (const auto *PD = dyn_cast<CXXPseudoDestructorExpr>(
+            CE->getCallee()->IgnoreParens())) {
+      Endings.push_back({PD->getBase(), true});
+      return true;
+    }
+    llvm::ArrayRef<const Expr *> Args(CE->getArgs(), CE->getNumArgs());
+    const auto *Method = dyn_cast_or_null<CXXMethodDecl>(Callee);
+    if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(CE)) {
+      if (const Expr *Object = MCE->getImplicitObjectArgument())
+        Endings.push_back({Object, !Method || !Method->isConst()});
+    } else if (isa<CXXOperatorCallExpr>(CE) && Method && !Args.empty()) {
+      // The object of an operator that is a member function is its first
+      // argument; a static operator does not take it.
+      if (Method->isImplicitObjectMemberFunction()) {
+        Endings.push_back({Args.front(), !Method->isConst()});
+        Args = Args.drop_front();
+      } else if (Method->isStatic()) {
+        Args = Args.drop_front();
+      }
+    }
+    addArguments(getPrototype(CE), Args);
+    return true;
+  }
+
+  bool VisitCXXConstructExpr(const CXXConstructExpr *CCE) override {
+    if (Nested)
+      return true;
+    addArguments(
+        CCE->getConstructor()->getType()->getAs<FunctionProtoType>(),
+        llvm::ArrayRef<const Expr *>(CCE->getArgs(), CCE->getNumArgs()));
+    return true;
+  }
+
+  bool VisitCXXNewExpr(const CXXNewExpr *NE) override {
+    if (Nested)
+      return true;
+    // Placement new may reuse the storage of what its arguments point to.
+    for (const Expr *Arg : NE->placement_arguments())
+      Endings.push_back({Arg, true});
+    return true;
+  }
+
+  // Unevaluated operands do not alias anything, but the size of a
+  // variable-length array is computed.
+  bool
+  TraverseUnaryExprOrTypeTraitExpr(const UnaryExprOrTypeTraitExpr *E) override {
+    QualType T = E->isArgumentType() ? E->getArgumentType()
+                                     : E->getArgumentExpr()->getType();
+    if (T->isVariablyModifiedType())
+      return ConstDynamicRecursiveASTVisitor::TraverseUnaryExprOrTypeTraitExpr(
+          E);
+    return true;
+  }
+  bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool) override { return true; }
+
+private:
+  bool refuse() {
+    if (!Nested)
+      Refused = true;
+    return true;
+  }
+
+  static const FunctionProtoType *getPrototype(const CallExpr *CE) {
+    if (const FunctionDecl *Callee = CE->getDirectCallee())
+      return Callee->getType()->getAs<FunctionProtoType>();
+    QualType T = CE->getCallee()->getType();
+    if (const auto *P = T->getAs<PointerType>())
+      T = P->getPointeeType();
+    else if (const auto *B = T->getAs<BlockPointerType>())
+      T = B->getPointeeType();
+    else if (const auto *M = T->getAs<MemberPointerType>())
+      T = M->getPointeeType();
+    return T->getAs<FunctionProtoType>();
+  }
+
+  /// Records the arguments \p Args, passed to the parameters of \p Proto,
+  /// through which the callee may end an object.
+  void addArguments(const FunctionProtoType *Proto,
+                    llvm::ArrayRef<const Expr *> Args) {
+    for (auto [I, Arg] : llvm::enumerate(Args)) {
+      if (isa<CXXDefaultArgExpr>(Arg))
+        continue;
+      // A variadic argument is passed by value.
+      QualType T = Proto && I < Proto->getNumParams() ? Proto->getParamType(I)
+                                                      : Arg->getType();
+      // What is passed by value, or through a non-const pointer or
+      // reference, may be ended; through a const one, only what it points
+      // to may be.
+      bool ByValue = !T->isReferenceType() && !T->isAnyPointerType();
+      Endings.push_back({Arg, ByValue || mayEndThrough(T)});
+    }
+  }
+
+  /// \returns whether \p L captures \p VD by copy.
+  static bool capturesByCopy(const LambdaExpr &L, const VarDecl *VD) {
+    return llvm::any_of(L.captures(), [&](const LambdaCapture &C) {
+      return C.capturesVariable() && C.getCapturedVar() == VD &&
+             C.getCaptureKind() == LCK_ByCopy;
+    });
+  }
+
+  void allow(const Expr *E) {
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParens()))
+      Allowed.insert(DRE);
+  }
+
+  const FunctionDecl &FD;
+  /// The lambdas being traversed, outermost first.
+  llvm::SmallVector<const LambdaExpr *> Lambdas;
+  /// How many enclosing lambda bodies, blocks and default arguments there
+  /// are.
+  unsigned Nested = 0;
+  llvm::DenseSet<const DeclRefExpr *> Allowed;
+};
+
+/// Records what the analysis reports: the borrows it reports as dangling or
+/// invalidated, and the uses it reports them at.
+class ReportRecorder final : public LifetimeSafetySemaHelper {
+public:
+  llvm::DenseSet<const Expr *> Borrows;
+  llvm::DenseSet<const Expr *> Uses;
+
+  void reportUseAfterScope(const Expr *IssueExpr, const UseSite &Use,
+                           const Expr *, SourceLocation,
+                           llvm::ArrayRef<const Expr *>) override {
+    recordBorrow(IssueExpr);
+    recordUse(Use);
+  }
+  void reportUseAfterReturn(const Expr *IssueExpr, const Expr *, const Expr *,
+                            llvm::ArrayRef<const Expr *>) override {
+    recordBorrow(IssueExpr);
+  }
+  void reportDanglingField(const Expr *IssueExpr, const FieldDecl *,
+                           const Expr *, bool, SourceLocation,
+                           llvm::ArrayRef<const Expr *>) override {
+    recordBorrow(IssueExpr);
+  }
+  void reportDanglingGlobal(const Expr *IssueExpr, const VarDecl *,
+                            const Expr *, SourceLocation,
+                            llvm::ArrayRef<const Expr *>, bool) override {
+    recordBorrow(IssueExpr);
+  }
+  void reportUseAfterInvalidation(const Expr *IssueExpr, const UseSite &Use,
+                                  const Expr *,
+                                  llvm::ArrayRef<const Expr *>) override {
+    recordBorrow(IssueExpr);
+    recordUse(Use);
+  }
+  void reportUseAfterInvalidation(const ParmVarDecl *, const UseSite &Use,
+                                  const Expr *,
+                                  llvm::ArrayRef<const Expr *>) override {
+    recordUse(Use);
+  }
+  void reportInvalidatedField(const Expr *IssueExpr, const FieldDecl *,
+                              const Expr *,
+                              llvm::ArrayRef<const Expr *>) override {
+    recordBorrow(IssueExpr);
+  }
+  void reportInvalidatedGlobal(const Expr *IssueExpr, const VarDecl *,
+                               const Expr *,
+                               llvm::ArrayRef<const Expr *>) override {
+    recordBorrow(IssueExpr);
+  }
+
+private:
+  void recordBorrow(const Expr *IssueExpr) {
+    if (IssueExpr)
+      Borrows.insert(IssueExpr);
+  }
+  void recordUse(const UseSite &Use) {
+    if (const Expr *E = Use.getExpr())
+      Uses.insert(E->IgnoreParenImpCasts());
+  }
+};
+
+/// A dereference whose pointer is an unaliased local pointer variable.
+struct Query {
+  const Expr *Site;
+  /// The reference to the variable the dereference reads.
+  const DeclRefExpr *Variable;
+  /// The origin of the variable's value.
+  OriginID Value;
+};
+
+/// What a borrowed object is: a variable or a temporary.
+using Base = const void *;
+
+class ExactOriginAnalysis {
+public:
+  ExactOriginAnalysis(const FunctionDecl &FD, AnalysisDeclContext &AC,
+                      LifetimeSafetyAnalysis &Analysis,
+                      const ReportRecorder &Reports, bool HasMoves)
+      : FD(FD), AC(AC), Diags(FD.getASTContext().getDiagnostics()),
+        FactMgr(Analysis.getFactManager()),
+        Loans(Analysis.getLoanPropagation()), Origins(FactMgr.getOriginMgr()),
+        Reports(Reports), HasMoves(HasMoves),
+        NumOrigins(Origins.getNumOrigins()) {
+    for (const Origin &O : Origins.getOrigins()) {
+      if (const ValueDecl *D = O.getDecl())
+        DeclsWithOrigins.insert(D);
+      else if (const Expr *E = O.getExpr())
+        ExprsWithOrigins.insert(E);
+    }
+    // A reference cannot be rebound, so what a reference variable of the
+    // function (a parameter or a local) refers to only changes when it is
+    // initialized.
+    for (const ValueDecl *D : DeclsWithOrigins)
+      if (D->getType()->isReferenceType() && isOwnAutomaticVariable(D, FD))
+        ExactSources.insert(
+            Origins.getOrCreateList(cast<VarDecl>(D))->getOuterOriginID());
+    for (const Loan *L : FactMgr.getLoanMgr().getLoans())
+      if (Base B = getBase(*L);
+          B && BaseIndex.try_emplace(B, Bases.size()).second)
+        Bases.push_back(B);
+  }
+
+  /// Makes the value of \p VD a source of exact values: the analysis sees
+  /// every change of it.
+  void addUnaliasedVariable(const VarDecl *VD) {
+    if (OriginList *List = getExistingList(VD))
+      ExactSources.insert(List->getOuterOriginID());
+  }
+
+  /// Asks whether the dereference \p Site, whose pointer is \p Load of an
+  /// unaliased variable, is proven.
+  void addQuery(const Expr *Site, const ImplicitCastExpr *Load) {
+    if (OriginList *List = getExistingList(getLoadedVariable(Load)))
+      Queries.try_emplace(Load, Query{Site, getLoadedReference(Load),
+                                      List->getOuterOriginID()});
+  }
+
+  bool hasQueries() const { return !Queries.empty(); }
+
+  /// Prepares the analysis given the scan of the function. \returns false if
+  /// it cannot be done soundly.
+  bool prepare(const FunctionScanner &Scanner) {
+    indexHolders();
+    // A base escapes when a variable the analysis does not follow (a global,
+    // a field, an aliased pointer) or a closure holds it: anything may then
+    // end it. Variables captured by reference may be ended by the closure.
+    for (const auto &[B, Holders] : BaseHolders)
+      if (llvm::any_of(Holders, [&](OriginID OID) { return escapesInto(OID); }))
+        Escaped.insert(B);
+    for (const ValueDecl *D : Scanner.CapturedByReference)
+      Escaped.insert(D);
+    for (auto [E, EndsObject] : Scanner.Endings)
+      if (!addEnding(E, EndsObject))
+        return false;
+    return true;
+  }
+
+  llvm::DenseSet<const Expr *> run() {
+    const CFG &Cfg = *AC.getCFG();
+    llvm::BitVector Entry(NumOrigins + BaseIndex.size());
+    Entry.set(NumOrigins, NumOrigins + BaseIndex.size());
+    // Block-local origins do not survive a block; bases do.
+    llvm::BitVector Surviving = FactMgr.getPersistentOrigins();
+    Surviving.resize(NumOrigins + BaseIndex.size(), true);
+    std::vector<std::optional<llvm::BitVector>> In(Cfg.getNumBlockIDs());
+    In[Cfg.getEntry().getBlockID()] = std::move(Entry);
+    ForwardDataflowWorklist Worklist(Cfg, AC);
+    Worklist.enqueueBlock(&Cfg.getEntry());
+    while (const CFGBlock *B = Worklist.dequeue()) {
+      llvm::BitVector State = *In[B->getBlockID()];
+      for (const Fact *F : FactMgr.getFacts(B))
+        transfer(State, *F, /*Record=*/false);
+      State &= Surviving;
+      for (const CFGBlock *Succ : B->succs()) {
+        if (!Succ)
+          continue;
+        std::optional<llvm::BitVector> &SuccIn = In[Succ->getBlockID()];
+        if (!SuccIn) {
+          SuccIn = State;
+          Worklist.enqueueBlock(Succ);
+        } else if (SuccIn->test(State)) {
+          *SuccIn &= State;
+          Worklist.enqueueBlock(Succ);
+        }
+      }
+    }
+    // Code that is unreachable from the entry is not analyzed, so nothing is
+    // proven there.
+    for (const CFGBlock *B : Cfg) {
+      if (!In[B->getBlockID()])
+        continue;
+      llvm::BitVector State = *In[B->getBlockID()];
+      for (const Fact *F : FactMgr.getFacts(B))
+        transfer(State, *F, /*Record=*/true);
+    }
+    // A site that appears more than once must be proven at each.
+    for (const Expr *Site : Unproven)
+      Proven.erase(Site);
+    return std::move(Proven);
+  }
+
+private:
+  /// \returns the origins of \p VD, if the analysis created them. Creating
+  /// them now would add origins it knows nothing about.
+  OriginList *getExistingList(const VarDecl *VD) {
+    if (!DeclsWithOrigins.contains(VD))
+      return nullptr;
+    return Origins.getOrCreateList(VD);
+  }
+
+  /// \returns the origins of \p E, if the analysis created them, or null if
+  /// \p E has none. \p Missing is set if it should have some but does not.
+  OriginList *getExistingList(const Expr *E, bool &Missing) {
+    Missing = false;
+    while (true) {
+      E = E->IgnoreParens();
+      if (const auto *EWC = dyn_cast<ExprWithCleanups>(E))
+        E = EWC->getSubExpr();
+      else if (const auto *OVE = dyn_cast<OpaqueValueExpr>(E);
+               OVE && OVE->getSourceExpr())
+        E = OVE->getSourceExpr();
+      else
+        break;
+    }
+    if (!Origins.hasOrigins(E))
+      return nullptr;
+    if (ExprsWithOrigins.contains(E))
+      return Origins.getOrCreateList(E);
+    // An expression naming a reference, or `this`, has the origins of what
+    // it names.
+    if (isa<CXXThisExpr>(E))
+      if (std::optional<OriginList *> This = Origins.getThisOrigins())
+        return *This;
+    const ValueDecl *D = nullptr;
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(E))
+      D = DRE->getDecl();
+    else if (const auto *ME = dyn_cast<MemberExpr>(E))
+      D = ME->getMemberDecl();
+    if (D && DeclsWithOrigins.contains(D))
+      return Origins.getOrCreateList(D);
+    Missing = true;
+    return nullptr;
+  }
+
+  /// \returns the object \p L borrows, if it is one whose end the analysis
+  /// models: an automatic variable of the function or a subobject of one, or
+  /// a temporary whose lifetime such a variable extends. A borrow of what an
+  /// object owns (a container's elements, `.*` in its path) is not accepted:
+  /// the analysis only sees some of the operations that invalidate it. Nor
+  /// is a borrow of an object containing a union, whose members begin and end
+  /// their lifetimes on assignment.
+  Base getBase(const Loan &L) const {
+    const AccessPath &Path = L.getAccessPath();
+    if (llvm::any_of(Path.getElements(),
+                     [](const PathElement &E) { return E.isInterior(); }))
+      return nullptr;
+    if (const ValueDecl *VD = Path.getAsValueDecl())
+      return isOwnAutomaticVariable(VD, FD) &&
+                     !VD->getType()->isReferenceType() &&
+                     !containsUnion(VD->getType())
+                 ? VD
+                 : nullptr;
+    if (const MaterializeTemporaryExpr *MTE =
+            Path.getAsMaterializeTemporaryExpr())
+      return MTE->getStorageDuration() == SD_Automatic &&
+                     isOwnAutomaticVariable(MTE->getExtendingDecl(), FD) &&
+                     !containsUnion(MTE->getType())
+                 ? MTE
+                 : nullptr;
+    return nullptr;
+  }
+
+  std::optional<unsigned> getBaseIndex(Base B) const {
+    auto It = BaseIndex.find(B);
+    if (It == BaseIndex.end())
+      return std::nullopt;
+    return It->second;
+  }
+
+  bool containsUnion(QualType T) const {
+    const RecordDecl *RD =
+        FD.getASTContext().getBaseElementType(T)->getAsRecordDecl();
+    if (!RD)
+      return false;
+    if (RD->isUnion())
+      return true;
+    auto [It, Inserted] = HasUnion.try_emplace(RD, false);
+    if (!Inserted)
+      return It->second;
+    bool Result = llvm::any_of(RD->fields(), [&](const FieldDecl *F) {
+      return containsUnion(F->getType());
+    });
+    if (const auto *CRD = dyn_cast<CXXRecordDecl>(RD); CRD && !Result)
+      if (const CXXRecordDecl *Def = CRD->getDefinition())
+        Result = llvm::any_of(Def->bases(), [&](const CXXBaseSpecifier &B) {
+          return containsUnion(B.getType());
+        });
+    return HasUnion[RD] = Result;
+  }
+
+  /// \returns whether the object \p L borrows is an array, within which
+  /// pointer arithmetic stays (or is a Bounds violation).
+  bool borrowsArray(const Loan &L) const {
+    const AccessPath &Path = L.getAccessPath();
+    QualType T;
+    if (!Path.getElements().empty()) {
+      const PathElement &Last = Path.getElements().back();
+      if (!Last.isField())
+        return false;
+      T = Last.getFieldDecl()->getType();
+    } else if (const ValueDecl *VD = Path.getAsValueDecl()) {
+      T = VD->getType();
+    } else if (const MaterializeTemporaryExpr *MTE =
+                   Path.getAsMaterializeTemporaryExpr()) {
+      T = MTE->getType();
+    }
+    return !T.isNull() && T->isArrayType();
+  }
+
+  /// Records, for every base, the origins that ever hold a borrow of it, and
+  /// for every origin, the bases it ever holds. An origin only gets a loan
+  /// where a fact writes it, so the lattice after each such fact suffices.
+  void indexHolders() {
+    for (const CFGBlock *B : *AC.getCFG())
+      for (const Fact *F : FactMgr.getFacts(B)) {
+        if (const auto *UF = F->getAs<UseFact>())
+          if (const Expr *E = UF->getUseExpr())
+            UseFacts[E->IgnoreParens()].push_back(F);
+        std::optional<OriginID> Written;
+        if (const auto *IF = F->getAs<IssueFact>())
+          Written = IF->getOriginID();
+        else if (const auto *OFF = F->getAs<OriginFlowFact>())
+          Written = OFF->getDestOriginID();
+        if (!Written)
+          continue;
+        for (LoanID LID : Loans.getLoans(*Written, F))
+          if (Base B = getBase(*FactMgr.getLoanMgr().getLoan(LID))) {
+            BaseHolders[B].insert(*Written);
+            HeldBases[*Written].insert(B);
+          }
+        Writers[*Written].push_back(F);
+      }
+  }
+
+  /// \returns whether a borrow \p OID holds may change or be used in a way
+  /// the analysis does not see.
+  bool escapesInto(OriginID OID) const {
+    const Origin &O = Origins.getOrigin(OID);
+    if (O.getDecl())
+      return !ExactSources.contains(OID);
+    return isa_and_nonnull<LambdaExpr, BlockExpr>(O.getExpr());
+  }
+
+  /// Makes the bases \p E may designate (or, unless \p EndsObject, the bases
+  /// reachable through it) end where \p E is evaluated or used. \returns
+  /// false if that point cannot be found.
+  bool addEnding(const Expr *E, bool EndsObject) {
+    bool Missing;
+    OriginList *List = getExistingList(E, Missing);
+    if (Missing)
+      return false;
+    if (!List)
+      return true;
+    llvm::SmallVector<unsigned> Ended;
+    unsigned Level = 0;
+    for (OriginList *L = List; L; L = L->peelOuterOrigin(), ++Level) {
+      if (Level == 0 && !EndsObject)
+        continue;
+      auto It = HeldBases.find(L->getOuterOriginID());
+      if (It == HeldBases.end())
+        continue;
+      for (Base B : It->second)
+        Ended.push_back(*getBaseIndex(B));
+    }
+    if (Ended.empty())
+      return true;
+    // The operation happens after its operand is evaluated, so ending where
+    // the operand is used, or where its value is computed, is early enough.
+    llvm::SmallVector<const Fact *> Points;
+    auto WriterIt = Writers.find(List->getOuterOriginID());
+    if (WriterIt != Writers.end())
+      Points.append(WriterIt->second);
+    auto UseIt = UseFacts.find(E->IgnoreParens());
+    if (UseIt != UseFacts.end())
+      Points.append(UseIt->second);
+    if (Points.empty())
+      return false;
+    for (const Fact *F : Points)
+      llvm::append_range(Endings[F], Ended);
+    return true;
+  }
+
+  /// \returns whether the use-after-scope warning about a violation reported
+  /// at \p Loc would be emitted there.
+  bool warnsAt(SourceLocation Loc) const {
+    return !Diags.isIgnored(diag::warn_lifetime_safety_use_after_scope, Loc) &&
+           (!HasMoves ||
+            !Diags.isIgnored(diag::warn_lifetime_safety_use_after_scope_moved,
+                             Loc));
+  }
+
+  bool isAlive(const llvm::BitVector &State, Base B) const {
+    std::optional<unsigned> I = getBaseIndex(B);
+    return I && !Escaped.contains(B) && State.test(NumOrigins + *I);
+  }
+
+  /// Makes the origins that may hold a borrow of \p B not exact any more.
+  void endBorrows(llvm::BitVector &State, Base B) {
+    auto It = BaseHolders.find(B);
+    if (It != BaseHolders.end())
+      for (OriginID OID : It->second)
+        State.reset(OID.Value);
+  }
+
+  /// Ends the objects the origin \p OID holds at \p F.
+  void endObjectsHeld(llvm::BitVector &State, OriginID OID, const Fact &F) {
+    for (LoanID LID : Loans.getLoans(OID, &F))
+      if (Base B = getBase(*FactMgr.getLoanMgr().getLoan(LID))) {
+        endBorrows(State, B);
+        State.reset(NumOrigins + *getBaseIndex(B));
+      }
+  }
+
+  bool isProven(const Query &Q, const Fact &F,
+                const llvm::BitVector &State) const {
+    if (!State.test(Q.Value.Value))
+      return false;
+    if (Reports.Uses.contains(Q.Site->IgnoreParenImpCasts()) ||
+        Reports.Uses.contains(Q.Variable) || !warnsAt(Q.Site->getExprLoc()))
+      return false;
+    LoanSet Held = Loans.getLoans(Q.Value, &F);
+    if (Held.isEmpty())
+      return false;
+    for (LoanID LID : Held) {
+      const Loan &L = *FactMgr.getLoanMgr().getLoan(LID);
+      const Expr *Borrow = L.getIssueExpr();
+      Base B = getBase(L);
+      if (!B || !isAlive(State, B) || !Borrow ||
+          Reports.Borrows.contains(Borrow) || !warnsAt(Borrow->getExprLoc()))
+        return false;
+    }
+    return true;
+  }
+
+  /// \returns whether every loan \p OID holds at \p F borrows an array.
+  bool holdsOnlyArrays(OriginID OID, const Fact &F) const {
+    return llvm::all_of(Loans.getLoans(OID, &F), [&](LoanID LID) {
+      return borrowsArray(*FactMgr.getLoanMgr().getLoan(LID));
+    });
+  }
+
+  void transfer(llvm::BitVector &State, const Fact &F, bool Record) {
+    applyEndings(State, F);
+    switch (F.getKind()) {
+    case Fact::Kind::Issue: {
+      const auto &IF = *F.getAs<IssueFact>();
+      Base B = getBase(*FactMgr.getLoanMgr().getLoan(IF.getLoanID()));
+      State[IF.getOriginID().Value] = B && isAlive(State, B);
+      return;
+    }
+    case Fact::Kind::OriginFlow: {
+      const auto &OFF = *F.getAs<OriginFlowFact>();
+      OriginID Dest = OFF.getDestOriginID(), Src = OFF.getSrcOriginID();
+      const Expr *DestExpr = Origins.getOrigin(Dest).getExpr();
+      if (Record)
+        if (const auto *Load = dyn_cast_or_null<ImplicitCastExpr>(DestExpr)) {
+          auto It = Queries.find(Load);
+          if (It != Queries.end() && It->second.Value == Src) {
+            if (isProven(It->second, F, State))
+              Proven.insert(It->second.Site);
+            else
+              Unproven.insert(It->second.Site);
+          }
+        }
+      // Pointer arithmetic keeps a pointer to the same storage only within
+      // an array; leaving it is a Bounds violation. `p++` and `p += n` change
+      // `p` itself, the analysis only flows its value into the result.
+      bool Arithmetic = isPointerArithmetic(DestExpr);
+      bool StaysInArray = !Arithmetic || holdsOnlyArrays(Src, F);
+      if (!StaysInArray && ExactSources.contains(Src))
+        if (const auto *UO = dyn_cast<UnaryOperator>(DestExpr);
+            (UO && UO->isIncrementDecrementOp()) ||
+            isa<CompoundAssignOperator>(DestExpr))
+          State.reset(Src.Value);
+      State[Dest.Value] = State.test(Src.Value) && isExactSource(Src) &&
+                          isExactDestination(Dest) && StaysInArray &&
+                          (OFF.getKillDest() || State.test(Dest.Value));
+      return;
+    }
+    case Fact::Kind::KillOrigin:
+      State.reset(F.getAs<KillOriginFact>()->getKilledOrigin().Value);
+      return;
+    case Fact::Kind::Expire: {
+      const auto &EF = *F.getAs<ExpireFact>();
+      if (std::optional<OriginID> OID = EF.getOriginID())
+        State.reset(OID->Value);
+      const AccessPath &Path = EF.getAccessPath();
+      if (const ValueDecl *VD = Path.getAsValueDecl())
+        endBorrows(State, VD);
+      else if (const MaterializeTemporaryExpr *MTE =
+                   Path.getAsMaterializeTemporaryExpr())
+        endBorrows(State, MTE);
+      return;
+    }
+    case Fact::Kind::InvalidateOrigin:
+      // `delete`, a destructor call, or an operation invalidating a
+      // container: the objects the origin borrows may have ended.
+      endObjectsHeld(
+          State, F.getAs<InvalidateOriginFact>()->getInvalidatedOrigin(), F);
+      return;
+    case Fact::Kind::Use:
+    case Fact::Kind::MovedOrigin:
+    case Fact::Kind::TestPoint:
+    case Fact::Kind::OriginEscapes:
+      return;
+    }
+  }
+
+  void applyEndings(llvm::BitVector &State, const Fact &F) {
+    auto It = Endings.find(&F);
+    if (It == Endings.end())
+      return;
+    for (unsigned I : It->second) {
+      State.reset(NumOrigins + I);
+      endBorrows(State, Bases[I]);
+    }
+  }
+
+  /// \returns whether a value flowing out of \p OID is exact if \p OID is.
+  /// An origin of a variable is only if it is the value of an unaliased local
+  /// pointer or what a reference variable refers to: another level of a
+  /// variable (what a `T **` points to) may have changed through an alias the
+  /// analysis does not see.
+  bool isExactSource(OriginID OID) const {
+    if (Origins.getOrigin(OID).getDecl())
+      return ExactSources.contains(OID);
+    return true;
+  }
+
+  /// \returns whether a value flowing into \p OID is exact if its source is.
+  /// What a call returns is not: the flow from its arguments models a
+  /// lifetimebound contract, an upper bound on the lifetime of the result.
+  bool isExactDestination(OriginID OID) const {
+    const Expr *E = Origins.getOrigin(OID).getExpr();
+    return !isa_and_nonnull<CallExpr, CXXConstructExpr, CXXNewExpr, LambdaExpr,
+                            BlockExpr, CXXStdInitializerListExpr>(E);
+  }
+
+  const FunctionDecl &FD;
+  AnalysisDeclContext &AC;
+  const DiagnosticsEngine &Diags;
+  FactManager &FactMgr;
+  const LoanPropagationAnalysis &Loans;
+  OriginManager &Origins;
+  const ReportRecorder &Reports;
+  /// Whether the function moves from anything, in which case a
+  /// use-after-scope may be reported with the warning about moved storage.
+  bool HasMoves;
+  unsigned NumOrigins;
+  /// The declarations and expressions the analysis created origins for.
+  llvm::DenseSet<const ValueDecl *> DeclsWithOrigins;
+  llvm::DenseSet<const Expr *> ExprsWithOrigins;
+  /// The outer origins of the unaliased local pointers and of the reference
+  /// variables.
+  llvm::DenseSet<OriginID> ExactSources;
+  /// The bases, numbered after the origins in the state.
+  llvm::DenseMap<Base, unsigned> BaseIndex;
+  llvm::SmallVector<Base> Bases;
+  llvm::DenseMap<Base, llvm::SmallSetVector<OriginID, 4>> BaseHolders;
+  llvm::DenseMap<OriginID, llvm::SmallSetVector<Base, 2>> HeldBases;
+  /// The facts that write each origin.
+  llvm::DenseMap<OriginID, llvm::SmallVector<const Fact *, 1>> Writers;
+  /// The use facts of each expression.
+  llvm::DenseMap<const Expr *, llvm::SmallVector<const Fact *, 1>> UseFacts;
+  /// The bases that end at each fact.
+  llvm::DenseMap<const Fact *, llvm::SmallVector<unsigned, 2>> Endings;
+  /// The bases that may end anywhere.
+  llvm::DenseSet<Base> Escaped;
+  mutable llvm::DenseMap<const RecordDecl *, bool> HasUnion;
+  llvm::DenseMap<const Expr *, Query> Queries;
+  llvm::DenseSet<const Expr *> Proven;
+  llvm::DenseSet<const Expr *> Unproven;
+};
+
+/// Sets the CFG build options Sema uses for the analysis.
+void setSemaCFGBuildOptions(CFG::BuildOptions &Options, bool TUMode) {
+  if (!TUMode) {
+    // Keep in sync with AnalysisBasedWarnings::IssueWarnings in
+    // clang/lib/Sema/AnalysisBasedWarnings.cpp, which builds one CFG for all
+    // of its analyses with these options, and adds those the lifetime safety
+    // analysis needs.
+    Options.PruneTriviallyFalseEdges = true;
+    Options.AddEHEdges = false;
+    Options.AddInitializers = true;
+    Options.AddImplicitDtors = true;
+    Options.AddParameterLifetimes = true;
+    Options.AddTemporaryDtors = true;
+    Options.AddCXXNewAllocator = false;
+    Options.AddCXXDefaultInitExprInCtors = true;
+  }
+  setLifetimeSafetyCFGBuildOptions(Options);
+}
+
+} // namespace
+
+bool LifetimeSafetyModel::semaAnalyzes(const FunctionDecl &FD) const {
+  const LangOptions &LangOpts = Ctx.getLangOpts();
+  const DiagnosticsEngine &Diags = Ctx.getDiagnostics();
+  // Keep in sync with the callers of IsLifetimeSafetyEnabled in
+  // clang/lib/Sema/AnalysisBasedWarnings.cpp: Sema analyzes the functions
+  // whose bodies it parses or instantiates without errors (the defaulted ones
+  // it synthesizes only for their default member initializers), and, at the
+  // end of the translation unit, those in the call graph.
+  if (Diags.hasUncompilableErrorOccurred() || Diags.getIgnoreAllWarnings() ||
+      Diags.getSuppressAllDiagnostics())
+    return false;
+  if (!FD.doesThisDeclarationHaveABody() || FD.isDependentContext() ||
+      FD.isDefaulted() || FD.isImplicit())
+    return false;
+  if (LangOpts.EnableLifetimeSafetyTUAnalysis) {
+    const IdentifierInfo *II = FD.getIdentifier();
+    return isLifetimeSafetyEnabled(Diags, LangOpts,
+                                   Ctx.getTranslationUnitDecl()) &&
+           (!II || !II->getName().starts_with("__inline"));
+  }
+  if (Diags.getSuppressSystemWarnings() &&
+      Ctx.getSourceManager().isInSystemHeader(FD.getLocation()))
+    return false;
+  return isLifetimeSafetyEnabled(Diags, LangOpts, &FD);
+}
+
+const llvm::DenseSet<const Expr *> &
+LifetimeSafetyModel::findProvenDereferences(const FunctionDecl &FD,
+                                            const DereferenceSites &Sites) {
+  auto [It, Inserted] = Proven.try_emplace(&FD);
+  if (!Inserted || Sites.empty() || !semaAnalyzes(FD))
+    return It->second;
+
+  // Only dereferences of local pointer variables may be proven; look for them
+  // before building anything.
+  llvm::SmallVector<std::pair<const Expr *, const ImplicitCastExpr *>>
+      Candidates;
+  for (auto [Site, Pointer] : Sites)
+    if (const ImplicitCastExpr *Load = getVariableLoad(Pointer);
+        Load && isLocalPointer(getLoadedVariable(Load), FD))
+      Candidates.push_back({Site, Load});
+  if (Candidates.empty())
+    return It->second;
+
+  FunctionScanner Scanner(FD);
+  Scanner.TraverseDecl(&FD);
+  if (Scanner.Refused)
+    return It->second;
+  llvm::erase_if(Candidates, [&](const auto &Candidate) {
+    return !Scanner.Pointers.lookup(getLoadedVariable(Candidate.second));
+  });
+  if (Candidates.empty())
+    return It->second;
+
+  const LangOptions &LangOpts = Ctx.getLangOpts();
+  AnalysisDeclContext AC(/*ADCMgr=*/nullptr, &FD);
+  setSemaCFGBuildOptions(AC.getCFGBuildOptions(),
+                         LangOpts.EnableLifetimeSafetyTUAnalysis);
+  if (!AC.getCFG())
+    return It->second;
+
+  const DiagnosticsEngine &Diags = Ctx.getDiagnostics();
+  ReportRecorder Reports;
+  LifetimeSafetyAnalysis Analysis(AC, &Reports,
+                                  getLifetimeSafetyOpts(Diags, LangOpts, &FD));
+  Analysis.run();
+  // It skips functions with large CFGs.
+  if (!Analysis.hasRun())
+    return It->second;
+
+  ExactOriginAnalysis Exact(FD, AC, Analysis, Reports,
+                            Analysis.getFactManager().hasMovedOriginFacts());
+  for (auto [VD, Unaliased] : Scanner.Pointers)
+    if (Unaliased)
+      Exact.addUnaliasedVariable(VD);
+  for (auto [Site, Load] : Candidates)
+    Exact.addQuery(Site, Load);
+  if (Exact.hasQueries() && Exact.prepare(Scanner))
+    It->second = Exact.run();
+  return It->second;
+}

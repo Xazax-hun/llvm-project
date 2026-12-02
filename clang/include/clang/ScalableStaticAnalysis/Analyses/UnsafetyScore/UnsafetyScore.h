@@ -87,6 +87,10 @@ enum class Mechanism : uint8_t {
   /// -Wunsafe-buffer-usage would warn about the operation, but it is in a
   /// `#pragma clang unsafe_buffer_usage begin/end` region.
   SafeBuffersOptOut,
+  /// The lifetime safety analysis (-Wlifetime-safety), which would warn about
+  /// a violation, shows that the pointer only holds addresses of local
+  /// storage that has not ended.
+  LifetimeSafety,
 };
 
 /// \returns the verdict that \p M decides.

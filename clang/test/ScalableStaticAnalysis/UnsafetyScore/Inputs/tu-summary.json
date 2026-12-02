@@ -36,6 +36,13 @@
                 "column": 3,
                 "file": 0,
                 "line": 4
+              },
+              {
+                "by": "lifetime-safety",
+                "category": "lifetime",
+                "column": 4,
+                "file": 0,
+                "line": 5
               }
             ]
           }

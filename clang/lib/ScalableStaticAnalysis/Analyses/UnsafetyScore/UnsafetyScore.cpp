@@ -43,6 +43,7 @@ Verdict ssaf::getVerdict(Mechanism M) {
     return Verdict::Unsafe;
   case Mechanism::KnownNonNull:
   case Mechanism::ConstantIndex:
+  case Mechanism::LifetimeSafety:
     return Verdict::Discharged;
   case Mechanism::Sanitizer:
   case Mechanism::Trapv:
@@ -84,6 +85,8 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "hardening";
   case Mechanism::SafeBuffersOptOut:
     return "safe-buffers-opt-out";
+  case Mechanism::LifetimeSafety:
+    return "lifetime-safety";
   }
   llvm_unreachable("unknown Mechanism");
 }
@@ -112,5 +115,6 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("trapv", Mechanism::Trapv)
       .Case("hardening", Mechanism::Hardening)
       .Case("safe-buffers-opt-out", Mechanism::SafeBuffersOptOut)
+      .Case("lifetime-safety", Mechanism::LifetimeSafety)
       .Default(std::nullopt);
 }

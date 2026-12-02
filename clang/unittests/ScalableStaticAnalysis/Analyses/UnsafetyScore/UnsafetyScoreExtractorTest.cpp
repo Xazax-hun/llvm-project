@@ -1360,4 +1360,488 @@ unsigned views(unsigned *p, std::wrap_iter<unsigned> it, unsigned long n,
                                    "bounds@8:13"));
 }
 
+/// \returns the Lifetime obligations among \p Obligations.
+std::vector<std::string>
+lifetimes(const std::vector<std::string> &Obligations) {
+  std::vector<std::string> Result;
+  for (const std::string &O : Obligations)
+    if (StringRef(O).starts_with("lifetime"))
+      Result.push_back(O);
+  return Result;
+}
+
+const std::vector<std::string> LifetimeSafetyArgs = {"-std=c++20",
+                                                     "-Wlifetime-safety"};
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyDischargesLocalBorrows) {
+  extract(R"cpp(
+struct S { int m; };
+int local() { int x = 0; int *p = &x; return *p; }
+int member() { S s{}; S *p = &s; int *q = &s.m; return p->m + *q; }
+int reference() { int x = 0; int &r = x; int *p = &r; return *p; }
+int extended() { const int &r = 5; const int *p = &r; return *p; }
+int branches(bool c) { int x = 0, y = 1; int *p = c ? &x : &y; return *p; }
+int copies() { int x = 0; int *p = &x; int *q = p; return q[0] + *p; }
+)cpp",
+          LifetimeSafetyArgs);
+  EXPECT_THAT(lifetimes(obligationsOf("local")),
+              ElementsAre("lifetime@3:46=lifetime-safety"));
+  EXPECT_THAT(lifetimes(obligationsOf("member")),
+              ElementsAre("lifetime@4:57=lifetime-safety",
+                          "lifetime@4:63=lifetime-safety"));
+  EXPECT_THAT(lifetimes(obligationsOf("reference")),
+              ElementsAre("lifetime@5:62=lifetime-safety"));
+  EXPECT_THAT(lifetimes(obligationsOf("extended")),
+              ElementsAre("lifetime@6:62=lifetime-safety"));
+  EXPECT_THAT(lifetimes(obligationsOf("branches")),
+              ElementsAre("lifetime@7:71=lifetime-safety"));
+  EXPECT_THAT(lifetimes(obligationsOf("copies")),
+              ElementsAre("lifetime@8:62=lifetime-safety",
+                          "lifetime@8:66=lifetime-safety"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyInLoops) {
+  extract(R"cpp(
+int each(int n) {
+  int s = 0;
+  for (int i = 0; i < n; ++i) { int x = i; int *p = &x; s += *p; }
+  int *q = nullptr;
+  for (int i = 0; i < n; ++i) { int x = i; q = &x; s += *q; }
+  return s;
+}
+int walk() {
+  int arr[3] = {};
+  int s = 0;
+  for (int *p = arr; p != arr + 3; ++p)
+    s += *p;
+  return s;
+}
+int previous(int n) {
+  int s = 0;
+  int *q = nullptr;
+  for (int i = 0; i < n; ++i) {
+    int x = i;
+    if (q)
+      s += *q;
+    q = &x;
+  }
+  return s;
+}
+)cpp",
+          LifetimeSafetyArgs);
+  EXPECT_THAT(lifetimes(obligationsOf("each")),
+              ElementsAre("lifetime@4:62=lifetime-safety",
+                          "lifetime@6:57=lifetime-safety"));
+  EXPECT_THAT(lifetimes(obligationsOf("walk")),
+              ElementsAre("lifetime@13:10=lifetime-safety"));
+  // `q` points to the `x` of the previous iteration, which has ended.
+  EXPECT_THAT(lifetimes(obligationsOf("previous")),
+              ElementsAre("lifetime@22:12"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyNeedsTheWarning) {
+  extract(R"cpp(
+int local() { int x = 0; int *p = &x; return *p; }
+)cpp");
+  EXPECT_THAT(lifetimes(obligationsOf("local")), ElementsAre("lifetime@2:46"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyNeedsTheWarningWhereEmitted) {
+  extract(R"cpp(
+int ignoredAtUse() {
+  int x = 0; int *p = &x;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wlifetime-safety"
+  return *p;
+#pragma clang diagnostic pop
+}
+int ignoredAtBorrow() {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wlifetime-safety-use-after-scope"
+  int x = 0; int *p = &x;
+#pragma clang diagnostic pop
+  return *p;
+}
+)cpp",
+          LifetimeSafetyArgs);
+  EXPECT_THAT(lifetimes(obligationsOf("ignoredAtUse")),
+              ElementsAre("lifetime@6:10"));
+  EXPECT_THAT(lifetimes(obligationsOf("ignoredAtBorrow")),
+              ElementsAre("lifetime@14:10"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyOnlyTheWarningsAboutUses) {
+  // The analysis runs, but would not warn about a use after scope.
+  extract(R"cpp(
+int local() { int x = 0; int *p = &x; return *p; }
+)cpp",
+          {"-std=c++20", "-Wlifetime-safety-return-stack-addr"});
+  EXPECT_THAT(lifetimes(obligationsOf("local")), ElementsAre("lifetime@2:46"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyLargeFunctionsAreSkipped) {
+  std::vector<std::string> Args = LifetimeSafetyArgs;
+  Args.push_back("-Xclang");
+  Args.push_back("-lifetime-safety-max-cfg-blocks=2");
+  extract(R"cpp(
+int local() { int x = 0; int *p = &x; return *p; }
+)cpp",
+          Args);
+  EXPECT_THAT(lifetimes(obligationsOf("local")), ElementsAre("lifetime@2:46"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyOnlyTracksLocalBorrows) {
+  extract(R"cpp(
+int *call();
+int *pass(int *p [[clang::lifetimebound]]);
+int g;
+struct S { int *p; int m; int f(); };
+int param(int *p) { return *p; }
+int fromCall() { int *p = call(); return *p; }
+int fromNew() { int *p = new int(1); return *p; }
+int loaded(int **pp) { int *p = *pp; return *p; }
+int element() { int x = 0, y = 0; int *a[2] = {&x, &y}; int *p = a[0]; return *p; }
+int field(S s) { int *p = s.p; return *p; }
+int global() { int *p = &g; return *p; }
+int partial(bool c) { int x = 0; int *p = c ? &x : call(); return *p; }
+int maybeUnset(bool c) { int x = 0; int *p; if (c) p = &x; return *p; }
+int null() { int *p = nullptr; return *p; }
+int addressTaken() { int x = 0; int *p = &x; int **pp = &p; *pp = &x; return *p; }
+int captured() { int x = 0; int *p = &x; auto l = [&] { return *p; }; return *p + l(); }
+int throughCall() { int x = 0; int *p = pass(&x); return *p; }
+int laundered() { int x = 0; int *p = (int *)(unsigned long)&x; return *p; }
+int S::f() { int *q = &m; return *q; }
+)cpp",
+          LifetimeSafetyArgs);
+  for (StringRef Name :
+       {"param", "fromCall", "fromNew", "loaded", "element", "field", "global",
+        "partial", "maybeUnset", "null", "captured", "throughCall", "laundered",
+        "f", "operator()"})
+    for (const std::string &O : lifetimes(obligationsOf(Name)))
+      EXPECT_THAT(O, testing::Not(testing::HasSubstr("lifetime-safety")))
+          << Name.str();
+  // `p` may change through `pp`, which itself points to `p`.
+  EXPECT_THAT(lifetimes(obligationsOf("addressTaken")),
+              ElementsAre("lifetime@16:61=lifetime-safety", "lifetime@16:78"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyKeepsViolationsUnsafe) {
+  extract(R"cpp(
+struct T { ~T(); int m; };
+struct [[gsl::Owner]] Vec {
+  Vec(); ~Vec();
+  int *data() const;
+  int &operator[](int) const;
+  void push_back(int);
+};
+int scope() { int *p; { int x = 0; p = &x; } return *p; }
+int destroyed() { T t; T *p = &t; t.~T(); return p->m; }
+int contents() { Vec v; int *p = v.data(); int *q = &v[0]; return *p + *q; }
+int jumps() {
+  int x = 0;
+  int *p = &x;
+again:
+  if (x)
+    return *p;
+  {
+    int y = 1;
+    p = &y;
+    x = 1;
+    goto again;
+  }
+}
+)cpp",
+          LifetimeSafetyArgs);
+  EXPECT_THAT(lifetimes(obligationsOf("scope")), ElementsAre("lifetime@9:53"));
+  EXPECT_THAT(lifetimes(obligationsOf("destroyed")),
+              ElementsAre("lifetime@10:51"));
+  // What an owner owns may be invalidated by operations the analysis does not
+  // see.
+  EXPECT_THAT(lifetimes(obligationsOf("contents")),
+              ElementsAre("lifetime@11:67", "lifetime@11:72"));
+  EXPECT_THAT(lifetimes(obligationsOf("jumps")), ElementsAre("lifetime@17:12"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyReportedBorrowsStayUnsafe) {
+  extract(R"cpp(
+int reported(int n) {
+  int s = 0;
+  int *q = nullptr;
+  for (int i = 0; i < n; ++i) {
+    int x = i;
+    int *p = &x;
+    s += *p;
+    if (q)
+      s += *q;
+    q = p;
+  }
+  return s;
+}
+)cpp",
+          LifetimeSafetyArgs);
+  // `*p` cannot dangle, but the analysis reports the borrow of `x` it holds,
+  // which `q` still holds in the next iteration.
+  EXPECT_THAT(lifetimes(obligationsOf("reported")),
+              ElementsAre("lifetime@8:10", "lifetime@10:12"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyInLambdas) {
+  extract(R"cpp(
+int outer() {
+  int x = 0;
+  int *p = &x;
+  auto l = [p] { int y = 0; int *q = &y; return *q + *p; };
+  int z = 0;
+  int *r = &z;
+  auto m = [r] {};
+  return l() + *p + *r;
+}
+)cpp",
+          LifetimeSafetyArgs);
+  // The call operator is analyzed on its own: its copy of `p` is a member.
+  // A closure holding the address of `x` or `z` may end it whenever it is
+  // called, so neither `*p` nor `*r` is proven.
+  EXPECT_THAT(lifetimes(obligationsOf("outer")),
+              ElementsAre("lifetime@9:16", "lifetime@9:21"));
+  EXPECT_THAT(lifetimes(obligationsOf("operator()")),
+              ElementsAre("lifetime@5:49=lifetime-safety", "lifetime@5:54"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyCapturesByCopy) {
+  extract(R"cpp(
+int copied() {
+  int x = 0;
+  int *p = &x;
+  int n = 1;
+  auto l = [n] { return n; };
+  return l() + *p;
+}
+)cpp",
+          LifetimeSafetyArgs);
+  // A closure holding no address of a local ends nothing.
+  EXPECT_THAT(lifetimes(obligationsOf("copied")),
+              ElementsAre("lifetime@7:16=lifetime-safety"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyInBlocks) {
+  extract(R"cpp(
+int withBlock() {
+  int (^b)(void) = ^{ int x = 0; int *p = &x; return *p; };
+  return b();
+}
+)cpp",
+          {"-std=c++20", "-fblocks", "-Wlifetime-safety"});
+  // Blocks are analyzed on their own, but charged to the enclosing function.
+  EXPECT_THAT(lifetimes(obligationsOf("withBlock")),
+              ElementsAre("lifetime@3:54"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyInC) {
+  AST = tooling::buildASTFromCodeWithArgs(R"c(
+int c(void) { int x = 0; int *p = &x; return *p; }
+)c",
+                                          {"-std=c11", "-Wlifetime-safety"},
+                                          "input.c");
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  EXPECT_THAT(lifetimes(obligationsOf("c")),
+              ElementsAre("lifetime@2:46=lifetime-safety"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyAtTheEndOfTheTU) {
+  extract(R"cpp(
+int local() { int x = 0; int *p = &x; return *p; }
+)cpp",
+          {"-std=c++20", "-Wlifetime-safety", "-Xclang",
+           "-fexperimental-lifetime-safety-tu-analysis"});
+  EXPECT_THAT(lifetimes(obligationsOf("local")),
+              ElementsAre("lifetime@2:46=lifetime-safety"));
+}
+
+/// Expects that \p Name has Lifetime obligations, none of which the lifetime
+/// safety analysis discharges.
+#define EXPECT_NOT_PROVEN(Name)                                                \
+  do {                                                                         \
+    std::vector<std::string> Lifetimes = lifetimes(obligationsOf(Name));       \
+    EXPECT_THAT(Lifetimes, testing::Not(IsEmpty())) << Name;                   \
+    for (const std::string &O : Lifetimes)                                     \
+      EXPECT_THAT(O, testing::Not(testing::HasSubstr("lifetime-safety")))      \
+          << Name;                                                             \
+  } while (false)
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyRefusesExceptions) {
+  extract(
+      R"cpp(
+void mayThrow();
+int caught() {
+  int y = 0;
+  int *p = &y;
+  try {
+    int x = 0;
+    p = &x;
+    mayThrow();
+    p = &y;
+  } catch (...) {
+  }
+  return *p;
+}
+int functionTryBlock() try {
+  int x = 0;
+  int *p = &x;
+  return *p;
+} catch (...) {
+  return 0;
+}
+)cpp",
+      {"-std=c++20", "-fcxx-exceptions", "-fexceptions", "-Wlifetime-safety"});
+  // The CFG has no exception edges: when `mayThrow` throws, `p` dangles.
+  EXPECT_NOT_PROVEN("caught");
+  EXPECT_NOT_PROVEN("functionTryBlock");
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyRefusesUnmodeledJumps) {
+  extract(R"cpp(
+int setjmpLike() __attribute__((returns_twice));
+int indirect(int c) {
+  void *target = c ? &&a : &&b;
+  int x = 0;
+  int *p = &x;
+  goto *target;
+a:
+  return *p;
+b:
+  return 0;
+}
+int asmGoto() {
+  int x = 0;
+  int *p = &x;
+  asm goto("" :::: out);
+  return *p;
+out:
+  return 0;
+}
+int twice() {
+  int x = 0;
+  int *p = &x;
+  if (setjmpLike())
+    return *p;
+  return 0;
+}
+)cpp",
+          LifetimeSafetyArgs);
+  EXPECT_NOT_PROVEN("indirect");
+  EXPECT_NOT_PROVEN("asmGoto");
+  EXPECT_NOT_PROVEN("twice");
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyCallsMayEndObjects) {
+  extract(R"cpp(
+struct T { ~T(); int m; void destroySelf(); int get() const; };
+struct S { T t; int m; };
+template <class U> void destroyAt(U *u) { u->~U(); }
+void end(T &t) { t.~T(); }
+void endInt(int &i);
+void observe(const T &t);
+int pointer() { T t; T *p = &t; destroyAt(&t); return p->m; }
+int reference() { T t; T *p = &t; end(t); return p->m; }
+int member() { T t; T *p = &t; t.destroySelf(); return p->m; }
+int subobject() { S s; T *p = &s.t; end(s.t); return p->m; }
+int enclosing() { S s; S *p = &s; endInt(s.m); return p->m; }
+int alias() { T t; T *p = &t; T *q = p; destroyAt(q); return p->m; }
+int borrowedAfter() { T t; end(t); T *p = &t; return p->m; }
+int observed() { T t; T *p = &t; observe(t); return p->m + t.get(); }
+)cpp",
+          LifetimeSafetyArgs);
+  for (const char *Name : {"pointer", "reference", "member", "subobject",
+                           "enclosing", "alias", "borrowedAfter"})
+    EXPECT_NOT_PROVEN(Name);
+  // A const reference or a const member function cannot end the object.
+  EXPECT_THAT(lifetimes(obligationsOf("observed")),
+              ElementsAre("lifetime@15:54=lifetime-safety"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyStorageReuse) {
+  extract(R"cpp(
+void *operator new(unsigned long, void *p) noexcept;
+template <class T> T *constructAt(T *p) { return new (p) T(); }
+union U { int a; float b; };
+struct WithUnion { U u; int m; };
+using I = int;
+int placement() { int x = 0; int *p = &x; new (&x) float(1); return *p; }
+int construct() { int x = 0; int *p = &x; constructAt(&x); return *p; }
+int unionMember() { U u; u.a = 1; int *p = &u.a; u.b = 1; return *p; }
+int inUnion() { WithUnion w{}; int *p = &w.m; return *p; }
+int pseudoDestructor() { int x = 0; int *p = &x; x.~I(); return *p; }
+)cpp",
+          LifetimeSafetyArgs);
+  for (const char *Name :
+       {"placement", "construct", "unionMember", "inUnion", "pseudoDestructor"})
+    EXPECT_NOT_PROVEN(Name);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyVariableLengthArrays) {
+  extract(R"cpp(
+int reset(int **pp) { *pp = nullptr; return 1; }
+int vla() {
+  int x = 0;
+  int *p = &x;
+  (void)sizeof(char[reset(&p)]);
+  return *p;
+}
+int notVla() {
+  int x = 0;
+  int *p = &x;
+  (void)sizeof(p);
+  return *p;
+}
+)cpp",
+          {"-std=gnu++20", "-Wno-vla-cxx-extension", "-Wlifetime-safety"});
+  // The size of a variable-length array is computed, so `p` is aliased.
+  EXPECT_NOT_PROVEN("vla");
+  EXPECT_THAT(lifetimes(obligationsOf("notVla")),
+              ElementsAre("lifetime@13:10=lifetime-safety"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyPointerArithmetic) {
+  extract(R"cpp(
+int plus() { int x = 0; int *p = &x; p = p + 1; return *p; }
+int minus() { int x = 0; int *p = &x; p = p - 1; return *p; }
+int increment() { int x = 0; int *p = &x; p++; return *p; }
+int decrement() { int x = 0; int *p = &x; --p; return *p; }
+int compound() { int x = 0; int *p = &x; p += 1; return *p; }
+int copy() { int x = 0; int *p = &x; int *q = p + 1; return *q; }
+int array() { int a[3] = {}; int *p = a; ++p; p += 1; int *q = p - 1; return *p + *q; }
+)cpp",
+          LifetimeSafetyArgs);
+  for (const char *Name :
+       {"plus", "minus", "increment", "decrement", "compound", "copy"})
+    EXPECT_NOT_PROVEN(Name);
+  // Within an array, a pointer stays in the same storage; leaving it is a
+  // Bounds violation.
+  EXPECT_THAT(lifetimes(obligationsOf("array")),
+              ElementsAre("lifetime@8:78=lifetime-safety",
+                          "lifetime@8:83=lifetime-safety"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyEscapes) {
+  extract(R"cpp(
+int *global;
+void later();
+int toGlobal() { int x = 0; int *p = &x; global = &x; later(); return *p; }
+int byReference() {
+  int x = 0;
+  int *p = &x;
+  auto l = [&x] {};
+  l();
+  return *p;
+}
+)cpp",
+          LifetimeSafetyArgs);
+  // `later` may end `x` through `global`, and `l` through its capture.
+  EXPECT_NOT_PROVEN("toGlobal");
+  EXPECT_NOT_PROVEN("byReference");
+}
+
 } // namespace

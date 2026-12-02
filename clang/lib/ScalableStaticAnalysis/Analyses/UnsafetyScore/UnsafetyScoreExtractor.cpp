@@ -12,6 +12,7 @@
 
 #include "SSAFAnalysesCommon.h"
 #include "UnsafetyScoreLibrary.h"
+#include "UnsafetyScoreLifetime.h"
 #include "UnsafetyScoreNonNull.h"
 #include "UnsafetyScoreSafeBuffers.h"
 #include "UnsafetyScoreToolchain.h"
@@ -130,9 +131,10 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
 public:
   ObligationCollector(ASTContext &Ctx, TrapOracle &Traps,
                       LibraryChecks &Library, SafeBuffersModel &SafeBuffers,
+                      LifetimeSafetyModel &Lifetimes,
                       UnsafetyScoreEntitySummary &Out)
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
-        SafeBuffers(SafeBuffers), Out(Out) {
+        SafeBuffers(SafeBuffers), Lifetimes(Lifetimes), Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
   }
@@ -152,6 +154,7 @@ public:
     Root = Contributor;
     Traps.enter(Contributor);
     NullObligations.clear();
+    LifetimeObligations.clear();
     TraverseDecl(Contributor);
     if (!FD)
       return;
@@ -163,6 +166,15 @@ public:
     for (auto [Site, Pointer, Index] : NullObligations)
       if (NonNull.contains(Site))
         Out.Obligations[Index].By = Mechanism::KnownNonNull;
+
+    Sites.clear();
+    for (auto [Site, Pointer, Index] : LifetimeObligations)
+      Sites.try_emplace(Site, Pointer);
+    const llvm::DenseSet<const Expr *> &Proven =
+        Lifetimes.findProvenDereferences(*FD, Sites);
+    for (auto [Site, Pointer, Index] : LifetimeObligations)
+      if (Proven.contains(Site))
+        Out.Obligations[Index].By = Mechanism::LifetimeSafety;
   }
 
   bool TraverseDecl(const Decl *D) override {
@@ -669,7 +681,11 @@ private:
     if (add(ObligationCategory::Null, Loc,
             Trapped ? Mechanism::Sanitizer : Mechanism::None))
       NullObligations.push_back({Site, Pointer, Out.Obligations.size() - 1});
-    add(ObligationCategory::Lifetime, Loc);
+    // Blocks are analyzed on their own, so the analysis of the contributor
+    // does not prove what they dereference.
+    if (add(ObligationCategory::Lifetime, Loc) && !EmittedElsewhere)
+      LifetimeObligations.push_back(
+          {Site, Pointer, Out.Obligations.size() - 1});
   }
 
   /// Adds the Overflow obligation of signed addition, subtraction,
@@ -771,11 +787,15 @@ private:
   TrapOracle &Traps;
   LibraryChecks &Library;
   SafeBuffersModel &SafeBuffers;
+  LifetimeSafetyModel &Lifetimes;
   UnsafetyScoreEntitySummary &Out;
   const NamedDecl *Root = nullptr;
   /// The Null obligations of the current contributor: the dereference, the
   /// pointer it dereferences, and the index of the obligation in Out.
   std::vector<std::tuple<const Expr *, const Expr *, size_t>> NullObligations;
+  /// The Lifetime obligations of the current contributor, likewise.
+  std::vector<std::tuple<const Expr *, const Expr *, size_t>>
+      LifetimeObligations;
   /// Dereferences that do not access the object, as `*p` in C's `&*p`.
   llvm::DenseSet<const Expr *> NotAccessed;
   /// Expressions whose value is loaded, or that are stored to.
@@ -798,12 +818,13 @@ private:
     TrapOracle Traps(Ctx, SummaryBuilder.getCodeGenOptions());
     LibraryChecks Library(Ctx);
     SafeBuffersModel SafeBuffers(Ctx, SummaryBuilder.getPreprocessor());
+    LifetimeSafetyModel Lifetimes(Ctx);
     extractAndAddSummaries(
         *this, SummaryBuilder, Ctx,
         [&](const std::vector<const NamedDecl *> &Decls) {
           auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
           ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers,
-                                        *Summary);
+                                        Lifetimes, *Summary);
           for (const NamedDecl *D : Decls)
             Collector.collect(D);
           return Summary;
