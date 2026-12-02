@@ -12,6 +12,7 @@
 
 #include "SSAFAnalysesCommon.h"
 #include "UnsafetyScoreNonNull.h"
+#include "UnsafetyScoreToolchain.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
@@ -125,8 +126,9 @@ bool isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx) {
 /// Collects the obligations of one contributor.
 class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
 public:
-  ObligationCollector(ASTContext &Ctx, UnsafetyScoreEntitySummary &Out)
-      : Ctx(Ctx), SM(Ctx.getSourceManager()), Out(Out) {
+  ObligationCollector(ASTContext &Ctx, TrapOracle &Traps,
+                      UnsafetyScoreEntitySummary &Out)
+      : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
   }
@@ -140,6 +142,7 @@ public:
     if (FD && FD->isImmediateFunction())
       return;
     Root = Contributor;
+    Traps.enter(Contributor);
     NullObligations.clear();
     TraverseDecl(Contributor);
     if (!FD)
@@ -151,7 +154,7 @@ public:
         findNonNullDereferences(*FD, Sites, Ctx);
     for (auto [Site, Pointer, Index] : NullObligations)
       if (NonNull.contains(Site))
-        discharge(Out.Obligations[Index], Mechanism::KnownNonNull);
+        Out.Obligations[Index].By = Mechanism::KnownNonNull;
   }
 
   bool TraverseDecl(const Decl *D) override {
@@ -170,6 +173,21 @@ public:
     if (const auto *VD = dyn_cast<VarDecl>(D); VD && isConstantInitialized(VD))
       return true;
     return ConstDynamicRecursiveASTVisitor::TraverseDecl(D);
+  }
+
+  // Default arguments are emitted where the function is called, and blocks
+  // in functions of their own.
+  bool TraverseParmVarDecl(const ParmVarDecl *D) override {
+    ++EmittedElsewhere;
+    bool Result = ConstDynamicRecursiveASTVisitor::TraverseParmVarDecl(D);
+    --EmittedElsewhere;
+    return Result;
+  }
+  bool TraverseBlockDecl(const BlockDecl *D) override {
+    ++EmittedElsewhere;
+    bool Result = ConstDynamicRecursiveASTVisitor::TraverseBlockDecl(D);
+    --EmittedElsewhere;
+    return Result;
   }
 
   // The body of a lambda belongs to its call operator, which is a contributor
@@ -253,20 +271,24 @@ public:
     const Expr *Sub = UO->getSubExpr();
     SourceLocation Loc = UO->getOperatorLoc();
     switch (UO->getOpcode()) {
-    case UO_AddrOf:
+    case UO_AddrOf: {
       // In C, `&*p` and `&p[i]` do not access the object.
-      if (!Ctx.getLangOpts().CPlusPlus) {
-        const Expr *Operand = Sub->IgnoreParens();
-        if (isa<ArraySubscriptExpr>(Operand) ||
-            (isa<UnaryOperator>(Operand) &&
-             cast<UnaryOperator>(Operand)->getOpcode() == UO_Deref))
-          NotAccessed.insert(Operand);
-      }
+      const Expr *Operand = Sub->IgnoreParens();
+      if (!Ctx.getLangOpts().CPlusPlus &&
+          (isa<ArraySubscriptExpr>(Operand) ||
+           (isa<UnaryOperator>(Operand) &&
+            cast<UnaryOperator>(Operand)->getOpcode() == UO_Deref)))
+        NotAccessed.insert(Operand);
       break;
+    }
     case UO_Deref:
+      // The null sanitizer checks `*p` where it is loaded or stored.
       if (Sub->getType()->isObjectPointerType() && !isArray(Sub) &&
           !isThis(Sub))
-        addDereference(UO, Sub, Loc);
+        addDereference(UO, Sub, Loc,
+                       LoadedOrStored.contains(UO) &&
+                           isCheckedAccess(UO->getType()) &&
+                           trappedBy(SanitizerKind::Null, Loc));
       break;
     case UO_PreInc:
     case UO_PreDec:
@@ -284,13 +306,13 @@ public:
       unsigned Computation =
           std::max(Ctx.getIntWidth(T), Ctx.getIntWidth(Ctx.IntTy));
       if (signedWidth(Sub) >= Computation)
-        add(ObligationCategory::Overflow, Loc);
+        addOverflow(Loc, T);
       break;
     }
     case UO_Minus:
       if (UO->getType()->isSignedIntegerType() &&
           signedWidth(Sub) >= Ctx.getIntWidth(UO->getType()))
-        add(ObligationCategory::Overflow, Loc);
+        addOverflow(Loc, UO->getType());
       break;
     default:
       break;
@@ -304,11 +326,13 @@ public:
     // The type the operation is computed in, after promotions and the usual
     // arithmetic conversions.
     QualType Computation = BO->getType();
+    if (BO->isAssignmentOp())
+      LoadedOrStored.insert(LHS->IgnoreParens());
     if (const auto *CAO = dyn_cast<CompoundAssignOperator>(BO)) {
       Computation = CAO->getComputationResultType();
       // The result is converted back to the type of the left-hand side.
       if (Computation->isRealFloatingType() && LHS->getType()->isIntegerType())
-        add(ObligationCategory::Conversion, BO->getOperatorLoc());
+        addConversion(BO->getOperatorLoc());
     }
     bool IsSigned = Computation->isSignedIntegerType();
     unsigned Width = IsSigned ? Ctx.getIntWidth(Computation) : 0;
@@ -324,12 +348,12 @@ public:
         add(ObligationCategory::Bounds, Loc, arithmeticStaysInArray(BO));
       else if (IsSigned &&
                std::max(signedWidth(LHS), signedWidth(RHS)) >= Width)
-        add(ObligationCategory::Overflow, Loc);
+        addOverflow(Loc, Computation, BO);
       break;
     case BO_Mul:
     case BO_MulAssign:
       if (IsSigned && signedWidth(LHS) + signedWidth(RHS) > Width)
-        add(ObligationCategory::Overflow, Loc);
+        addOverflow(Loc, Computation, BO);
       break;
     case BO_Div:
     case BO_Rem:
@@ -340,14 +364,21 @@ public:
       {
         std::optional<llvm::APSInt> Divisor = constantValue(RHS);
         if (!Divisor || Divisor->isZero())
-          add(ObligationCategory::DivByZero, Loc);
+          add(ObligationCategory::DivByZero, Loc,
+              trappedBy(SanitizerKind::IntegerDivideByZero, Loc)
+                  ? Mechanism::Sanitizer
+                  : Mechanism::None);
         // INT_MIN / -1 overflows.
         if (IsSigned && signedWidth(LHS) >= Width &&
             (Divisor ? Divisor->isAllOnes() && Divisor->isSigned()
                      : RHS->IgnoreParenImpCasts()
                            ->getType()
                            ->isSignedIntegerType()))
-          add(ObligationCategory::Overflow, Loc);
+          // -ftrapv does not check division.
+          add(ObligationCategory::Overflow, Loc,
+              trappedBySignedOverflowCheck(Computation, Loc, BO)
+                  ? Mechanism::Sanitizer
+                  : Mechanism::None);
         break;
       }
     case BO_Shl:
@@ -355,11 +386,18 @@ public:
     case BO_ShlAssign:
     case BO_ShrAssign:
       if (Computation->isIntegerType() && mayShiftBadly(BO, Computation))
-        add(ObligationCategory::Shift, Loc);
+        // -fwrapv drops the check of the shifted value.
+        add(ObligationCategory::Shift, Loc,
+            !Ctx.getLangOpts().isSignedOverflowDefined() &&
+                    trappedBy(SanitizerKind::ShiftBase |
+                                  SanitizerKind::ShiftExponent,
+                              Loc)
+                ? Mechanism::Sanitizer
+                : Mechanism::None);
       break;
     case BO_PtrMemI:
       if (!isThis(LHS))
-        addDereference(BO, LHS, Loc);
+        addDereference(BO, LHS, Loc, /*Trapped=*/false);
       [[fallthrough]];
     case BO_PtrMemD:
       // The member pointer may be null.
@@ -375,10 +413,22 @@ public:
     const Expr *Base = E->getBase();
     if (!Base->getType()->isObjectPointerType())
       return true;
-    add(ObligationCategory::Bounds, E->getRBracketLoc(),
-        indexesWithinArray(Base, E->getIdx(), /*Negate=*/false));
+    SourceLocation Loc = E->getRBracketLoc();
+    Mechanism Bounds = indexesWithinArray(Base, E->getIdx(), /*Negate=*/false);
+    // The bounds sanitizer checks indexing into an array of known size where
+    // the element is loaded or stored (elsewhere it allows one past the
+    // end), but not into one that may be a flexible array member.
+    if (Bounds == Mechanism::None && arrayTypeOf(Base) &&
+        LoadedOrStored.contains(E) &&
+        !Base->IgnoreParenImpCasts()->isFlexibleArrayMemberLike(
+            Ctx, Ctx.getLangOpts().getStrictFlexArraysLevel()) &&
+        trappedBy(SanitizerKind::ArrayBounds, Loc))
+      Bounds = Mechanism::Sanitizer;
+    add(ObligationCategory::Bounds, Loc, Bounds);
+    // The null sanitizer checks the address of the element, which is not null
+    // when a null pointer is indexed by anything but zero.
     if (!isArray(Base))
-      addDereference(E, Base, E->getRBracketLoc());
+      addDereference(E, Base, Loc, /*Trapped=*/false);
     return true;
   }
 
@@ -387,18 +437,29 @@ public:
     // Naming a static member does not access the object.
     const ValueDecl *Member = E->getMemberDecl();
     const auto *Method = dyn_cast<CXXMethodDecl>(Member);
-    bool AccessesObject = isa<FieldDecl, IndirectFieldDecl>(Member) ||
-                          (Method && Method->isInstance());
-    if (E->isArrow() && AccessesObject &&
+    bool IsField = isa<FieldDecl, IndirectFieldDecl>(Member);
+    if (!E->isArrow()) {
+      LoadedOrStored.insert(Base->IgnoreParens());
+      return true;
+    }
+    if ((IsField || (Method && Method->isInstance())) &&
         Base->getType()->isObjectPointerType() && !isArray(Base) &&
-        !isThis(Base) && !isOverloadedArrow(Base))
-      addDereference(E, Base, E->getOperatorLoc());
+        !isThis(Base) && !isOverloadedArrow(Base)) {
+      // The null sanitizer checks the base of a field access.
+      SourceLocation Loc = E->getOperatorLoc();
+      addDereference(E, Base, Loc,
+                     IsField &&
+                         isCheckedAccess(Base->getType()->getPointeeType()) &&
+                         trappedBy(SanitizerKind::Null, Loc));
+    }
     return true;
   }
 
   bool VisitCastExpr(const CastExpr *CE) override {
+    if (CE->getCastKind() == CK_LValueToRValue)
+      LoadedOrStored.insert(CE->getSubExpr()->IgnoreParens());
     if (CE->getCastKind() == CK_FloatingToIntegral)
-      add(ObligationCategory::Conversion, CE->getExprLoc());
+      addConversion(CE->getExprLoc());
     return true;
   }
 
@@ -499,19 +560,69 @@ private:
                                   BO->getOpcode() == BO_SubAssign);
   }
 
-  /// Adds the obligations of \p Site dereferencing \p Pointer.
-  void addDereference(const Expr *Site, const Expr *Pointer,
-                      SourceLocation Loc) {
+  /// Adds the obligations of \p Site dereferencing \p Pointer. \p Trapped
+  /// is whether the null sanitizer stops the program if it is null.
+  void addDereference(const Expr *Site, const Expr *Pointer, SourceLocation Loc,
+                      bool Trapped) {
     if (NotAccessed.contains(Site))
       return;
-    if (add(ObligationCategory::Null, Loc))
+    if (add(ObligationCategory::Null, Loc,
+            Trapped ? Mechanism::Sanitizer : Mechanism::None))
       NullObligations.push_back({Site, Pointer, Out.Obligations.size() - 1});
     add(ObligationCategory::Lifetime, Loc);
   }
 
-  static void discharge(Obligation &O, Mechanism By) {
-    O.Result = Verdict::Discharged;
-    O.By = By;
+  /// Adds the Overflow obligation of signed addition, subtraction,
+  /// multiplication, negation or increment computed in \p T, unless -fwrapv
+  /// defines them. \p BO is the operation, if it is binary.
+  void addOverflow(SourceLocation Loc, QualType T,
+                   const BinaryOperator *BO = nullptr) {
+    if (Ctx.getLangOpts().isSignedOverflowDefined())
+      return;
+    Mechanism By = Mechanism::None;
+    if (trappedBySignedOverflowCheck(T, Loc, BO))
+      By = Mechanism::Sanitizer;
+    // An excluded overflow pattern is not checked by -ftrapv either.
+    else if (Traps.trappedByTrapv() &&
+             !(BO && BO->hasExcludedOverflowPattern()))
+      By = Mechanism::Trapv;
+    add(ObligationCategory::Overflow, Loc, By);
+  }
+
+  /// \returns whether the signed-integer-overflow sanitizer stops the
+  /// program when the operation \p BO (null for a unary one), computed in
+  /// \p T at \p Loc, overflows.
+  bool trappedBySignedOverflowCheck(QualType T, SourceLocation Loc,
+                                    const BinaryOperator *BO) const {
+    // Atomic compound assignments, excluded overflow patterns and ignored
+    // types are not checked.
+    if (BO && (BO->hasExcludedOverflowPattern() ||
+               BO->getLHS()->getType()->isAtomicType()))
+      return false;
+    return !Ctx.isTypeIgnoredBySanitizer(SanitizerKind::SignedIntegerOverflow,
+                                         T) &&
+           trappedBy(SanitizerKind::SignedIntegerOverflow, Loc);
+  }
+
+  void addConversion(SourceLocation Loc) {
+    add(ObligationCategory::Conversion, Loc,
+        trappedBy(SanitizerKind::FloatCastOverflow, Loc) ? Mechanism::Sanitizer
+                                                         : Mechanism::None);
+  }
+
+  /// \returns whether the sanitizer checks \p Kinds stop the program at
+  /// \p Loc. Code that is emitted elsewhere than in the function it is
+  /// written in (default arguments, blocks) is assumed not to be checked.
+  bool trappedBy(SanitizerMask Kinds, SourceLocation Loc) const {
+    return !EmittedElsewhere && Traps.trappedBySanitizer(Kinds, Loc);
+  }
+
+  /// \returns whether the null sanitizer checks loads and stores of an object
+  /// of type \p T.
+  static bool isCheckedAccess(QualType T) {
+    return !T.isVolatileQualified() && !T->isAnyComplexType() &&
+           !T->isArrayType() && !T->isAtomicType() &&
+           T.getAddressSpace() == LangAS::Default;
   }
 
   /// \returns whether the obligation was added, i.e. it has a location.
@@ -527,8 +638,7 @@ private:
     Obligation O{Category, fileIndex(FID), SM.getLineNumber(FID, Offset),
                  SM.getColumnNumber(FID, Offset)};
     O.Ordinal = Ordinals[{O.Category, O.File, O.Line, O.Column}]++;
-    if (By != Mechanism::None)
-      discharge(O, By);
+    O.By = By;
     Out.Obligations.push_back(O);
     return true;
   }
@@ -558,6 +668,7 @@ private:
 
   ASTContext &Ctx;
   const SourceManager &SM;
+  TrapOracle &Traps;
   UnsafetyScoreEntitySummary &Out;
   const NamedDecl *Root = nullptr;
   /// The Null obligations of the current contributor: the dereference, the
@@ -565,6 +676,10 @@ private:
   std::vector<std::tuple<const Expr *, const Expr *, size_t>> NullObligations;
   /// Dereferences that do not access the object, as `*p` in C's `&*p`.
   llvm::DenseSet<const Expr *> NotAccessed;
+  /// Expressions whose value is loaded, or that are stored to.
+  llvm::DenseSet<const Expr *> LoadedOrStored;
+  /// How many enclosing default arguments and blocks there are.
+  unsigned EmittedElsewhere = 0;
   llvm::DenseMap<FileID, unsigned> FileIndices;
   llvm::StringMap<unsigned> PathIndices;
   llvm::DenseMap<std::tuple<ObligationCategory, unsigned, unsigned, unsigned>,
@@ -578,11 +693,12 @@ public:
 
 private:
   void HandleTranslationUnit(ASTContext &Ctx) override {
+    TrapOracle Traps(Ctx, SummaryBuilder.getCodeGenOptions());
     extractAndAddSummaries(
         *this, SummaryBuilder, Ctx,
-        [&Ctx](const std::vector<const NamedDecl *> &Decls) {
+        [&Ctx, &Traps](const std::vector<const NamedDecl *> &Decls) {
           auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
-          ObligationCollector Collector(Ctx, *Summary);
+          ObligationCollector Collector(Ctx, Traps, *Summary);
           for (const NamedDecl *D : Decls)
             Collector.collect(D);
           return Summary;

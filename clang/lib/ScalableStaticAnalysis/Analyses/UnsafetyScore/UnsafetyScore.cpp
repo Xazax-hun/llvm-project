@@ -35,12 +35,28 @@ llvm::StringRef ssaf::toString(ObligationCategory C) {
   llvm_unreachable("unknown ObligationCategory");
 }
 
+Verdict ssaf::getVerdict(Mechanism M) {
+  switch (M) {
+  case Mechanism::None:
+    return Verdict::Unsafe;
+  case Mechanism::KnownNonNull:
+  case Mechanism::ConstantIndex:
+    return Verdict::Discharged;
+  case Mechanism::Sanitizer:
+  case Mechanism::Trapv:
+    return Verdict::Trapped;
+  }
+  llvm_unreachable("unknown Mechanism");
+}
+
 llvm::StringRef ssaf::toString(Verdict V) {
   switch (V) {
   case Verdict::Unsafe:
     return "unsafe";
   case Verdict::Discharged:
     return "discharged";
+  case Verdict::Trapped:
+    return "trapped";
   }
   llvm_unreachable("unknown Verdict");
 }
@@ -53,6 +69,10 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "known-non-null";
   case Mechanism::ConstantIndex:
     return "constant-index";
+  case Mechanism::Sanitizer:
+    return "sanitizer";
+  case Mechanism::Trapv:
+    return "trapv";
   }
   llvm_unreachable("unknown Mechanism");
 }
@@ -71,17 +91,12 @@ ssaf::categoryFromString(llvm::StringRef Name) {
       .Default(std::nullopt);
 }
 
-std::optional<Verdict> ssaf::verdictFromString(llvm::StringRef Name) {
-  return llvm::StringSwitch<std::optional<Verdict>>(Name)
-      .Case("unsafe", Verdict::Unsafe)
-      .Case("discharged", Verdict::Discharged)
-      .Default(std::nullopt);
-}
-
 std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
   return llvm::StringSwitch<std::optional<Mechanism>>(Name)
       .Case("none", Mechanism::None)
       .Case("known-non-null", Mechanism::KnownNonNull)
       .Case("constant-index", Mechanism::ConstantIndex)
+      .Case("sanitizer", Mechanism::Sanitizer)
+      .Case("trapv", Mechanism::Trapv)
       .Default(std::nullopt);
 }
