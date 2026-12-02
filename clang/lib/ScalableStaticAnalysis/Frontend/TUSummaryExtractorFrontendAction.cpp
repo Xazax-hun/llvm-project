@@ -137,6 +137,7 @@ std::unique_ptr<TUSummaryRunner> TUSummaryRunner::create(CompilerInstance &CI) {
   std::unique_ptr<TUSummaryRunner> Runner{new TUSummaryRunner{
       CI.getTarget().getTriple(), makeFormat(FormatName), Opts}};
   Runner->Builder.setCodeGenOptions(&CI.getCodeGenOpts());
+  Runner->Builder.setPreprocessor(&CI.getPreprocessor());
   return Runner;
 }
 
