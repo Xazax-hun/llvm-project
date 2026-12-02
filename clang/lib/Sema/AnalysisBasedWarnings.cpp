@@ -3044,16 +3044,6 @@ public:
   }
 };
 
-// CFG build options for running the lifetime safety analysis on a function.
-static void setLifetimeSafetyCFGBuildOptions(AnalysisDeclContext &AC) {
-  AC.getCFGBuildOptions().PruneTriviallyFalseEdges = true;
-  AC.getCFGBuildOptions().AddLifetime = true;
-  AC.getCFGBuildOptions().AddParameterLifetimes = true;
-  AC.getCFGBuildOptions().AddInitializers = true;
-  AC.getCFGBuildOptions().AddCXXDefaultInitExprInCtors = true;
-  AC.getCFGBuildOptions().setAllAlwaysAdd();
-}
-
 // Returns true when analysis-based warnings should be skipped for D: warnings
 // are ignored, D is in a suppressed system header, or D is in a dependent
 // context (which is handled later at instantiation time).
@@ -3082,7 +3072,7 @@ LifetimeSafetyTUAnalysis(Sema &S, TranslationUnitDecl *TU,
     if (!FD)
       continue;
     AnalysisDeclContext AC(nullptr, FD);
-    setLifetimeSafetyCFGBuildOptions(AC);
+    lifetimes::setLifetimeSafetyCFGBuildOptions(AC.getCFGBuildOptions());
     if (AC.getCFG())
       runLifetimeSafetyAnalysis(AC, &SemaHelper,
                                 lifetimes::GetLifetimeSafetyOpts(S, FD),
@@ -3193,7 +3183,7 @@ void clang::sema::AnalysisBasedWarnings::IssueWarningsForImplicitFunction(
   }
 
   AnalysisDeclContext AC(/*AnalysisDeclContextManager=*/nullptr, D);
-  setLifetimeSafetyCFGBuildOptions(AC);
+  lifetimes::setLifetimeSafetyCFGBuildOptions(AC.getCFGBuildOptions());
 
   lifetimes::LifetimeSafetySemaHelperImpl SemaHelper(S);
   if (AC.getCFG())
@@ -3263,7 +3253,7 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
       .setAlwaysAdd(Stmt::UnaryOperatorClass);
   }
   if (EnableLifetimeSafetyAnalysis)
-    AC.getCFGBuildOptions().AddLifetime = true;
+    lifetimes::setLifetimeSafetyCFGBuildOptions(AC.getCFGBuildOptions());
 
   // Install the logical handler.
   std::optional<LogicalErrorHandler> LEH;
