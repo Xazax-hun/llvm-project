@@ -6,7 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Collects the obligations of every contributor in a translation unit.
+// Collects the obligations of every contributor in a translation unit, the
+// calls it makes, and the functions whose address it takes.
 //
 //===----------------------------------------------------------------------===//
 
@@ -14,6 +15,7 @@
 #include "UnsafetyScoreLibrary.h"
 #include "UnsafetyScoreLifetime.h"
 #include "UnsafetyScoreNonNull.h"
+#include "UnsafetyScoreParameters.h"
 #include "UnsafetyScoreSafeBuffers.h"
 #include "UnsafetyScoreToolchain.h"
 #include "UnsafetyScoreWebKit.h"
@@ -25,18 +27,22 @@
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/ExprConcepts.h"
+#include "clang/AST/StmtCXX.h"
 #include "clang/AST/TypeLoc.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/ExtractorRegistry.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/TUSummaryExtractor.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/Path.h"
 #include <algorithm>
 #include <memory>
+#include <set>
 #include <tuple>
 
 using namespace clang;
@@ -127,18 +133,296 @@ bool isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx) {
   }
 }
 
+/// \returns the expression naming the function a call calls, if it names
+/// one, as `f` in `(&f)(x)` or `obj.f(x)`.
+const Expr *getCalleeReference(const Expr *Callee) {
+  while (true) {
+    Callee = Callee->IgnoreParenImpCasts();
+    if (const auto *Subst = dyn_cast<SubstNonTypeTemplateParmExpr>(Callee)) {
+      Callee = Subst->getReplacement();
+      continue;
+    }
+    if (const auto *UO = dyn_cast<UnaryOperator>(Callee);
+        UO && (UO->getOpcode() == UO_AddrOf || UO->getOpcode() == UO_Deref)) {
+      Callee = UO->getSubExpr();
+      continue;
+    }
+    return Callee;
+  }
+}
+
+/// \returns the function \p E names, if it names one other than as the
+/// callee of a call: it may be called where no call shows it.
+const FunctionDecl *getNamedFunction(const Expr *E) {
+  if (const auto *DRE = dyn_cast<DeclRefExpr>(E))
+    return dyn_cast<FunctionDecl>(DRE->getDecl());
+  // Only a static member function may be named through an object without
+  // being called.
+  if (const auto *ME = dyn_cast<MemberExpr>(E))
+    if (const auto *MD = dyn_cast<CXXMethodDecl>(ME->getMemberDecl());
+        MD && MD->isStatic())
+      return MD;
+  return nullptr;
+}
+
+/// Finds the functions named in code that is not evaluated at run time, e.g.
+/// the initializer of a constexpr variable, where they may still be named
+/// to take their address.
+class FunctionReferenceFinder : public ConstDynamicRecursiveASTVisitor {
+public:
+  explicit FunctionReferenceFinder(
+      llvm::function_ref<void(const FunctionDecl *)> Found)
+      : Found(Found) {
+    ShouldVisitTemplateInstantiations = true;
+  }
+
+  bool VisitCallExpr(const CallExpr *Call) override {
+    Callees.insert(getCalleeReference(Call->getCallee()));
+    return true;
+  }
+  bool VisitDeclRefExpr(const DeclRefExpr *E) override { return visit(E); }
+  bool VisitMemberExpr(const MemberExpr *E) override { return visit(E); }
+
+private:
+  bool visit(const Expr *E) {
+    if (const FunctionDecl *FD = getNamedFunction(E); FD && !Callees.count(E))
+      Found(FD);
+    return true;
+  }
+
+  llvm::function_ref<void(const FunctionDecl *)> Found;
+  llvm::DenseSet<const Expr *> Callees;
+};
+
+/// \returns whether \p FD is the call operator of a type-erased callable,
+/// as `std::function`, whose callee is not known.
+bool isTypeErasedCall(const FunctionDecl *FD) {
+  const auto *MD = dyn_cast<CXXMethodDecl>(FD);
+  if (!MD || MD->getOverloadedOperator() != OO_Call)
+    return false;
+  const CXXRecordDecl *RD = MD->getParent();
+  if (lifetimes::isStdCallableWrapperType(RD))
+    return true;
+  return RD->isInStdNamespace() && RD->getIdentifier() &&
+         llvm::is_contained({"copyable_function", "function_ref"},
+                            RD->getName());
+}
+
+/// \returns whether a value of type \p T is a pointer to an object, or a
+/// reference to one.
+bool isPointerLike(QualType T) {
+  if (const auto *Ref = T->getAs<ReferenceType>())
+    T = Ref->getPointeeType();
+  return T->isObjectPointerType();
+}
+
+bool isLambdaCallOperator(const FunctionDecl *FD) {
+  const auto *MD = dyn_cast<CXXMethodDecl>(FD);
+  return MD && MD->getParent()->isLambda() &&
+         MD->getOverloadedOperator() == OO_Call;
+}
+
+/// \returns whether \p FD may export obligations: it has a parameter that
+/// is a pointer or a reference to one, is annotated
+/// `[[clang::unsafe_buffer_usage]]`, or is the call operator of a lambda,
+/// whose captures may be what it dereferences.
+bool mayExport(const FunctionDecl *FD) {
+  return FD->hasAttr<UnsafeBufferUsageAttr>() || isLambdaCallOperator(FD) ||
+         llvm::any_of(FD->parameters(), [](const ParmVarDecl *P) {
+           return isPointerLike(P->getType());
+         });
+}
+
+/// \returns the value of the argument \p Arg, or of the pointer it
+/// designates if it is bound to a reference to a pointer.
+const Expr *getArgumentValue(const Expr *Arg) {
+  Arg = Arg->IgnoreParens();
+  if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(Arg))
+    Arg = MTE->getSubExpr()->IgnoreParens();
+  return Arg;
+}
+
+/// Finds what code in system headers may call outside system headers.
+class SystemCodeScanner {
+public:
+  explicit SystemCodeScanner(const SourceManager &SM) : SM(SM) {}
+
+  /// \returns the functions outside system headers that may export
+  /// obligations (see mayExport) and that the function \p FD of a system
+  /// header calls or names, directly or through other such functions.
+  const llvm::SmallVector<const FunctionDecl *, 4> &
+  reach(const FunctionDecl *FD) {
+    auto [It, Inserted] = Reached.try_emplace(FD);
+    if (!Inserted)
+      return It->second;
+    llvm::SmallVector<const FunctionDecl *, 4> Result;
+    llvm::SmallPtrSet<const FunctionDecl *, 16> Visited{FD};
+    llvm::SmallSetVector<const FunctionDecl *, 4> Found;
+    llvm::SmallVector<const FunctionDecl *, 16> Worklist{FD};
+    while (!Worklist.empty()) {
+      const Edges &E = scan(Worklist.pop_back_val());
+      Found.insert_range(E.User);
+      for (const FunctionDecl *System : E.System)
+        if (Visited.insert(System).second)
+          Worklist.push_back(System);
+    }
+    Result.assign(Found.begin(), Found.end());
+    return Reached[FD] = std::move(Result);
+  }
+
+  bool isSystem(const Decl *D) const {
+    return SM.isInSystemHeader(D->getLocation());
+  }
+
+private:
+  struct Edges {
+    llvm::SmallVector<const FunctionDecl *, 4> User;
+    llvm::SmallVector<const FunctionDecl *, 4> System;
+  };
+
+  class Finder : public ConstDynamicRecursiveASTVisitor {
+  public:
+    Finder(SystemCodeScanner &S, Edges &Out) : S(S), Out(Out) {
+      ShouldVisitImplicitCode = true;
+    }
+    bool VisitCallExpr(const CallExpr *Call) override {
+      add(Call->getDirectCallee());
+      return true;
+    }
+    bool VisitCXXConstructExpr(const CXXConstructExpr *E) override {
+      add(E->getConstructor());
+      return true;
+    }
+    bool VisitDeclRefExpr(const DeclRefExpr *E) override {
+      add(dyn_cast<FunctionDecl>(E->getDecl()));
+      return true;
+    }
+    bool VisitMemberExpr(const MemberExpr *E) override {
+      add(dyn_cast<FunctionDecl>(E->getMemberDecl()));
+      return true;
+    }
+
+  private:
+    void add(const FunctionDecl *FD) {
+      if (!FD)
+        return;
+      if (!S.isSystem(FD)) {
+        if (mayExport(FD))
+          Out.User.push_back(FD);
+        return;
+      }
+      if (const FunctionDecl *Def = FD->getDefinition())
+        Out.System.push_back(Def);
+    }
+    SystemCodeScanner &S;
+    Edges &Out;
+  };
+
+  const Edges &scan(const FunctionDecl *FD) {
+    auto [It, Inserted] = Scanned.try_emplace(FD);
+    if (Inserted)
+      if (const FunctionDecl *Def = FD->getDefinition();
+          Def && Def->doesThisDeclarationHaveABody()) {
+        Edges E;
+        Finder(*this, E).TraverseDecl(Def);
+        Scanned[FD] = std::move(E);
+      }
+    return Scanned[FD];
+  }
+
+  const SourceManager &SM;
+  llvm::DenseMap<const FunctionDecl *, Edges> Scanned;
+  llvm::DenseMap<const FunctionDecl *,
+                 llvm::SmallVector<const FunctionDecl *, 4>>
+      Reached;
+};
+
+/// \returns the type of the function \p Call calls through a pointer.
+const FunctionProtoType *getIndirectPrototype(const CallExpr *Call) {
+  QualType T = Call->getCallee()->getType();
+  if (const auto *P = T->getAs<PointerType>())
+    T = P->getPointeeType();
+  else if (const auto *B = T->getAs<BlockPointerType>())
+    T = B->getPointeeType();
+  else if (const auto *M = T->getAs<MemberPointerType>())
+    T = M->getPointeeType();
+  else if (T->isSpecificPlaceholderType(BuiltinType::BoundMember))
+    T = Expr::findBoundMemberType(Call->getCallee());
+  return T.isNull() ? nullptr : T->getAs<FunctionProtoType>();
+}
+
+/// \returns how many levels of indirection a value of type \p T has:
+/// pointers to objects, references, and views (gsl::Pointer types), and
+/// those of the fields and bases of a class held by value.
+unsigned getIndirectionLevels(QualType T, unsigned Depth = 0) {
+  unsigned Levels = 0;
+  while (true) {
+    if (const auto *Ref = T->getAs<ReferenceType>())
+      T = Ref->getPointeeType();
+    else if (T->isObjectPointerType())
+      T = T->getPointeeType();
+    else
+      break;
+    ++Levels;
+  }
+  // What a view, or what a pointer to a class, refers to is not known from
+  // its type.
+  if (lifetimes::isGslPointerType(T))
+    return Levels + 1;
+  if (Levels || Depth > 4)
+    return Levels;
+  const RecordDecl *RD = T->getAsRecordDecl();
+  if (!RD || !(RD = RD->getDefinition()))
+    return 0;
+  for (const FieldDecl *F : RD->fields())
+    Levels += getIndirectionLevels(F->getType(), Depth + 1);
+  if (const auto *CRD = dyn_cast<CXXRecordDecl>(RD))
+    for (const CXXBaseSpecifier &B : CRD->bases())
+      Levels += getIndirectionLevels(B.getType(), Depth + 1);
+  return Levels;
+}
+
 /// Collects the obligations of one contributor.
 class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
+  /// An argument of a call, as it is known while traversing.
+  struct PendingArgument {
+    const Expr *Arg;
+    /// The parameter it initializes, and its type.
+    unsigned Param;
+    QualType ParamType;
+    /// Whether passing null stops the program.
+    bool TrapsOnNull;
+  };
+  /// A call recorded in Out.Calls, whose arguments are yet to be decided.
+  struct PendingCall {
+    /// Its index in Out.Calls.
+    size_t Index = 0;
+    /// The call or construction.
+    const Expr *Call = nullptr;
+    const Expr *FullExpression = nullptr;
+    /// Whether it is in a default argument or block.
+    bool EmittedElsewhere = false;
+    llvm::SmallVector<PendingArgument, 4> Args;
+  };
+
 public:
-  ObligationCollector(ASTContext &Ctx, TrapOracle &Traps,
-                      LibraryChecks &Library, SafeBuffersModel &SafeBuffers,
-                      LifetimeSafetyModel &Lifetimes, SaferCppModel &SaferCpp,
-                      UnsafetyScoreEntitySummary &Out)
+  ObligationCollector(
+      ASTContext &Ctx, TrapOracle &Traps, LibraryChecks &Library,
+      SafeBuffersModel &SafeBuffers, LifetimeSafetyModel &Lifetimes,
+      SaferCppModel &SaferCpp, SystemCodeScanner &System,
+      llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity,
+      UnsafetyScoreEntitySummary &Out)
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
         SafeBuffers(SafeBuffers), Lifetimes(Lifetimes), SaferCpp(SaferCpp),
-        Out(Out) {
+        System(System), AddEntity(AddEntity), Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
+  }
+
+  /// Completes the summary once every declaration of the contributor is
+  /// collected.
+  void finish() {
+    Out.AddressTaken.assign(AddressTaken.begin(), AddressTaken.end());
   }
 
   void collect(const NamedDecl *Contributor) {
@@ -157,27 +441,49 @@ public:
     Traps.enter(Contributor);
     NullObligations.clear();
     LifetimeObligations.clear();
+    BoundsObligations.clear();
     FullExpressionOf.clear();
     CallOn.clear();
+    PendingCalls.clear();
+    size_t FirstObligation = Out.Obligations.size();
     TraverseDecl(Contributor);
-    if (!FD)
-      return;
+    // The initializers Sema adds (of bases and members a constructor does
+    // not initialize itself) make calls too. Those of default member
+    // initializers are charged to the class.
+    if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(Contributor))
+      for (const CXXCtorInitializer *Init : Ctor->inits())
+        if (!Init->isWritten())
+          TraverseStmt(Init->getInit());
+
     DereferenceSites Sites;
     for (auto [Site, Pointer, Index] : NullObligations)
       Sites.try_emplace(Site, Pointer);
-    llvm::DenseSet<const Expr *> NonNull =
-        findNonNullDereferences(*FD, Sites, Ctx);
+    // What the calls know about their pointer arguments.
+    llvm::SmallVector<const Expr *> Values;
+    llvm::SmallVector<std::pair<const Expr *, const Expr *>> Borrows;
+    for (const PendingCall &Call : PendingCalls)
+      for (const PendingArgument &Arg : Call.Args)
+        if (isPointerLike(Arg.ParamType)) {
+          Values.push_back(getArgumentValue(Arg.Arg));
+          if (!Call.EmittedElsewhere)
+            Borrows.push_back({Call.Call, Arg.Arg});
+        }
+    NonNullResults NonNull = analyzeNonNull(FD, Sites, Values, Ctx);
+    ParameterOrigins Origins(FD);
+    if (!FD) {
+      finishCalls(nullptr, NonNull, nullptr, Origins);
+      return;
+    }
     for (auto [Site, Pointer, Index] : NullObligations)
-      if (NonNull.contains(Site))
+      if (NonNull.Dereferences.contains(Site))
         Out.Obligations[Index].By = Mechanism::KnownNonNull;
 
     Sites.clear();
     for (auto [Site, Pointer, Index] : LifetimeObligations)
       Sites.try_emplace(Site, Pointer);
-    const llvm::DenseSet<const Expr *> &Proven =
-        Lifetimes.findProvenDereferences(*FD, Sites);
+    const LifetimeProofs &Proven = Lifetimes.findProven(*FD, Sites, Borrows);
     for (auto [Site, Pointer, Index] : LifetimeObligations)
-      if (Proven.contains(Site))
+      if (Proven.Dereferences.contains(Site))
         Out.Obligations[Index].By = Mechanism::LifetimeSafety;
 
     // What WebKit's checkers would decide matters only for what nothing
@@ -188,6 +494,9 @@ public:
             *FD,
             {Site, Pointer, FullExpressionOf.lookup(Site), CallOn.lookup(Site)},
             Out.Obligations[Index]);
+
+    exportObligations(*FD, Origins, FirstObligation);
+    finishCalls(FD, NonNull, &Proven, Origins);
   }
 
   // Tracks the full-expression being traversed: an expression whose parent
@@ -219,7 +528,7 @@ public:
         return true;
     }
     if (const auto *VD = dyn_cast<VarDecl>(D); VD && isConstantInitialized(VD))
-      return true;
+      return findFunctionReferences(VD->getInit());
     // The Safe Buffers model reports the operations of the contributor, and
     // of the blocks and default member initializers that are charged to it,
     // before they are visited.
@@ -231,6 +540,10 @@ public:
   // Default arguments are emitted where the function is called, and blocks
   // in functions of their own.
   bool TraverseParmVarDecl(const ParmVarDecl *D) override {
+    // A default argument is traversed in the declaration that writes it, so
+    // it is collected once however many redeclarations there are.
+    if (D->hasInheritedDefaultArg())
+      return true;
     ++EmittedElsewhere;
     bool Result = ConstDynamicRecursiveASTVisitor::TraverseParmVarDecl(D);
     --EmittedElsewhere;
@@ -246,6 +559,9 @@ public:
   // The body of a lambda belongs to its call operator, which is a contributor
   // of its own. Only the captures are initialized where the lambda appears.
   bool TraverseLambdaExpr(const LambdaExpr *L) override {
+    // A lambda that is not called at once may be called anywhere.
+    if (!CalledAtOnce.contains(L))
+      addCallOperators(L->getLambdaClass());
     for (const Expr *Init : L->capture_inits())
       if (!TraverseStmt(Init))
         return false;
@@ -275,7 +591,13 @@ public:
         return false;
     return TraverseTypeLoc(TL.getReturnLoc());
   }
-  bool TraverseTemplateArgumentLoc(const TemplateArgumentLoc &) override {
+  bool TraverseTemplateArgumentLoc(const TemplateArgumentLoc &TAL) override {
+    if (TAL.getArgument().getKind() == TemplateArgument::Expression)
+      return findFunctionReferences(TAL.getSourceExpression());
+    if (TAL.getArgument().getKind() == TemplateArgument::Declaration)
+      if (const auto *Fn =
+              dyn_cast<FunctionDecl>(TAL.getArgument().getAsDecl()))
+        addAddressTaken(Fn);
     return true;
   }
   bool TraverseStaticAssertDecl(const StaticAssertDecl *) override {
@@ -297,7 +619,9 @@ public:
       const ConceptSpecializationExpr *) override {
     return true;
   }
-  bool TraverseConstantExpr(const ConstantExpr *) override { return true; }
+  bool TraverseConstantExpr(const ConstantExpr *E) override {
+    return findFunctionReferences(E);
+  }
   bool TraverseGenericSelectionExpr(const GenericSelectionExpr *E) override {
     if (E->isResultDependent())
       return true;
@@ -349,7 +673,7 @@ public:
     case UO_PostDec: {
       QualType T = Sub->getType();
       if (T->isObjectPointerType()) {
-        addBounds(UO, Loc);
+        addBounds(UO, Loc, Mechanism::None, Sub);
         break;
       }
       // An operand narrower than int is incremented after promotion and
@@ -398,7 +722,7 @@ public:
     case BO_SubAssign:
       if (LHS->getType()->isObjectPointerType() ||
           RHS->getType()->isObjectPointerType())
-        addBounds(BO, Loc, arithmeticStaysInArray(BO));
+        addBounds(BO, Loc, arithmeticStaysInArray(BO), offsetPointer(BO));
       else if (IsSigned &&
                std::max(signedWidth(LHS), signedWidth(RHS)) >= Width)
         addOverflow(Loc, Computation, BO);
@@ -477,7 +801,7 @@ public:
             Ctx, Ctx.getLangOpts().getStrictFlexArraysLevel()) &&
         trappedBy(SanitizerKind::ArrayBounds, Loc))
       Bounds = Mechanism::Sanitizer;
-    addBounds(E, Loc, Bounds);
+    addBounds(E, Loc, Bounds, Base);
     // The null sanitizer checks the address of the element, which is not null
     // when a null pointer is indexed by anything but zero.
     if (!isArray(Base))
@@ -491,6 +815,7 @@ public:
     const ValueDecl *Member = E->getMemberDecl();
     const auto *Method = dyn_cast<CXXMethodDecl>(Member);
     bool IsField = isa<FieldDecl, IndirectFieldDecl>(Member);
+    noteFunctionReference(E);
     if (!E->isArrow()) {
       LoadedOrStored.insert(Base->IgnoreParens());
       return true;
@@ -533,14 +858,33 @@ public:
     // keys whichever operator it instantiates with.
     const auto *Op = dyn_cast<CXXOperatorCallExpr>(Call);
     SourceLocation Loc = Op ? Op->getOperatorLoc() : Call->getExprLoc();
-    if (!addLibraryPrecondition(Call, Loc))
-      addSafeBuffersObligation(Call, Loc);
+    std::optional<unsigned> Contract;
+    if (!addLibraryPrecondition(Call, Loc) &&
+        addSafeBuffersObligation(Call, Loc))
+      Contract = contractOf(Call->getDirectCallee());
+    // The callee is named to be called, not to take its address.
+    CalleeReferences.insert(getCalleeReference(Call->getCallee()));
+    if (Op && Op->getOperator() == OO_Call && Op->getNumArgs())
+      if (const auto *L = dyn_cast<LambdaExpr>(Op->getArg(0)
+                                                   ->IgnoreImplicit()
+                                                   ->IgnoreParens()
+                                                   ->IgnoreImplicit()))
+        CalledAtOnce.insert(L);
+    addCall(Call, Loc, Contract);
     return true;
   }
 
   bool VisitCXXConstructExpr(const CXXConstructExpr *Construct) override {
-    if (!addLibraryPrecondition(Construct, Construct->getExprLoc()))
-      addSafeBuffersObligation(Construct, Construct->getExprLoc());
+    std::optional<unsigned> Contract;
+    if (!addLibraryPrecondition(Construct, Construct->getExprLoc()) &&
+        addSafeBuffersObligation(Construct, Construct->getExprLoc()))
+      Contract = contractOf(Construct->getConstructor());
+    addConstruction(Construct, Contract);
+    return true;
+  }
+
+  bool VisitDeclRefExpr(const DeclRefExpr *E) override {
+    noteFunctionReference(E);
     return true;
   }
 
@@ -635,6 +979,15 @@ private:
                : Mechanism::None;
   }
 
+  /// \returns the pointer that the arithmetic \p BO offsets, if it offsets
+  /// one by an integer: `p + i`, `i + p`, `p - i`, but not `p - q`.
+  static const Expr *offsetPointer(const BinaryOperator *BO) {
+    const Expr *Ptr = BO->getLHS(), *Offset = BO->getRHS();
+    if (!Ptr->getType()->isObjectPointerType())
+      std::swap(Ptr, Offset);
+    return Offset->getType()->isIntegerType() ? Ptr : nullptr;
+  }
+
   /// \returns ConstantIndex if the pointer arithmetic \p BO offsets an array
   /// to one of its elements. The pointer one past the end is not accepted,
   /// since a dereference of it would not be charged a Bounds obligation.
@@ -675,24 +1028,390 @@ private:
   /// considers it unsafe and nothing else charges it, e.g. a call to
   /// `memcpy`. Raw pointer arithmetic and the standard library operations
   /// charged above are not charged again.
-  void addSafeBuffersObligation(const Expr *E, SourceLocation Loc) {
+  /// \returns whether it added it.
+  bool addSafeBuffersObligation(const Expr *E, SourceLocation Loc) {
     const SafeBuffersReport *R = SafeBuffers.lookup(E);
-    if (R && !R->Charged)
-      add(ObligationCategory::Bounds, Loc,
-          R->Suppressed ? Mechanism::SafeBuffersOptOut : Mechanism::None);
+    return R && !R->Charged &&
+           add(ObligationCategory::Bounds, Loc,
+               R->Suppressed ? Mechanism::SafeBuffersOptOut : Mechanism::None);
+  }
+
+  /// \returns the ordinal of the obligation just added, if it charges the
+  /// call of \p Callee for the contract of `[[clang::unsafe_buffer_usage]]`.
+  std::optional<unsigned> contractOf(const FunctionDecl *Callee) const {
+    if (!Callee || !Callee->hasAttr<UnsafeBufferUsageAttr>())
+      return std::nullopt;
+    return Out.Obligations.back().Ordinal;
   }
 
   /// Adds the Bounds obligation of the operation \p S, decided by \p By. If
   /// nothing decides it, it is suppressed when the developer suppressed the
-  /// -Wunsafe-buffer-usage warning about \p S.
+  /// -Wunsafe-buffer-usage warning about \p S. If nothing decides it, it
+  /// may be exported if \p Buffer depends on what the callers provide.
   void addBounds(const Stmt *S, SourceLocation Loc,
-                 Mechanism By = Mechanism::None) {
+                 Mechanism By = Mechanism::None, const Expr *Buffer = nullptr) {
     if (By == Mechanism::None) {
       const SafeBuffersReport *R = SafeBuffers.lookup(S);
       if (R && R->Suppressed)
         By = Mechanism::SafeBuffersOptOut;
     }
-    add(ObligationCategory::Bounds, Loc, By);
+    if (add(ObligationCategory::Bounds, Loc, By) && Buffer)
+      BoundsObligations.push_back({Buffer, Out.Obligations.size() - 1});
+  }
+
+  /// Exports the obligations of \p FD, from the one at \p First on, that
+  /// nothing decides and whose operand depends on what the callers provide,
+  /// per \p Origins, or, if \p FD is annotated
+  /// `[[clang::unsafe_buffer_usage]]`, its Bounds obligations.
+  void exportObligations(const FunctionDecl &FD,
+                         const ParameterOrigins &Origins, size_t First) {
+    // The parameters whose object an operation in the function may end. The
+    // lifetime of what the caller passes is then not what the caller knows
+    // about it. This is flow-insensitive: a dereference before the
+    // operation counts too.
+    std::optional<llvm::SmallBitVector> MayEnd;
+    auto MayBeEnded = [&](unsigned Param) {
+      if (!MayEnd) {
+        MayEnd.emplace(FD.getNumParams());
+        for (const ObjectEnding &E : findEndings(FD)) {
+          ParameterOrigin O = E.Object->getType()->isPointerType()
+                                  ? Origins.trace(E.Object)
+                                  : Origins.traceObject(E.Object);
+          if (O.dependsOnCaller())
+            for (unsigned I : O.Params.set_bits())
+              if (I < MayEnd->size())
+                MayEnd->set(I);
+        }
+      }
+      return MayEnd->test(Param);
+    };
+    // A coroutine may use its parameters after it first suspends, when the
+    // caller's objects may have ended.
+    bool Coroutine = isa_and_nonnull<CoroutineBodyStmt>(FD.getBody());
+    auto Export = [&](size_t Index, const Expr *Pointer) {
+      Obligation &O = Out.Obligations[Index];
+      if (O.By != Mechanism::None || !O.Conditional.empty())
+        return;
+      ParameterOrigin From = Origins.trace(Pointer);
+      if (!From.dependsOnCaller())
+        return;
+      O.By = Mechanism::Exported;
+      O.Param = From.getParam();
+      O.Export = From.K == ParameterOrigin::Exact ? ExportKind::Argument
+                                                  : ExportKind::Opaque;
+      if (O.Category == ObligationCategory::Lifetime &&
+          O.Export == ExportKind::Argument &&
+          (Coroutine || MayBeEnded(*O.Param)))
+        O.Export = ExportKind::Opaque;
+    };
+    for (auto [Site, Pointer, Index] : NullObligations)
+      Export(Index, Pointer);
+    for (auto [Site, Pointer, Index] : LifetimeObligations)
+      Export(Index, Pointer);
+    if (!FD.hasAttr<UnsafeBufferUsageAttr>()) {
+      // The extent of an array is that of its type, whatever the caller
+      // passes.
+      for (auto [Buffer, Index] : BoundsObligations)
+        if (!isArray(Buffer))
+          Export(Index, Buffer);
+      return;
+    }
+    for (size_t I = First; I < Out.Obligations.size(); ++I) {
+      Obligation &O = Out.Obligations[I];
+      if (O.Category == ObligationCategory::Bounds && O.By == Mechanism::None &&
+          O.Conditional.empty()) {
+        O.By = Mechanism::Exported;
+        O.Export = ExportKind::Contract;
+      }
+    }
+  }
+
+  /// Notes that the function \p E names, if any, may be called where no
+  /// call shows it, unless \p E is the callee of a call.
+  void noteFunctionReference(const Expr *E) {
+    if (const FunctionDecl *Fn = getNamedFunction(E);
+        Fn && !CalleeReferences.contains(E))
+      addAddressTaken(Fn);
+  }
+
+  void addAddressTaken(const FunctionDecl *Fn) {
+    if (!mayExport(Fn))
+      return;
+    if (std::optional<EntityId> Id = AddEntity(Fn))
+      AddressTaken.insert(*Id);
+  }
+
+  /// Notes that the call operators of \p RD may be called where no call
+  /// shows it.
+  void addCallOperators(const CXXRecordDecl *RD) {
+    if (!RD)
+      return;
+    for (const Decl *D : RD->decls()) {
+      if (const auto *MD = dyn_cast<CXXMethodDecl>(D);
+          MD && MD->getOverloadedOperator() == OO_Call && !MD->isTemplated())
+        addAddressTaken(MD);
+      if (const auto *FTD = dyn_cast<FunctionTemplateDecl>(D);
+          FTD && FTD->getTemplatedDecl()->getOverloadedOperator() == OO_Call)
+        for (const FunctionDecl *Spec : FTD->specializations())
+          addAddressTaken(Spec);
+    }
+  }
+
+  /// Notes what the call of \p Callee, a function of a system header, with
+  /// \p Args may call outside system headers: the call operators of the
+  /// objects it is given (a comparator, a functor stored in a
+  /// `std::function`), and what its code calls.
+  void addSystemCall(const FunctionDecl *Callee,
+                     llvm::ArrayRef<const Expr *> Args) {
+    for (const Expr *Arg : Args) {
+      const CXXRecordDecl *RD =
+          Arg->getType().getNonReferenceType()->getAsCXXRecordDecl();
+      if (RD && !RD->isLambda() && !System.isSystem(RD))
+        addCallOperators(RD);
+    }
+    for (const FunctionDecl *Fn : System.reach(Callee))
+      addAddressTaken(Fn);
+  }
+
+  /// Notes the functions named in \p S, which is not traversed.
+  bool findFunctionReferences(const Stmt *S) {
+    if (S)
+      FunctionReferenceFinder([this](const FunctionDecl *Fn) {
+        addAddressTaken(Fn);
+      }).TraverseStmt(S);
+    return true;
+  }
+
+  /// \returns whether passing null at \p Loc to the parameter \p Param of
+  /// \p Callee stops the program: it is declared non-null, and the sanitizer
+  /// checking that traps.
+  bool trapsOnNullArgument(const FunctionDecl *Callee, const ParmVarDecl *Param,
+                           SourceLocation Loc) const {
+    if (!Callee || !Param || !Param->getType()->isPointerType())
+      return false;
+    bool NonNullAttribute =
+        Param->hasAttr<NonNullAttr>() ||
+        llvm::any_of(Callee->specific_attrs<NonNullAttr>(),
+                     [&](const NonNullAttr *A) {
+                       return A->isNonNull(Param->getFunctionScopeIndex());
+                     });
+    if (NonNullAttribute && trappedBy(SanitizerKind::NonnullAttribute, Loc))
+      return true;
+    NullabilityKindOrNone Nullability = Param->getType()->getNullability();
+    return Nullability == NullabilityKind::NonNull &&
+           trappedBy(SanitizerKind::NullabilityArg, Loc);
+  }
+
+  /// \returns the arguments of \p Call matched with the parameters of
+  /// \p Signature they initialize. The implicit object argument and variadic
+  /// arguments initialize none.
+  llvm::SmallVector<PendingArgument, 4>
+  getArguments(const Expr *Call, const FunctionDecl &Signature) const {
+    llvm::SmallVector<PendingArgument, 4> Args;
+    lifetimes::FunctionCallInfo Info(Call);
+    for (auto [I, Arg] : llvm::enumerate(Info.Args))
+      if (const ParmVarDecl *Param = lifetimes::getParamForArg(Signature, I))
+        Args.push_back(
+            {Arg, Param->getFunctionScopeIndex(), Param->getType(),
+             trapsOnNullArgument(&Signature, Param, Arg->getExprLoc())});
+    return Args;
+  }
+
+  /// Records the call \p Call at \p Loc, whose contract obligation has the
+  /// ordinal \p Contract. Objective-C message sends are not calls recorded.
+  void addCall(const CallExpr *Call, SourceLocation Loc,
+               std::optional<unsigned> Contract) {
+    if (Call->getBuiltinCallee() ||
+        isa<CXXPseudoDestructorExpr>(Call->getCallee()->IgnoreParens()))
+      return;
+    const FunctionDecl *Callee = Call->getDirectCallee();
+    PendingCall Pending;
+    Pending.Call = Call;
+    // The function whose parameters the arguments initialize.
+    const FunctionDecl *Signature = Callee;
+    CallKind Kind;
+    if (!Callee) {
+      Kind = CallKind::Indirect;
+    } else if (isTypeErasedCall(Callee)) {
+      Kind = CallKind::Indirect;
+      Callee = nullptr;
+    } else {
+      if (System.isSystem(Callee)) {
+        addSystemCall(Callee,
+                      llvm::ArrayRef(Call->getArgs(), Call->getNumArgs()));
+        return;
+      }
+      // Functions without code of their own are not summarized.
+      if (Callee->isImplicit())
+        return;
+      Kind = isa<CXXOperatorCallExpr>(Call) ? CallKind::Operator
+                                            : CallKind::Direct;
+      if (const auto *MD = dyn_cast<CXXMethodDecl>(Callee);
+          MD && MD->isVirtual())
+        Callee = resolveVirtual(Call, MD, Kind);
+      // A call of a function that exports nothing does not matter.
+      if (Kind != CallKind::Virtual && !Contract && !mayExport(Callee))
+        return;
+    }
+
+    if (Signature) {
+      Pending.Args = getArguments(Call, *Signature);
+    } else {
+      const FunctionProtoType *Proto = getIndirectPrototype(Call);
+      for (auto [I, Arg] : llvm::enumerate(Call->arguments()))
+        Pending.Args.push_back({Arg, static_cast<unsigned>(I),
+                                Proto && I < Proto->getNumParams()
+                                    ? Proto->getParamType(I)
+                                    : Arg->getType(),
+                                false});
+    }
+    addCallSite(Kind, Callee, Loc, Contract, std::move(Pending));
+  }
+
+  /// \returns the method a call of the virtual \p MD reaches, and sets
+  /// \p Kind to Virtual if it may reach its overriders.
+  const FunctionDecl *resolveVirtual(const CallExpr *Call,
+                                     const CXXMethodDecl *MD, CallKind &Kind) {
+    const Expr *Base = nullptr;
+    if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(Call)) {
+      const auto *ME = dyn_cast<MemberExpr>(MCE->getCallee()->IgnoreParens());
+      if (!ME)
+        return MD;
+      if (ME->hasQualifier())
+        return MD;
+      Base = ME->getBase();
+    } else if (isa<CXXOperatorCallExpr>(Call) && Call->getNumArgs()) {
+      Base = Call->getArg(0);
+    }
+    if (Base)
+      if (const CXXMethodDecl *Target =
+              MD->getDevirtualizedMethod(Base, Ctx.getLangOpts().AppleKext))
+        return Target;
+    Kind = CallKind::Virtual;
+    return MD;
+  }
+
+  /// Records the construction \p Construct, whose contract obligation has the
+  /// ordinal \p Contract.
+  void addConstruction(const CXXConstructExpr *Construct,
+                       std::optional<unsigned> Contract) {
+    const CXXConstructorDecl *Ctor = Construct->getConstructor();
+    if (!Ctor)
+      return;
+    if (System.isSystem(Ctor)) {
+      addSystemCall(
+          Ctor, llvm::ArrayRef(Construct->getArgs(), Construct->getNumArgs()));
+      return;
+    }
+    // An inheriting constructor passes its arguments on to the one it
+    // inherits.
+    if (Ctor->isInheritingConstructor()) {
+      Ctor = Ctor->getInheritedConstructor().getConstructor();
+      if (!Ctor)
+        return;
+    } else if (Ctor->isImplicit()) {
+      // An implicit constructor has no summary: its calls are made here.
+      if (!Ctor->isTrivial())
+        addImplicitConstructorCalls(Ctor, Construct->getExprLoc(), 0);
+      return;
+    }
+    if (Ctor->isTrivial() || (!Contract && !mayExport(Ctor)))
+      return;
+    PendingCall Pending;
+    Pending.Call = Construct;
+    Pending.Args = getArguments(Construct, *Ctor);
+    addCallSite(CallKind::Constructor, Ctor, Construct->getExprLoc(), Contract,
+                std::move(Pending));
+  }
+
+  /// Records at \p Loc the constructions the initializers of the implicit
+  /// constructor \p Ctor make, but not those of default member initializers,
+  /// which are the class's. What they are given is not known here.
+  void addImplicitConstructorCalls(const CXXConstructorDecl *Ctor,
+                                   SourceLocation Loc, unsigned Depth) {
+    if (Depth > 8)
+      return;
+    for (const CXXCtorInitializer *Init : Ctor->inits()) {
+      llvm::SmallVector<const Stmt *, 4> Worklist{Init->getInit()};
+      while (!Worklist.empty()) {
+        const Stmt *S = Worklist.pop_back_val();
+        if (!S || isa<CXXDefaultInitExpr, LambdaExpr>(S))
+          continue;
+        if (const auto *Construct = dyn_cast<CXXConstructExpr>(S)) {
+          const CXXConstructorDecl *Inner = Construct->getConstructor();
+          if (Inner && System.isSystem(Inner)) {
+            addSystemCall(Inner, {});
+          } else if (Inner && Inner->isImplicit()) {
+            if (!Inner->isTrivial())
+              addImplicitConstructorCalls(Inner, Loc, Depth + 1);
+          } else if (Inner && mayExport(Inner)) {
+            PendingCall Pending;
+            Pending.Call = Construct;
+            addCallSite(CallKind::Constructor, Inner, Loc, std::nullopt,
+                        std::move(Pending));
+          }
+        }
+        llvm::append_range(Worklist, S->children());
+      }
+    }
+  }
+
+  void addCallSite(CallKind Kind, const FunctionDecl *Callee,
+                   SourceLocation Loc, std::optional<unsigned> Contract,
+                   PendingCall Pending) {
+    std::optional<EntityId> Id;
+    if (Callee && !(Id = AddEntity(Callee)))
+      return;
+    std::optional<FileLocation> L = locate(Loc);
+    if (!L)
+      return;
+    CallSite Site{Kind, Id, L->File, L->Line, L->Column};
+    Site.Ordinal = CallOrdinals[{L->File, L->Line, L->Column}]++;
+    Site.ContractOrdinal = Contract;
+    Pending.Index = Out.Calls.size();
+    Pending.FullExpression = FullExpression;
+    Pending.EmittedElsewhere = EmittedElsewhere;
+    Out.Calls.push_back(std::move(Site));
+    PendingCalls.push_back(std::move(Pending));
+  }
+
+  /// Records what the calls of the contributor, in the body of \p FD if it
+  /// is a function, know about their arguments, where they are made.
+  void finishCalls(const FunctionDecl *FD, const NonNullResults &NonNull,
+                   const LifetimeProofs *Proven,
+                   const ParameterOrigins &Origins) {
+    for (const PendingCall &Call : PendingCalls) {
+      CallSite &Site = Out.Calls[Call.Index];
+      bool Indirect = Site.Kind == CallKind::Indirect;
+      for (const PendingArgument &Arg : Call.Args) {
+        CallArgument A{Arg.Param};
+        bool IsReference = Arg.ParamType->isReferenceType();
+        if (isPointerLike(Arg.ParamType)) {
+          if (NonNull.Values.contains(getArgumentValue(Arg.Arg)))
+            A.Null = Mechanism::KnownNonNull;
+          else if (Arg.TrapsOnNull)
+            A.Null = Mechanism::Sanitizer;
+          if (Proven && Proven->Arguments.contains(Arg.Arg))
+            A.Lifetime = Mechanism::LifetimeSafety;
+          else if (FD && !Call.EmittedElsewhere &&
+                   Arg.ParamType->isObjectPointerType())
+            SaferCpp.decideArgument(*FD, Call.Call, Arg.Arg, Arg.ParamType,
+                                    Call.FullExpression, A);
+          if (ParameterOrigin From = Origins.trace(Arg.Arg);
+              !Indirect && From.K == ParameterOrigin::Exact)
+            A.Forwards = From.getParam();
+        }
+        if (Indirect) {
+          unsigned Levels = getIndirectionLevels(Arg.ParamType);
+          bool OuterValid = (IsReference || A.Null != Mechanism::None) &&
+                            A.Lifetime != Mechanism::None;
+          A.Unprotected = Levels && OuterValid ? Levels - 1 : Levels;
+        }
+        if (A.Null != Mechanism::None || A.Lifetime != Mechanism::None ||
+            !A.Conditional.empty() || A.Forwards || A.Unprotected)
+          Site.Arguments.push_back(std::move(A));
+      }
+    }
   }
 
   /// \returns ConstantIndex if \p E indexes a `std::array` by a constant
@@ -790,18 +1509,32 @@ private:
            T.getAddressSpace() == LangAS::Default;
   }
 
+  struct FileLocation {
+    unsigned File;
+    unsigned Line;
+    unsigned Column;
+  };
+
+  /// \returns the location obligations and calls at \p Loc are keyed by, if
+  /// it has one. Code written in a macro argument is attributed to where the
+  /// argument is written, and code in a macro body to where the macro is
+  /// expanded, so every expansion counts.
+  std::optional<FileLocation> locate(SourceLocation Loc) {
+    Loc = SM.getFileLoc(Loc);
+    if (Loc.isInvalid())
+      return std::nullopt;
+    auto [FID, Offset] = SM.getDecomposedLoc(Loc);
+    return FileLocation{fileIndex(FID), SM.getLineNumber(FID, Offset),
+                        SM.getColumnNumber(FID, Offset)};
+  }
+
   /// \returns whether the obligation was added, i.e. it has a location.
   bool add(ObligationCategory Category, SourceLocation Loc,
            Mechanism By = Mechanism::None) {
-    // Code written in a macro argument is attributed to where the argument
-    // is written, and code in a macro body to where the macro is expanded,
-    // so every expansion counts.
-    Loc = SM.getFileLoc(Loc);
-    if (Loc.isInvalid())
+    std::optional<FileLocation> L = locate(Loc);
+    if (!L)
       return false;
-    auto [FID, Offset] = SM.getDecomposedLoc(Loc);
-    Obligation O{Category, fileIndex(FID), SM.getLineNumber(FID, Offset),
-                 SM.getColumnNumber(FID, Offset)};
+    Obligation O{Category, L->File, L->Line, L->Column};
     O.Ordinal = Ordinals[{O.Category, O.File, O.Line, O.Column}]++;
     O.By = By;
     Out.Obligations.push_back(O);
@@ -838,6 +1571,8 @@ private:
   SafeBuffersModel &SafeBuffers;
   LifetimeSafetyModel &Lifetimes;
   SaferCppModel &SaferCpp;
+  SystemCodeScanner &System;
+  llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity;
   UnsafetyScoreEntitySummary &Out;
   const NamedDecl *Root = nullptr;
   /// The Null obligations of the current contributor: the dereference, the
@@ -846,6 +1581,15 @@ private:
   /// The Lifetime obligations of the current contributor, likewise.
   std::vector<std::tuple<const Expr *, const Expr *, size_t>>
       LifetimeObligations;
+  /// The Bounds obligations of indexing a pointer or of arithmetic on it in
+  /// the current contributor: the pointer, and the index of the obligation.
+  std::vector<std::pair<const Expr *, size_t>> BoundsObligations;
+  std::vector<PendingCall> PendingCalls;
+  /// The expressions naming the callee of a call.
+  llvm::DenseSet<const Expr *> CalleeReferences;
+  /// The lambdas that are called where they are created.
+  llvm::DenseSet<const LambdaExpr *> CalledAtOnce;
+  std::set<EntityId> AddressTaken;
   /// The full-expression containing each dereference with a Lifetime
   /// obligation.
   llvm::DenseMap<const Expr *, const Expr *> FullExpressionOf;
@@ -864,6 +1608,8 @@ private:
   llvm::DenseMap<std::tuple<ObligationCategory, unsigned, unsigned, unsigned>,
                  unsigned>
       Ordinals;
+  llvm::DenseMap<std::tuple<unsigned, unsigned, unsigned>, unsigned>
+      CallOrdinals;
 };
 
 class UnsafetyScoreExtractor final : public TUSummaryExtractor {
@@ -877,14 +1623,18 @@ private:
     SafeBuffersModel SafeBuffers(Ctx, SummaryBuilder.getPreprocessor());
     LifetimeSafetyModel Lifetimes(Ctx);
     SaferCppModel SaferCpp(Ctx);
+    SystemCodeScanner System(Ctx.getSourceManager());
     extractAndAddSummaries(
         *this, SummaryBuilder, Ctx,
         [&](const std::vector<const NamedDecl *> &Decls) {
           auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
+          auto AddEntity = [this](const NamedDecl *D) { return addEntity(D); };
           ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers,
-                                        Lifetimes, SaferCpp, *Summary);
+                                        Lifetimes, SaferCpp, System, AddEntity,
+                                        *Summary);
           for (const NamedDecl *D : Decls)
             Collector.collect(D);
+          Collector.finish();
           return Summary;
         },
         UnsafetyScoreEntitySummary::Name);

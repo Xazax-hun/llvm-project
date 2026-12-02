@@ -7,7 +7,9 @@
 //===----------------------------------------------------------------------===//
 //
 // Finds the dereferences whose Lifetime obligation clang's lifetime safety
-// analysis (-Wlifetime-safety) vouches for, so it is discharged.
+// analysis (-Wlifetime-safety) vouches for, so it is discharged, and the call
+// arguments it vouches for, which discharge the Lifetime obligations the
+// callee exports for them.
 //
 //===----------------------------------------------------------------------===//
 
@@ -15,8 +17,11 @@
 #define LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORELIFETIME_H
 
 #include "UnsafetyScoreNonNull.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include <utility>
+#include <vector>
 
 namespace clang {
 class ASTContext;
@@ -62,25 +67,60 @@ namespace ssaf {
 ///    captures it by reference, since anything could end it through them;
 ///  - the analysis reports no violation about those borrows or this use.
 ///
+/// A pointer argument of a call (or the pointer an argument bound to a
+/// reference to a pointer designates) is proven likewise, where the call is
+/// made, when it takes the address of, or names, such storage (directly,
+/// through pointer arithmetic or a conditional): every value it may have is
+/// the address of an object of the function's own automatic storage that has
+/// not ended. The same predicate decides dereferences and arguments; they
+/// differ in what they query (a dereference only the load of an unaliased
+/// local pointer, an argument any expression with origins) and in where: an
+/// argument is queried where the call uses it, setting aside what the call
+/// itself may do to the object through that argument, which is the callee's
+/// concern (its obligations say what it does, see ObjectEnding). It is not
+/// proven if the call may also end the object through another of its
+/// arguments, or its object, which the callee may do before using it.
+///
 /// Known gaps: an address escaping into an aggregate or an integer, or a
 /// const object ended through a const pointer (destructors may be called on
 /// const objects), is not seen.
+/// An object an operation in a function may end.
+struct ObjectEnding {
+  /// A pointer to it, or a glvalue designating it.
+  const Expr *Object;
+};
+
+/// \returns the objects the operations in the body of \p FD (not of its
+/// lambdas, blocks and default arguments) may end, as the analysis below
+/// models them: `delete`, destructor and pseudo-destructor calls, placement
+/// `new`, and calls or constructions given the object through a non-const
+/// pointer or reference, or as the object of a non-const member function.
+std::vector<ObjectEnding> findEndings(const FunctionDecl &FD);
+
+struct LifetimeProofs {
+  llvm::DenseSet<const Expr *> Dereferences;
+  llvm::DenseSet<const Expr *> Arguments;
+};
+
 class LifetimeSafetyModel {
 public:
   explicit LifetimeSafetyModel(ASTContext &Ctx) : Ctx(Ctx) {}
 
   /// \returns the dereferences among \p Sites in the body of \p FD whose
-  /// Lifetime obligation is discharged. The analysis runs at most once per
-  /// function, and not at all if Sema does not run it.
-  const llvm::DenseSet<const Expr *> &
-  findProvenDereferences(const FunctionDecl &FD, const DereferenceSites &Sites);
+  /// Lifetime obligation is discharged, and the pointer arguments among
+  /// \p Arguments (each a call or construction and an argument of it) that
+  /// are proven. The analysis runs at most once per function, and not at all
+  /// if Sema does not run it.
+  const LifetimeProofs &
+  findProven(const FunctionDecl &FD, const DereferenceSites &Sites,
+             llvm::ArrayRef<std::pair<const Expr *, const Expr *>> Arguments);
 
 private:
   /// \returns whether Sema runs the analysis on \p FD.
   bool semaAnalyzes(const FunctionDecl &FD) const;
 
   ASTContext &Ctx;
-  llvm::DenseMap<const FunctionDecl *, llvm::DenseSet<const Expr *>> Proven;
+  llvm::DenseMap<const FunctionDecl *, LifetimeProofs> Proven;
 };
 
 } // namespace ssaf

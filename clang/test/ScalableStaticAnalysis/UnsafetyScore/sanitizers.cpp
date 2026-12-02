@@ -31,7 +31,7 @@
 // TRAP-NEXT: "file": 0,
 // TRAP-NEXT: "line": 46
 
-// RECOVER-NOT: "by":
+// RECOVER-NOT: "by": "sanitizer"
 
 // IR-LABEL: define {{.*}}@_Z3addi(
 // IR:         call void @llvm.ubsantrap(

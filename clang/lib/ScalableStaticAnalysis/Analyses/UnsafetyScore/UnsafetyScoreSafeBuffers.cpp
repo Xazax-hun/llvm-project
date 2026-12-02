@@ -223,9 +223,9 @@ bool SafeBuffersModel::semaWarnsIn(const Decl *D) const {
   // initializers only through the constructors that use them.
   if (!PP || !isa<FunctionDecl, BlockDecl>(D))
     return false;
-  // FIXME: The obligations of a function annotated
-  // [[clang::unsafe_buffer_usage]] are charged both in its body and where it
-  // is called. They are to be exported to the callers instead.
+  // Nor a function annotated [[clang::unsafe_buffer_usage]], whose callers
+  // are warned about instead; the extractor exports its Bounds obligations
+  // to them.
   if (D->hasAttr<UnsafeBufferUsageAttr>())
     return false;
   const DiagnosticsEngine &Diags = Ctx.getDiagnostics();

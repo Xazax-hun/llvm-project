@@ -1,0 +1,520 @@
+//===- UnsafetyScoreParameters.cpp ----------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Every variable of the function (and every global it assigns) gets the join
+// of the origins of the values it is initialized or assigned with, computed
+// to a fixpoint. A pointer variable used in any way other than being loaded,
+// assigned, incremented, passed by const reference or forwarded may change
+// unseen, so its origin is at most Derived. A variable of another type (an
+// aggregate holding a pointer, say) depends on everything the expressions it
+// is used in depend on, except where it is only loaded.
+//
+//===----------------------------------------------------------------------===//
+
+#include "UnsafetyScoreParameters.h"
+#include "clang/AST/Decl.h"
+#include "clang/AST/DeclCXX.h"
+#include "clang/AST/DynamicRecursiveASTVisitor.h"
+#include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
+#include "clang/StaticAnalyzer/Checkers/WebKit/PtrTypesSemantics.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
+
+using namespace clang;
+using namespace ssaf;
+
+bool ssaf::isReferenceCast(const FunctionDecl *FD) {
+  return FD && (lifetimes::isStdReferenceCast(FD) || isStdOrWTFMove(FD));
+}
+
+ParameterOrigin ParameterOrigin::exact(unsigned Param, unsigned NumParams) {
+  ParameterOrigin O{Exact, llvm::SmallBitVector(NumParams), false};
+  O.Params.set(Param);
+  return O;
+}
+
+void ParameterOrigin::join(const ParameterOrigin &Other) {
+  if (Other.K == Bottom)
+    return;
+  if (K == Bottom) {
+    *this = Other;
+    return;
+  }
+  if (K == Independent && Other.K == Independent)
+    return;
+  if (K == Exact && Other.K == Exact && Params == Other.Params)
+    return;
+  K = Derived;
+  if (Params.size() < Other.Params.size())
+    Params.resize(Other.Params.size());
+  llvm::SmallBitVector OtherParams = Other.Params;
+  OtherParams.resize(Params.size());
+  Params |= OtherParams;
+  Closure |= Other.Closure;
+}
+
+void ParameterOrigin::downgrade() {
+  if (K == Exact)
+    K = Derived;
+}
+
+std::optional<unsigned> ParameterOrigin::getParam() const {
+  if (!dependsOnCaller() || Params.count() != 1)
+    return std::nullopt;
+  return Params.find_first();
+}
+
+namespace {
+
+/// \returns whether a value of type \p T is a pointer to an object, or a
+/// reference to one.
+bool isPointerLike(QualType T) {
+  if (const auto *Ref = T->getAs<ReferenceType>())
+    T = Ref->getPointeeType();
+  return T->isObjectPointerType();
+}
+
+/// \returns the function whose code \p V is a variable of, looking through
+/// blocks.
+const DeclContext *getOwner(const VarDecl *V) {
+  const DeclContext *DC = V->getDeclContext();
+  while (isa<BlockDecl>(DC))
+    DC = DC->getParent();
+  return DC;
+}
+
+/// \returns \p E without parentheses and the conversions that keep the
+/// value of a pointer (or the object a glvalue designates).
+const Expr *stripValuePreserving(const Expr *E) {
+  while (true) {
+    E = E->IgnoreParens();
+    if (const auto *EWC = dyn_cast<ExprWithCleanups>(E)) {
+      E = EWC->getSubExpr();
+      continue;
+    }
+    if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E)) {
+      E = MTE->getSubExpr();
+      continue;
+    }
+    if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E)) {
+      E = BTE->getSubExpr();
+      continue;
+    }
+    if (const auto *OVE = dyn_cast<OpaqueValueExpr>(E);
+        OVE && OVE->getSourceExpr()) {
+      E = OVE->getSourceExpr();
+      continue;
+    }
+    if (const auto *Call = dyn_cast<CallExpr>(E);
+        Call && Call->getNumArgs() == 1 &&
+        isReferenceCast(Call->getDirectCallee())) {
+      E = Call->getArg(0);
+      continue;
+    }
+    if (const auto *Cast = dyn_cast<CastExpr>(E)) {
+      switch (Cast->getCastKind()) {
+      case CK_NoOp:
+      case CK_LValueToRValue:
+      case CK_BitCast:
+      case CK_DerivedToBase:
+      case CK_UncheckedDerivedToBase:
+      case CK_BaseToDerived:
+      case CK_AddressSpaceConversion:
+        E = Cast->getSubExpr();
+        continue;
+      default:
+        break;
+      }
+    }
+    return E;
+  }
+}
+
+} // namespace
+
+class ParameterOrigins::Impl {
+public:
+  explicit Impl(const FunctionDecl *FD) : FD(FD) {
+    if (!FD)
+      return;
+    NumParams = FD->getNumParams();
+    if (const auto *MD = dyn_cast<CXXMethodDecl>(FD))
+      IsLambda = MD->getParent()->isLambda();
+    for (auto [I, Param] : llvm::enumerate(FD->parameters()))
+      Vars[Param].Entry = isPointerLike(Param->getType())
+                              ? ParameterOrigin::exact(I, NumParams)
+                              : ParameterOrigin{ParameterOrigin::Derived,
+                                                exactParams(I).Params, false};
+    if (FD->doesThisDeclarationHaveABody())
+      Scanner(*this).TraverseDecl(const_cast<FunctionDecl *>(FD));
+    // A fixpoint: origins only go up, and the lattice is finite.
+    for (auto &[V, Info] : Vars)
+      Origins[V] = Info.Entry;
+    bool Changed = true;
+    while (Changed) {
+      Changed = false;
+      for (auto &[V, Info] : Vars) {
+        ParameterOrigin O = Info.Entry;
+        for (auto [Source, IsValue] : Info.Sources)
+          O.join(IsValue ? traceValue(Source) : mentions(Source));
+        if (Info.Downgrade)
+          O.downgrade();
+        if (!(O == Origins[V])) {
+          Origins[V] = std::move(O);
+          Changed = true;
+        }
+      }
+    }
+  }
+
+  ParameterOrigin trace(const Expr *E) const {
+    return orIndependent(traceValue(E));
+  }
+  ParameterOrigin traceObjectOf(const Expr *E) const {
+    return orIndependent(traceObject(E));
+  }
+
+private:
+  struct VarInfo {
+    ParameterOrigin Entry;
+    /// The expressions it is given the value of (true), or that it depends
+    /// on otherwise (false).
+    llvm::SmallVector<std::pair<const Expr *, bool>, 2> Sources;
+    bool Downgrade = false;
+  };
+
+  VarInfo &info(const VarDecl *V) {
+    auto [It, Inserted] = Vars.try_emplace(V);
+    // Other functions may change a global.
+    if (Inserted && V->hasGlobalStorage()) {
+      It->second.Entry = ParameterOrigin::independent();
+      It->second.Downgrade = true;
+    }
+    return It->second;
+  }
+
+  ParameterOrigin exactParams(unsigned I) const {
+    return ParameterOrigin::exact(I, NumParams);
+  }
+
+  static ParameterOrigin orIndependent(ParameterOrigin O) {
+    if (O.K == ParameterOrigin::Bottom)
+      return ParameterOrigin::independent();
+    return O;
+  }
+
+  bool isOwn(const VarDecl *V) const {
+    return FD && V->hasLocalStorage() &&
+           getOwner(V) == static_cast<const DeclContext *>(FD);
+  }
+
+  /// Whether the analysis follows the values of \p V.
+  bool isFollowed(const VarDecl *V) const {
+    return isOwn(V) || V->hasGlobalStorage();
+  }
+
+  ParameterOrigin traceVar(const DeclRefExpr *DRE) const {
+    const auto *V = dyn_cast<VarDecl>(DRE->getDecl());
+    if (!V)
+      return ParameterOrigin::independent();
+    if (IsLambda &&
+        (DRE->refersToEnclosingVariableOrCapture() || V->isInitCapture()))
+      return ParameterOrigin::closure();
+    auto It = Origins.find(V);
+    if (It == Origins.end())
+      return ParameterOrigin::independent();
+    return It->second;
+  }
+
+  ParameterOrigin traceValue(const Expr *E) const {
+    E = stripValuePreserving(E);
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(E))
+      return traceVar(DRE);
+    if (const auto *Cast = dyn_cast<CastExpr>(E)) {
+      if (Cast->getCastKind() == CK_ArrayToPointerDecay)
+        return traceObject(Cast->getSubExpr());
+      if (Cast->getCastKind() == CK_NullToPointer ||
+          Cast->getCastKind() == CK_FunctionToPointerDecay)
+        return ParameterOrigin::independent();
+      return mentions(E);
+    }
+    if (const auto *UO = dyn_cast<UnaryOperator>(E)) {
+      if (UO->getOpcode() == UO_AddrOf)
+        return traceObject(UO->getSubExpr());
+      if (UO->isIncrementDecrementOp())
+        return traceValue(UO->getSubExpr());
+      return mentions(E);
+    }
+    if (const auto *BO = dyn_cast<BinaryOperator>(E)) {
+      switch (BO->getOpcode()) {
+      case BO_Add:
+      case BO_Sub: {
+        const Expr *Ptr = BO->getLHS(), *Offset = BO->getRHS();
+        if (!Ptr->getType()->isPointerType())
+          std::swap(Ptr, Offset);
+        if (Ptr->getType()->isPointerType() &&
+            Offset->getType()->isIntegerType())
+          return traceValue(Ptr);
+        return mentions(E);
+      }
+      case BO_Assign:
+        return traceValue(BO->getRHS());
+      case BO_AddAssign:
+      case BO_SubAssign:
+        return traceValue(BO->getLHS());
+      case BO_Comma:
+        return traceValue(BO->getRHS());
+      default:
+        return mentions(E);
+      }
+    }
+    if (const auto *CO = dyn_cast<AbstractConditionalOperator>(E)) {
+      ParameterOrigin O = traceValue(CO->getTrueExpr());
+      O.join(traceValue(CO->getFalseExpr()));
+      return O;
+    }
+    if (isa<CXXNullPtrLiteralExpr, GNUNullExpr, IntegerLiteral, CXXThisExpr,
+            CXXDefaultArgExpr, StringLiteral>(E))
+      return ParameterOrigin::independent();
+    return mentions(E);
+  }
+
+  ParameterOrigin traceObject(const Expr *E) const {
+    E = stripValuePreserving(E);
+    // A temporary is an object of its own.
+    if (E->isPRValue())
+      return ParameterOrigin::independent();
+    if (const auto *UO = dyn_cast<UnaryOperator>(E);
+        UO && UO->getOpcode() == UO_Deref)
+      return traceValue(UO->getSubExpr());
+    if (const auto *ME = dyn_cast<MemberExpr>(E))
+      return ME->isArrow() ? traceValue(ME->getBase())
+                           : traceObject(ME->getBase());
+    if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E))
+      return traceValue(ASE->getBase());
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(E)) {
+      const auto *V = dyn_cast<VarDecl>(DRE->getDecl());
+      // The storage of a variable that is not a reference is its own.
+      if (V && !V->getType()->isReferenceType() &&
+          !(IsLambda && DRE->refersToEnclosingVariableOrCapture()))
+        return ParameterOrigin::independent();
+      return traceVar(DRE);
+    }
+    if (isa<CXXThisExpr, CompoundLiteralExpr, StringLiteral>(E))
+      return ParameterOrigin::independent();
+    return mentions(E);
+  }
+
+  /// \returns what anything in \p E depends on, at most Derived.
+  ParameterOrigin mentions(const Expr *E) const {
+    ParameterOrigin O = ParameterOrigin::independent();
+    llvm::SmallVector<const Stmt *, 8> Worklist{E};
+    while (!Worklist.empty()) {
+      const Stmt *S = Worklist.pop_back_val();
+      if (!S)
+        continue;
+      if (const auto *DRE = dyn_cast<DeclRefExpr>(S))
+        O.join(traceVar(DRE));
+      // The body of a lambda in it is code of another function.
+      if (const auto *L = dyn_cast<LambdaExpr>(S)) {
+        for (const Expr *Init : L->capture_inits())
+          Worklist.push_back(Init);
+        continue;
+      }
+      if (isa<CXXDefaultArgExpr>(S))
+        continue;
+      for (const Stmt *Child : S->children())
+        Worklist.push_back(Child);
+    }
+    O.downgrade();
+    return O;
+  }
+
+  /// Collects the values given to the variables.
+  class Scanner : public ConstDynamicRecursiveASTVisitor {
+  public:
+    explicit Scanner(Impl &I) : I(I) {}
+
+    bool TraverseStmt(const Stmt *S) override {
+      if (!S)
+        return true;
+      const Expr *Saved = FullExpression;
+      if (!isa<Expr>(S))
+        FullExpression = nullptr;
+      else if (!FullExpression)
+        FullExpression = cast<Expr>(S);
+      bool Result = ConstDynamicRecursiveASTVisitor::TraverseStmt(S);
+      FullExpression = Saved;
+      return Result;
+    }
+
+    bool VisitVarDecl(const VarDecl *V) override {
+      if (!I.isOwn(V) || isa<ParmVarDecl>(V) || !V->getInit())
+        return true;
+      I.info(V).Sources.push_back({V->getInit(), isPointerLike(V->getType())});
+      // Binding a const reference to a pointer does not let it change.
+      if (const auto *Ref = V->getType()->getAs<ReferenceType>();
+          Ref && Ref->getPointeeType().isConstQualified())
+        allow(V->getInit());
+      return true;
+    }
+
+    bool VisitImplicitCastExpr(const ImplicitCastExpr *ICE) override {
+      if (ICE->getCastKind() == CK_LValueToRValue)
+        allow(ICE->getSubExpr());
+      return true;
+    }
+
+    bool VisitBinaryOperator(const BinaryOperator *BO) override {
+      switch (BO->getOpcode()) {
+      case BO_Assign:
+        if (const VarDecl *V = getRootVariable(BO->getLHS())) {
+          bool Whole = isa<DeclRefExpr>(BO->getLHS()->IgnoreParens());
+          if (I.isFollowed(V))
+            I.info(V).Sources.push_back(
+                {BO->getRHS(), Whole && isPointerLike(V->getType())});
+        }
+        allow(BO->getLHS());
+        break;
+      case BO_AddAssign:
+      case BO_SubAssign:
+        if (const VarDecl *V = getRootVariable(BO->getLHS());
+            V && I.isFollowed(V) &&
+            !isa<DeclRefExpr>(BO->getLHS()->IgnoreParens()))
+          I.info(V).Sources.push_back({BO->getRHS(), false});
+        allow(BO->getLHS());
+        break;
+      default:
+        break;
+      }
+      return true;
+    }
+
+    bool VisitUnaryOperator(const UnaryOperator *UO) override {
+      if (UO->isIncrementDecrementOp())
+        allow(UO->getSubExpr());
+      return true;
+    }
+
+    bool VisitCallExpr(const CallExpr *Call) override {
+      if (Call->getNumArgs() == 1 && isReferenceCast(Call->getDirectCallee()) &&
+          Allowed.contains(Call))
+        allow(Call->getArg(0));
+      allowConstReferenceArguments(Call, Call->getDirectCallee());
+      return true;
+    }
+
+    bool VisitCXXConstructExpr(const CXXConstructExpr *Construct) override {
+      allowConstReferenceArguments(Construct, Construct->getConstructor());
+      return true;
+    }
+
+    bool VisitDeclRefExpr(const DeclRefExpr *DRE) override {
+      const auto *V = dyn_cast<VarDecl>(DRE->getDecl());
+      if (!V || !I.isFollowed(V))
+        return true;
+      bool Pointer = isPointerLike(V->getType());
+      bool Plain =
+          Allowed.contains(DRE) && !DRE->refersToEnclosingVariableOrCapture();
+      if (Plain)
+        return true;
+      // A reference to an object other than a pointer is never rebound.
+      if (!Pointer && V->getType()->isReferenceType())
+        return true;
+      VarInfo &Info = I.info(V);
+      if (Pointer)
+        Info.Downgrade = true;
+      if (FullExpression)
+        Info.Sources.push_back({FullExpression, false});
+      return true;
+    }
+
+  private:
+    /// \returns the variable whose storage \p E designates part of, without
+    /// going through a pointer or reference.
+    static const VarDecl *getRootVariable(const Expr *E) {
+      while (true) {
+        E = E->IgnoreParenImpCasts();
+        if (const auto *ME = dyn_cast<MemberExpr>(E); ME && !ME->isArrow()) {
+          E = ME->getBase();
+          continue;
+        }
+        if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E);
+            ASE &&
+            ASE->getBase()->IgnoreParenImpCasts()->getType()->isArrayType()) {
+          E = ASE->getBase();
+          continue;
+        }
+        const auto *DRE = dyn_cast<DeclRefExpr>(E);
+        return DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
+      }
+    }
+
+    void allowConstReferenceArguments(const Expr *Call,
+                                      const FunctionDecl *Callee) {
+      if (!Callee)
+        return;
+      lifetimes::FunctionCallInfo Info(Call);
+      for (auto [Index, Arg] : llvm::enumerate(Info.Args))
+        if (const ParmVarDecl *Param =
+                lifetimes::getParamForArg(*Callee, Index))
+          if (const auto *Ref = Param->getType()->getAs<ReferenceType>();
+              Ref && Ref->getPointeeType().isConstQualified() &&
+              Ref->getPointeeType()->isObjectPointerType())
+            allow(Arg);
+    }
+
+    void allow(const Expr *E) {
+      while (true) {
+        E = E->IgnoreParens();
+        if (const auto *Cast = dyn_cast<ImplicitCastExpr>(E);
+            Cast && Cast->getCastKind() == CK_NoOp) {
+          E = Cast->getSubExpr();
+          continue;
+        }
+        if (const auto *BO = dyn_cast<BinaryOperator>(E);
+            BO && BO->getOpcode() == BO_Comma) {
+          E = BO->getRHS();
+          continue;
+        }
+        break;
+      }
+      // A conditional glvalue is either of its operands.
+      if (const auto *CO = dyn_cast<ConditionalOperator>(E)) {
+        allow(CO->getTrueExpr());
+        allow(CO->getFalseExpr());
+      }
+      Allowed.insert(E);
+    }
+
+    Impl &I;
+    const Expr *FullExpression = nullptr;
+    llvm::DenseSet<const Expr *> Allowed;
+  };
+
+  const FunctionDecl *FD;
+  unsigned NumParams = 0;
+  bool IsLambda = false;
+  llvm::MapVector<const VarDecl *, VarInfo> Vars;
+  llvm::DenseMap<const VarDecl *, ParameterOrigin> Origins;
+};
+
+ParameterOrigins::ParameterOrigins(const FunctionDecl *FD)
+    : I(std::make_unique<Impl>(FD)) {}
+ParameterOrigins::~ParameterOrigins() = default;
+ParameterOrigins::ParameterOrigins(ParameterOrigins &&) = default;
+
+ParameterOrigin ParameterOrigins::trace(const Expr *E) const {
+  return I->trace(E);
+}
+
+ParameterOrigin ParameterOrigins::traceObject(const Expr *E) const {
+  return I->traceObjectOf(E);
+}

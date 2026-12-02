@@ -1,0 +1,118 @@
+// An obligation of a function that only depends on a parameter it only reads
+// is exported: the calls of the function, which record what they know about
+// their arguments, are charged instead. The calls name their callee by entity
+// id, which the linker rewrites to the id of the callee's own summary.
+
+// RUN: rm -rf %t
+// RUN: mkdir -p %t
+// RUN: split-file %s %t
+
+// RUN: %clang_cc1 -fsyntax-only -I %t %t/tu1.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore \
+// RUN:   --ssaf-compilation-unit-id=tu1 \
+// RUN:   --ssaf-tu-summary-file=%t/tu1.summary.json
+// RUN: %clang_cc1 -fsyntax-only -I %t %t/tu2.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore \
+// RUN:   --ssaf-compilation-unit-id=tu2 \
+// RUN:   --ssaf-tu-summary-file=%t/tu2.summary.json
+// RUN: FileCheck %s --check-prefix=TU2 --input-file=%t/tu2.summary.json
+
+// The summaries survive a round trip through the JSON format.
+// RUN: clang-ssaf-format --type tu %t/tu2.summary.json -o %t/tu2.roundtrip.json
+// RUN: diff %t/tu2.summary.json %t/tu2.roundtrip.json
+
+// RUN: clang-ssaf-linker %t/tu1.summary.json %t/tu2.summary.json -o %t/lu.json
+// RUN: FileCheck %s --check-prefix=LU --input-file=%t/lu.json
+
+// The linked summaries, with their rewritten ids, survive a round trip too.
+// RUN: clang-ssaf-format --type lu %t/lu.json -o %t/lu.roundtrip.json
+// RUN: diff %t/lu.json %t/lu.roundtrip.json
+
+//--- header.h
+int deref(int *p);
+
+//--- tu1.cpp
+#include "header.h"
+int deref(int *p) { return *p; }
+
+//--- tu2.cpp
+#include "header.h"
+void helper(int *);
+void other() { helper(nullptr); }
+int (*pointer)(int *) = deref;
+int use(int *q) {
+  int x = 0;
+  return deref(&x) + deref(q);
+}
+
+// In tu2, `deref` is not the first entity.
+// TU2:        "callee": {
+// TU2-NEXT:   "@": [[TU2_HELPER:[0-9]+]]
+// TU2:      "address_taken": [
+// TU2-NEXT:   {
+// TU2-NEXT:     "@": [[TU2_DEREF:[0-9]+]]
+// TU2:      "id": [[TU2_DEREF]],
+// TU2-NEXT:   "name": {
+// TU2:          "usr": "c:@F@deref#*I#"
+// TU2:        "id": [[TU2_HELPER]],
+// TU2-NEXT:   "name": {
+// TU2:          "usr": "c:@F@helper#*I#"
+
+// The summary of `deref`, from tu1, is the first one.
+// LU:      "entity_id": [[DEREF:[0-9]+]],
+// LU-NEXT: "entity_summary": {
+// LU-NEXT:   "files": [
+// LU-NEXT:     "{{.*}}tu1.cpp"
+// LU-NEXT:   ],
+// LU-NEXT:   "obligations": [
+// LU-NEXT:     {
+// LU-NEXT:       "by": "exported",
+// LU-NEXT:       "category": "null",
+// LU-NEXT:       "column": 28,
+// LU-NEXT:       "file": 0,
+// LU-NEXT:       "line": 2,
+// LU-NEXT:       "param": 0
+// LU-NEXT:     },
+// LU-NEXT:     {
+// LU-NEXT:       "by": "exported",
+// LU-NEXT:       "category": "lifetime",
+
+// `use` calls it twice: with the address of a local, which is not null, and
+// with its own parameter, to which the obligations are forwarded.
+// LU:              "null": "known-non-null",
+// LU-NEXT:         "param": 0
+// LU-NEXT:       }
+// LU-NEXT:     ],
+// LU-NEXT:     "callee": {
+// LU-NEXT:       "@": [[DEREF]]
+// LU-NEXT:     },
+// LU-NEXT:     "column": 10,
+// LU-NEXT:     "file": 0,
+// LU-NEXT:     "kind": "direct",
+// LU-NEXT:     "line": 7
+// LU-NEXT:   },
+// LU-NEXT:   {
+// LU-NEXT:     "args": [
+// LU-NEXT:       {
+// LU-NEXT:         "forwards": 0,
+// LU-NEXT:         "param": 0
+// LU-NEXT:       }
+// LU-NEXT:     ],
+// LU-NEXT:     "callee": {
+// LU-NEXT:       "@": [[DEREF]]
+// LU-NEXT:     },
+// LU-NEXT:     "column": 22,
+// LU-NEXT:     "file": 0,
+
+// `pointer` takes its address.
+// LU:      "address_taken": [
+// LU-NEXT:   {
+// LU-NEXT:     "@": [[DEREF]]
+// LU-NEXT:   }
+// LU-NEXT: ],
+
+// The ids are those of the entities.
+// LU:      "id_table": [
+// LU:        "id": [[DEREF]],
+// LU-NEXT:   "name": {
+// LU:          "usr": "c:@F@deref#*I#"

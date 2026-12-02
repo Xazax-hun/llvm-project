@@ -55,6 +55,8 @@ Verdict ssaf::getVerdict(Mechanism M) {
     return Verdict::Trapped;
   case Mechanism::SafeBuffersOptOut:
     return Verdict::Suppressed;
+  case Mechanism::Exported:
+    return Verdict::Exported;
   }
   llvm_unreachable("unknown Mechanism");
 }
@@ -68,6 +70,7 @@ bool ssaf::isConditional(Mechanism M) {
 static unsigned rank(Verdict V) {
   switch (V) {
   case Verdict::Unsafe:
+  case Verdict::Exported:
     return 0;
   case Verdict::Suppressed:
     return 1;
@@ -89,7 +92,10 @@ Obligation::getVerdict(llvm::function_ref<bool(Mechanism)> InForce) const {
   return Result;
 }
 
-void Obligation::addConditional(Mechanism M, bool Suppressed) {
+/// Records in \p Conditional, sorted by mechanism, what the conditional
+/// mechanism \p M, not yet recorded, decides.
+static void addConditionalVerdict(std::vector<ConditionalVerdict> &Conditional,
+                                  Mechanism M, bool Suppressed) {
   auto It = llvm::lower_bound(
       Conditional, M,
       [](const ConditionalVerdict &C, Mechanism M) { return C.By < M; });
@@ -97,6 +103,14 @@ void Obligation::addConditional(Mechanism M, bool Suppressed) {
   assert((It == Conditional.end() || It->By != M) &&
          "a mechanism decides an obligation once");
   Conditional.insert(It, ConditionalVerdict{M, Suppressed});
+}
+
+void Obligation::addConditional(Mechanism M, bool Suppressed) {
+  addConditionalVerdict(Conditional, M, Suppressed);
+}
+
+void CallArgument::addConditional(Mechanism M, bool Suppressed) {
+  addConditionalVerdict(Conditional, M, Suppressed);
 }
 
 llvm::StringRef ssaf::toString(Verdict V) {
@@ -109,6 +123,8 @@ llvm::StringRef ssaf::toString(Verdict V) {
     return "trapped";
   case Verdict::Suppressed:
     return "suppressed";
+  case Verdict::Exported:
+    return "exported";
   }
   llvm_unreachable("unknown Verdict");
 }
@@ -135,8 +151,56 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "webkit-ref-counted";
   case Mechanism::WebKitChecked:
     return "webkit-checked";
+  case Mechanism::Exported:
+    return "exported";
   }
   llvm_unreachable("unknown Mechanism");
+}
+
+llvm::StringRef ssaf::toString(ExportKind K) {
+  switch (K) {
+  case ExportKind::Argument:
+    return "argument";
+  case ExportKind::Opaque:
+    return "opaque";
+  case ExportKind::Contract:
+    return "contract";
+  }
+  llvm_unreachable("unknown ExportKind");
+}
+
+std::optional<ExportKind> ssaf::exportKindFromString(llvm::StringRef Name) {
+  return llvm::StringSwitch<std::optional<ExportKind>>(Name)
+      .Case("argument", ExportKind::Argument)
+      .Case("opaque", ExportKind::Opaque)
+      .Case("contract", ExportKind::Contract)
+      .Default(std::nullopt);
+}
+
+llvm::StringRef ssaf::toString(CallKind K) {
+  switch (K) {
+  case CallKind::Direct:
+    return "direct";
+  case CallKind::Virtual:
+    return "virtual";
+  case CallKind::Operator:
+    return "operator";
+  case CallKind::Constructor:
+    return "constructor";
+  case CallKind::Indirect:
+    return "indirect";
+  }
+  llvm_unreachable("unknown CallKind");
+}
+
+std::optional<CallKind> ssaf::callKindFromString(llvm::StringRef Name) {
+  return llvm::StringSwitch<std::optional<CallKind>>(Name)
+      .Case("direct", CallKind::Direct)
+      .Case("virtual", CallKind::Virtual)
+      .Case("operator", CallKind::Operator)
+      .Case("constructor", CallKind::Constructor)
+      .Case("indirect", CallKind::Indirect)
+      .Default(std::nullopt);
 }
 
 std::optional<ObligationCategory>
@@ -166,5 +230,6 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("lifetime-safety", Mechanism::LifetimeSafety)
       .Case("webkit-ref-counted", Mechanism::WebKitRefCounted)
       .Case("webkit-checked", Mechanism::WebKitChecked)
+      .Case("exported", Mechanism::Exported)
       .Default(std::nullopt);
 }
