@@ -1,0 +1,89 @@
+//===- UnsafetyScoreLifetime.h ----------------------------------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Finds the dereferences whose Lifetime obligation clang's lifetime safety
+// analysis (-Wlifetime-safety) vouches for, so it is discharged.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORELIFETIME_H
+#define LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORELIFETIME_H
+
+#include "UnsafetyScoreNonNull.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+
+namespace clang {
+class ASTContext;
+class Expr;
+class FunctionDecl;
+
+namespace ssaf {
+
+/// Runs clang's lifetime safety analysis on the functions Sema runs it on to
+/// warn, and remembers which dereferences it proves cannot dangle.
+///
+/// The analysis only reasons about one level of indirection, and only about
+/// storage whose end it models. A dereference is proven when:
+///  - Sema runs the analysis on the function, and the use-after-scope warning
+///    is enabled where it would be emitted (at each borrow the pointer may
+///    hold), so the developer would learn about a violation. It must also be
+///    enabled at the dereference, which Sema does not require (it only
+///    attaches a note there): suppressing the warning around a use is taken
+///    as opting that use out;
+///  - the function has no control flow the CFG does not model: no `try`
+///    (including function-try-blocks) or `__try`, no indirect `goto` or `asm
+///    goto`, no call to a `returns_twice` function such as `setjmp`, and it
+///    is not a coroutine;
+///  - the pointer is a local variable of the function (not a parameter) that
+///    is only read, assigned, incremented or decremented: its address is not
+///    taken, no reference is bound to it and no lambda or block captures it
+///    by reference;
+///  - every value the pointer may hold there is the address of an object of
+///    the function's own automatic storage (or of a temporary it extends)
+///    containing no union, obtained without calls, loads through other
+///    pointers, or containers' contents;
+///  - pointer arithmetic on the way only moved within an array: it keeps the
+///    pointer in the same storage, and leaving the array is a violation of
+///    the Bounds obligation the arithmetic has, not of this one;
+///  - that object has not ended on any path: its scope has not, and no
+///    operation that may end it or reuse its storage happened since it was
+///    borrowed. Those are `delete`, destructor and pseudo-destructor calls,
+///    placement `new`, and any call or construction given the object (or
+///    something reachable from it) through a non-const pointer or reference,
+///    or as the object of a non-const member function;
+///  - no closure, global, field or other variable the analysis does not
+///    follow ever holds the address of the object, and no lambda or block
+///    captures it by reference, since anything could end it through them;
+///  - the analysis reports no violation about those borrows or this use.
+///
+/// Known gaps: an address escaping into an aggregate or an integer, or a
+/// const object ended through a const pointer (destructors may be called on
+/// const objects), is not seen.
+class LifetimeSafetyModel {
+public:
+  explicit LifetimeSafetyModel(ASTContext &Ctx) : Ctx(Ctx) {}
+
+  /// \returns the dereferences among \p Sites in the body of \p FD whose
+  /// Lifetime obligation is discharged. The analysis runs at most once per
+  /// function, and not at all if Sema does not run it.
+  const llvm::DenseSet<const Expr *> &
+  findProvenDereferences(const FunctionDecl &FD, const DereferenceSites &Sites);
+
+private:
+  /// \returns whether Sema runs the analysis on \p FD.
+  bool semaAnalyzes(const FunctionDecl &FD) const;
+
+  ASTContext &Ctx;
+  llvm::DenseMap<const FunctionDecl *, llvm::DenseSet<const Expr *>> Proven;
+};
+
+} // namespace ssaf
+} // namespace clang
+
+#endif // LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORELIFETIME_H
