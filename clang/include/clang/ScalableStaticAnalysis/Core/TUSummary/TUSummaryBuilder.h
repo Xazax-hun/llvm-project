@@ -17,6 +17,7 @@
 
 namespace clang {
 class CodeGenOptions;
+class Preprocessor;
 } // namespace clang
 
 namespace clang::ssaf {
@@ -52,10 +53,17 @@ public:
   }
   const CodeGenOptions *getCodeGenOptions() const { return CodeGenOpts; }
 
+  /// Records the preprocessor of the compilation the summary is extracted
+  /// from, e.g. for the pragmas it has seen. It is null when the summary is
+  /// extracted from an AST that is not being compiled.
+  void setPreprocessor(const Preprocessor *PP) { this->PP = PP; }
+  const Preprocessor *getPreprocessor() const { return PP; }
+
 private:
   TUSummary &Summary;
   const SSAFOptions &Options;
   const CodeGenOptions *CodeGenOpts = nullptr;
+  const Preprocessor *PP = nullptr;
 
   std::pair<EntitySummary *, bool>
   addSummaryImpl(EntityId Entity, std::unique_ptr<EntitySummary> &&Data);
