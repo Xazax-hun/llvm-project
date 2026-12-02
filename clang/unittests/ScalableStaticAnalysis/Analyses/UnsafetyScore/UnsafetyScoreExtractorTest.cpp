@@ -10,6 +10,7 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/ASTMatchers/ASTMatchFinder.h"
 #include "clang/ASTMatchers/ASTMatchers.h"
+#include "clang/Basic/CodeGenOptions.h"
 #include "clang/Frontend/ASTUnit.h"
 #include "clang/Frontend/SSAFOptions.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
@@ -41,6 +42,11 @@ struct UnsafetyScoreExtractorTest : TestFixture {
       BuildNamespace(BuildNamespaceKind::CompilationUnit, "Mock.cpp")};
   TUSummaryBuilder Builder{Summary, Opts};
   std::unique_ptr<ASTUnit> AST;
+  /// The code generation options of the compilation, when the test sets them
+  /// with \c compiled(): no sanitizer recovers.
+  CodeGenOptions CodeGenOpts;
+
+  void compiled() { Builder.setCodeGenOptions(&CodeGenOpts); }
 
   void extract(StringRef Code, std::vector<std::string> Args = {"-std=c++20"}) {
     AST = tooling::buildASTFromCodeWithArgs(Code, Args);
@@ -88,7 +94,7 @@ struct UnsafetyScoreExtractorTest : TestFixture {
           llvm::formatv("{0}@{1}:{2}", toString(O.Category), O.Line, O.Column);
       if (O.Ordinal)
         Str += "#" + std::to_string(O.Ordinal);
-      if (O.Result != Verdict::Unsafe)
+      if (O.By != Mechanism::None)
         Str += "=" + toString(O.By).str();
       Result.push_back(Str);
     }
@@ -740,6 +746,115 @@ int c(int *p) {
   EXPECT_THAT(
       obligationsOf("c"),
       UnorderedElementsAre("bounds@4:16", "null@5:10", "lifetime@5:10"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SanitizersThatCannotRecoverTrap) {
+  compiled();
+  extract(R"cpp(
+struct B { virtual ~B(); int m; };
+struct D : B {};
+int checked(int *p, int i, int j, double d, B *b) {
+  int arr[4] = {};
+  int r = *p + i / j + (i << j) + arr[i] + int(d);
+  r += p[i];
+  (void)static_cast<D *>(b);
+  return r + b->m;
+}
+__attribute__((no_sanitize("signed-integer-overflow"))) int unchecked(int i) {
+  return i + 1;
+}
+)cpp",
+          {"-std=c++20", "-fsanitize=signed-integer-overflow,integer-divide-"
+                         "by-zero,shift,null,array-bounds,float-cast-overflow,"
+                         "vptr"});
+  // Lifetime, the bounds of `p[i]` and the downcast, which these sanitizers
+  // do not check, remain unsafe; `p` is non-null at `p[i]` since `*p` would
+  // have trapped.
+  EXPECT_THAT(obligationsOf("checked"),
+              UnorderedElementsAre(
+                  "null@6:11=sanitizer", "lifetime@6:11",
+                  "overflow@6:14=sanitizer", "div-by-zero@6:18=sanitizer",
+                  "overflow@6:18=sanitizer", "overflow@6:22=sanitizer",
+                  "shift@6:27=sanitizer", "overflow@6:33=sanitizer",
+                  "bounds@6:40=sanitizer", "overflow@6:42=sanitizer",
+                  "conversion@6:48=sanitizer", "overflow@7:5=sanitizer",
+                  "bounds@7:11", "null@7:11=known-non-null", "lifetime@7:11",
+                  "cast@8:9", "overflow@9:12=sanitizer", "null@9:15=sanitizer",
+                  "lifetime@9:15"));
+  EXPECT_THAT(obligationsOf("unchecked"), ElementsAre("overflow@12:12"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SanitizersThatRecoverDoNotTrap) {
+  CodeGenOpts.SanitizeRecover.set(SanitizerKind::SignedIntegerOverflow, true);
+  compiled();
+  extract("int add(int i) { return i + 1; }",
+          {"-fsanitize=signed-integer-overflow"});
+  EXPECT_THAT(obligationsOf("add"), ElementsAre("overflow@1:27"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SanitizersWithoutCompilationDoNotTrap) {
+  extract("int add(int i) { return i + 1; }",
+          {"-fsanitize=signed-integer-overflow"});
+  EXPECT_THAT(obligationsOf("add"), ElementsAre("overflow@1:27"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, Trapv) {
+  compiled();
+  extract("int ops(int i, int j) { return -i * j + i / j; }", {"-ftrapv"});
+  // -ftrapv does not check division.
+  EXPECT_THAT(obligationsOf("ops"),
+              UnorderedElementsAre("overflow@1:32=trapv", "overflow@1:35=trapv",
+                                   "overflow@1:39=trapv", "div-by-zero@1:43",
+                                   "overflow@1:43"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, Wrapv) {
+  extract("int ops(int i, int j) { return -i * j + i / j; }", {"-fwrapv"});
+  // -fwrapv defines wrapping, but not INT_MIN / -1.
+  EXPECT_THAT(obligationsOf("ops"),
+              UnorderedElementsAre("div-by-zero@1:43", "overflow@1:43"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SanitizersOnlyCheckAccesses) {
+  compiled();
+  extract(R"cpp(
+struct S { int m; void f(); };
+void g(int &);
+int h(int x = *(int *)nullptr);
+void accesses(int *p, volatile int *vp, S *s, int i) {
+  int arr[4] = {};
+  (*p)++;
+  g(*p);
+  (void)*vp;
+  s->f();
+  int *e = &arr[i];
+  g(arr[i]);
+  h();
+  void (^b)(void) = ^{ (void)*p; };
+}
+)cpp",
+          {"-std=c++20", "-fblocks", "-fsanitize=null,array-bounds"});
+  // None of these is a load or store the sanitizers check.
+  for (const std::string &O : obligationsOf("accesses"))
+    EXPECT_THAT(O, testing::Not(testing::HasSubstr("sanitizer")));
+  EXPECT_THAT(obligationsOf("h"),
+              UnorderedElementsAre("null@4:15", "lifetime@4:15"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SanitizerReplacesTrapv) {
+  // A recovering sanitizer checks the overflow instead of -ftrapv.
+  CodeGenOpts.SanitizeRecover.set(SanitizerKind::SignedIntegerOverflow, true);
+  compiled();
+  extract("int add(int i) { return i + 1; }",
+          {"-ftrapv", "-fsanitize=signed-integer-overflow"});
+  EXPECT_THAT(obligationsOf("add"), ElementsAre("overflow@1:27"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, TrapvHandlerMayReturn) {
+  compiled();
+  extract("int add(int i) { return i + 1; }",
+          {"-ftrapv", "-ftrapv-handler=handler"});
+  EXPECT_THAT(obligationsOf("add"), ElementsAre("overflow@1:27"));
 }
 
 } // namespace
