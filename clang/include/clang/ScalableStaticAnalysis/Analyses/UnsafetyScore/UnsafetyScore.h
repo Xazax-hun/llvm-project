@@ -65,6 +65,9 @@ enum class Verdict : uint8_t {
   /// Violating the obligation stops the program, so it has no undefined
   /// behavior.
   Trapped,
+  /// Nothing shows that the obligation holds, and the developer suppressed
+  /// the warning that would say so. It counts as unsafe.
+  Suppressed,
 };
 
 /// What decided the verdict of an obligation.
@@ -81,6 +84,9 @@ enum class Mechanism : uint8_t {
   Trapv,
   /// The hardened standard library checks the precondition.
   Hardening,
+  /// -Wunsafe-buffer-usage would warn about the operation, but it is in a
+  /// `#pragma clang unsafe_buffer_usage begin/end` region.
+  SafeBuffersOptOut,
 };
 
 /// \returns the verdict that \p M decides.

@@ -13,6 +13,7 @@
 #include "SSAFAnalysesCommon.h"
 #include "UnsafetyScoreLibrary.h"
 #include "UnsafetyScoreNonNull.h"
+#include "UnsafetyScoreSafeBuffers.h"
 #include "UnsafetyScoreToolchain.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
@@ -128,9 +129,10 @@ bool isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx) {
 class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
 public:
   ObligationCollector(ASTContext &Ctx, TrapOracle &Traps,
-                      LibraryChecks &Library, UnsafetyScoreEntitySummary &Out)
+                      LibraryChecks &Library, SafeBuffersModel &SafeBuffers,
+                      UnsafetyScoreEntitySummary &Out)
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
-        Out(Out) {
+        SafeBuffers(SafeBuffers), Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
   }
@@ -178,6 +180,11 @@ public:
     }
     if (const auto *VD = dyn_cast<VarDecl>(D); VD && isConstantInitialized(VD))
       return true;
+    // The Safe Buffers model reports the operations of the contributor, and
+    // of the blocks and default member initializers that are charged to it,
+    // before they are visited.
+    if (D == Root || isa<BlockDecl, FieldDecl>(D))
+      SafeBuffers.analyze(D);
     return ConstDynamicRecursiveASTVisitor::TraverseDecl(D);
   }
 
@@ -302,7 +309,7 @@ public:
     case UO_PostDec: {
       QualType T = Sub->getType();
       if (T->isObjectPointerType()) {
-        add(ObligationCategory::Bounds, Loc);
+        addBounds(UO, Loc);
         break;
       }
       // An operand narrower than int is incremented after promotion and
@@ -351,7 +358,7 @@ public:
     case BO_SubAssign:
       if (LHS->getType()->isObjectPointerType() ||
           RHS->getType()->isObjectPointerType())
-        add(ObligationCategory::Bounds, Loc, arithmeticStaysInArray(BO));
+        addBounds(BO, Loc, arithmeticStaysInArray(BO));
       else if (IsSigned &&
                std::max(signedWidth(LHS), signedWidth(RHS)) >= Width)
         addOverflow(Loc, Computation, BO);
@@ -430,7 +437,7 @@ public:
             Ctx, Ctx.getLangOpts().getStrictFlexArraysLevel()) &&
         trappedBy(SanitizerKind::ArrayBounds, Loc))
       Bounds = Mechanism::Sanitizer;
-    add(ObligationCategory::Bounds, Loc, Bounds);
+    addBounds(E, Loc, Bounds);
     // The null sanitizer checks the address of the element, which is not null
     // when a null pointer is indexed by anything but zero.
     if (!isArray(Base))
@@ -466,13 +473,15 @@ public:
     // e.g. the `]` of a subscript, so the same template code has the same
     // keys whichever operator it instantiates with.
     const auto *Op = dyn_cast<CXXOperatorCallExpr>(Call);
-    addLibraryPrecondition(Call,
-                           Op ? Op->getOperatorLoc() : Call->getExprLoc());
+    SourceLocation Loc = Op ? Op->getOperatorLoc() : Call->getExprLoc();
+    if (!addLibraryPrecondition(Call, Loc))
+      addSafeBuffersObligation(Call, Loc);
     return true;
   }
 
   bool VisitCXXConstructExpr(const CXXConstructExpr *Construct) override {
-    addLibraryPrecondition(Construct, Construct->getExprLoc());
+    if (!addLibraryPrecondition(Construct, Construct->getExprLoc()))
+      addSafeBuffersObligation(Construct, Construct->getExprLoc());
     return true;
   }
 
@@ -583,17 +592,48 @@ private:
 
   /// Adds the obligation of \p E if it uses a standard library operation
   /// with a precondition.
-  void addLibraryPrecondition(const Expr *E, SourceLocation Loc) {
+  /// \returns whether it added a Bounds obligation.
+  bool addLibraryPrecondition(const Expr *E, SourceLocation Loc) {
     std::optional<LibraryPrecondition> Pre = getLibraryPrecondition(E);
     if (!Pre)
-      return;
-    Mechanism By = Mechanism::None;
-    if (Pre->Category == ObligationCategory::Bounds)
-      By = stdArrayIndexWithinBounds(E);
+      return false;
+    if (Pre->Category != ObligationCategory::Bounds) {
+      add(Pre->Category, Loc,
+          Pre->Checkable && Library.stopsOnViolation(Pre->Callee)
+              ? Mechanism::Hardening
+              : Mechanism::None);
+      return false;
+    }
+    Mechanism By = stdArrayIndexWithinBounds(E);
     if (By == Mechanism::None && Pre->Checkable &&
         Library.stopsOnViolation(Pre->Callee))
       By = Mechanism::Hardening;
-    add(Pre->Category, Loc, By);
+    addBounds(E, Loc, By);
+    return true;
+  }
+
+  /// Adds the Bounds obligation of \p E at \p Loc if the Safe Buffers model
+  /// considers it unsafe and nothing else charges it, e.g. a call to
+  /// `memcpy`. Raw pointer arithmetic and the standard library operations
+  /// charged above are not charged again.
+  void addSafeBuffersObligation(const Expr *E, SourceLocation Loc) {
+    const SafeBuffersReport *R = SafeBuffers.lookup(E);
+    if (R && !R->Charged)
+      add(ObligationCategory::Bounds, Loc,
+          R->Suppressed ? Mechanism::SafeBuffersOptOut : Mechanism::None);
+  }
+
+  /// Adds the Bounds obligation of the operation \p S, decided by \p By. If
+  /// nothing decides it, it is suppressed when the developer suppressed the
+  /// -Wunsafe-buffer-usage warning about \p S.
+  void addBounds(const Stmt *S, SourceLocation Loc,
+                 Mechanism By = Mechanism::None) {
+    if (By == Mechanism::None) {
+      const SafeBuffersReport *R = SafeBuffers.lookup(S);
+      if (R && R->Suppressed)
+        By = Mechanism::SafeBuffersOptOut;
+    }
+    add(ObligationCategory::Bounds, Loc, By);
   }
 
   /// \returns ConstantIndex if \p E indexes a `std::array` by a constant
@@ -730,6 +770,7 @@ private:
   const SourceManager &SM;
   TrapOracle &Traps;
   LibraryChecks &Library;
+  SafeBuffersModel &SafeBuffers;
   UnsafetyScoreEntitySummary &Out;
   const NamedDecl *Root = nullptr;
   /// The Null obligations of the current contributor: the dereference, the
@@ -756,11 +797,13 @@ private:
   void HandleTranslationUnit(ASTContext &Ctx) override {
     TrapOracle Traps(Ctx, SummaryBuilder.getCodeGenOptions());
     LibraryChecks Library(Ctx);
+    SafeBuffersModel SafeBuffers(Ctx, SummaryBuilder.getPreprocessor());
     extractAndAddSummaries(
         *this, SummaryBuilder, Ctx,
         [&](const std::vector<const NamedDecl *> &Decls) {
           auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
-          ObligationCollector Collector(Ctx, Traps, Library, *Summary);
+          ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers,
+                                        *Summary);
           for (const NamedDecl *D : Decls)
             Collector.collect(D);
           return Summary;

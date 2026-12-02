@@ -29,6 +29,13 @@
                 "column": 7,
                 "file": 0,
                 "line": 3
+              },
+              {
+                "by": "safe-buffers-opt-out",
+                "category": "bounds",
+                "column": 3,
+                "file": 0,
+                "line": 4
               }
             ]
           }
