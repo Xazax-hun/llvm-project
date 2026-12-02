@@ -1827,16 +1827,33 @@ gentbl_cc_library(
 )
 
 cc_library(
+    name = "static_analyzer_webkit_support",
+    srcs = glob(["lib/StaticAnalyzer/Checkers/WebKit/Support/*.cpp"]),
+    hdrs = glob(["include/clang/StaticAnalyzer/Checkers/WebKit/*.h"]),
+    includes = ["include"],
+    deps = [
+        ":analysis",
+        ":ast",
+        ":basic",
+        "//llvm:Support",
+    ],
+)
+
+cc_library(
     name = "static_analyzer_checkers",
-    srcs = glob([
-        "lib/StaticAnalyzer/Checkers/**/*.cpp",
-        "lib/StaticAnalyzer/Checkers/**/*.h",
-    ]),
+    srcs = glob(
+        [
+            "lib/StaticAnalyzer/Checkers/**/*.cpp",
+            "lib/StaticAnalyzer/Checkers/**/*.h",
+        ],
+        exclude = ["lib/StaticAnalyzer/Checkers/WebKit/Support/**"],
+    ),
     hdrs = [
         "include/clang/StaticAnalyzer/Checkers/Checkers.inc",
-    ] + glob([
-        "include/clang/StaticAnalyzer/Checkers/**/*.h",
-    ]),
+    ] + glob(
+        ["include/clang/StaticAnalyzer/Checkers/**/*.h"],
+        exclude = ["include/clang/StaticAnalyzer/Checkers/WebKit/**"],
+    ),
     copts = ["$(STACK_FRAME_UNLIMITED)"],
     includes = ["include"],
     deps = [
@@ -1848,6 +1865,7 @@ cc_library(
         ":lex",
         ":static_analyzer_checkers_gen",
         ":static_analyzer_core",
+        ":static_analyzer_webkit_support",
         "//llvm:Support",
     ],
 )

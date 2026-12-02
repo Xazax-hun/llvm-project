@@ -4,6 +4,8 @@ set(LLVM_LINK_COMPONENTS
   TargetParser
   )
 
+add_subdirectory(WebKit/Support)
+
 add_clang_library(clangStaticAnalyzerCheckers
   AnalysisOrderChecker.cpp
   AnalyzerStatsChecker.cpp
@@ -133,18 +135,15 @@ add_clang_library(clangStaticAnalyzerCheckers
   VLASizeChecker.cpp
   VAListChecker.cpp
   VirtualCallChecker.cpp
-  WebKit/ASTUtils.cpp
   WebKit/ForwardDeclChecker.cpp
   WebKit/MemoryUnsafeCastChecker.cpp
   WebKit/NoDeleteChecker.cpp
-  WebKit/PtrTypesSemantics.cpp
   WebKit/RefCntblBaseVirtualDtorChecker.cpp
   WebKit/RetainPtrCtorAdoptChecker.cpp
   WebKit/RawPtrRefCallArgsChecker.cpp
   WebKit/RawPtrRefLambdaCapturesChecker.cpp
   WebKit/RawPtrRefLocalVarsChecker.cpp
   WebKit/RawPtrRefMemberChecker.cpp
-  WebKit/RawPtrRefSafetyModel.cpp
 
   LINK_LIBS
   clangAST
@@ -154,6 +153,7 @@ add_clang_library(clangStaticAnalyzerCheckers
   clangBasic
   clangLex
   clangStaticAnalyzerCore
+  clangStaticAnalyzerWebKitSupport
 
   DEPENDS
   omp_gen

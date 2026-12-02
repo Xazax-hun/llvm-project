@@ -6,10 +6,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "ASTUtils.h"
-#include "DiagOutputUtils.h"
-#include "PtrTypesSemantics.h"
-#include "RawPtrRefSafetyModel.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DynamicRecursiveASTVisitor.h"
@@ -18,6 +14,10 @@
 #include "clang/Basic/SourceManager.h"
 #include "clang/Lex/Lexer.h"
 #include "clang/StaticAnalyzer/Checkers/BuiltinCheckerRegistration.h"
+#include "clang/StaticAnalyzer/Checkers/WebKit/ASTUtils.h"
+#include "clang/StaticAnalyzer/Checkers/WebKit/DiagOutputUtils.h"
+#include "clang/StaticAnalyzer/Checkers/WebKit/PtrTypesSemantics.h"
+#include "clang/StaticAnalyzer/Checkers/WebKit/RawPtrRefSafetyModel.h"
 #include "clang/StaticAnalyzer/Core/BugReporter/BugReporter.h"
 #include "clang/StaticAnalyzer/Core/BugReporter/BugType.h"
 #include "clang/StaticAnalyzer/Core/Checker.h"
