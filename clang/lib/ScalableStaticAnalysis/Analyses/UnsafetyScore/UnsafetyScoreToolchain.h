@@ -52,6 +52,14 @@ public:
   /// the current contributor.
   bool trappedBySanitizer(SanitizerMask Kinds, SourceLocation Loc) const;
 
+  /// \returns whether every check in \p Kinds is enabled in the current
+  /// contributor, whether it stops the program or not. When a check is, code
+  /// generation may emit it instead of another (e.g. nonnull-attribute
+  /// instead of nullability-arg), so the other does not trap.
+  bool checksInContributor(SanitizerMask Kinds) const {
+    return Function && (EnabledInDecl & Kinds) == Kinds;
+  }
+
   /// \returns whether signed addition, subtraction, multiplication and
   /// negation trap on overflow because of -ftrapv in the current contributor.
   bool trappedByTrapv() const;

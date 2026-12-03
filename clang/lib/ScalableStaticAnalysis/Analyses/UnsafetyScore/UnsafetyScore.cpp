@@ -70,6 +70,8 @@ Verdict ssaf::getVerdict(Mechanism M) {
   case Mechanism::None:
     return Verdict::Unsafe;
   case Mechanism::KnownNonNull:
+  case Mechanism::FlowNullability:
+  case Mechanism::DeclaredNonNull:
   case Mechanism::ConstantIndex:
   case Mechanism::LifetimeSafety:
   case Mechanism::WebKitRefCounted:
@@ -161,6 +163,10 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "none";
   case Mechanism::KnownNonNull:
     return "known-non-null";
+  case Mechanism::FlowNullability:
+    return "flow-nullability";
+  case Mechanism::DeclaredNonNull:
+    return "declared-non-null";
   case Mechanism::ConstantIndex:
     return "constant-index";
   case Mechanism::Sanitizer:
@@ -249,6 +255,8 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
   return llvm::StringSwitch<std::optional<Mechanism>>(Name)
       .Case("none", Mechanism::None)
       .Case("known-non-null", Mechanism::KnownNonNull)
+      .Case("flow-nullability", Mechanism::FlowNullability)
+      .Case("declared-non-null", Mechanism::DeclaredNonNull)
       .Case("constant-index", Mechanism::ConstantIndex)
       .Case("sanitizer", Mechanism::Sanitizer)
       .Case("trapv", Mechanism::Trapv)
@@ -382,7 +390,20 @@ auto callKey(const CallSite &C) {
 void mergeObligation(Obligation &Into, const Obligation &From) {
   bool IntoExported = Into.By == Mechanism::Exported;
   bool FromExported = From.By == Mechanism::Exported;
+  unsigned IntoRank = getMergeRank(Into.By, Into.Conditional);
+  unsigned FromRank = getMergeRank(From.By, From.Conditional);
   mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
+  // The merged verdict relies on what the copy it comes from relies on;
+  // conservatively, on what either relies on if they decide alike.
+  if (getVerdict(Into.By) == Verdict::Unsafe) {
+    Into.Assumes.clear();
+  } else if (FromRank < IntoRank) {
+    Into.Assumes = From.Assumes;
+  } else if (FromRank == IntoRank) {
+    llvm::append_range(Into.Assumes, From.Assumes);
+    llvm::sort(Into.Assumes);
+    Into.Assumes.erase(llvm::unique(Into.Assumes), Into.Assumes.end());
+  }
   if (Into.By != Mechanism::Exported) {
     Into.Export = ExportKind::Argument;
     Into.Param = std::nullopt;
@@ -526,6 +547,10 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
       }
       I.Vis = std::max(I.Vis, D.Vis);
       I.Virtual |= D.Virtual;
+      llvm::append_range(I.TrustedParams, D.TrustedParams);
+      llvm::sort(I.TrustedParams);
+      I.TrustedParams.erase(llvm::unique(I.TrustedParams),
+                            I.TrustedParams.end());
     }
   }
 
@@ -555,4 +580,23 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
   llvm::sort(Into.AddressTaken);
   Into.AddressTaken.erase(llvm::unique(Into.AddressTaken),
                           Into.AddressTaken.end());
+  for (NullabilityView &V : Into.Views)
+    if (V.At)
+      V.At->File = Files.IntoMap[V.At->File];
+  for (NullabilityView V : From.Views) {
+    if (V.At)
+      V.At->File = Files.FromMap[V.At->File];
+    Into.Views.push_back(std::move(V));
+  }
+  llvm::sort(Into.Views);
+  Into.Views.erase(llvm::unique(Into.Views), Into.Views.end());
+  for (DeclarationLocation &D : Into.OpenNonNull)
+    D.File = Files.IntoMap[D.File];
+  for (DeclarationLocation D : From.OpenNonNull) {
+    D.File = Files.FromMap[D.File];
+    Into.OpenNonNull.push_back(D);
+  }
+  llvm::sort(Into.OpenNonNull);
+  Into.OpenNonNull.erase(llvm::unique(Into.OpenNonNull),
+                         Into.OpenNonNull.end());
 }

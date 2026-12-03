@@ -1,0 +1,132 @@
+{
+  "data": [
+    {
+      "summary_data": [
+        {
+          "entity_id": 1,
+          "entity_summary": {
+            "definition": {
+              "column": 5,
+              "file": 0,
+              "line": 1,
+              "trusted_params": [
+                0
+              ],
+              "visibility": "external"
+            },
+            "files": [
+              "/src/a.cpp"
+            ],
+            "obligations": [
+              {
+                "assumes": [
+                  {
+                    "@": 0
+                  },
+                  {
+                    "@": 1
+                  }
+                ],
+                "by": "declared-non-null",
+                "category": "null",
+                "column": 37,
+                "file": 0,
+                "line": 1
+              },
+              {
+                "assumes": [
+                  {
+                    "@": 0
+                  },
+                  {
+                    "@": 1
+                  }
+                ],
+                "by": "sanitizer",
+                "category": "null",
+                "column": 40,
+                "file": 0,
+                "line": 1
+              }
+            ],
+            "open_non_null": [
+              {
+                "column": 15,
+                "expansion": "00000000000000ab",
+                "file": 0,
+                "line": 2
+              }
+            ],
+            "views": [
+              {
+                "column": 5,
+                "decl": {
+                  "@": 1
+                },
+                "file": 0,
+                "line": 1,
+                "shape": "(;*!)"
+              },
+              {
+                "decl": {
+                  "@": 2
+                },
+                "shape": ""
+              }
+            ]
+          }
+        }
+      ],
+      "summary_name": "UnsafetyScore"
+    }
+  ],
+  "id_table": [
+    {
+      "id": 1,
+      "name": {
+        "suffix": "",
+        "usr": "c:@F@f#*I#"
+      }
+    },
+    {
+      "id": 0,
+      "name": {
+        "suffix": "1",
+        "usr": "c:@F@f#*I#"
+      }
+    },
+    {
+      "id": 2,
+      "name": {
+        "suffix": "",
+        "usr": "c:@g"
+      }
+    }
+  ],
+  "linkage_table": [
+    {
+      "id": 0,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 1,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 2,
+      "linkage": {
+        "type": "External"
+      }
+    }
+  ],
+  "target_triple": "arm64-apple-macosx",
+  "tu_namespace": {
+    "kind": "CompilationUnit",
+    "name": "tu"
+  },
+  "type": "TUSummary"
+}

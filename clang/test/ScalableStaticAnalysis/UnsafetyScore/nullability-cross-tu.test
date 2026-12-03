@@ -1,0 +1,125 @@
+// What relies on a declaration with external linkage being non-null holds
+// only if every translation unit sees the declaration the same way: one
+// that sees it without `_Nonnull` converts nothing where it calls the
+// function, writes the variable or field, or returns from the function.
+// Each unit records how it sees what it uses (its views), and the
+// whole-program step charges what relies on a declaration seen differently,
+// and the declaration itself where a view declares it non-null. The
+// dereferences in def.cpp are discharged by what def.cpp declares when the
+// other units agree, and unsafe when use.cpp sees the parameter, the global,
+// the field and the return without `_Nonnull`. With an open API, the
+// parameter an external function relies on is charged for its callers
+// outside the link unit.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{tu} = def
+// DEFINE: %{extract} = \
+// DEFINE:   %clang_cc1 -fsyntax-only -std=c++20 \
+// DEFINE:     --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// DEFINE:     %t/%{tu}.cpp --ssaf-compilation-unit-id=%{tu} \
+// DEFINE:     --ssaf-tu-summary-file=%t/%{tu}.summary.json
+// RUN: %{extract}
+// REDEFINE: %{tu} = use
+// RUN: %{extract}
+// REDEFINE: %{tu} = agree
+// RUN: %{extract}
+// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/use.summary.json
+
+// DEFINE: %{lu} = mismatch
+// DEFINE: %{config} = closed
+// DEFINE: %{score} = \
+// DEFINE:   clang-ssaf-analyzer %t/%{lu}.lu.json \
+// DEFINE:     -o %t/%{lu}.%{config}.wpa.json -a UnsafetyScoreResult && \
+// DEFINE:   clang-ssaf-unsafety-report %t/%{lu}.%{config}.wpa.json \
+// DEFINE:     --config %t/%{config}.yaml --text -o %t/%{lu}.%{config}.txt
+// RUN: clang-ssaf-linker %t/def.summary.json %t/use.summary.json \
+// RUN:   -o %t/mismatch.lu.json
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=MISMATCH --input-file=%t/mismatch.closed.txt
+// RUN: clang-ssaf-linker %t/def.summary.json %t/agree.summary.json \
+// RUN:   -o %t/agree.lu.json
+// REDEFINE: %{lu} = agree
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=AGREE --input-file=%t/agree.closed.txt
+// REDEFINE: %{config} = open
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=OPEN --input-file=%t/agree.open.txt
+
+// use.cpp records how it sees what it uses: `r`, which it defines, and, in
+// `use`, itself, `gp`, `S::m` and `f`; none declares anything non-null, so
+// none is located.
+// SUMMARY:      "views": [
+// SUMMARY-NEXT:   {
+// SUMMARY-NEXT:     "decl": {
+// SUMMARY-NEXT:       "@": {{[0-9]+}}
+// SUMMARY-NEXT:     },
+// SUMMARY-NEXT:     "shape": "(*;)"
+// SUMMARY-NEXT:   }
+// SUMMARY-NEXT: ]
+// SUMMARY:      "shape": "(;*,&)"
+// SUMMARY:      "shape": "*"
+// SUMMARY:      "shape": "*"
+// SUMMARY:      "shape": "(;*)"
+// SUMMARY-NEXT:   }
+// SUMMARY-NEXT: ]
+
+// Each of the four dereferences relying on a declaration use.cpp sees
+// differently is unsafe, and so is each of the four declarations where
+// def.cpp declares it non-null. `f` and the exported `gp` are charged for
+// code outside the link unit if the API is open.
+// MISMATCH:      null                                            8.000  (8 unsafe)
+// MISMATCH-NEXT:   discharged:known-non-null               1  credit 1.000
+// MISMATCH-NEXT:   not-counted                             2  credit 2.000
+// MISMATCH-NEXT:   unsafe                                  8
+
+// AGREE:      null                                            0.000  (0 unsafe)
+// AGREE-NEXT:   discharged:declared-non-null            5  credit 5.000
+// AGREE-NEXT:   discharged:known-non-null               4  credit 4.000
+// AGREE-NEXT:   not-counted                             3  credit 3.000
+
+// `f` in def.cpp and `use` in agree.cpp rely on their parameter, and code
+// outside the link unit may store to the exported `gp`.
+// OPEN:      null                                            3.000  (3 unsafe)
+// OPEN-NEXT:   discharged:declared-non-null            5  credit 5.000
+// OPEN-NEXT:   discharged:known-non-null               4  credit 4.000
+// OPEN-NEXT:   unsafe                                  3
+
+//--- def.cpp
+int f(int *_Nonnull p) { return *p; }
+int x;
+int *_Nonnull gp = &x;
+int readg() { return *gp; }
+struct S { int *_Nonnull m; };
+int readm(S &s) { return *s.m; }
+int *_Nonnull r();
+int user() { return *r(); }
+
+//--- use.cpp
+int f(int *);
+extern int *gp;
+struct S { int *m; };
+int *r() { return nullptr; }
+void use(int *q, S &s) {
+  gp = q;
+  s.m = q;
+  f(q);
+}
+
+//--- agree.cpp
+int f(int *_Nonnull);
+extern int *_Nonnull gp;
+struct S { int *_Nonnull m; };
+int *_Nonnull r() { static int y; return &y; }
+void use(int *_Nonnull q, S &s) {
+  gp = q;
+  s.m = q;
+  f(q);
+}
+
+//--- closed.yaml
+version: 1
+
+//--- open.yaml
+version: 1
+open_api: { all: true }

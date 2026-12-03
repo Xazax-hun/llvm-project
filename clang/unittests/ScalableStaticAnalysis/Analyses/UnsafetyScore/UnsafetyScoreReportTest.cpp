@@ -846,7 +846,7 @@ TEST_F(UnsafetyScoreReportFixture, ComparesWithABaselineOfAnOlderAnalysis) {
   std::string Text;
   llvm::raw_string_ostream OS(Text);
   printText(OS, Rep);
-  EXPECT_NE(Text.find("the analysis changed (version 1 -> 2)"),
+  EXPECT_NE(Text.find("the analysis changed (version 1 -> 3)"),
             std::string::npos);
 
   // Any other missing category is an error.

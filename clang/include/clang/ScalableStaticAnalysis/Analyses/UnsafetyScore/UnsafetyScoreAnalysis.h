@@ -63,6 +63,25 @@
 //    reaches from outside its strongly connected component of the call graph
 //    and whose address is not taken is dead: nothing is charged for what it
 //    exports.
+// An external function whose body relies on parameters declared non-null
+// (FunctionDefinition::TrustedParams) also has, for each of them, an
+// ApiFallback charge of one Null obligation (ExportCounts::NullTrusted):
+// callers outside the link unit convert their arguments uncharged. So does
+// each declaration declared non-null that code outside the link unit may
+// store to (UnsafetyScoreEntitySummary::OpenNonNull: an exported global, a
+// field of an exported class), charged at the declaration to the entity
+// defining it.
+//
+// Nullability across translation units: a declaration with external
+// linkage is inconsistent if the summaries of the link unit have views of
+// it (UnsafetyScoreEntitySummary::Views) with different shapes, or one
+// joining several (see NullabilityView). A Null obligation whose verdict
+// relies on an inconsistent declaration (Obligation::Assumes) is unsafe, and
+// one unsafe Null body obligation is charged at each place where a view
+// declaring something non-null sees it (NullabilityView::At), owned by the
+// contributors with that view: what flowed from it may be trusted where
+// nothing relies on it any more. These are charged where they are, not at
+// the mismatching call or store, which the summaries do not locate.
 //
 // Virtual calls: a call that may reach the overriders of the method it names
 // charges the sum of what the methods of its override family
@@ -155,7 +174,8 @@ struct ChargeLocation {
 
 /// How many exported obligations a charge stands for, by category and by how
 /// they are exported, which says what may decide them at a call. Only
-/// caller-only categories (isCallerOnly) are exported.
+/// caller-only categories (isCallerOnly) are exported; the one Null slot
+/// (NullTrusted) is only charged by API fallbacks.
 struct ExportCounts {
   enum Slot : unsigned {
     LifetimeArgument,
@@ -170,6 +190,13 @@ struct ExportCounts {
     CastOpaque,
     UnionArgument,
     UnionOpaque,
+    /// Not an export: the Null obligation of a parameter declared non-null
+    /// that the body of a function relies on (FunctionDefinition::
+    /// TrustedParams), or of a declaration open to code outside the link
+    /// unit (UnsafetyScoreEntitySummary::OpenNonNull), only in ApiFallback
+    /// charges, for the conversions that code outside the link unit is not
+    /// charged.
+    NullTrusted,
     NumSlots
   };
 
@@ -215,7 +242,8 @@ std::optional<ChargeOrigin> chargeOriginFromString(llvm::StringRef Name);
 struct ChargedObligation {
   ChargeOrigin Origin = ChargeOrigin::Body;
   /// The obligation (Body), the call (Call, IndirectCall), or the definition
-  /// of the function (BodyFallback, ApiFallback).
+  /// of the function (BodyFallback, ApiFallback; the declaration, for an
+  /// OpenNonNull ApiFallback).
   ChargeLocation At;
 
   /// Body: the obligation.
@@ -226,8 +254,9 @@ struct ChargedObligation {
   /// Call: what they decide about the Lifetime Argument exports.
   std::vector<ConditionalVerdict> Conditional;
 
-  /// Call: the callee the call names; the fallbacks: the function. Left out
-  /// when copies of the charge disagree.
+  /// Call: the callee the call names; the fallbacks: the function (or, for
+  /// the declaration of an OpenNonNull charge, the variable or class). Left
+  /// out when copies of the charge disagree.
   std::optional<EntityId> Callee;
   /// Call and the fallbacks: the parameter the counts are for; none for the
   /// exports that depend on no single parameter (and Contract exports).

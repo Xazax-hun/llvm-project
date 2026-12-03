@@ -8,7 +8,37 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-calls.json -o %t/tu-summary-calls.json
 // RUN: diff %S/Inputs/tu-summary-calls.json %t/tu-summary-calls.json
 
+// What relies on declarations being non-null, how declarations are seen,
+// the declarations open to code outside the link unit, and the parameters a
+// definition relies on.
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-nullability.json -o %t/tu-summary-nullability.json
+// RUN: diff %S/Inputs/tu-summary-nullability.json %t/tu-summary-nullability.json
+
 // Negative tests:
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-view-empty-shape.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-VIEW-EMPTY-SHAPE
+// CHECK-VIEW-EMPTY-SHAPE: but expected an object with an entity id at key 'decl' and a non-empty string at key 'shape'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-view-bad-file.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-VIEW-BAD-FILE
+// CHECK-VIEW-BAD-FILE: saw 3 but expected a file index less than 1
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-open-no-line.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-OPEN-NO-LINE
+// CHECK-OPEN-NO-LINE: but expected an object with a key 'line'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-assumes-unsafe.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ASSUMES-UNSAFE
+// CHECK-ASSUMES-UNSAFE: but expected a non-empty array at key 'assumes', in a null obligation decided by 'declared-non-null', 'known-non-null', 'flow-nullability' or 'sanitizer'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-declared-without-assumes.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-DECLARED-WITHOUT-ASSUMES
+// CHECK-DECLARED-WITHOUT-ASSUMES: expected an obligation with a key 'assumes', with 'by' being 'declared-non-null'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-trusted-params-unsorted.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-TRUSTED-PARAMS-UNSORTED
+// CHECK-TRUSTED-PARAMS-UNSORTED: saw 0 but expected an unsigned integer greater than the previous one
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-files.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NO-FILES

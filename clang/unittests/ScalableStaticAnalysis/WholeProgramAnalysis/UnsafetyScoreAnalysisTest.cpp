@@ -1154,4 +1154,81 @@ TEST_F(UnsafetyScoreAnalysisTest, LargeSetsOfSourcesKeepTheLargest) {
   EXPECT_EQ(Got.back(), "hot@5000 lifetime=3");
 }
 
+//===----------------------------------------------------------------------===//
+// Nullability across translation units
+//===----------------------------------------------------------------------===//
+
+TEST_F(UnsafetyScoreAnalysisTest, AssumedNonNullIsUnsafeWhereSeenOtherwise) {
+  // f relies on its parameter (and so on f, whose view says how it is
+  // declared) and g on a global; another summary sees f differently. A
+  // trapped copy relying on it is unsafe too; what relies on nothing seen so
+  // stays decided. h is seen with declarations that differ (a view joining
+  // several), which is inconsistent however many summaries agree.
+  body("f", Null, 1, Mechanism::DeclaredNonNull).Assumes = {entity("f.p"),
+                                                            entity("f")};
+  body("f", Null, 2, Mechanism::Sanitizer).Assumes = {entity("f.p"),
+                                                      entity("f")};
+  body("g", Null, 3, Mechanism::DeclaredNonNull).Assumes = {entity("gv")};
+  body("g", Null, 4, Mechanism::KnownNonNull).Assumes = {entity("gv"),
+                                                         entity("f")};
+  body("g", Null, 5, Mechanism::DeclaredNonNull).Assumes = {entity("h")};
+  // Where the views declaring something non-null see an inconsistent
+  // declaration, it is charged once: at 70 and 72, not at 71 (gv agrees).
+  DeclarationLocation F{0, 70, 1}, GV{0, 71, 1}, H{0, 72, 1};
+  summary("f").Views = {{entity("f"), "(;*!)", F}};
+  summary("g").Views = {{entity("gv"), "*!", GV},
+                        {entity("h"), "(;*)|(;*!)", H}};
+  summary("use").Views = {{entity("f"), "(;*)"},
+                          {entity("gv"), "*!", GV},
+                          {entity("h"), "(;*)|(;*!)", H}};
+  EXPECT_EQ(
+      charges(),
+      (Charges{"body:null@1", "body:null@2", "body:null@3=declared-non-null",
+               "body:null@4", "body:null@5", "body:null@70", "body:null@72"}));
+  // Owned by the contributors with that view.
+  for (const ChargedObligation &C : R.Charges)
+    if (C.At.Line == 72)
+      EXPECT_EQ(R.Owners[*C.Owners],
+                (std::vector<EntityId>{std::min(entity("g"), entity("use")),
+                                       std::max(entity("g"), entity("use"))}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, DeclarationsOpenToTheApi) {
+  // A global and a field declared non-null that code outside the link unit
+  // may store to cost one Null obligation each in API fallbacks, charged to
+  // what defines them.
+  summary("gvar").OpenNonNull = {{0, 80, 3}};
+  summary("Rec").OpenNonNull = {{0, 81, 7}, {0, 82, 7}};
+  EXPECT_EQ(charges(), (Charges{"api-fallback@80:3 [null-trusted=1]",
+                                "api-fallback@81:7 [null-trusted=1]",
+                                "api-fallback@82:7 [null-trusted=1]"}));
+  EXPECT_EQ(unsafe(Null, ChargeOrigin::ApiFallback), 3u);
+  for (const ChargedObligation &C : R.Charges)
+    EXPECT_EQ(C.Callee,
+              entity(C.At.Line == 80 ? llvm::StringRef("gvar") : "Rec"));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, TrustedParametersOfTheApi) {
+  // The parameters an external function relies on being non-null cost one
+  // Null obligation each in its API fallback (with its other exports, if
+  // any); not for a function only its link unit calls.
+  exported("api", Lifetime, 1, 0);
+  define("api", 50, FunctionVisibility::External);
+  summary("api").Definition->TrustedParams = {0, 1};
+  define("inl", 60, FunctionVisibility::Discardable);
+  summary("inl").Definition->TrustedParams = {0};
+  body("inl", Overflow, 2);
+  // Address taken: its takers are charged, callers outside the link unit
+  // are not.
+  define("cb", 70, FunctionVisibility::External);
+  summary("cb").Definition->TrustedParams = {0};
+  body("cb", Overflow, 3);
+  addressTaken("use", "cb");
+  EXPECT_EQ(charges(), (Charges{"body:overflow@2", "body:overflow@3",
+                                "api-fallback@50#0 [lifetime=1,null-trusted=1]",
+                                "api-fallback@50#1 [null-trusted=1]",
+                                "api-fallback@70#0 [null-trusted=1]"}));
+  EXPECT_EQ(unsafe(Null, ChargeOrigin::ApiFallback), 3u);
+}
+
 } // namespace

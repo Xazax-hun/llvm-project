@@ -4,6 +4,8 @@ static_library("Analyses") {
   deps = [
     "//clang/lib/AST",
     "//clang/lib/Analysis",
+    "//clang/lib/Analysis/FlowSensitive",
+    "//clang/lib/Analysis/FlowSensitive/Models/Nullability",
     "//clang/lib/Analysis/LifetimeSafety",
     "//clang/lib/Basic",
     "//clang/lib/Lex",
@@ -38,6 +40,7 @@ static_library("Analyses") {
     "UnsafetyScore/UnsafetyScoreLibrary.cpp",
     "UnsafetyScore/UnsafetyScoreLifetime.cpp",
     "UnsafetyScore/UnsafetyScoreNonNull.cpp",
+    "UnsafetyScore/UnsafetyScoreNullability.cpp",
     "UnsafetyScore/UnsafetyScoreParameters.cpp",
     "UnsafetyScore/UnsafetyScoreReport.cpp",
     "UnsafetyScore/UnsafetyScoreSafeBuffers.cpp",

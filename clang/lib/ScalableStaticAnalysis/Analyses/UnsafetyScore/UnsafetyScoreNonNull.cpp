@@ -125,8 +125,10 @@ private:
 class NonNullAnalysis {
 public:
   NonNullAnalysis(const FunctionDecl *FD, const DereferenceSites &Sites,
-                  llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx)
-      : FD(FD), Sites(Sites), Values(Values.begin(), Values.end()), Ctx(Ctx) {}
+                  llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx,
+                  llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull)
+      : FD(FD), Sites(Sites), Values(Values.begin(), Values.end()), Ctx(Ctx),
+        IsDeclaredNonNull(IsDeclaredNonNull) {}
 
   NonNullResults run() {
     if (FD && FD->doesThisDeclarationHaveABody()) {
@@ -238,6 +240,8 @@ private:
   }
 
   bool isNonNull(const Expr *E, const llvm::BitVector &State) const {
+    if (IsDeclaredNonNull(E))
+      return true;
     while (true) {
       E = E->IgnoreParens();
       const auto *Cast = dyn_cast<ImplicitCastExpr>(E);
@@ -359,6 +363,7 @@ private:
   const DereferenceSites &Sites;
   llvm::SmallSetVector<const Expr *, 8> Values;
   ASTContext &Ctx;
+  llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull;
   llvm::DenseMap<const VarDecl *, unsigned> Index;
   NonNullResults Result;
   llvm::DenseSet<const Expr *> MaybeNull;
@@ -387,9 +392,9 @@ bool ssaf::refersToWeak(const Expr *E) {
   }
 }
 
-NonNullResults ssaf::analyzeNonNull(const FunctionDecl *FD,
-                                    const DereferenceSites &Sites,
-                                    llvm::ArrayRef<const Expr *> Values,
-                                    ASTContext &Ctx) {
-  return NonNullAnalysis(FD, Sites, Values, Ctx).run();
+NonNullResults
+ssaf::analyzeNonNull(const FunctionDecl *FD, const DereferenceSites &Sites,
+                     llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx,
+                     llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull) {
+  return NonNullAnalysis(FD, Sites, Values, Ctx, IsDeclaredNonNull).run();
 }

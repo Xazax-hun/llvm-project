@@ -11,22 +11,33 @@
 //
 //   {"files": ["/path/a.cpp"],
 //    "obligations": [{"category": "null", "file": 0, "line": 3, "column": 5,
-//                     "ordinal": 1, "by": "known-non-null"}],
+//                     "ordinal": 1, "by": "known-non-null"},
+//                    {"category": "null", "file": 0, "line": 4, "column": 9,
+//                     "by": "declared-non-null",
+//                     "assumes": [<entity id>]}],
 //    "calls": [{"kind": "direct", "callee": <entity id>, "file": 0,
 //               "line": 4, "column": 3, "ordinal": 1, "contract": 0,
 //               "args": [{"param": 0, "null": "known-non-null",
 //                         "lifetime": "lifetime-safety", "forwards": 1,
 //                         "unprotected": 2}]}],
 //    "address_taken": [<entity id>],
+//    "views": [{"decl": <entity id>, "shape": "(;*!)", "file": 0,
+//               "line": 1, "column": 5},
+//              {"decl": <entity id>, "shape": "*"}],
+//    "open_non_null": [{"file": 0, "line": 2, "column": 15}],
 //    "definition": {"file": 0, "line": 1, "column": 5,
-//                   "visibility": "external", "virtual": true},
+//                   "visibility": "external", "virtual": true,
+//                   "trusted_params": [0]},
 //    "name": "WebCore::Node::ref", "name_file": 0, "internal": true}
 //
 // "ordinal" is omitted when it is zero, and "by" when nothing decided the
 // verdict, i.e. the obligation is unsafe. An exported obligation has
 // "by": "exported", how it is exported as "export" unless it is "argument",
 // and the parameter it depends on, if any, as "param", or else, for an
-// opaque export, the parameters it depends on as "params" (sorted).
+// opaque export, the parameters it depends on as "params" (sorted). A Null
+// obligation decided by what declarations say lists them as "assumes"
+// (Obligation::Assumes): required with "declared-non-null", allowed with
+// "known-non-null", "flow-nullability" and "sanitizer".
 //
 // A call is located as an obligation is. (An array, "at": [file, line,
 // column], was measured to be larger as the summaries are pretty-printed,
@@ -45,16 +56,20 @@
 // An obligation, a call or a definition in a macro has its expansion key
 // (Obligation::Expansion) as "expansion", 16 hexadecimal digits (a string:
 // JSON numbers above 2^53 are not exact everywhere). "virtual" is omitted
-// when false, "definition" for a contributor that is not a function with a
-// body.
+// when false, "trusted_params" when empty, "definition" for a contributor
+// that is not a function with a body.
 //
 // "name" is omitted when empty, "name_file" when unknown and "internal" when
 // false.
 //
-// "calls" and "address_taken" are omitted when empty; so are, in a call,
+// "calls", "address_taken", "views" and "open_non_null" are omitted when
+// empty; so are, in a call,
 // "callee" for an indirect call, "contract" and "args", and in an argument
-// every key but "param" that has its default value. Entity ids are written
-// as the JSON format writes them, so the linker can rewrite them.
+// every key but "param" that has its default value. A view
+// (NullabilityView) has a non-empty shape, and is located (as an obligation
+// is) where it declares something non-null; so is a declaration open to code
+// outside the link unit. Entity ids are written as the JSON format writes
+// them, so the linker can rewrite them.
 //
 //===----------------------------------------------------------------------===//
 
@@ -89,6 +104,13 @@ static void serializeExpansion(Object &Obj, uint64_t Expansion) {
                                        /*Width=*/16);
 }
 
+static void serializeLocation(Object &Obj, const DeclarationLocation &L) {
+  Obj["file"] = L.File;
+  Obj["line"] = L.Line;
+  Obj["column"] = L.Column;
+  serializeExpansion(Obj, L.Expansion);
+}
+
 static Object serialize(const EntitySummary &S,
                         JSONFormat::EntityIdToJSONFn ToJSON) {
   const auto &Summary = static_cast<const UnsafetyScoreEntitySummary &>(S);
@@ -113,6 +135,12 @@ static Object serialize(const EntitySummary &S,
       Obj["params"] = Array(O.Params);
     serializeConditional(Obj, O.Conditional);
     serializeExpansion(Obj, O.Expansion);
+    if (!O.Assumes.empty()) {
+      Array Assumes;
+      for (EntityId Id : O.Assumes)
+        Assumes.push_back(ToJSON(Id));
+      Obj["assumes"] = std::move(Assumes);
+    }
     Obligations.push_back(std::move(Obj));
   }
   Object Result{{"files", std::move(Files)},
@@ -158,6 +186,25 @@ static Object serialize(const EntitySummary &S,
   if (!AddressTaken.empty())
     Result["address_taken"] = std::move(AddressTaken);
 
+  Array Views;
+  for (const NullabilityView &V : Summary.Views) {
+    Object Obj{{"decl", ToJSON(V.Decl)}, {"shape", V.Shape}};
+    if (V.At)
+      serializeLocation(Obj, *V.At);
+    Views.push_back(std::move(Obj));
+  }
+  if (!Views.empty())
+    Result["views"] = std::move(Views);
+
+  Array Open;
+  for (const DeclarationLocation &D : Summary.OpenNonNull) {
+    Object Obj;
+    serializeLocation(Obj, D);
+    Open.push_back(std::move(Obj));
+  }
+  if (!Open.empty())
+    Result["open_non_null"] = std::move(Open);
+
   if (const std::optional<FunctionDefinition> &D = Summary.Definition) {
     Object Def{{"file", D->File},
                {"line", D->Line},
@@ -166,6 +213,8 @@ static Object serialize(const EntitySummary &S,
     serializeExpansion(Def, D->Expansion);
     if (D->Virtual)
       Def["virtual"] = true;
+    if (!D->TrustedParams.empty())
+      Def["trusted_params"] = Array(D->TrustedParams);
     Result["definition"] = std::move(Def);
   }
   if (!Summary.ReadableName.empty())
@@ -212,6 +261,27 @@ static llvm::Error readExpansion(const Object &Obj, uint64_t &Out) {
     return makeSawButExpectedError(
         *V, "16 hexadecimal digits, not all zero, at key 'expansion'");
   return llvm::Error::success();
+}
+
+/// Reads the location of a declaration from the keys "file", "line",
+/// "column" and "expansion" of \p Obj.
+static llvm::Expected<DeclarationLocation> readLocation(const Object &Obj,
+                                                        size_t NumFiles) {
+  DeclarationLocation L;
+  for (auto [Field, Key] :
+       {std::pair{&L.File, "file"}, std::pair{&L.Line, "line"},
+        std::pair{&L.Column, "column"}}) {
+    llvm::Expected<unsigned> Value = readUnsigned(Obj, Key);
+    if (!Value)
+      return Value.takeError();
+    *Field = *Value;
+  }
+  if (L.File >= NumFiles)
+    return makeSawButExpectedError(*Obj.get("file"),
+                                   "a file index less than %zu", NumFiles);
+  if (llvm::Error Err = readExpansion(Obj, L.Expansion))
+    return std::move(Err);
+  return L;
 }
 
 /// Reads the mechanism at \p Key into \p Out, if there is one. It must be one
@@ -267,8 +337,58 @@ static llvm::Error readConditional(const Object &Obj, bool Decided,
   return llvm::Error::success();
 }
 
-static llvm::Expected<Obligation> readObligation(const llvm::json::Value &V,
-                                                 size_t NumFiles) {
+/// Reads the array of entity ids at \p Key of \p Obj, if there is one, into
+/// \p Out, sorted and unique. \returns whether there was one.
+static llvm::Expected<bool>
+readEntityIds(const Object &Obj, llvm::StringRef Key,
+              JSONFormat::EntityIdFromJSONFn FromJSON,
+              std::vector<EntityId> &Out) {
+  const llvm::json::Value *V = Obj.get(Key);
+  if (!V)
+    return false;
+  const Array *List = V->getAsArray();
+  if (!List)
+    return makeSawButExpectedError(*V, "an array at key '%s'",
+                                   Key.str().c_str());
+  for (const llvm::json::Value &Item : *List) {
+    const Object *IdObj = Item.getAsObject();
+    if (!IdObj)
+      return makeSawButExpectedError(Item, "an entity id");
+    llvm::Expected<EntityId> Id = FromJSON(*IdObj);
+    if (!Id)
+      return Id.takeError();
+    Out.push_back(*Id);
+  }
+  llvm::sort(Out);
+  Out.erase(llvm::unique(Out), Out.end());
+  return true;
+}
+
+/// Reads the array of increasing unsigned integers at \p Key of \p Obj, if
+/// there is one, into \p Out.
+static llvm::Error readIncreasing(const Object &Obj, llvm::StringRef Key,
+                                  std::vector<unsigned> &Out) {
+  const llvm::json::Value *V = Obj.get(Key);
+  if (!V)
+    return llvm::Error::success();
+  const Array *List = V->getAsArray();
+  if (!List || List->empty())
+    return makeSawButExpectedError(*V, "a non-empty array at key '%s'",
+                                   Key.str().c_str());
+  for (const llvm::json::Value &P : *List) {
+    std::optional<int64_t> Int = P.getAsInteger();
+    if (!Int || *Int < 0 || *Int > std::numeric_limits<unsigned>::max() ||
+        (!Out.empty() && Out.back() >= *Int))
+      return makeSawButExpectedError(
+          P, "an unsigned integer greater than the previous one");
+    Out.push_back(static_cast<unsigned>(*Int));
+  }
+  return llvm::Error::success();
+}
+
+static llvm::Expected<Obligation>
+readObligation(const llvm::json::Value &V, size_t NumFiles,
+               JSONFormat::EntityIdFromJSONFn FromJSON) {
   const Object *Obj = V.getAsObject();
   if (!Obj)
     return makeSawButExpectedError(V, "an object");
@@ -362,6 +482,30 @@ static llvm::Expected<Obligation> readObligation(const llvm::json::Value &V,
     return std::move(Err);
   if (llvm::Error Err = readExpansion(*Obj, O.Expansion))
     return std::move(Err);
+  // Only what declarations decide about null relies on them; a decided
+  // verdict relying on none is not declared-non-null.
+  llvm::Expected<bool> HasAssumes =
+      readEntityIds(*Obj, "assumes", FromJSON, O.Assumes);
+  if (!HasAssumes)
+    return HasAssumes.takeError();
+  if (*HasAssumes &&
+      (O.Category != ObligationCategory::Null || O.Assumes.empty() ||
+       !llvm::is_contained({Mechanism::DeclaredNonNull, Mechanism::KnownNonNull,
+                            Mechanism::FlowNullability, Mechanism::Sanitizer},
+                           O.By)))
+    return makeSawButExpectedError(
+        *Obj->get("assumes"),
+        "a non-empty array at key 'assumes', in a null obligation decided by "
+        "'%s', '%s', '%s' or '%s'",
+        toString(Mechanism::DeclaredNonNull).str().c_str(),
+        toString(Mechanism::KnownNonNull).str().c_str(),
+        toString(Mechanism::FlowNullability).str().c_str(),
+        toString(Mechanism::Sanitizer).str().c_str());
+  if (O.By == Mechanism::DeclaredNonNull && O.Assumes.empty())
+    return makeSawButExpectedError(*Obj,
+                                   "an obligation with a key 'assumes', "
+                                   "with 'by' being '%s'",
+                                   toString(O.By).str().c_str());
   if (O.File >= NumFiles)
     return makeSawButExpectedError(*Obj->get("file"),
                                    "a file index less than %zu", NumFiles);
@@ -505,7 +649,8 @@ deserialize(const Object &Data, EntityIdTable &,
   if (!Obligations)
     return makeSawButExpectedError(Data, "an array at key 'obligations'");
   for (const llvm::json::Value &V : *Obligations) {
-    llvm::Expected<Obligation> O = readObligation(V, Summary->Files.size());
+    llvm::Expected<Obligation> O =
+        readObligation(V, Summary->Files.size(), FromJSON);
     if (!O)
       return O.takeError();
     Summary->Obligations.push_back(std::move(*O));
@@ -542,6 +687,54 @@ deserialize(const Object &Data, EntityIdTable &,
                                 Summary->AddressTaken.end());
   }
 
+  if (const llvm::json::Value *ViewsValue = Data.get("views")) {
+    const Array *Views = ViewsValue->getAsArray();
+    if (!Views)
+      return makeSawButExpectedError(*ViewsValue, "an array at key 'views'");
+    for (const llvm::json::Value &V : *Views) {
+      const Object *Obj = V.getAsObject();
+      const Object *DeclObj = Obj ? Obj->getObject("decl") : nullptr;
+      std::optional<llvm::StringRef> Shape =
+          Obj ? Obj->getString("shape") : std::nullopt;
+      if (!DeclObj || !Shape || Shape->empty())
+        return makeSawButExpectedError(
+            V, "an object with an entity id at key 'decl' and a non-empty "
+               "string at key 'shape'");
+      llvm::Expected<EntityId> Id = FromJSON(*DeclObj);
+      if (!Id)
+        return Id.takeError();
+      NullabilityView View{*Id, Shape->str()};
+      if (Obj->get("file")) {
+        llvm::Expected<DeclarationLocation> At =
+            readLocation(*Obj, Summary->Files.size());
+        if (!At)
+          return At.takeError();
+        View.At = *At;
+      }
+      Summary->Views.push_back(std::move(View));
+    }
+  }
+
+  if (const llvm::json::Value *OpenValue = Data.get("open_non_null")) {
+    const Array *Open = OpenValue->getAsArray();
+    if (!Open)
+      return makeSawButExpectedError(*OpenValue,
+                                     "an array at key 'open_non_null'");
+    for (const llvm::json::Value &V : *Open) {
+      const Object *Obj = V.getAsObject();
+      if (!Obj)
+        return makeSawButExpectedError(V, "an object");
+      llvm::Expected<DeclarationLocation> D =
+          readLocation(*Obj, Summary->Files.size());
+      if (!D)
+        return D.takeError();
+      Summary->OpenNonNull.push_back(*D);
+    }
+    llvm::sort(Summary->OpenNonNull);
+    Summary->OpenNonNull.erase(llvm::unique(Summary->OpenNonNull),
+                               Summary->OpenNonNull.end());
+  }
+
   if (const llvm::json::Value *DefValue = Data.get("definition")) {
     const Object *Def = DefValue->getAsObject();
     if (!Def)
@@ -574,6 +767,9 @@ deserialize(const Object &Data, EntityIdTable &,
         return makeSawButExpectedError(*Virtual, "a boolean at key 'virtual'");
       D.Virtual = *B;
     }
+    if (llvm::Error Err =
+            readIncreasing(*Def, "trusted_params", D.TrustedParams))
+      return std::move(Err);
     Summary->Definition = D;
   }
 

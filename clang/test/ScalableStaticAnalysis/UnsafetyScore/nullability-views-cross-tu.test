@@ -1,0 +1,192 @@
+// How translation units see a declaration is compared at every level, not
+// only the top one: a unit that sees a pointer to a `_Nonnull` pointer as a
+// pointer to a pointer may store null where another trusts non-null, as may
+// one that sees a class without its `_Nonnull` fields, or a function without
+// prototype. What relies on a declaration seen differently is unsafe, and so
+// is the declaration where a unit sees it declaring something non-null: a
+// pointer may carry what it declares where nothing relies on it any more.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{tu} = nested-def
+// DEFINE: %{ext} = cpp
+// DEFINE: %{extract} = \
+// DEFINE:   %clang_cc1 -fsyntax-only -Wno-deprecated-non-prototype -I %t \
+// DEFINE:     --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// DEFINE:     %t/%{tu}.%{ext} --ssaf-compilation-unit-id=%{tu} \
+// DEFINE:     --ssaf-tu-summary-file=%t/%{tu}.summary.json
+// RUN: %{extract}
+// REDEFINE: %{tu} = nested-use
+// RUN: %{extract}
+// REDEFINE: %{tu} = nested-agree
+// RUN: %{extract}
+// REDEFINE: %{tu} = alias-def
+// RUN: %{extract}
+// REDEFINE: %{tu} = alias-use
+// RUN: %{extract}
+// REDEFINE: %{tu} = record-def
+// RUN: %{extract}
+// REDEFINE: %{tu} = record-use
+// RUN: %{extract}
+// REDEFINE: %{tu} = open
+// RUN: %{extract}
+// REDEFINE: %{ext} = c
+// REDEFINE: %{tu} = knr-def
+// RUN: %{extract}
+// REDEFINE: %{tu} = knr-use
+// RUN: %{extract}
+// RUN: FileCheck %s --check-prefix=VIEWS --input-file=%t/nested-def.summary.json
+
+// DEFINE: %{lu} = nested
+// DEFINE: %{config} = closed
+// DEFINE: %{score} = \
+// DEFINE:   clang-ssaf-analyzer %t/%{lu}.lu.json \
+// DEFINE:     -o %t/%{lu}.%{config}.wpa.json -a UnsafetyScoreResult && \
+// DEFINE:   clang-ssaf-unsafety-report %t/%{lu}.%{config}.wpa.json \
+// DEFINE:     --config %t/%{config}.yaml --text -o %t/%{lu}.%{config}.txt
+// RUN: clang-ssaf-linker %t/nested-def.summary.json \
+// RUN:   %t/nested-use.summary.json -o %t/nested.lu.json
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=NESTED --input-file=%t/nested.closed.txt
+// RUN: clang-ssaf-linker %t/nested-def.summary.json \
+// RUN:   %t/nested-agree.summary.json -o %t/nested-agree.lu.json
+// REDEFINE: %{lu} = nested-agree
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=NESTED-AGREE \
+// RUN:   --input-file=%t/nested-agree.closed.txt
+// RUN: clang-ssaf-linker %t/alias-def.summary.json \
+// RUN:   %t/alias-use.summary.json -o %t/alias.lu.json
+// REDEFINE: %{lu} = alias
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=ALIAS --input-file=%t/alias.closed.txt
+// RUN: clang-ssaf-linker %t/record-def.summary.json \
+// RUN:   %t/record-use.summary.json -o %t/record.lu.json
+// REDEFINE: %{lu} = record
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=RECORD --input-file=%t/record.closed.txt
+// RUN: clang-ssaf-linker %t/knr-def.summary.json \
+// RUN:   %t/knr-use.summary.json -o %t/knr.lu.json
+// REDEFINE: %{lu} = knr
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=KNR --input-file=%t/knr.closed.txt
+// RUN: clang-ssaf-linker %t/open.summary.json -o %t/open.lu.json
+// REDEFINE: %{lu} = open
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=CLOSED --input-file=%t/open.closed.txt
+// REDEFINE: %{config} = open
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=OPEN --input-file=%t/open.open.txt
+
+// The definition of `f` sees it declaring the pointer `pp` points to
+// non-null, where it is declared; `**pp` relies on that.
+// VIEWS:      "assumes": [
+// VIEWS-COUNT-2:  "@": {{[0-9]+}}
+// VIEWS:      "by": "declared-non-null",
+// VIEWS:      "views": [
+// VIEWS-NEXT:   {
+// VIEWS-NEXT:     "column": 5,
+// VIEWS-NEXT:     "decl": {
+// VIEWS-NEXT:       "@": {{[0-9]+}}
+// VIEWS-NEXT:     },
+// VIEWS-NEXT:     "file": 0,
+// VIEWS-NEXT:     "line": 1,
+// VIEWS-NEXT:     "shape": "(;**!)"
+// VIEWS-NEXT:   }
+// VIEWS-NEXT: ]
+
+// `*pp`, and `**pp` (nested-use.cpp passes a pointer to null as `int **`),
+// and `f` where nested-def.cpp declares it. Callers outside the link unit
+// are not charged what they pass `f` (counted with an open API).
+// NESTED:      null                                            3.000  (3 unsafe)
+// NESTED-NEXT:   not-counted                             1  credit 1.000
+// NESTED-NEXT:   unsafe                                  3
+
+// `*pp`, and the conversion of `&x` to `int *_Nonnull *` in
+// nested-agree.cpp; `**pp` holds.
+// NESTED-AGREE:      null                                            2.000  (2 unsafe)
+// NESTED-AGREE-NEXT:   discharged:declared-non-null            1  credit 1.000
+// NESTED-AGREE-NEXT:   not-counted                             1  credit 1.000
+// NESTED-AGREE-NEXT:   unsafe                                  2
+
+// `**q` relies on nothing outside its function, but `q` points to `g`,
+// which alias-use.cpp sees without `_Nonnull`: `g` is charged where
+// alias-def.cpp declares it.
+// ALIAS:      null                                            1.000  (1 unsafe)
+// ALIAS-NEXT:   discharged:known-non-null               1  credit 1.000
+// ALIAS-NEXT:   unsafe                                  1
+
+// record-use.cpp has a pointer to `S` it passes as `void *`, and sees
+// `S::p` without `_Nonnull`: `s->p`, `*s->p` and `S::p` itself.
+// RECORD:      null                                            3.000  (3 unsafe)
+// RECORD-NEXT:   unsafe                                  3
+
+// knr-use.c calls `f` without prototype, converting nothing.
+// KNR:      null                                            2.000  (2 unsafe)
+// KNR-NEXT:   not-counted                             1  credit 1.000
+// KNR-NEXT:   unsafe                                  2
+
+// Code outside the link unit may store null to the exported `exported`
+// and to the field of the exported `Exported`.
+// CLOSED:      null                                            0.000  (0 unsafe)
+// CLOSED-NEXT:   discharged:declared-non-null            2  credit 2.000
+// CLOSED-NEXT:   discharged:known-non-null               1  credit 1.000
+// CLOSED-NEXT:   not-counted                             2  credit 2.000
+// OPEN:      null                                            2.000  (2 unsafe)
+// OPEN-NEXT:   discharged:declared-non-null            2  credit 2.000
+// OPEN-NEXT:   discharged:known-non-null               1  credit 1.000
+// OPEN-NEXT:   unsafe                                  2
+
+//--- nested-def.cpp
+int f(int *_Nonnull *pp) { return **pp; }
+
+//--- nested-use.cpp
+int f(int **pp);
+int g() { int *x = nullptr; return f(&x); }
+
+//--- nested-agree.cpp
+int f(int *_Nonnull *pp);
+int g() { int *x = nullptr; return f(&x); }
+
+//--- alias-def.cpp
+extern int *_Nonnull g;
+int read() {
+  int *_Nonnull *q = &g;
+  return **q;
+}
+
+//--- alias-use.cpp
+int *g;
+void clear() { g = nullptr; }
+
+//--- record-def.cpp
+struct S { int *_Nonnull p; };
+int f(S *s) { return *s->p; }
+
+//--- record-use.cpp
+struct S { int *p; };
+void wipe(void *);
+void z(S *s) { wipe(s); }
+
+//--- knr-def.c
+int f(int *_Nonnull p) { return *p; }
+
+//--- knr-use.c
+int f();
+int g(void) { return f(0); }
+
+//--- open.h
+extern int *_Nonnull exported;
+struct Exported { int *_Nonnull p; };
+
+//--- open.cpp
+#include "open.h"
+static int x;
+int *_Nonnull exported = &x;
+int read(Exported &e) { return *e.p + *exported; }
+
+//--- closed.yaml
+version: 1
+
+//--- open.yaml
+version: 1
+open_api: { all: true }
