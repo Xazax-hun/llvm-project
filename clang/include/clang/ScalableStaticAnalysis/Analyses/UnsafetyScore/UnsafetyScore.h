@@ -13,9 +13,10 @@
 // a Null and a Lifetime obligation. The score of a project is the number of
 // obligations that nothing proves to hold.
 //
-// Obligations are keyed by the file location of the operation, so the same
-// operation seen in several translation units (e.g. an inline function in a
-// header) can be counted once after linking.
+// Obligations are keyed by the file location of the operation and the macro
+// expansions it comes from (Obligation::Expansion), so the same operation seen
+// in several translation units (e.g. an inline function in a header) can be
+// counted once after linking, while each expansion of a macro counts.
 //
 // The score must not drop when code is moved into a helper function: wrapping
 // `*p` in `T &deref(T *p) { return *p; }` must not hide the dereference. So an
@@ -27,19 +28,19 @@
 // charging every call costs at least as much as the body (which is charged
 // instead when there is no known call). The summary records what each call
 // knows about its arguments for that (CallSite), and the functions that may
-// be called where no call shows it (AddressTaken). Whether all the callers of
-// a function are known (its linkage, whether it is virtual or overrides a
-// method of a system header) is recorded by other summaries: the linkage
-// table and the VirtualMethod summaries.
+// be called where no call shows it (AddressTaken). Whether code outside the
+// link unit may call a function is recorded in its FunctionDefinition, and
+// virtual calls are resolved with the VirtualMethod summaries.
 //
 // Deduplication: an obligation seen in several translation units (an inline
 // function, a template instantiated with the same arguments) is deduplicated
-// by (file, line, column, category, ordinal), keeping the worst verdict. An
-// exported obligation must not be merged that way with one charged in a body:
-// its charges are the calls. A whole-program step charges an exported
-// obligation once per (call location, parameter, callee entity) after the
-// calls are themselves deduplicated by location, so the same call seen in
-// several translation units is charged once.
+// by (file, line, column, expansion, ordinal, category), keeping the worst
+// verdict (mergeVerdict). An exported obligation must not be merged that way
+// with one charged in a body: its charges are the calls. The same call seen
+// in several translation units is likewise charged once. The summaries that
+// translation units give for one entity with external linkage are merged
+// when linking (mergeSummaries), so the result does not depend on the link
+// order.
 //
 // Objective-C message sends are not recorded as calls; methods are not
 // contributors whose obligations are exported.
@@ -229,6 +230,12 @@ struct Obligation {
   /// obligation depends: always one for Argument, never one for Contract,
   /// and for Opaque, unless it depends on several or on lambda captures.
   std::optional<unsigned> Param = std::nullopt;
+  /// Identifies the chain of macro expansions the operation comes from (see
+  /// getExpansionKey), 0 if it is not in a macro. With the location and the
+  /// ordinal, it makes the key of an obligation: the same in every
+  /// translation unit that sees the same code, different for each expansion
+  /// of a macro (e.g. functions defined by `FOR_EACH(DEFINE)`).
+  uint64_t Expansion = 0;
 
   /// \returns the verdict when no conditional mechanism is in force.
   Verdict getVerdict() const { return ssaf::getVerdict(By); }
@@ -244,10 +251,10 @@ struct Obligation {
 
   bool operator==(const Obligation &Other) const {
     return std::tie(Category, File, Line, Column, Ordinal, By, Conditional,
-                    Export, Param) ==
+                    Export, Param, Expansion) ==
            std::tie(Other.Category, Other.File, Other.Line, Other.Column,
                     Other.Ordinal, Other.By, Other.Conditional, Other.Export,
-                    Other.Param);
+                    Other.Param, Other.Expansion);
   }
 };
 
@@ -363,13 +370,54 @@ struct CallSite {
   std::optional<unsigned> ContractOrdinal = std::nullopt;
   /// The arguments about which something is known, sorted by parameter.
   std::vector<CallArgument> Arguments = {};
+  /// As Obligation::Expansion.
+  uint64_t Expansion = 0;
 
   bool operator==(const CallSite &Other) const {
     return std::tie(Kind, Callee, File, Line, Column, Ordinal, ContractOrdinal,
-                    Arguments) == std::tie(Other.Kind, Other.Callee, Other.File,
-                                           Other.Line, Other.Column,
-                                           Other.Ordinal, Other.ContractOrdinal,
-                                           Other.Arguments);
+                    Arguments, Expansion) ==
+           std::tie(Other.Kind, Other.Callee, Other.File, Other.Line,
+                    Other.Column, Other.Ordinal, Other.ContractOrdinal,
+                    Other.Arguments, Other.Expansion);
+  }
+};
+
+/// Who may call a function, as far as its linkage says.
+enum class FunctionVisibility : uint8_t {
+  /// Only its translation unit: internal linkage, or no linkage (a lambda).
+  Internal,
+  /// Code outside the link unit may call it, but has a copy of its own: an
+  /// inline function or an implicit template instantiation, which is emitted
+  /// where it is used (GVA_DiscardableODR, GVA_AvailableExternally).
+  Discardable,
+  /// Code outside the link unit may call this very definition: it is an API
+  /// of the link unit.
+  External,
+};
+
+llvm::StringRef toString(FunctionVisibility V);
+std::optional<FunctionVisibility> visibilityFromString(llvm::StringRef Name);
+
+/// The definition of a function contributor.
+struct FunctionDefinition {
+  /// Where the function is defined (the location of its name), as for
+  /// Obligation. It identifies the function the same way in every
+  /// translation unit, so that the copies of a function with internal linkage
+  /// in a header are charged once.
+  unsigned File = 0;
+  unsigned Line = 0;
+  unsigned Column = 0;
+  uint64_t Expansion = 0;
+  FunctionVisibility Vis = FunctionVisibility::External;
+  /// Whether it is a virtual method. Its summary is kept even if it has no
+  /// obligation, so that a whole-program step knows that the override family
+  /// has a definition.
+  bool Virtual = false;
+
+  bool operator==(const FunctionDefinition &Other) const {
+    return std::tie(File, Line, Column, Expansion, Vis, Virtual) ==
+           std::tie(Other.File, Other.Line, Other.Column, Other.Expansion,
+                    Other.Vis, Other.Virtual);
   }
 };
 
@@ -403,22 +451,59 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   ///    `std::sort` calls a comparator, `std::unordered_map` a user
   ///    specialization of `std::hash`, or an algorithm an operator found by
   ///    argument-dependent lookup.
+  ///  - the contributor itself if it is `main`, which the startup of the
+  ///    program calls, or overrides a method declared in a system header,
+  ///    which system code may call.
   /// The rule is conservative: a lambda stored in a variable and only called
-  /// through it is taken to escape. Overriders of virtual methods declared
-  /// in system headers are known from the VirtualMethod summaries. Sorted and
-  /// unique.
+  /// through it is taken to escape. Sorted and unique.
   std::vector<EntityId> AddressTaken;
 
+  /// For a contributor that is a function with a body.
+  std::optional<FunctionDefinition> Definition;
+
   bool empty() const {
-    return Obligations.empty() && Calls.empty() && AddressTaken.empty();
+    return Obligations.empty() && Calls.empty() && AddressTaken.empty() &&
+           !(Definition && Definition->Virtual);
   }
 
   bool operator==(const UnsafetyScoreEntitySummary &Other) const {
-    return std::tie(Files, Obligations, Calls, AddressTaken) ==
+    return std::tie(Files, Obligations, Calls, AddressTaken, Definition) ==
            std::tie(Other.Files, Other.Obligations, Other.Calls,
-                    Other.AddressTaken);
+                    Other.AddressTaken, Other.Definition);
   }
 };
+
+/// Merges into the verdict \p By, \p Conditional of a copy of an obligation
+/// (the same operation seen in another translation unit or instantiation)
+/// that of another copy, keeping the worse. From worst to best: unsafe
+/// (nothing decides it; an exported copy counts as unsafe, since its callers
+/// decide), suppressed, conditional (only conditional mechanisms decide it,
+/// so a configuration may leave it unsafe), trapped, discharged.
+///  - Two conditional copies keep the mechanisms both carry, suppressed if
+///    either is (conservative: a configuration in which each copy is decided
+///    by another mechanism counts it unsafe); if none is left, unsafe.
+///  - A suppressed and a conditional copy merge to the conditional
+///    mechanisms, suppressed: unsafe unless they are in force, suppressed
+///    then.
+///  - Otherwise, at equal rank, the smaller mechanism (None before Exported).
+/// \returns how favorable the verdict \p By, \p Conditional is in the order of
+/// mergeVerdict: the worse copy has the lower rank.
+unsigned getMergeRank(Mechanism By,
+                      const std::vector<ConditionalVerdict> &Conditional);
+
+void mergeVerdict(Mechanism &By, std::vector<ConditionalVerdict> &Conditional,
+                  Mechanism OtherBy,
+                  const std::vector<ConditionalVerdict> &OtherConditional);
+
+/// Merges \p From into \p Into, two summaries of one entity from different
+/// translation units: the union of their obligations and calls, keyed as
+/// for deduplication (calls also by callee, since the copies of a call of a
+/// function with internal linkage call different entities) and merged with
+/// mergeVerdict (calls keep what both copies know about their arguments),
+/// and of the functions whose address they take. The result is sorted, so it
+/// does not depend on the order of the merges.
+void mergeSummaries(UnsafetyScoreEntitySummary &Into,
+                    const UnsafetyScoreEntitySummary &From);
 
 } // namespace clang::ssaf
 

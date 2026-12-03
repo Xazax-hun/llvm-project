@@ -52,6 +52,7 @@ void f(char *d, const char *s, int i) {
 // WARNED:      "by": "safe-buffers-opt-out",
 // CHECK:       "category": "bounds",
 // CHECK-NEXT:  "column": 3,
+// CHECK-NEXT:  "expansion": "{{[0-9a-f]+}}",
 // CHECK-NEXT:  "file": 0,
 // CHECK-NEXT:  "line": 32
 // CHECK-NOT:   "by"
@@ -62,6 +63,7 @@ void f(char *d, const char *s, int i) {
 // CHECK-NOT:   "by"
 // CHECK:       "category": "bounds",
 // CHECK-NEXT:  "column": 3,
+// CHECK-NEXT:  "expansion": "{{[0-9a-f]+}}",
 // CHECK-NEXT:  "file": 0,
 // CHECK-NEXT:  "line": 36
 // CHECK-NOT:   "category"

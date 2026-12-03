@@ -61,6 +61,12 @@ int use(int *q) {
 // The summary of `deref`, from tu1, is the first one.
 // LU:      "entity_id": [[DEREF:[0-9]+]],
 // LU-NEXT: "entity_summary": {
+// LU-NEXT:   "definition": {
+// LU-NEXT:     "column": 5,
+// LU-NEXT:     "file": 0,
+// LU-NEXT:     "line": 2,
+// LU-NEXT:     "visibility": "external"
+// LU-NEXT:   },
 // LU-NEXT:   "files": [
 // LU-NEXT:     "{{.*}}tu1.cpp"
 // LU-NEXT:   ],

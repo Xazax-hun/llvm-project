@@ -11,6 +11,8 @@
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <cassert>
+#include <map>
+#include <tuple>
 
 using namespace clang;
 using namespace ssaf;
@@ -232,4 +234,252 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("webkit-checked", Mechanism::WebKitChecked)
       .Case("exported", Mechanism::Exported)
       .Default(std::nullopt);
+}
+
+llvm::StringRef ssaf::toString(FunctionVisibility V) {
+  switch (V) {
+  case FunctionVisibility::Internal:
+    return "internal";
+  case FunctionVisibility::Discardable:
+    return "discardable";
+  case FunctionVisibility::External:
+    return "external";
+  }
+  llvm_unreachable("unknown FunctionVisibility");
+}
+
+std::optional<FunctionVisibility>
+ssaf::visibilityFromString(llvm::StringRef Name) {
+  return llvm::StringSwitch<std::optional<FunctionVisibility>>(Name)
+      .Case("internal", FunctionVisibility::Internal)
+      .Case("discardable", FunctionVisibility::Discardable)
+      .Case("external", FunctionVisibility::External)
+      .Default(std::nullopt);
+}
+
+//===----------------------------------------------------------------------===//
+// Merging copies
+//===----------------------------------------------------------------------===//
+
+/// \returns how favorable a verdict is when copies are merged: the worse copy
+/// is the one of lower rank.
+unsigned
+ssaf::getMergeRank(Mechanism By,
+                   const std::vector<ConditionalVerdict> &Conditional) {
+  switch (getVerdict(By)) {
+  case Verdict::Unsafe:
+  case Verdict::Exported:
+    return Conditional.empty() ? 0 : 2;
+  case Verdict::Suppressed:
+    return 1;
+  case Verdict::Trapped:
+    return 3;
+  case Verdict::Discharged:
+    return 4;
+  }
+  llvm_unreachable("unknown Verdict");
+}
+
+void ssaf::mergeVerdict(
+    Mechanism &By, std::vector<ConditionalVerdict> &Conditional,
+    Mechanism OtherBy,
+    const std::vector<ConditionalVerdict> &OtherConditional) {
+  unsigned Mine = getMergeRank(By, Conditional);
+  unsigned Theirs = getMergeRank(OtherBy, OtherConditional);
+  if (std::min(Mine, Theirs) == 1 && std::max(Mine, Theirs) == 2) {
+    // Suppressed whatever is in force, unsafe unless the mechanisms are.
+    if (Mine == 1)
+      Conditional = OtherConditional;
+    for (ConditionalVerdict &C : Conditional)
+      C.Suppressed = true;
+    By = Mechanism::None;
+    return;
+  }
+  if (Theirs < Mine) {
+    By = OtherBy;
+    Conditional = OtherConditional;
+    return;
+  }
+  if (Theirs > Mine)
+    return;
+  if (Mine != 2) {
+    By = std::min(By, OtherBy);
+    return;
+  }
+  std::vector<ConditionalVerdict> Both;
+  for (const ConditionalVerdict &C : Conditional) {
+    auto It = llvm::find_if(OtherConditional, [&](const ConditionalVerdict &O) {
+      return O.By == C.By;
+    });
+    if (It != OtherConditional.end())
+      Both.push_back({C.By, C.Suppressed || It->Suppressed});
+  }
+  Conditional = std::move(Both);
+}
+
+namespace {
+/// Rewrites the file indices of summaries into those of a merged file list.
+struct FileMerger {
+  std::vector<std::string> Files;
+  std::vector<unsigned> IntoMap, FromMap;
+
+  FileMerger(const std::vector<std::string> &Into,
+             const std::vector<std::string> &From) {
+    std::map<std::string, unsigned> Paths;
+    for (const std::string &F : Into)
+      Paths.try_emplace(F, 0);
+    for (const std::string &F : From)
+      Paths.try_emplace(F, 0);
+    for (auto &[Path, Index] : Paths) {
+      Index = Files.size();
+      Files.push_back(Path);
+    }
+    for (const std::string &F : Into)
+      IntoMap.push_back(Paths.at(F));
+    for (const std::string &F : From)
+      FromMap.push_back(Paths.at(F));
+  }
+};
+
+auto obligationKey(const Obligation &O) {
+  return std::make_tuple(O.File, O.Line, O.Column, O.Expansion, O.Ordinal,
+                         O.Category);
+}
+
+/// The callee is part of the key: copies of a call of a function with
+/// internal linkage call different entities, which stay separate calls so
+/// that the result does not depend on which is linked first.
+auto callKey(const CallSite &C) {
+  return std::make_tuple(C.File, C.Line, C.Column, C.Expansion, C.Ordinal,
+                         C.Callee);
+}
+
+void mergeObligation(Obligation &Into, const Obligation &From) {
+  bool BothExported =
+      Into.By == Mechanism::Exported && From.By == Mechanism::Exported;
+  mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
+  if (Into.By != Mechanism::Exported) {
+    Into.Export = ExportKind::Argument;
+    Into.Param = std::nullopt;
+    return;
+  }
+  if (!BothExported)
+    return;
+  if (Into.Param != From.Param) {
+    Into.Export = ExportKind::Opaque;
+    Into.Param = std::nullopt;
+  } else if (From.Export == ExportKind::Opaque) {
+    Into.Export = ExportKind::Opaque;
+  }
+}
+
+void mergeArgument(CallArgument &Into, const CallArgument *From) {
+  static const CallArgument Unknown{0};
+  const CallArgument &Other = From ? *From : Unknown;
+  std::vector<ConditionalVerdict> None;
+  mergeVerdict(Into.Null, None, Other.Null, {});
+  mergeVerdict(Into.Lifetime, Into.Conditional, Other.Lifetime,
+               Other.Conditional);
+  if (Into.Forwards != Other.Forwards)
+    Into.Forwards = std::nullopt;
+  Into.Unprotected = std::max(Into.Unprotected, Other.Unprotected);
+}
+
+bool knowsNothing(const CallArgument &A) {
+  return A.Null == Mechanism::None && A.Lifetime == Mechanism::None &&
+         A.Conditional.empty() && !A.Forwards && !A.Unprotected;
+}
+
+void mergeCall(CallSite &Into, const CallSite &From) {
+  if (!Into.ContractOrdinal)
+    Into.ContractOrdinal = From.ContractOrdinal;
+  std::map<unsigned, CallArgument> Args;
+  for (const CallArgument &A : Into.Arguments)
+    Args.emplace(A.Param, A);
+  for (const CallArgument &A : From.Arguments)
+    Args.try_emplace(A.Param, CallArgument{A.Param});
+  for (auto &[Param, A] : Args) {
+    auto IsFor = [P = Param](const CallArgument &Arg) {
+      return Arg.Param == P;
+    };
+    auto It = llvm::find_if(From.Arguments, IsFor);
+    bool InInto = llvm::any_of(Into.Arguments, IsFor);
+    if (!InInto) {
+      // Only From knows something: merging with nothing known.
+      CallArgument Known = *It;
+      mergeArgument(Known, nullptr);
+      A = Known;
+      continue;
+    }
+    mergeArgument(A, It == From.Arguments.end() ? nullptr : &*It);
+  }
+  Into.Arguments.clear();
+  for (auto &[Param, A] : Args)
+    if (!knowsNothing(A))
+      Into.Arguments.push_back(std::move(A));
+}
+} // namespace
+
+void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
+                          const UnsafetyScoreEntitySummary &From) {
+  FileMerger Files(Into.Files, From.Files);
+
+  std::map<decltype(obligationKey(std::declval<Obligation>())), Obligation>
+      Obligations;
+  for (Obligation O : Into.Obligations) {
+    O.File = Files.IntoMap[O.File];
+    Obligations.emplace(obligationKey(O), std::move(O));
+  }
+  for (Obligation O : From.Obligations) {
+    O.File = Files.FromMap[O.File];
+    auto [It, Inserted] = Obligations.try_emplace(obligationKey(O), O);
+    if (!Inserted)
+      mergeObligation(It->second, O);
+  }
+
+  std::map<decltype(callKey(std::declval<CallSite>())), CallSite> Calls;
+  for (CallSite C : Into.Calls) {
+    C.File = Files.IntoMap[C.File];
+    Calls.emplace(callKey(C), std::move(C));
+  }
+  for (CallSite C : From.Calls) {
+    C.File = Files.FromMap[C.File];
+    auto [It, Inserted] = Calls.try_emplace(callKey(C), C);
+    if (!Inserted)
+      mergeCall(It->second, C);
+  }
+
+  if (Into.Definition)
+    Into.Definition->File = Files.IntoMap[Into.Definition->File];
+  if (From.Definition) {
+    FunctionDefinition D = *From.Definition;
+    D.File = Files.FromMap[D.File];
+    if (!Into.Definition) {
+      Into.Definition = D;
+    } else {
+      FunctionDefinition &I = *Into.Definition;
+      if (std::tie(D.File, D.Line, D.Column, D.Expansion) <
+          std::tie(I.File, I.Line, I.Column, I.Expansion)) {
+        I.File = D.File;
+        I.Line = D.Line;
+        I.Column = D.Column;
+        I.Expansion = D.Expansion;
+      }
+      I.Vis = std::max(I.Vis, D.Vis);
+      I.Virtual |= D.Virtual;
+    }
+  }
+
+  Into.Files = std::move(Files.Files);
+  Into.Obligations.clear();
+  for (auto &[Key, O] : Obligations)
+    Into.Obligations.push_back(std::move(O));
+  Into.Calls.clear();
+  for (auto &[Key, C] : Calls)
+    Into.Calls.push_back(std::move(C));
+  Into.AddressTaken.insert(Into.AddressTaken.end(), From.AddressTaken.begin(),
+                           From.AddressTaken.end());
+  llvm::sort(Into.AddressTaken);
+  Into.AddressTaken.erase(llvm::unique(Into.AddressTaken),
+                          Into.AddressTaken.end());
 }

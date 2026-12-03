@@ -39,7 +39,9 @@
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/xxhash.h"
 #include <algorithm>
 #include <memory>
 #include <set>
@@ -438,6 +440,8 @@ public:
     if (FD && FD->isImmediateFunction())
       return;
     Root = Contributor;
+    if (FD && FD->doesThisDeclarationHaveABody())
+      addDefinition(FD);
     Traps.enter(Contributor);
     NullObligations.clear();
     LifetimeObligations.clear();
@@ -1134,6 +1138,53 @@ private:
       addAddressTaken(Fn);
   }
 
+  /// Records the definition of the function \p FD, and that its callers are
+  /// not all known when it is `main`, which the program's startup calls, or
+  /// overrides a method of a system header, which system code may call.
+  void addDefinition(const FunctionDecl *FD) {
+    FunctionDefinition Def;
+    if (std::optional<FileLocation> L = locate(FD->getLocation())) {
+      Def.File = L->File;
+      Def.Line = L->Line;
+      Def.Column = L->Column;
+      Def.Expansion = L->Expansion;
+    }
+    switch (Ctx.GetGVALinkageForFunction(FD)) {
+    case GVA_Internal:
+      Def.Vis = FunctionVisibility::Internal;
+      break;
+    case GVA_AvailableExternally:
+    case GVA_DiscardableODR:
+      Def.Vis = FunctionVisibility::Discardable;
+      break;
+    case GVA_StrongExternal:
+    case GVA_StrongODR:
+      Def.Vis = FunctionVisibility::External;
+      break;
+    }
+    const auto *MD = dyn_cast<CXXMethodDecl>(FD);
+    Def.Virtual = MD && MD->isVirtual();
+    Out.Definition = Def;
+    if (FD->isMain() || (MD && overridesSystemMethod(MD)))
+      addAddressTaken(FD);
+  }
+
+  /// \returns whether \p MD overrides, directly or not, a method declared in
+  /// a system header.
+  bool overridesSystemMethod(const CXXMethodDecl *MD) const {
+    llvm::SmallVector<const CXXMethodDecl *, 4> Worklist{MD};
+    llvm::SmallPtrSet<const CXXMethodDecl *, 4> Visited{MD};
+    while (!Worklist.empty())
+      for (const CXXMethodDecl *Overridden :
+           Worklist.pop_back_val()->overridden_methods()) {
+        if (System.isSystem(Overridden))
+          return true;
+        if (Visited.insert(Overridden).second)
+          Worklist.push_back(Overridden);
+      }
+    return false;
+  }
+
   void addAddressTaken(const FunctionDecl *Fn) {
     if (!mayExport(Fn))
       return;
@@ -1366,7 +1417,8 @@ private:
     if (!L)
       return;
     CallSite Site{Kind, Id, L->File, L->Line, L->Column};
-    Site.Ordinal = CallOrdinals[{L->File, L->Line, L->Column}]++;
+    Site.Expansion = L->Expansion;
+    Site.Ordinal = CallOrdinals[{L->File, L->Line, L->Column, L->Expansion}]++;
     Site.ContractOrdinal = Contract;
     Pending.Index = Out.Calls.size();
     Pending.FullExpression = FullExpression;
@@ -1513,6 +1565,7 @@ private:
     unsigned File;
     unsigned Line;
     unsigned Column;
+    uint64_t Expansion;
   };
 
   /// \returns the location obligations and calls at \p Loc are keyed by, if
@@ -1520,12 +1573,43 @@ private:
   /// argument is written, and code in a macro body to where the macro is
   /// expanded, so every expansion counts.
   std::optional<FileLocation> locate(SourceLocation Loc) {
+    uint64_t Expansion = getExpansionKey(Loc);
     Loc = SM.getFileLoc(Loc);
     if (Loc.isInvalid())
       return std::nullopt;
     auto [FID, Offset] = SM.getDecomposedLoc(Loc);
     return FileLocation{fileIndex(FID), SM.getLineNumber(FID, Offset),
-                        SM.getColumnNumber(FID, Offset)};
+                        SM.getColumnNumber(FID, Offset), Expansion};
+  }
+
+  /// \returns what identifies the chain of macro expansions \p Loc comes
+  /// from (Obligation::Expansion): a hash of where its token is written and
+  /// of where each enclosing expansion is written, as paths, lines and
+  /// columns, so it is the same in every translation unit. Tokens written in
+  /// the scratch space (pasted with `##`) are left out: where they are in it
+  /// depends on the translation unit. 0 if \p Loc is not in a macro.
+  uint64_t getExpansionKey(SourceLocation Loc) {
+    if (!Loc.isMacroID())
+      return 0;
+    auto [It, Inserted] = ExpansionKeys.try_emplace(Loc.getRawEncoding(), 0);
+    if (!Inserted)
+      return It->second;
+    SmallString<256> Chain;
+    llvm::raw_svector_ostream OS(Chain);
+    auto Add = [&](SourceLocation L) {
+      L = SM.getSpellingLoc(L);
+      if (L.isInvalid() || SM.isWrittenInScratchSpace(L))
+        return;
+      auto [FID, Offset] = SM.getDecomposedLoc(L);
+      OS << getPath(FID) << ':' << SM.getLineNumber(FID, Offset) << ':'
+         << SM.getColumnNumber(FID, Offset) << ';';
+    };
+    SourceLocation L = Loc;
+    for (; L.isMacroID(); L = SM.getImmediateExpansionRange(L).getBegin())
+      Add(L);
+    Add(L);
+    uint64_t Key = llvm::xxh3_64bits(Chain);
+    return It->second = Key ? Key : 1;
   }
 
   /// \returns whether the obligation was added, i.e. it has a location.
@@ -1535,7 +1619,8 @@ private:
     if (!L)
       return false;
     Obligation O{Category, L->File, L->Line, L->Column};
-    O.Ordinal = Ordinals[{O.Category, O.File, O.Line, O.Column}]++;
+    O.Expansion = L->Expansion;
+    O.Ordinal = Ordinals[{O.Category, O.File, O.Line, O.Column, O.Expansion}]++;
     O.By = By;
     Out.Obligations.push_back(O);
     return true;
@@ -1548,6 +1633,18 @@ private:
     auto [It, Inserted] = FileIndices.try_emplace(FID, 0);
     if (!Inserted)
       return It->second;
+    llvm::StringRef Path = getPath(FID);
+    auto [PathIt, NewPath] = PathIndices.try_emplace(Path, Out.Files.size());
+    if (NewPath)
+      Out.Files.push_back(Path.str());
+    return It->second = PathIt->second;
+  }
+
+  /// \returns the path of the file \p FID, by real path when it is known.
+  llvm::StringRef getPath(FileID FID) {
+    auto [It, Inserted] = Paths.try_emplace(FID);
+    if (!Inserted)
+      return It->second;
     SmallString<256> Path;
     if (OptionalFileEntryRef FE = SM.getFileEntryRefForID(FID)) {
       Path = FE->getFileEntry().tryGetRealPathName();
@@ -1558,10 +1655,7 @@ private:
     } else {
       Path = SM.getBufferName(SM.getLocForStartOfFile(FID));
     }
-    auto [PathIt, NewPath] = PathIndices.try_emplace(Path, Out.Files.size());
-    if (NewPath)
-      Out.Files.push_back(Path.str().str());
-    return It->second = PathIt->second;
+    return It->second = Path.str().str();
   }
 
   ASTContext &Ctx;
@@ -1604,11 +1698,14 @@ private:
   /// How many enclosing default arguments and blocks there are.
   unsigned EmittedElsewhere = 0;
   llvm::DenseMap<FileID, unsigned> FileIndices;
+  llvm::DenseMap<FileID, std::string> Paths;
+  llvm::DenseMap<SourceLocation::UIntTy, uint64_t> ExpansionKeys;
   llvm::StringMap<unsigned> PathIndices;
-  llvm::DenseMap<std::tuple<ObligationCategory, unsigned, unsigned, unsigned>,
-                 unsigned>
+  llvm::DenseMap<
+      std::tuple<ObligationCategory, unsigned, unsigned, unsigned, uint64_t>,
+      unsigned>
       Ordinals;
-  llvm::DenseMap<std::tuple<unsigned, unsigned, unsigned>, unsigned>
+  llvm::DenseMap<std::tuple<unsigned, unsigned, unsigned, uint64_t>, unsigned>
       CallOrdinals;
 };
 
