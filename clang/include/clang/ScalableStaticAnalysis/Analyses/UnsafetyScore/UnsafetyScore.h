@@ -461,15 +461,33 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// For a contributor that is a function with a body.
   std::optional<FunctionDefinition> Definition;
 
+  /// The name of the contributor for reports, which match allowlists of
+  /// trusted functions and classes against it: its enclosing namespaces,
+  /// classes and functions and its own name, separated by "::", without
+  /// template arguments, parameters or inline namespaces, so that every
+  /// specialization and overload of a function shares it (getReadableName).
+  /// Unnamed scopes are "(anonymous namespace)", "(lambda)", "(anonymous)".
+  std::string ReadableName;
+  /// The file the contributor is declared in (for a function, defined in),
+  /// an index into Files.
+  std::optional<unsigned> NameFile;
+  /// Whether the contributor, or a scope enclosing it, has internal linkage
+  /// (a static function, an anonymous namespace): other translation units
+  /// may have other entities of the same name, which only NameFile tells
+  /// apart.
+  bool Internal = false;
+
   bool empty() const {
     return Obligations.empty() && Calls.empty() && AddressTaken.empty() &&
            !(Definition && Definition->Virtual);
   }
 
   bool operator==(const UnsafetyScoreEntitySummary &Other) const {
-    return std::tie(Files, Obligations, Calls, AddressTaken, Definition) ==
+    return std::tie(Files, Obligations, Calls, AddressTaken, Definition,
+                    ReadableName, NameFile, Internal) ==
            std::tie(Other.Files, Other.Obligations, Other.Calls,
-                    Other.AddressTaken, Other.Definition);
+                    Other.AddressTaken, Other.Definition, Other.ReadableName,
+                    Other.NameFile, Other.Internal);
   }
 };
 

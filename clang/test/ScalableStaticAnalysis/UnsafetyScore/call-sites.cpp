@@ -70,6 +70,8 @@ int use(int *q) {
 // LU-NEXT:   "files": [
 // LU-NEXT:     "{{.*}}tu1.cpp"
 // LU-NEXT:   ],
+// LU-NEXT:   "name": "deref",
+// LU-NEXT:   "name_file": 0,
 // LU-NEXT:   "obligations": [
 // LU-NEXT:     {
 // LU-NEXT:       "by": "exported",

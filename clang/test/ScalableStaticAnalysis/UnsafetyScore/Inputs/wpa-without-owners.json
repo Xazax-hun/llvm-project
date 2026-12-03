@@ -1,0 +1,49 @@
+{
+  "id_table": [
+    {
+      "id": 0,
+      "name": {
+        "namespace": [
+          {
+            "kind": "LinkUnit",
+            "name": "trap12.lu"
+          }
+        ],
+        "suffix": "",
+        "usr": "c:@F@rd#"
+      }
+    }
+  ],
+  "results": [
+    {
+      "analysis_name": "UnsafetyScoreResult",
+      "result": {
+        "charges": [
+          {
+            "category": "null",
+            "column": 26,
+            "file": 0,
+            "line": 2
+          },
+          {
+            "category": "lifetime",
+            "column": 26,
+            "file": 0,
+            "line": 2
+          }
+        ],
+        "counts": [],
+        "files": [
+          "/src/trap.h"
+        ]
+      }
+    },
+    {
+      "analysis_name": "VirtualMethodFamilyAnalysisResult",
+      "result": {
+        "families": []
+      }
+    }
+  ],
+  "type": "WPASuite"
+}

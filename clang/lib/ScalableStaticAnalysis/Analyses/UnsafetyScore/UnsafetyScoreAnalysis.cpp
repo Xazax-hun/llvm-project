@@ -145,9 +145,25 @@ void UnsafetyScoreResult::forEachPart(
     llvm::function_ref<void(uint64_t, ObligationCategory, Mechanism,
                             llvm::ArrayRef<ConditionalVerdict>)>
         Fn) const {
+  forEachPart(C, [&](const ChargePart &P) {
+    Fn(P.Count, P.Category, P.By, P.Conditional);
+  });
+}
+
+const ChargedEntity *UnsafetyScoreResult::getEntity(EntityId Id) const {
+  auto It =
+      llvm::lower_bound(Entities, Id, [](const ChargedEntity &E, EntityId Id) {
+        return E.Id < Id;
+      });
+  return It != Entities.end() && It->Id == Id ? &*It : nullptr;
+}
+
+void UnsafetyScoreResult::forEachPart(
+    const ChargedObligation &C,
+    llvm::function_ref<void(const ChargePart &)> Fn) const {
   switch (C.Origin) {
   case ChargeOrigin::Body:
-    Fn(1, C.Category, C.By, C.Conditional);
+    Fn({1, 1, C.Category, C.By, C.Conditional});
     return;
   case ChargeOrigin::IndirectCall:
     return;
@@ -157,6 +173,7 @@ void UnsafetyScoreResult::forEachPart(
     break;
   }
   const ExportCounts &Row = Counts[C.Counts];
+  const ExportCounts &OwnRow = C.Own ? Counts[*C.Own] : Row;
   bool AtCall = C.Origin == ChargeOrigin::Call;
   for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
     auto S = static_cast<ExportCounts::Slot>(I);
@@ -174,7 +191,8 @@ void UnsafetyScoreResult::forEachPart(
     // A forwarding argument charges only what it decides.
     if (AtCall && C.Forwards && By == Mechanism::None)
       continue;
-    Fn(Row[S], ExportCounts::getCategory(S), By, Conditional);
+    Fn({Row[S], std::min(OwnRow[S], Row[S]), ExportCounts::getCategory(S), By,
+        Conditional});
   }
 }
 
@@ -258,6 +276,58 @@ struct Function {
   /// Those that depend on no single parameter, and Contract exports.
   ExportCounts NoParam;
   std::vector<Call> Calls;
+  /// As the summary names it, with NameFile an index into the files of the
+  /// link unit.
+  std::string Name;
+  std::optional<unsigned> NameFile;
+  bool Internal = false;
+};
+
+/// Sets of entities, each sorted, by index: those of a base table, which is
+/// not copied, then those added, each once.
+class EntitySets {
+public:
+  explicit EntitySets(const std::vector<std::vector<EntityId>> *Base = nullptr)
+      : Base(Base) {}
+
+  size_t size() const { return baseSize() + Added.size(); }
+
+  const std::vector<EntityId> &operator[](unsigned I) const {
+    return I < baseSize() ? (*Base)[I] : Added[I - baseSize()];
+  }
+
+  /// \returns the index of \p Set, sorted and unique.
+  unsigned intern(std::vector<EntityId> Set) {
+    auto [It, Inserted] = Index.try_emplace(std::move(Set), size());
+    if (Inserted)
+      Added.push_back(It->first);
+    return It->second;
+  }
+
+  /// \returns the index of the union of the sets \p Indices, sorted and
+  /// unique.
+  unsigned unite(llvm::ArrayRef<unsigned> Indices) {
+    if (Indices.size() == 1)
+      return Indices.front();
+    std::vector<EntityId> Union;
+    for (unsigned I : Indices)
+      llvm::append_range(Union, (*this)[I]);
+    llvm::sort(Union);
+    Union.erase(llvm::unique(Union), Union.end());
+    return intern(std::move(Union));
+  }
+
+  /// Adds \p Set, known to be new.
+  void push_back(std::vector<EntityId> Set) { Added.push_back(std::move(Set)); }
+
+  std::vector<std::vector<EntityId>> takeAdded() { return std::move(Added); }
+
+private:
+  size_t baseSize() const { return Base ? Base->size() : 0; }
+
+  const std::vector<std::vector<EntityId>> *Base;
+  std::vector<std::vector<EntityId>> Added;
+  std::map<std::vector<EntityId>, unsigned> Index;
 };
 
 /// What the whole-program step needs of the UnsafetyScore summaries: the
@@ -276,6 +346,9 @@ struct UnsafetyScoreGraphResult final : AnalysisResult {
   std::vector<Function> Functions;
   /// Sorted and unique.
   std::vector<EntityId> AddressTaken;
+  /// The sets of owners of the charges: first that of each function alone,
+  /// indexed like Functions.
+  std::vector<std::vector<EntityId>> Owners;
 };
 
 void mergeBody(ChargedObligation &Into, const ChargedObligation &From) {
@@ -283,21 +356,33 @@ void mergeBody(ChargedObligation &Into, const ChargedObligation &From) {
 }
 
 /// Sorts \p Charges by key and merges those with the same key with \p Merge.
+/// The merged charge is owned by the union of their owners in \p Owners.
 template <typename MergeFn>
-void sortAndMerge(std::vector<ChargedObligation> &Charges, MergeFn Merge) {
+void sortAndMerge(std::vector<ChargedObligation> &Charges, EntitySets &Owners,
+                  MergeFn Merge) {
   llvm::stable_sort(Charges,
                     [](const ChargedObligation &L, const ChargedObligation &R) {
                       return L.key() < R.key();
                     });
+  llvm::SmallVector<unsigned, 4> Sets;
   size_t Out = 0;
-  for (size_t I = 0; I < Charges.size(); ++I) {
-    if (Out && Charges[Out - 1].key() == Charges[I].key()) {
-      Merge(Charges[Out - 1], Charges[I]);
-      continue;
+  for (size_t I = 0; I < Charges.size();) {
+    Sets.clear();
+    size_t J = I;
+    for (; J < Charges.size() && Charges[J].key() == Charges[I].key(); ++J) {
+      if (Charges[J].Owners)
+        Sets.push_back(*Charges[J].Owners);
+      if (J != I)
+        Merge(Charges[I], Charges[J]);
     }
+    llvm::sort(Sets);
+    Sets.erase(llvm::unique(Sets), Sets.end());
+    if (!Sets.empty())
+      Charges[I].Owners = Owners.unite(Sets);
     if (Out != I)
       Charges[Out] = std::move(Charges[I]);
     ++Out;
+    I = J;
   }
   Charges.resize(Out);
 }
@@ -343,7 +428,13 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       return ChargeLocation{FileMap[File], Line, Column, Expansion, Ordinal};
     };
 
+    unsigned Owner = R.Functions.size();
     Function &F = R.Functions.emplace_back(Id);
+    R.Owners.push_back({Id});
+    F.Name = S->ReadableName;
+    if (S->NameFile)
+      F.NameFile = FileMap[*S->NameFile];
+    F.Internal = S->Internal;
     if (S->Definition) {
       F.Definition = *S->Definition;
       F.Definition->File = FileMap[F.Definition->File];
@@ -361,6 +452,7 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       C.Category = O.Category;
       C.By = O.By;
       C.Conditional = O.Conditional;
+      C.Owners = Owner;
       R.Body.push_back(std::move(C));
     }
     for (const CallSite &C : S->Calls)
@@ -370,7 +462,10 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
            C.Arguments});
     llvm::append_range(R.AddressTaken, S->AddressTaken);
   }
-  sortAndMerge(R.Body, mergeBody);
+  EntitySets Unions(&R.Owners);
+  sortAndMerge(R.Body, Unions, mergeBody);
+  for (std::vector<EntityId> &Set : Unions.takeAdded())
+    R.Owners.push_back(std::move(Set));
   llvm::sort(R.AddressTaken);
   R.AddressTaken.erase(llvm::unique(R.AddressTaken), R.AddressTaken.end());
   Summaries.clear();
@@ -385,7 +480,7 @@ class Charger {
 public:
   Charger(const UnsafetyScoreGraphResult &Graph,
           const VirtualMethodFamilyAnalysisResult &Families)
-      : Graph(Graph), Families(Families) {}
+      : Graph(Graph), Families(Families), Owners(&Graph.Owners) {}
 
   void run(UnsafetyScoreResult &Out);
 
@@ -417,6 +512,7 @@ private:
   void findFallbacks();
   void buildParameterGraph();
   void propagate();
+  void findThrough();
   void chargeCalls();
   void chargeFallbacks();
 
@@ -450,6 +546,19 @@ private:
 
   void mergeCharge(ChargedObligation &Into, const ChargedObligation &From);
 
+  /// Sets the part of \p C that the callee exports itself, \p OwnRow, and
+  /// what the rest comes from, the functions \p Through, or more than
+  /// MaxThrough if \p Truncated.
+  void attribute(ChargedObligation &C, const ExportCounts &OwnRow,
+                 llvm::ArrayRef<unsigned> Through, bool Truncated);
+
+  /// The functions a set of the parameter graph lists, sorted, or more
+  /// than MaxThrough.
+  struct ThroughSet {
+    std::vector<unsigned> Functions;
+    bool Truncated = false;
+  };
+
   const UnsafetyScoreGraphResult &Graph;
   const VirtualMethodFamilyAnalysisResult &Families;
 
@@ -462,6 +571,12 @@ private:
 
   std::map<std::pair<unsigned, unsigned>, unsigned> ParamNodes;
   std::map<std::pair<EntityId, unsigned>, unsigned> FamilyNodes;
+  /// The functions each node of the parameter graph forwards to,
+  /// transitively, as an index into ThroughSets.
+  std::vector<unsigned> NodeThrough;
+  std::vector<ThroughSet> ThroughSets;
+  /// The sets of owners, those of the graph first.
+  EntitySets Owners;
   /// What each node of the parameter graph exports itself, and its edges.
   std::vector<ExportCounts> Own;
   std::vector<std::vector<Edge>> Edges;
@@ -557,7 +672,53 @@ void Charger::mergeCharge(ChargedObligation &Into,
     mergeVerdict(Into.LifetimeBy, Into.Conditional, From.LifetimeBy,
                  From.Conditional);
   }
+  // What the callee exports itself is the same in every copy that has the
+  // same callee; take the larger, within the counts.
+  const ExportCounts &MyOwn = Into.Own ? Rows[*Into.Own] : Mine;
+  const ExportCounts &TheirOwn = From.Own ? Rows[*From.Own] : Theirs;
+  ExportCounts OwnRow;
+  for (unsigned S = 0; S < ExportCounts::NumSlots; ++S)
+    OwnRow.Counts[S] =
+        std::min(std::max(MyOwn.Counts[S], TheirOwn.Counts[S]), Row.Counts[S]);
   Into.Counts = addRow(Row);
+  Into.Own = OwnRow == Row ? std::nullopt : std::optional(addRow(OwnRow));
+  // The functions the rest comes from in either copy.
+  if (From.ThroughTruncated || Into.ThroughTruncated) {
+    Into.ThroughTruncated = true;
+    Into.Through = std::nullopt;
+  } else if (From.Through) {
+    llvm::SmallVector<unsigned, 2> Sets = {*From.Through};
+    if (Into.Through)
+      Sets.push_back(*Into.Through);
+    llvm::sort(Sets);
+    Sets.erase(llvm::unique(Sets), Sets.end());
+    Into.Through = Owners.unite(Sets);
+    if (Owners[*Into.Through].size() > UnsafetyScoreResult::MaxThrough) {
+      Into.ThroughTruncated = true;
+      Into.Through = std::nullopt;
+    }
+  }
+}
+
+void Charger::attribute(ChargedObligation &C, const ExportCounts &OwnRow,
+                        llvm::ArrayRef<unsigned> Through, bool Truncated) {
+  const ExportCounts &Row = Rows[C.Counts];
+  ExportCounts Clamped;
+  for (unsigned S = 0; S < ExportCounts::NumSlots; ++S)
+    Clamped.Counts[S] = std::min(OwnRow.Counts[S], Row.Counts[S]);
+  if (!(Clamped == Row))
+    C.Own = addRow(Clamped);
+  if (Truncated) {
+    C.ThroughTruncated = true;
+    return;
+  }
+  if (Through.empty())
+    return;
+  std::vector<EntityId> Ids;
+  for (unsigned Fn : Through)
+    Ids.push_back(Graph.Functions[Fn].Id);
+  llvm::sort(Ids);
+  C.Through = Owners.intern(std::move(Ids));
 }
 
 void Charger::run(UnsafetyScoreResult &Out) {
@@ -567,11 +728,12 @@ void Charger::run(UnsafetyScoreResult &Out) {
   findFallbacks();
   buildParameterGraph();
   propagate();
+  findThrough();
 
   Charges = Graph.Body;
   chargeCalls();
   chargeFallbacks();
-  sortAndMerge(Charges,
+  sortAndMerge(Charges, Owners,
                [&](ChargedObligation &Into, const ChargedObligation &From) {
                  mergeCharge(Into, From);
                });
@@ -583,17 +745,121 @@ void Charger::run(UnsafetyScoreResult &Out) {
   };
   std::vector<ExportCounts> Table;
   for (const ChargedObligation &C : Charges)
-    if (HasCounts(C))
+    if (HasCounts(C)) {
       Table.push_back(Rows[C.Counts]);
+      if (C.Own)
+        Table.push_back(Rows[*C.Own]);
+    }
   llvm::sort(Table);
   Table.erase(llvm::unique(Table), Table.end());
+  auto RowIndex = [&](unsigned I) {
+    return unsigned(llvm::lower_bound(Table, Rows[I]) - Table.begin());
+  };
   for (ChargedObligation &C : Charges)
-    if (HasCounts(C))
-      C.Counts = llvm::lower_bound(Table, Rows[C.Counts]) - Table.begin();
+    if (HasCounts(C)) {
+      C.Counts = RowIndex(C.Counts);
+      if (C.Own)
+        C.Own = RowIndex(*C.Own);
+    }
+
+  // Likewise, the sets of owners (and of functions passed through), each
+  // copied once.
+  std::vector<unsigned> Used;
+  for (const ChargedObligation &C : Charges)
+    for (std::optional<unsigned> Set : {C.Owners, C.Through})
+      if (Set)
+        Used.push_back(*Set);
+  llvm::sort(Used);
+  Used.erase(llvm::unique(Used), Used.end());
+  llvm::stable_sort(
+      Used, [&](unsigned L, unsigned R) { return Owners[L] < Owners[R]; });
+  std::vector<std::vector<EntityId>> OwnerTable;
+  llvm::DenseMap<unsigned, unsigned> NewIndex;
+  for (unsigned I : Used) {
+    if (OwnerTable.empty() || OwnerTable.back() != Owners[I])
+      OwnerTable.push_back(Owners[I]);
+    NewIndex[I] = OwnerTable.size() - 1;
+  }
+  for (ChargedObligation &C : Charges)
+    for (std::optional<unsigned> *Set : {&C.Owners, &C.Through})
+      if (*Set)
+        **Set = NewIndex.lookup(**Set);
+
+  // The names of the entities the charges refer to.
+  llvm::DenseSet<EntityId> Referred;
+  for (const std::vector<EntityId> &Set : OwnerTable)
+    Referred.insert(Set.begin(), Set.end());
+  for (const ChargedObligation &C : Charges)
+    if (C.Callee)
+      Referred.insert(*C.Callee);
+  for (EntityId Id : Referred) {
+    auto It = FunctionIndex.find(Id);
+    if (It == FunctionIndex.end())
+      continue;
+    const Function &F = Graph.Functions[It->second];
+    Out.Entities.push_back({Id, F.Name, F.NameFile, F.Internal});
+  }
+  llvm::sort(Out.Entities, [](const ChargedEntity &L, const ChargedEntity &R) {
+    return L.Id < R.Id;
+  });
 
   Out.Files = Graph.Files;
   Out.Counts = std::move(Table);
+  Out.Owners = std::move(OwnerTable);
   Out.Charges = std::move(Charges);
+}
+
+void Charger::findThrough() {
+  std::vector<std::optional<unsigned>> NodeFunction(Own.size());
+  for (const auto &[Key, Node] : ParamNodes)
+    NodeFunction[Node] = Key.first;
+  std::vector<std::vector<unsigned>> Successors(Own.size());
+  for (size_t N = 0; N < Own.size(); ++N)
+    for (const Edge &E : Edges[N])
+      Successors[N].push_back(E.To);
+
+  std::map<std::pair<std::vector<unsigned>, bool>, unsigned> Index;
+  auto Intern = [&](ThroughSet Set) {
+    auto [It, Inserted] = Index.try_emplace({Set.Functions, Set.Truncated},
+                                            unsigned(ThroughSets.size()));
+    if (Inserted)
+      ThroughSets.push_back(std::move(Set));
+    return It->second;
+  };
+  // Callees first: each component gets the functions of the components it
+  // has edges to and theirs, and its own if it is a cycle.
+  std::vector<unsigned> Of;
+  std::vector<std::vector<unsigned>> Components = findSCCs(Successors, Of);
+  std::vector<unsigned> ComponentSet(Components.size());
+  for (auto [C, Component] : llvm::enumerate(Components)) {
+    ThroughSet Set;
+    bool Cycle =
+        Component.size() > 1 ||
+        llvm::is_contained(Successors[Component.front()], Component.front());
+    for (unsigned N : Component) {
+      if (Cycle && NodeFunction[N])
+        Set.Functions.push_back(*NodeFunction[N]);
+      for (unsigned To : Successors[N]) {
+        if (Of[To] == C)
+          continue;
+        const ThroughSet &Theirs = ThroughSets[ComponentSet[Of[To]]];
+        Set.Truncated |= Theirs.Truncated;
+        llvm::append_range(Set.Functions, Theirs.Functions);
+        if (NodeFunction[To])
+          Set.Functions.push_back(*NodeFunction[To]);
+      }
+      if (Set.Truncated)
+        break;
+    }
+    llvm::sort(Set.Functions);
+    Set.Functions.erase(llvm::unique(Set.Functions), Set.Functions.end());
+    if (Set.Truncated || Set.Functions.size() > UnsafetyScoreResult::MaxThrough)
+      Set = {{}, true};
+    ComponentSet[C] = Intern(std::move(Set));
+  }
+  NodeThrough.resize(Own.size());
+  for (size_t N = 0; N < Own.size(); ++N)
+    NodeThrough[N] = ComponentSet[Of[N]];
 }
 
 void Charger::resolveCalls() {
@@ -763,6 +1029,7 @@ void Charger::chargeCalls() {
         Charge.Origin = ChargeOrigin::IndirectCall;
         Charge.At = C.At;
         Charge.Callee = C.Callee;
+        Charge.Owners = Fn;
         for (const CallArgument &A : C.Arguments)
           Charge.Unprotected += A.Unprotected;
         Charges.push_back(std::move(Charge));
@@ -780,7 +1047,11 @@ void Charger::chargeCalls() {
         Charge.Origin = ChargeOrigin::Call;
         Charge.At = C.At;
         Charge.Callee = C.Callee;
+        Charge.Owners = Fn;
         Charge.Counts = addRow(NoParam);
+        // The methods of a family are not the callee the call names.
+        if (T.Family)
+          attribute(Charge, ExportCounts(), T.Functions, false);
         Charges.push_back(std::move(Charge));
       }
 
@@ -792,6 +1063,7 @@ void Charger::chargeCalls() {
         Charge.Origin = ChargeOrigin::Call;
         Charge.At = C.At;
         Charge.Callee = C.Callee;
+        Charge.Owners = Fn;
         Charge.Param = Param;
         Charge.Counts = *Node;
         if (auto A = llvm::find_if(C.Arguments,
@@ -808,6 +1080,8 @@ void Charger::chargeCalls() {
         if (Charge.Forwards && Charge.NullBy == Mechanism::None &&
             Charge.LifetimeBy == Mechanism::None)
           continue;
+        const ThroughSet &Through = ThroughSets[NodeThrough[*Node]];
+        attribute(Charge, Own[*Node], Through.Functions, Through.Truncated);
         Charges.push_back(std::move(Charge));
       }
     }
@@ -842,9 +1116,13 @@ void Charger::chargeFallbacks() {
          It != ParamNodes.end() && It->first.first == Fn; ++It) {
       if (Rows[It->second].empty())
         continue;
-      Charge.Param = It->first.second;
-      Charge.Counts = It->second;
-      Charges.push_back(Charge);
+      ChargedObligation ParamCharge = Charge;
+      ParamCharge.Param = It->first.second;
+      ParamCharge.Counts = It->second;
+      const ThroughSet &Through = ThroughSets[NodeThrough[It->second]];
+      attribute(ParamCharge, Own[It->second], Through.Functions,
+                Through.Truncated);
+      Charges.push_back(std::move(ParamCharge));
     }
   }
 }
