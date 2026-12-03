@@ -15,6 +15,8 @@
 #include "clang/Frontend/SSAFOptions.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
 #include "clang/ScalableStaticAnalysis/Core/ASTEntityMapping.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityIdTable.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityName.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/ExtractorRegistry.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/TUSummary.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/TUSummaryBuilder.h"
@@ -24,6 +26,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include <map>
+#include <set>
 
 using namespace clang;
 using namespace ssaf;
@@ -142,6 +145,16 @@ struct UnsafetyScoreExtractorTest : TestFixture {
     for (const ConditionalVerdict &C : O.Conditional)
       Str += (C.Suppressed ? "?suppressed-if:" : "?if:") + toString(C.By).str();
     return Str;
+  }
+
+  /// \returns how many distinct expansion keys (none counts as one) the
+  /// obligations of the entity named \p Name have.
+  size_t expansionsOf(StringRef Name) {
+    std::set<uint64_t> Keys;
+    if (const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name)))
+      for (const Obligation &O : S->Obligations)
+        Keys.insert(O.Expansion);
+    return Keys.size();
   }
 
   /// \returns the obligations of \p D as obligationsOf(StringRef) does.
@@ -442,14 +455,104 @@ unsigned macro(unsigned *p, unsigned *q) {
 }
 )cpp");
   // The body of the macro is attributed to each expansion; the dereferences
-  // of one expansion share a location and are told apart by ordinal. The
-  // second dereference of a pointer cannot be the first to find it null.
+  // of one expansion share a location and are told apart by their expansion
+  // key, which tells where in the macro each comes from. The second
+  // dereference of a pointer cannot be the first to find it null.
   EXPECT_THAT(obligationsOf("macro"),
               UnorderedElementsAre(
                   "null@4:10=exported:0", "lifetime@4:10=exported:0",
-                  "null@4:10#1=known-non-null", "lifetime@4:10#1=exported:0",
+                  "null@4:10=known-non-null", "lifetime@4:10=exported:0",
                   "null@5:10=exported:1", "lifetime@5:10=exported:1",
-                  "null@5:10#1=known-non-null", "lifetime@5:10#1=exported:1"));
+                  "null@5:10=known-non-null", "lifetime@5:10=exported:1"));
+  EXPECT_EQ(expansionsOf("macro"), 4u);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, FunctionsDefinedByAMacro) {
+  extract(R"cpp(
+int *unknown();
+#define FOR_EACH(M) M(a) M(b)
+#define DEFINE(n) int n() { return *unknown(); }
+FOR_EACH(DEFINE)
+)cpp");
+  // Each function has its own obligations at the location of the expansion:
+  // their keys differ by expansion, not by ordinal.
+  EXPECT_THAT(obligationsOf("a"),
+              UnorderedElementsAre("null@5:10", "lifetime@5:10"));
+  EXPECT_THAT(obligationsOf("b"),
+              UnorderedElementsAre("null@5:10", "lifetime@5:10"));
+  const UnsafetyScoreEntitySummary *A = summaryOf(declNamed("a"));
+  const UnsafetyScoreEntitySummary *B = summaryOf(declNamed("b"));
+  ASSERT_TRUE(A && B);
+  EXPECT_NE(A->Obligations[0].Expansion, 0u);
+  EXPECT_NE(A->Obligations[0].Expansion, B->Obligations[0].Expansion);
+  EXPECT_NE(A->Definition->Expansion, B->Definition->Expansion);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, Definitions) {
+  extract(R"cpp(
+int api(int *p) { return *p; }
+static int internal(int *p) { return *p; }
+inline int discardable(int *p) { return *p; }
+namespace { int anonymous(int *p) { return *p; } }
+template <class T> int instantiated(T *p) { return *p; }
+int use(int *p) { return internal(p) + discardable(p) + anonymous(p) +
+                         instantiated(p); }
+struct S { virtual void v(); virtual void w(); };
+void S::v() {}
+)cpp");
+  auto Visibility = [&](StringRef Name) -> std::string {
+    const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name));
+    if (!S || !S->Definition)
+      return "none";
+    return llvm::formatv("{0}@{1}:{2}{3}", toString(S->Definition->Vis),
+                         S->Definition->Line, S->Definition->Column,
+                         S->Definition->Virtual ? " virtual" : "");
+  };
+  EXPECT_EQ(Visibility("api"), "external@2:5");
+  EXPECT_EQ(Visibility("internal"), "internal@3:12");
+  EXPECT_EQ(Visibility("discardable"), "discardable@4:12");
+  EXPECT_EQ(Visibility("anonymous"), "internal@5:17");
+  EXPECT_EQ(Visibility("instantiated"), "discardable@6:24");
+  // A virtual method with a body has a summary even without obligations; a
+  // declaration has none.
+  EXPECT_EQ(Visibility("v"), "external@10:9 virtual");
+  EXPECT_EQ(Visibility("w"), "none");
+}
+
+TEST_F(UnsafetyScoreExtractorTest, CalledWhereNoCallShowsIt) {
+  // `main` is called by the startup of the program; an overrider of a method
+  // of a system header may be called by system code. Their callers are not
+  // all known.
+  AST = tooling::buildASTFromCodeWithArgs(
+      R"cpp(
+#include <buf.h>
+struct Mine : sys::Buf { long put(const char *s) override { return *s; } };
+struct Other { virtual long put(const char *s) { return *s; } };
+int main(int argc, char **argv) { return **argv; }
+)cpp",
+      {"-std=c++20", "-isystem/sys"}, "input.cc", "clang-tool",
+      std::make_shared<PCHContainerOperations>(),
+      tooling::getClangStripDependencyFileAdjuster(),
+      {{"/sys/buf.h",
+        "namespace sys { struct Buf { virtual long put(const char *s); }; }"}});
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  EXPECT_THAT(addressTakenOf("main"), UnorderedElementsAre("main"));
+  const auto *Mine = cast<CXXRecordDecl>(declNamed("Mine"));
+  const auto *Other = cast<CXXRecordDecl>(declNamed("Other"));
+  auto AddressTaken = [&](const CXXRecordDecl *RD) {
+    std::vector<std::string> Result;
+    for (const CXXMethodDecl *MD : RD->methods())
+      if (const UnsafetyScoreEntitySummary *S =
+              MD->getNameAsString() == "put" ? summaryOf(MD) : nullptr)
+        for (EntityId Id : S->AddressTaken)
+          Result.push_back(nameOf(Id));
+    return Result;
+  };
+  EXPECT_THAT(AddressTaken(Mine), UnorderedElementsAre("Mine::put"));
+  EXPECT_THAT(AddressTaken(Other), testing::IsEmpty());
 }
 
 TEST_F(UnsafetyScoreExtractorTest, MacroArgumentsAttributedToTheirSpelling) {
@@ -640,9 +743,10 @@ int twice(int r) {
       makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
   Extractor->HandleTranslationUnit(AST->getASTContext());
   // Both inclusions refer to one file, so the obligations they produce at the
-  // same location are told apart by ordinal.
+  // same location are told apart by the macro they come from.
   EXPECT_THAT(obligationsOf("twice"),
-              UnorderedElementsAre("overflow@1:1", "overflow@1:1#1"));
+              UnorderedElementsAre("overflow@1:1", "overflow@1:1"));
+  EXPECT_EQ(expansionsOf("twice"), 2u);
 }
 
 TEST_F(UnsafetyScoreExtractorTest, DefaultArgumentsBelongToTheCallee) {
@@ -3008,6 +3112,153 @@ TEST_F(UnsafetyScoreExtractorTest, ExportedVerdict) {
                      CallKind::Constructor, CallKind::Indirect})
     EXPECT_EQ(callKindFromString(toString(K)), K);
   EXPECT_EQ(callKindFromString("nope"), std::nullopt);
+}
+
+//===----------------------------------------------------------------------===//
+// Merging copies of obligations and summaries
+//===----------------------------------------------------------------------===//
+
+std::string merged(Mechanism By, std::vector<ConditionalVerdict> Conditional,
+                   Mechanism OtherBy,
+                   std::vector<ConditionalVerdict> OtherConditional) {
+  mergeVerdict(By, Conditional, OtherBy, OtherConditional);
+  std::string S = toString(By).str();
+  for (const ConditionalVerdict &C : Conditional)
+    S += "?" + toString(C.By).str() + (C.Suppressed ? "!" : "");
+  return S;
+}
+
+TEST(UnsafetyScoreMergeTest, WorstVerdictWins) {
+  ConditionalVerdict RefCounted{Mechanism::WebKitRefCounted, false};
+  std::vector<std::pair<Mechanism, std::vector<ConditionalVerdict>>> Order = {
+      {Mechanism::None, {}},
+      {Mechanism::SafeBuffersOptOut, {}},
+      {Mechanism::None, {RefCounted}},
+      {Mechanism::Sanitizer, {}},
+      {Mechanism::KnownNonNull, {}}};
+  // From worst to best; whichever comes first, the worse is kept, but a
+  // suppressed and a conditional copy merge to the conditional, suppressed.
+  for (size_t I = 0; I < Order.size(); ++I)
+    for (size_t J = I; J < Order.size(); ++J) {
+      if (I == 1 && J == 2)
+        continue;
+      std::string Expected = merged(Order[I].first, Order[I].second,
+                                    Order[I].first, Order[I].second);
+      EXPECT_EQ(merged(Order[I].first, Order[I].second, Order[J].first,
+                       Order[J].second),
+                Expected);
+      EXPECT_EQ(merged(Order[J].first, Order[J].second, Order[I].first,
+                       Order[I].second),
+                Expected);
+    }
+  EXPECT_EQ(
+      merged(Mechanism::SafeBuffersOptOut, {}, Mechanism::None, {RefCounted}),
+      "none?webkit-ref-counted!");
+  EXPECT_EQ(
+      merged(Mechanism::None, {RefCounted}, Mechanism::SafeBuffersOptOut, {}),
+      "none?webkit-ref-counted!");
+  // An exported copy counts as unsafe; one charged in the body is kept.
+  EXPECT_EQ(merged(Mechanism::Exported, {}, Mechanism::None, {}), "none");
+  EXPECT_EQ(merged(Mechanism::Exported, {}, Mechanism::Sanitizer, {}),
+            "exported");
+}
+
+TEST(UnsafetyScoreMergeTest, ConditionalsSurviveOnlyIfEveryCopyHasThem) {
+  ConditionalVerdict RefCounted{Mechanism::WebKitRefCounted, false};
+  ConditionalVerdict Checked{Mechanism::WebKitChecked, false};
+  ConditionalVerdict SuppressedRefCounted{Mechanism::WebKitRefCounted, true};
+  EXPECT_EQ(merged(Mechanism::None, {RefCounted, Checked}, Mechanism::None,
+                   {RefCounted}),
+            "none?webkit-ref-counted");
+  // A configuration in which each is decided by another mechanism: unsafe.
+  EXPECT_EQ(merged(Mechanism::None, {RefCounted}, Mechanism::None, {Checked}),
+            "none");
+  EXPECT_EQ(merged(Mechanism::None, {RefCounted}, Mechanism::None,
+                   {SuppressedRefCounted}),
+            "none?webkit-ref-counted!");
+}
+
+CallArgument known(unsigned Param, Mechanism Null,
+                   Mechanism Lifetime = Mechanism::None) {
+  CallArgument A{Param};
+  A.Null = Null;
+  A.Lifetime = Lifetime;
+  return A;
+}
+
+CallArgument forwards(unsigned Param, unsigned From) {
+  CallArgument A{Param};
+  A.Forwards = From;
+  return A;
+}
+
+TEST(UnsafetyScoreSummaryMergeTest, UnionWithTheWorseCopy) {
+  constexpr auto Null = ObligationCategory::Null;
+  constexpr auto Overflow = ObligationCategory::Overflow;
+  EntityIdTable Ids;
+  EntityId G = Ids.getId(EntityName("g", "", {}));
+  EntityId H = Ids.getId(EntityName("h", "", {}));
+  UnsafetyScoreEntitySummary A, B;
+  A.Files = {"b.h", "a.cpp"};
+  B.Files = {"a.cpp"};
+  // Trapped in A only.
+  A.Obligations.push_back({Null, 0, 3, 5});
+  A.Obligations.back().By = Mechanism::Sanitizer;
+  B.Obligations.push_back({Null, 1, 3, 5});
+  B.Files = {"a.cpp", "b.h"};
+  // In A only, in another file.
+  A.Obligations.push_back({Overflow, 1, 7, 1});
+  // The same call, knowing less in B; a call only B makes.
+  CallSite Call{CallKind::Direct, G, 1, 4, 2};
+  Call.Arguments = {
+      known(0, Mechanism::KnownNonNull, Mechanism::LifetimeSafety),
+      forwards(1, 0)};
+  A.Calls.push_back(Call);
+  Call.File = 0;
+  Call.Arguments = {known(0, Mechanism::KnownNonNull), forwards(1, 1)};
+  B.Calls.push_back(Call);
+  B.Calls.push_back({CallKind::Direct, H, 0, 5, 2});
+  A.AddressTaken = {H};
+  B.AddressTaken = {G};
+
+  UnsafetyScoreEntitySummary AB = A, BA = B;
+  mergeSummaries(AB, B);
+  mergeSummaries(BA, A);
+  // The result does not depend on the order.
+  EXPECT_EQ(AB, BA);
+
+  EXPECT_EQ(AB.Files, (std::vector<std::string>{"a.cpp", "b.h"}));
+  ASSERT_EQ(AB.Obligations.size(), 2u);
+  EXPECT_EQ(AB.Obligations[0].Category, Overflow);
+  EXPECT_EQ(AB.Obligations[0].File, 0u);
+  EXPECT_EQ(AB.Obligations[1].Category, Null);
+  EXPECT_EQ(AB.Obligations[1].File, 1u);
+  EXPECT_EQ(AB.Obligations[1].By, Mechanism::None);
+  ASSERT_EQ(AB.Calls.size(), 2u);
+  EXPECT_EQ(AB.Calls[0].Callee, G);
+  EXPECT_EQ(AB.Calls[1].Callee, H);
+  // What both copies know; the copies forward different parameters.
+  ASSERT_EQ(AB.Calls[0].Arguments.size(), 1u);
+  EXPECT_EQ(AB.Calls[0].Arguments[0].Null, Mechanism::KnownNonNull);
+  EXPECT_EQ(AB.Calls[0].Arguments[0].Lifetime, Mechanism::None);
+  EXPECT_EQ(AB.AddressTaken,
+            (std::vector<EntityId>{std::min(G, H), std::max(G, H)}));
+}
+
+TEST(UnsafetyScoreSummaryMergeTest, ExportedCopies) {
+  constexpr auto Lifetime = ObligationCategory::Lifetime;
+  UnsafetyScoreEntitySummary A, B;
+  A.Files = B.Files = {"a.cpp"};
+  Obligation O{Lifetime, 0, 2, 1};
+  O.By = Mechanism::Exported;
+  O.Param = 0;
+  A.Obligations.push_back(O);
+  O.Export = ExportKind::Opaque;
+  B.Obligations.push_back(O);
+  mergeSummaries(A, B);
+  ASSERT_EQ(A.Obligations.size(), 1u);
+  EXPECT_EQ(A.Obligations[0].Export, ExportKind::Opaque);
+  EXPECT_EQ(A.Obligations[0].Param, 0u);
 }
 
 } // namespace

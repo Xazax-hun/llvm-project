@@ -16,7 +16,9 @@
 //               "args": [{"param": 0, "null": "known-non-null",
 //                         "lifetime": "lifetime-safety", "forwards": 1,
 //                         "unprotected": 2}]}],
-//    "address_taken": [<entity id>]}
+//    "address_taken": [<entity id>],
+//    "definition": {"file": 0, "line": 1, "column": 5,
+//                   "visibility": "external", "virtual": true}}
 //
 // "ordinal" is omitted when it is zero, and "by" when nothing decided the
 // verdict, i.e. the obligation is unsafe. An exported obligation has
@@ -37,6 +39,12 @@
 // the developer suppressed the warning it would give about the operation.
 // An argument lists them likewise when "lifetime" is omitted.
 //
+// An obligation, a call or a definition in a macro has its expansion key
+// (Obligation::Expansion) as "expansion", 16 hexadecimal digits (a string:
+// JSON numbers above 2^53 are not exact everywhere). "virtual" is omitted
+// when false, "definition" for a contributor that is not a function with a
+// body.
+//
 // "calls" and "address_taken" are omitted when empty; so are, in a call,
 // "callee" for an indirect call, "contract" and "args", and in an argument
 // every key but "param" that has its default value. Entity ids are written
@@ -46,8 +54,10 @@
 
 #include "SSAFAnalysesCommon.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
+#include "clang/ScalableStaticAnalysis/Core/EntityLinker/EntitySummaryMerger.h"
 #include "clang/ScalableStaticAnalysis/Core/Serialization/JSONFormat.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/JSON.h"
 #include <limits>
@@ -64,6 +74,12 @@ static void serializeConditional(Object &Obj,
     If[toString(V.By)] = toString(V.getVerdict());
   if (!If.empty())
     Obj["if"] = std::move(If);
+}
+
+static void serializeExpansion(Object &Obj, uint64_t Expansion) {
+  if (Expansion)
+    Obj["expansion"] = llvm::utohexstr(Expansion, /*LowerCase=*/true,
+                                       /*Width=*/16);
 }
 
 static Object serialize(const EntitySummary &S,
@@ -87,6 +103,7 @@ static Object serialize(const EntitySummary &S,
     if (O.Param)
       Obj["param"] = *O.Param;
     serializeConditional(Obj, O.Conditional);
+    serializeExpansion(Obj, O.Expansion);
     Obligations.push_back(std::move(Obj));
   }
   Object Result{{"files", std::move(Files)},
@@ -104,6 +121,7 @@ static Object serialize(const EntitySummary &S,
       Obj["ordinal"] = C.Ordinal;
     if (C.ContractOrdinal)
       Obj["contract"] = *C.ContractOrdinal;
+    serializeExpansion(Obj, C.Expansion);
     Array Args;
     for (const CallArgument &A : C.Arguments) {
       Object Arg{{"param", A.Param}};
@@ -130,6 +148,17 @@ static Object serialize(const EntitySummary &S,
     AddressTaken.push_back(ToJSON(Id));
   if (!AddressTaken.empty())
     Result["address_taken"] = std::move(AddressTaken);
+
+  if (const std::optional<FunctionDefinition> &D = Summary.Definition) {
+    Object Def{{"file", D->File},
+               {"line", D->Line},
+               {"column", D->Column},
+               {"visibility", toString(D->Vis)}};
+    serializeExpansion(Def, D->Expansion);
+    if (D->Virtual)
+      Def["virtual"] = true;
+    Result["definition"] = std::move(Def);
+  }
   return Result;
 }
 
@@ -155,6 +184,18 @@ static llvm::Error readOptionalUnsigned(const Object &Obj, llvm::StringRef Key,
   if (!Value)
     return Value.takeError();
   Out = *Value;
+  return llvm::Error::success();
+}
+
+/// Reads the expansion key of \p Obj into \p Out, if it has one.
+static llvm::Error readExpansion(const Object &Obj, uint64_t &Out) {
+  const llvm::json::Value *V = Obj.get("expansion");
+  if (!V)
+    return llvm::Error::success();
+  std::optional<llvm::StringRef> Hex = V->getAsString();
+  if (!Hex || Hex->size() != 16 || Hex->getAsInteger(16, Out) || !Out)
+    return makeSawButExpectedError(
+        *V, "16 hexadecimal digits, not all zero, at key 'expansion'");
   return llvm::Error::success();
 }
 
@@ -276,6 +317,8 @@ static llvm::Expected<Obligation> readObligation(const llvm::json::Value &V,
               "export without one");
   if (llvm::Error Err = readConditional(*Obj, O.By != Mechanism::None, "by", O))
     return std::move(Err);
+  if (llvm::Error Err = readExpansion(*Obj, O.Expansion))
+    return std::move(Err);
   if (O.File >= NumFiles)
     return makeSawButExpectedError(*Obj->get("file"),
                                    "a file index less than %zu", NumFiles);
@@ -349,6 +392,8 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
   if (llvm::Error Err = readOptionalUnsigned(*Obj, "ordinal", Ordinal))
     return std::move(Err);
   C.Ordinal = Ordinal.value_or(0);
+  if (llvm::Error Err = readExpansion(*Obj, C.Expansion))
+    return std::move(Err);
 
   const llvm::json::Value *Callee = Obj->get("callee");
   if (Callee) {
@@ -374,7 +419,7 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
        llvm::none_of(Summary.Obligations, [&](const Obligation &O) {
          return O.Category == ObligationCategory::Bounds && O.File == C.File &&
                 O.Line == C.Line && O.Column == C.Column &&
-                O.Ordinal == *C.ContractOrdinal;
+                O.Expansion == C.Expansion && O.Ordinal == *C.ContractOrdinal;
        })))
     return makeSawButExpectedError(
         *Obj->get("contract"), "the ordinal of a bounds obligation at the "
@@ -453,6 +498,41 @@ deserialize(const Object &Data, EntityIdTable &,
     Summary->AddressTaken.erase(llvm::unique(Summary->AddressTaken),
                                 Summary->AddressTaken.end());
   }
+
+  if (const llvm::json::Value *DefValue = Data.get("definition")) {
+    const Object *Def = DefValue->getAsObject();
+    if (!Def)
+      return makeSawButExpectedError(*DefValue,
+                                     "an object at key 'definition'");
+    FunctionDefinition D;
+    for (auto [Field, Key] :
+         {std::pair{&D.File, "file"}, std::pair{&D.Line, "line"},
+          std::pair{&D.Column, "column"}}) {
+      llvm::Expected<unsigned> Value = readUnsigned(*Def, Key);
+      if (!Value)
+        return Value.takeError();
+      *Field = *Value;
+    }
+    if (D.File >= Summary->Files.size())
+      return makeSawButExpectedError(*Def->get("file"),
+                                     "a file index less than %zu",
+                                     Summary->Files.size());
+    if (llvm::Error Err = readExpansion(*Def, D.Expansion))
+      return std::move(Err);
+    std::optional<llvm::StringRef> Vis = Def->getString("visibility");
+    std::optional<FunctionVisibility> V =
+        Vis ? visibilityFromString(*Vis) : std::nullopt;
+    if (!V)
+      return makeSawButExpectedError(*Def, "a visibility at key 'visibility'");
+    D.Vis = *V;
+    if (const llvm::json::Value *Virtual = Def->get("virtual")) {
+      std::optional<bool> B = Virtual->getAsBoolean();
+      if (!B)
+        return makeSawButExpectedError(*Virtual, "a boolean at key 'virtual'");
+      D.Virtual = *B;
+    }
+    Summary->Definition = D;
+  }
   return std::move(Summary);
 }
 
@@ -467,6 +547,19 @@ struct UnsafetyScoreJSONFormatInfo final : JSONFormat::FormatInfo {
 static llvm::Registry<JSONFormat::FormatInfo>::Add<UnsafetyScoreJSONFormatInfo>
     RegisterFormatInfo(UnsafetyScoreEntitySummary::Name,
                        "JSON Format info for UnsafetyScoreEntitySummary");
+
+namespace {
+struct UnsafetyScoreMerger final : EntitySummaryMerger {
+  void merge(EntitySummary &Into, const EntitySummary &From) const override {
+    mergeSummaries(static_cast<UnsafetyScoreEntitySummary &>(Into),
+                   static_cast<const UnsafetyScoreEntitySummary &>(From));
+  }
+};
+} // namespace
+
+static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
+    RegisterMerger(UnsafetyScoreEntitySummary::Name,
+                   "Merges the UnsafetyScore summaries of an entity");
 
 namespace clang::ssaf {
 // NOLINTNEXTLINE(misc-use-internal-linkage)
