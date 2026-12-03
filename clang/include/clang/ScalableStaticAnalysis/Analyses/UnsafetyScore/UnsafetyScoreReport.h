@@ -124,6 +124,15 @@
 // later withdraw it per class, e.g. for those whose annotation no
 // validating warning checks.
 //
+// Annotations: the annotations whose credit depends on a warning checking
+// them (UnsafetyScoreResult::Annotations) are listed, trusted or untrusted
+// and why ("fired": the warning reported a violation; "violated": the score
+// itself sees one; otherwise, in no translation unit defining the function
+// was it checked: "disabled", the warning was disabled at the declaration,
+// "not-analyzed", its analysis did not run). What an untrusted one would
+// have discharged is charged. The owner classes are listed among the trusted
+// ones, as "unchecked": no warning validates them.
+//
 // Allowlist entries match the readable names the summaries record for
 // entities (UnsafetyScoreEntitySummary::ReadableName): qualified names
 // without template arguments or parameters, so an entry covers every
@@ -201,7 +210,16 @@ constexpr unsigned NumObligationCategories =
 /// the link unit defines it. Each translation unit records its roots;
 /// reports show them, warn if the translation units used several sets, and
 /// attribute a change of the roots to the environment.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 6;
+/// Version 7: an annotation is only trusted where the warning validating it
+/// checked it in every translation unit defining the function (enabled at
+/// the declaration, its analysis ran, nothing reported): `noescape` on a
+/// parameter of a definition (-Wlifetime-safety-noescape) keeps its escapes
+/// in the body only then, and is otherwise exported to the calls; reports
+/// list trusted and untrusted annotations. `noescape` in the type of an
+/// indirect callee, or of a callee the link unit does not define, is not
+/// trusted at all, and the non-null result of such a callee is a Null
+/// obligation of its call.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 7;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {
@@ -424,6 +442,27 @@ struct UnsafetyScoreReport {
     uint64_t Obligations = 0;
     uint64_t Penalty = 0;
   };
+  /// An annotation the analysis trusts only if a warning checks it, or an
+  /// owner class, trusted unchecked (see Checked annotations in
+  /// UnsafetyScore.h).
+  struct Annotation {
+    /// "noescape", or "owner" for an owner class.
+    std::string Kind;
+    /// The readable name of the function (with its file if it has internal
+    /// linkage) or of the owner class.
+    std::string Name;
+    /// The parameter annotated, if any.
+    std::optional<unsigned> Param;
+    /// Where it is declared (relative to the root).
+    std::string File;
+    unsigned Line = 0;
+    unsigned Column = 0;
+    /// Whether its credit is given.
+    bool Trusted = false;
+    /// How the warning fared (toString(AnnotationCheck)), or "unchecked" for
+    /// an owner class.
+    std::string Check;
+  };
   struct Change {
     uint64_t Before = 0;
     uint64_t After = 0;
@@ -491,6 +530,12 @@ struct UnsafetyScoreReport {
   std::vector<AllowlistCredit> Allowlist;
   /// Sorted by credit, then by name and place.
   std::vector<OwnerInvariantCredit> OwnerInvariants;
+  /// The annotations outside excluded files: trusted ones first (owner
+  /// classes among them), then untrusted ones, each sorted by place, kind,
+  /// name and parameter. The specializations of a template share a place
+  /// and are listed once, merged as the copies of a definition are
+  /// (mergeAnnotationCheck).
+  std::vector<Annotation> Annotations;
   std::vector<std::string> Warnings;
   std::optional<Delta> Compared;
 };

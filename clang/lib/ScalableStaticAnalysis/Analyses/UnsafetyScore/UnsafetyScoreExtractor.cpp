@@ -827,6 +827,13 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
     /// For an obligation about an argument of a call whose callee is not
     /// known, the call.
     const Expr *Call = nullptr;
+    /// Whether it is charged only if the link unit does not define the
+    /// callee of a call (CallSite::IfUnresolved).
+    bool IfUnresolved = false;
+
+    /// \returns whether, for an Escape obligation, the store is one the
+    /// score is sure of, rather than one a callee that is not known may do.
+    bool isDefinite() const { return !Call && !IfUnresolved; }
   };
   /// The Lifetime obligation of the outer level of a pointer argument of an
   /// indirect call, which what the call knows about it decides.
@@ -1085,6 +1092,7 @@ public:
 
     exportObligations(*FD, Origins, FirstObligation);
     finishCalls(FD, &Proven, Origins);
+    addAnnotations(*FD);
   }
 
   // Tracks the full-expression being traversed: an expression whose parent
@@ -2646,8 +2654,8 @@ private:
                           const Expr *Call = nullptr) {
     if (!add(C, Loc, By))
       return false;
-    ValueObligations.push_back(
-        {Value, Level, Out.Obligations.size() - 1, IntoThis, Call});
+    ValueObligations.push_back({Value, Level, Out.Obligations.size() - 1,
+                                IntoThis, Call, InUnresolved});
     return true;
   }
 
@@ -2760,15 +2768,16 @@ private:
   }
 
   /// An argument whose levels of indirection a callee that is not known may
-  /// dereference, index or store: the parameter it initializes, whether that
-  /// is declared `noescape`, and whether it is the object of a member
-  /// function (whose outer level, `this`, the callee neither dereferences nor
-  /// indexes: as in the body of a known method, the call is charged the
-  /// dereference, `p->f()`, and its bounds are those of its type).
+  /// dereference, index or store: the parameter it initializes, and whether
+  /// it is the object of a member function (whose outer level, `this`, the
+  /// callee neither dereferences nor indexes: as in the body of a known
+  /// method, the call is charged the dereference, `p->f()`, and its bounds
+  /// are those of its type). A parameter declared `noescape` is no
+  /// different: nothing in the link unit checks the annotation of a callee
+  /// that is not known (see Checked annotations in UnsafetyScore.h).
   struct ChargedArgument {
     const Expr *Arg;
     QualType ParamType;
-    bool NoEscape;
     bool IsObject = false;
     /// Whether only the outer level is charged: the object a constructor
     /// constructs, whose fields hold nothing yet.
@@ -2791,14 +2800,12 @@ private:
   /// Adds the obligations of what a callee that is not known may do with
   /// each of the arguments \p Args of \p Call, at the argument: for each of
   /// its levels of indirection (argumentLevels), dereference it (Lifetime),
-  /// index it (Bounds) and store it (Escape), unless the parameter is
-  /// declared `noescape`, which does not keep the callee from dereferencing
-  /// it. The object a reference designates is neither dereferenced nor
-  /// indexed (as the body of a known callee is charged neither for its
-  /// reference parameters): it may only escape. What the call knows about a
-  /// pointer argument decides the Lifetime obligation of its outer level
-  /// (see collect), as whether it only points to static storage decides it
-  /// and its Escape obligation.
+  /// index it (Bounds) and store it (Escape). The object a reference
+  /// designates is neither dereferenced nor indexed (as the body of a known
+  /// callee is charged neither for its reference parameters): it may only
+  /// escape. What the call knows about a pointer argument decides the
+  /// Lifetime obligation of its outer level (see collect), as whether it only
+  /// points to static storage decides it and its Escape obligation.
   void addArgumentObligations(const Expr *Call,
                               llvm::ArrayRef<ChargedArgument> Args) {
     for (const ChargedArgument &A : Args) {
@@ -2827,12 +2834,11 @@ private:
           addValueObligation(ObligationCategory::Bounds, Loc, Arg, Level,
                              Mechanism::None, /*IntoThis=*/false, Call);
         }
-        if (!A.NoEscape)
-          addValueObligation(ObligationCategory::Escape, Loc, Arg, Level,
-                             outlivesAnyStorage(Arg, Level)
-                                 ? Mechanism::StaticStorage
-                                 : Mechanism::None,
-                             /*IntoThis=*/false, Call);
+        addValueObligation(ObligationCategory::Escape, Loc, Arg, Level,
+                           outlivesAnyStorage(Arg, Level)
+                               ? Mechanism::StaticStorage
+                               : Mechanism::None,
+                           /*IntoThis=*/false, Call);
       }
     }
   }
@@ -2852,15 +2858,10 @@ private:
                          BO->getOpcode() == BO_PtrMemI
                              ? Object->getType()
                              : Ctx.getLValueReferenceType(Object->getType()),
-                         /*NoEscape=*/false, /*IsObject=*/true});
+                         /*IsObject=*/true});
     }
-    const FunctionProtoType *Proto = getCalleePrototype(Call);
     for (const PendingArgument &Arg : Args)
-      Charged.push_back(
-          {Arg.Arg, Arg.ParamType,
-           Proto && Proto->hasExtParameterInfos() &&
-               Arg.Param < Proto->getNumParams() &&
-               Proto->getExtParameterInfo(Arg.Param).isNoEscape()});
+      Charged.push_back({Arg.Arg, Arg.ParamType});
     return Charged;
   }
 
@@ -2874,8 +2875,7 @@ private:
     llvm::SmallVector<ChargedArgument, 4> Charged;
     if (isa<CXXConstructExpr>(Call))
       Charged.push_back({Call, Ctx.getLValueReferenceType(Call->getType()),
-                         /*NoEscape=*/false, /*IsObject=*/true,
-                         /*OnlyOuter=*/true});
+                         /*IsObject=*/true, /*OnlyOuter=*/true});
     lifetimes::FunctionCallInfo Info(Call);
     bool HasObject =
         isa<CallExpr>(Call) && lifetimes::hasImplicitObjectArg(Callee);
@@ -2885,14 +2885,13 @@ private:
                            Arg->getType()->isPointerType()
                                ? Arg->getType()
                                : Ctx.getLValueReferenceType(Arg->getType()),
-                           /*NoEscape=*/false, /*IsObject=*/true});
+                           /*IsObject=*/true});
         continue;
       }
       if (const ParmVarDecl *Param = lifetimes::getParamForArg(Callee, I))
-        Charged.push_back(
-            {Arg, Param->getType(), Param->hasAttr<NoEscapeAttr>()});
+        Charged.push_back({Arg, Param->getType()});
       else
-        Charged.push_back({Arg, Arg->getType(), /*NoEscape=*/false});
+        Charged.push_back({Arg, Arg->getType()});
     }
     return Charged;
   }
@@ -4077,13 +4076,12 @@ private:
         return;
       // Only the parameters that may carry what the obligation is about. A
       // parameter declared `noescape` promises the callers that it does not
-      // escape: the function is charged its escapes.
+      // escape, but only a checked promise is kept: the whole-program step
+      // charges its escapes in the body if every translation unit checked
+      // it (FunctionDefinition::Annotations).
       ParameterOrigin From = Origin;
       for (unsigned I : Origin.Params.set_bits())
-        if (!mayExportFor(FD, I, O.Category) ||
-            (O.Category == ObligationCategory::Escape &&
-             I < FD.getNumParams() &&
-             FD.getParamDecl(I)->hasAttr<NoEscapeAttr>()))
+        if (!mayExportFor(FD, I, O.Category))
           From.Params.reset(I);
       if (From.Params.none() && !From.Closure)
         return;
@@ -4115,9 +4113,28 @@ private:
       Export(Index, traceCastOperand(Cast, Origins));
     for (auto [Member, Index] : UnionObligations)
       Export(Index, traceUnionObject(Member, FD, Origins));
+    // The parameters some escape depends on, and those the score sees
+    // escape for sure (see Checked annotations in UnsafetyScore.h).
+    EscapingParams = llvm::SmallBitVector(FD.getNumParams());
+    ViolatedParams = llvm::SmallBitVector(FD.getNumParams());
+    auto NoteEscape = [&](size_t Index, const ParameterOrigin &Origin,
+                          bool Definite) {
+      const Obligation &O = Out.Obligations[Index];
+      if (O.Category != ObligationCategory::Escape || O.By != Mechanism::None ||
+          !Origin.dependsOnCaller())
+        return;
+      for (unsigned I : Origin.Params.set_bits())
+        if (I < FD.getNumParams()) {
+          EscapingParams.set(I);
+          if (Definite)
+            ViolatedParams.set(I);
+        }
+    };
     for (const ValueObligation &V : ValueObligations) {
+      ParameterOrigin Origin = traceValueObligation(V, Origins);
+      NoteEscape(V.Index, Origin, V.isDefinite());
       if (!V.IntoThis) {
-        Export(V.Index, traceValueObligation(V, Origins), V.Call);
+        Export(V.Index, Origin, V.Call);
         continue;
       }
       // A store into the object a member function is called on is up to
@@ -4134,6 +4151,7 @@ private:
       ParameterOrigin O = ParameterOrigin::exact(Param, FD.getNumParams());
       if (Level == ValueLevel::Inner)
         O.downgrade();
+      NoteEscape(Index, O, /*Definite=*/true);
       Export(Index, O);
     }
     if (!FD.hasAttr<UnsafeBufferUsageAttr>()) {
@@ -4304,6 +4322,47 @@ private:
     }
     Def.Virtual = MD && MD->isVirtual();
     Out.Definition = Def;
+  }
+
+  /// Records the annotations of the definition \p FD that the
+  /// whole-program step trusts only if checked (see Checked annotations in
+  /// UnsafetyScore.h): `noescape` written on the definition (which the
+  /// analysis checks) of a parameter some escape depends on, or that a call
+  /// forwards; violated if the score sees it escape for sure. Once its
+  /// obligations are exported and its calls recorded.
+  void addAnnotations(const FunctionDecl &FD) {
+    if (!Out.Definition)
+      return;
+    std::vector<CheckedAnnotation> &Annotations = Out.Definition->Annotations;
+    for (const ParmVarDecl *P : FD.parameters()) {
+      unsigned I = P->getFunctionScopeIndex();
+      if (!P->hasAttr<NoEscapeAttr>() ||
+          (!EscapingParams.test(I) &&
+           llvm::none_of(Out.Calls, [&](const CallSite &C) {
+             return llvm::any_of(C.Arguments, [&](const CallArgument &A) {
+               return A.Forwards == I;
+             });
+           })))
+        continue;
+      CheckedAnnotation A;
+      A.Kind = AnnotationKind::NoEscape;
+      A.Param = I;
+      std::optional<FileLocation> At = locate(P->getLocation());
+      if (!At)
+        At = FileLocation{Out.Definition->File, Out.Definition->Line,
+                          Out.Definition->Column, Out.Definition->Expansion};
+      A.At = {At->File, At->Line, At->Column, At->Expansion};
+      A.Check = Lifetimes.checkNoEscape(FD, *P);
+      if (ViolatedParams.test(I) && A.Check != AnnotationCheck::Fired)
+        A.Check = AnnotationCheck::Violated;
+      auto It = llvm::lower_bound(
+          Annotations, A,
+          [](const CheckedAnnotation &L, const CheckedAnnotation &R) {
+            return L.key() < R.key();
+          });
+      if (It == Annotations.end() || It->key() != A.key())
+        Annotations.insert(It, A);
+    }
   }
 
   /// \returns whether \p MD overrides, directly or not, a method declared in
@@ -4491,20 +4550,29 @@ private:
     }
 
     llvm::SmallVector<ChargedArgument, 4> Charged;
+    bool NonNullResult = false;
     if (Kind == CallKind::Indirect) {
       if (!isa<BlockExpr>(
-              Call->getCallee()->IgnoreParenImpCasts()->IgnoreImplicit()))
+              Call->getCallee()->IgnoreParenImpCasts()->IgnoreImplicit())) {
         Charged = getIndirectArguments(
             Call, Signature ? getArguments(Call, *Signature)
                             : getPendingIndirectArguments(Call));
+        // No return of the callee converts to the non-null result its type
+        // declares: the call is charged it. (A type-erased callable's result
+        // is only `_Nonnull` by instantiating a system template, which is
+        // not trusted.)
+        if (!Signature && declaresNonNullResult(Call))
+          add(ObligationCategory::Null, Loc);
+      }
     } else if (!IsSystem && mayBeUnresolved(*Callee)) {
       Charged = getUnresolvedArguments(Call, *Signature);
+      NonNullResult = declaresNonNullResult(Call, Signature);
     }
     // A call of a function that exports nothing, and may do nothing with its
     // arguments that is charged, does not matter.
     if (Kind != CallKind::Indirect && Kind != CallKind::Virtual && !Contract &&
         !mayExport(Callee) && Library.first == Library.second &&
-        llvm::none_of(Charged, [&](const ChargedArgument &A) {
+        !NonNullResult && llvm::none_of(Charged, [&](const ChargedArgument &A) {
           return argumentLevels(A) != 0;
         }))
       return;
@@ -4521,7 +4589,17 @@ private:
       Pending.Args = getPendingIndirectArguments(Call);
     }
     addCallSiteWithArguments(Kind, Callee, Loc, Contract, std::move(Pending),
-                             Charged, Library);
+                             Charged, Library, NonNullResult);
+  }
+
+  /// \returns whether the type of what \p Call calls, or its declaration
+  /// \p Callee if known, says that its result is a non-null object pointer
+  /// (`_Nonnull`, `returns_nonnull`), which code using it then trusts.
+  static bool declaresNonNullResult(const CallExpr *Call,
+                                    const FunctionDecl *Callee = nullptr) {
+    return Call->getType()->isObjectPointerType() &&
+           (NullabilityModel::isNonNullPointer(Call->getType()) ||
+            (Callee && Callee->hasAttr<ReturnsNonNullAttr>()));
   }
 
   /// \returns the arguments of the indirect call \p Call, matched with the
@@ -4547,13 +4625,17 @@ private:
   /// whole-program step finds none (CallSite::IfUnresolved), as are those
   /// \p Library the model of the library charged at the call of a system
   /// function the link unit may define (see addCall). Unless the call is
-  /// recorded, those stay the contributor's.
+  /// recorded, those stay the contributor's. If \p NonNullResult, the
+  /// result of the call, which its declaration says is non-null, is also
+  /// one Null obligation charged only if no definition converting what it
+  /// returns is in the link unit.
   void addCallSiteWithArguments(CallKind Kind, const FunctionDecl *Callee,
                                 SourceLocation Loc,
                                 std::optional<unsigned> Contract,
                                 PendingCall Pending,
                                 llvm::ArrayRef<ChargedArgument> Charged,
-                                std::pair<size_t, size_t> Library = {0, 0}) {
+                                std::pair<size_t, size_t> Library = {0, 0},
+                                bool NonNullResult = false) {
     assert((Charged.empty() || Library.first == Library.second) &&
            "a system function is charged what the library model says");
     const Expr *Call = Pending.Call;
@@ -4568,12 +4650,14 @@ private:
     PendingCall &Recorded = PendingCalls.back();
     std::tie(Recorded.UnresolvedBegin, Recorded.UnresolvedEnd) = Library;
     // Obligations of an unresolved call only exist with the call.
-    if (Charged.empty())
+    if (Charged.empty() && !NonNullResult)
       return;
     Recorded.UnresolvedBegin = Out.Obligations.size();
     bool Saved = InUnresolved;
     InUnresolved = true;
     addArgumentObligations(Call, Charged);
+    if (NonNullResult)
+      add(ObligationCategory::Null, Loc);
     InUnresolved = Saved;
     Recorded.UnresolvedEnd = Out.Obligations.size();
   }
@@ -5167,6 +5251,11 @@ private:
   /// The obligations of the current contributor about the arguments of
   /// indirect calls and about what escapes.
   std::vector<ValueObligation> ValueObligations;
+  /// The parameters of the function being exported that an Escape
+  /// obligation depends on, and those of them the score sees escape for
+  /// sure (ValueObligation::isDefinite).
+  llvm::SmallBitVector EscapingParams;
+  llvm::SmallBitVector ViolatedParams;
   std::vector<IndirectArgument> IndirectArguments;
   /// The Escape obligations of a coroutine's parameters, which its frame
   /// keeps: the index of the obligation, the parameter, and the level.

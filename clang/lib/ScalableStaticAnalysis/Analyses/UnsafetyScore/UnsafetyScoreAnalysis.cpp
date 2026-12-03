@@ -481,6 +481,34 @@ void sortAndMerge(std::vector<ChargedObligation> &Charges, EntitySets &Owners,
   Charges.resize(Out);
 }
 
+/// \returns the parameters of the definition \p D declared `noescape`
+/// whose annotation is trusted: the translation units defining it checked
+/// it (see Checked annotations in UnsafetyScore.h).
+llvm::SmallVector<unsigned, 2>
+getTrustedNoEscape(const std::optional<FunctionDefinition> &D) {
+  llvm::SmallVector<unsigned, 2> Params;
+  if (D)
+    for (const CheckedAnnotation &A : D->Annotations)
+      if (A.Kind == AnnotationKind::NoEscape &&
+          A.Check == AnnotationCheck::Checked)
+        Params.push_back(A.Param);
+  return Params;
+}
+
+/// Charges in the body the Escape obligation \p O, if its function exports
+/// it as the very value of a parameter declared `noescape` whose annotation
+/// is trusted (\p NoEscape): it promises the callers that it does not
+/// escape, so the function is charged its escapes. What it points to, or is
+/// computed from it (an Opaque export), is not what the annotation covers.
+void chargeTrustedNoEscape(Obligation &O, llvm::ArrayRef<unsigned> NoEscape) {
+  if (O.By != Mechanism::Exported || O.Category != ObligationCategory::Escape ||
+      O.Export != ExportKind::Argument || !O.Param ||
+      !llvm::is_contained(NoEscape, *O.Param))
+    return;
+  O.By = Mechanism::None;
+  O.Param = std::nullopt;
+}
+
 class UnsafetyScoreGraphAnalysis final
     : public SummaryAnalysis<UnsafetyScoreGraphResult,
                              UnsafetyScoreEntitySummary> {
@@ -562,11 +590,15 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
     if (S->Definition) {
       F.Definition = *S->Definition;
       F.Definition->File = FileMap[F.Definition->File];
+      for (CheckedAnnotation &A : F.Definition->Annotations)
+        A.At.File = FileMap[A.At.File];
     }
+    llvm::SmallVector<unsigned, 2> NoEscape = getTrustedNoEscape(F.Definition);
     for (const DeclarationLocation &D : S->OpenNonNull)
       F.OpenNonNull.push_back(
           Locate(D.File, D.Line, D.Column, D.Expansion, /*Ordinal=*/0));
-    for (const Obligation &O : S->Obligations) {
+    for (Obligation O : S->Obligations) {
+      chargeTrustedNoEscape(O, NoEscape);
       std::optional<ExportCounts::Slot> Slot =
           O.By == Mechanism::Exported
               ? ExportCounts::getSlot(O.Category, O.Export)
@@ -615,7 +647,8 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
           Call{C.Kind, C.Callee,
                Locate(C.File, C.Line, C.Column, C.Expansion, C.Ordinal),
                C.Arguments});
-      for (const Obligation &O : C.IfUnresolved) {
+      for (Obligation O : C.IfUnresolved) {
+        chargeTrustedNoEscape(O, NoEscape);
         ChargeLocation At =
             Locate(O.File, O.Line, O.Column, O.Expansion, O.Ordinal);
         if (O.By == Mechanism::Exported) {
@@ -791,6 +824,16 @@ private:
   /// \returns whether the edge \p E of the parameter graph brings something
   /// its source node does not decide.
   bool carries(const Edge &E) const;
+
+  /// \returns whether the parameter \p Param of the function \p Fn is
+  /// declared `noescape` with a trusted annotation: what escapes through
+  /// the calls forwarding it is charged at them, as in its body, rather than
+  /// to its callers.
+  bool keepsEscapes(unsigned Fn, unsigned Param) const {
+    return Param != ImplicitObjectParam &&
+           llvm::is_contained(
+               getTrustedNoEscape(Graph.Functions[Fn].Definition), Param);
+  }
 
   /// Adds to \p Charged what of the exports \p Exports of a callee a call
   /// with the arguments \p Args is charged: what depends on none of the
@@ -1251,6 +1294,15 @@ void Charger::run(UnsafetyScoreResult &Out) {
     for (std::optional<EntityId> Id : {C.Callee, C.Trusts})
       if (Id)
         Referred.insert(*Id);
+  // The annotations whose credit depends on a warning, trusted or not, and
+  // the functions they annotate.
+  for (const Function &F : Graph.Functions) {
+    if (!F.Definition || F.Definition->Annotations.empty())
+      continue;
+    Referred.insert(F.Id);
+    for (const CheckedAnnotation &A : F.Definition->Annotations)
+      Out.Annotations.push_back({F.Id, A});
+  }
   for (EntityId Id : Referred) {
     auto It = FunctionIndex.find(Id);
     if (It == FunctionIndex.end())
@@ -1591,8 +1643,11 @@ void Charger::buildParameterGraph() {
           continue;
         unsigned To = *calleeNode(T, A.Param);
         unsigned From = paramNode(Fn, *A.Forwards);
+        // A trusted `noescape` parameter keeps what escapes through the
+        // callee: it is charged at the call (chargeCalls).
         Edges[From].push_back(
-            {To, A.Lifetime != Mechanism::None, A.Escape != Mechanism::None,
+            {To, A.Lifetime != Mechanism::None,
+             A.Escape != Mechanism::None || keepsEscapes(Fn, *A.Forwards),
              A.Into != Mechanism::None, *A.Forwards == ImplicitObjectParam});
       }
     }
@@ -1758,6 +1813,26 @@ void Charger::chargeCalls() {
           if (Row.empty())
             continue;
           Charge.Counts = addRow(Row);
+          Charge.Forwards = std::nullopt;
+        } else if (Charge.Forwards && keepsEscapes(Fn, *Charge.Forwards)) {
+          // The caller's trusted `noescape` parameter does not take what
+          // escapes through the callee (see buildParameterGraph): it is
+          // charged here, as in the caller's body, with what the argument
+          // decides. The rest is the caller's.
+          ExportCounts Row;
+          for (ExportCounts::Slot S :
+               {ExportCounts::EscapeArgument, ExportCounts::LifetimeArgument,
+                ExportCounts::EscapeInto})
+            if (S == ExportCounts::EscapeArgument || paysSlot(Charge, S))
+              Row[S] = Rows[*Node][S];
+          ExportCounts OwnPart;
+          for (unsigned I = 0; I < ExportCounts::NumSlots; ++I)
+            if (Row.Counts[I])
+              OwnPart.Counts[I] = OwnRow.Counts[I];
+          if (Row.empty())
+            continue;
+          Charge.Counts = addRow(Row);
+          OwnRow = OwnPart;
           Charge.Forwards = std::nullopt;
         } else if (Charge.Forwards && Charge.LifetimeBy == Mechanism::None &&
                    Charge.EscapeBy == Mechanism::None &&

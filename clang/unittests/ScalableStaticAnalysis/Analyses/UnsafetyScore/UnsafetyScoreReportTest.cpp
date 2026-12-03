@@ -861,7 +861,7 @@ TEST_F(UnsafetyScoreReportFixture, ComparesWithABaselineOfAnOlderAnalysis) {
   std::string Text;
   llvm::raw_string_ostream OS(Text);
   printText(OS, Rep);
-  EXPECT_NE(Text.find("the analysis changed (version 1 -> 6)"),
+  EXPECT_NE(Text.find("the analysis changed (version 1 -> 7)"),
             std::string::npos);
 
   // Any other missing category is an error.
@@ -1075,6 +1075,65 @@ weights: { categories: { lifetime: 2000 } }
   printText(OS, Rep);
   EXPECT_THAT(Text, HasSubstr("Owner invariants (trusted)\n"));
   EXPECT_THAT(Text, HasSubstr("defined at Vector.h:3:8\n"));
+  // The owner classes are trusted annotations nothing checks.
+  ASSERT_EQ(Rep.Annotations.size(), 2u);
+  EXPECT_EQ(Rep.Annotations[0].Kind, "owner");
+  EXPECT_EQ(Rep.Annotations[0].Check, "unchecked");
+  EXPECT_TRUE(Rep.Annotations[0].Trusted);
+}
+
+TEST_F(UnsafetyScoreReportFixture, ListsTrustedAndUntrustedAnnotations) {
+  auto Annotate = [&](EntityId Fn, llvm::StringRef File, unsigned Line,
+                      unsigned Param, AnnotationCheck Check) {
+    CheckedAnnotation A;
+    A.Param = Param;
+    A.At = {file(File), Line, 12, 0};
+    A.Check = Check;
+    R.Annotations.push_back({Fn, A});
+  };
+  EntityId Keep = entity("keep");
+  EntityId Store = entity("store");
+  EntityId Lib = entity("lib", "/p/third_party/x.cpp");
+  Annotate(Keep, "/p/a.cpp", 3, 0, AnnotationCheck::Checked);
+  Annotate(Store, "/p/a.cpp", 5, 1, AnnotationCheck::Fired);
+  Annotate(Store, "/p/a.cpp", 5, 2, AnnotationCheck::Disabled);
+  // What excluded files have is not listed.
+  Annotate(Lib, "/p/third_party/x.cpp", 1, 0, AnnotationCheck::Fired);
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+root: /p
+exclude: [ "third_party/**" ]
+)");
+  ASSERT_EQ(Rep.Annotations.size(), 3u);
+  EXPECT_EQ(Rep.Annotations[0].Name, "keep");
+  EXPECT_TRUE(Rep.Annotations[0].Trusted);
+  EXPECT_EQ(Rep.Annotations[1].Check, "fired");
+  EXPECT_FALSE(Rep.Annotations[1].Trusted);
+  EXPECT_EQ(Rep.Annotations[2].Param, 2u);
+
+  llvm::json::Value J = toJSON(Rep);
+  const llvm::json::Object *Annotations =
+      J.getAsObject()->getObject("annotations");
+  ASSERT_TRUE(Annotations);
+  const llvm::json::Array *Trusted = Annotations->getArray("trusted");
+  const llvm::json::Array *Untrusted = Annotations->getArray("untrusted");
+  ASSERT_TRUE(Trusted && Untrusted);
+  EXPECT_EQ(Trusted->size(), 1u);
+  ASSERT_EQ(Untrusted->size(), 2u);
+  EXPECT_EQ((*Untrusted)[0].getAsObject()->getString("check"), "fired");
+  EXPECT_EQ((*Untrusted)[0].getAsObject()->getString("kind"), "noescape");
+
+  std::string Text;
+  llvm::raw_string_ostream OS(Text);
+  printText(OS, Rep);
+  EXPECT_THAT(Text, HasSubstr("Trusted annotations\n"
+                              "  noescape keep param 0 at a.cpp:3:12: "
+                              "checked\n"));
+  EXPECT_THAT(Text, HasSubstr("Untrusted annotations (credit withdrawn)\n"
+                              "  noescape store param 1 at a.cpp:5:12: "
+                              "fired\n"
+                              "  noescape store param 2 at a.cpp:5:12: "
+                              "disabled\n"));
 }
 
 TEST_F(UnsafetyScoreReportFixture, PartiallyOpenApi) {

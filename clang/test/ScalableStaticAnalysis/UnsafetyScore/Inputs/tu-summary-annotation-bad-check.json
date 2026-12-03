@@ -1,0 +1,68 @@
+{
+  "data": [
+    {
+      "summary_data": [
+        {
+          "entity_id": 0,
+          "entity_summary": {
+            "definition": {
+              "annotations": [
+                {
+                  "check": "maybe",
+                  "column": 42,
+                  "file": 0,
+                  "kind": "noescape",
+                  "line": 2,
+                  "param": 0
+                }
+              ],
+              "column": 6,
+              "file": 0,
+              "line": 2,
+              "visibility": "external"
+            },
+            "files": [
+              "/src/keep.cpp"
+            ],
+            "name": "keep",
+            "name_file": 0,
+            "obligations": [
+              {
+                "by": "exported",
+                "category": "escape",
+                "column": 49,
+                "file": 0,
+                "line": 2,
+                "param": 1
+              }
+            ]
+          }
+        }
+      ],
+      "summary_name": "UnsafetyScore"
+    }
+  ],
+  "id_table": [
+    {
+      "id": 0,
+      "name": {
+        "suffix": "",
+        "usr": "c:@F@keep#*I#S0_#"
+      }
+    }
+  ],
+  "linkage_table": [
+    {
+      "id": 0,
+      "linkage": {
+        "type": "External"
+      }
+    }
+  ],
+  "target_triple": "arm64-apple-macosx",
+  "tu_namespace": {
+    "kind": "CompilationUnit",
+    "name": "tu"
+  },
+  "type": "TUSummary"
+}

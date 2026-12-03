@@ -209,6 +209,59 @@ private:
 
   void matchAllowlist();
 
+  /// Lists the annotations of the result outside excluded files, and the
+  /// owner classes \p Out credits, into \p Out.
+  void listAnnotations(UnsafetyScoreReport &Out) const {
+    // By place, kind, name and parameter: the specializations of a template
+    // share them, merged as copies are (mergeAnnotationCheck).
+    std::map<std::tuple<std::string, unsigned, unsigned, std::string,
+                        std::string, std::optional<unsigned>>,
+             std::pair<UnsafetyScoreReport::Annotation, AnnotationCheck>>
+        Listed;
+    auto List = [&](UnsafetyScoreReport::Annotation A, AnnotationCheck C) {
+      auto Key =
+          std::make_tuple(A.File, A.Line, A.Column, A.Kind, A.Name, A.Param);
+      auto [It, Inserted] = Listed.try_emplace(Key, A, C);
+      if (Inserted)
+        return;
+      AnnotationCheck Merged = mergeAnnotationCheck(It->second.second, C);
+      if (Merged != It->second.second)
+        It->second = {std::move(A), Merged};
+    };
+    for (const AnnotationRecord &Rec : R.Annotations) {
+      const CheckedAnnotation &CA = Rec.Annotation;
+      const FileInfo &F = Files[CA.At.File];
+      if (F.Excluded)
+        continue;
+      UnsafetyScoreReport::Annotation A;
+      A.Kind = toString(CA.Kind).str();
+      A.Name = displayName(Rec.Function);
+      A.Param = CA.Param;
+      A.File = F.Rel;
+      A.Line = CA.At.Line;
+      A.Column = CA.At.Column;
+      A.Trusted = CA.Check == AnnotationCheck::Checked;
+      A.Check = toString(CA.Check).str();
+      List(std::move(A), CA.Check);
+    }
+    for (const UnsafetyScoreReport::OwnerInvariantCredit &O :
+         Out.OwnerInvariants) {
+      UnsafetyScoreReport::Annotation A;
+      A.Kind = "owner";
+      A.Name = O.Name;
+      A.File = O.File;
+      A.Line = O.Line;
+      A.Column = O.Column;
+      A.Trusted = true;
+      A.Check = "unchecked";
+      List(std::move(A), AnnotationCheck::Checked);
+    }
+    for (bool Trusted : {true, false})
+      for (auto &[Key, A] : Listed)
+        if (A.first.Trusted == Trusted)
+          Out.Annotations.push_back(A.first);
+  }
+
   /// \returns the first entry that covers and matches every owner of \p Ch.
   std::optional<unsigned> ownersEntry(const ChargedObligation &Ch,
                                       Covers Cover) const {
@@ -701,6 +754,7 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
                        const UnsafetyScoreReport::OwnerInvariantCredit &R) {
                       return L.Penalty > R.Penalty;
                     });
+  listAnnotations(Out);
 
   // Components, with the parents of nested ones.
   std::map<std::string, ScoreSection> Components;
@@ -923,6 +977,15 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
                             {"credit", amount(O.Penalty)}});
   }
 
+  Array Trusted, Untrusted;
+  for (const UnsafetyScoreReport::Annotation &A : R.Annotations) {
+    Object Obj{{"kind", A.Kind}, {"name", A.Name},     {"file", A.File},
+               {"line", A.Line}, {"column", A.Column}, {"check", A.Check}};
+    if (A.Param)
+      Obj["param"] = *A.Param;
+    (A.Trusted ? Trusted : Untrusted).push_back(std::move(Obj));
+  }
+
   Object Root{
       {"version", ReportVersion},
       {"analysis_version", UnsafetyScoreAnalysisVersion},
@@ -939,6 +1002,8 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
       {"top_functions", rankedToJSON(R.TopFunctions, "function")},
       {"allowlist", std::move(Allowlist)},
       {"owner_invariants", std::move(Owners)},
+      {"annotations", Object{{"trusted", std::move(Trusted)},
+                             {"untrusted", std::move(Untrusted)}}},
       {"translation_units", R.TranslationUnits},
       {"system_roots", rootSetsToJSON(R.SystemRoots)},
       {"warnings", strings(R.Warnings)}};
@@ -1416,6 +1481,27 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
                             : O.File + ":" + std::to_string(O.Line) + ":" +
                                   std::to_string(O.Column))
          << "\n";
+    }
+  }
+
+  // Trusted ones come first.
+  for (bool Trusted : {true, false}) {
+    bool Header = false;
+    for (const UnsafetyScoreReport::Annotation &A : R.Annotations) {
+      if (A.Trusted != Trusted)
+        continue;
+      if (!Header)
+        OS << (Trusted ? "\nTrusted annotations\n"
+                       : "\nUntrusted annotations (credit withdrawn)\n");
+      Header = true;
+      OS << "  " << A.Kind << " " << A.Name;
+      if (A.Param)
+        OS << " param " << *A.Param;
+      OS << " at "
+         << (A.File.empty() ? std::string("(unknown)")
+                            : A.File + ":" + std::to_string(A.Line) + ":" +
+                                  std::to_string(A.Column))
+         << ": " << A.Check << "\n";
     }
   }
 

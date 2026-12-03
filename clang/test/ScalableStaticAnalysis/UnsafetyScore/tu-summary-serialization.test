@@ -23,7 +23,20 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit.json -o %t/tu-summary-translation-unit.json
 // RUN: diff %S/Inputs/tu-summary-translation-unit.json %t/tu-summary-translation-unit.json
 
+// The annotations of a definition whose credit depends on a warning, and how
+// it fared.
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-annotations.json -o %t/tu-summary-annotations.json
+// RUN: diff %S/Inputs/tu-summary-annotations.json %t/tu-summary-annotations.json
+
 // Negative tests:
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-annotations-unsorted.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ANNOTATIONS-UNSORTED
+// CHECK-ANNOTATIONS-UNSORTED: but expected annotations sorted by kind and parameter, and unique
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-annotation-bad-check.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ANNOTATION-BAD-CHECK
+// CHECK-ANNOTATION-BAD-CHECK: but expected an annotation 'check'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit-unsorted.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ROOTS-UNSORTED

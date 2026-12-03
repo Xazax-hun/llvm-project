@@ -434,11 +434,28 @@ private:
 };
 
 /// Records what the analysis reports: the borrows it reports as dangling or
-/// invalidated, and the uses it reports them at.
+/// invalidated, and the uses it reports them at; and the parameters it
+/// reports escaping despite `noescape`.
 class ReportRecorder final : public LifetimeSafetySemaHelper {
 public:
   llvm::DenseSet<const Expr *> Borrows;
   llvm::DenseSet<const Expr *> Uses;
+  llvm::DenseSet<const ParmVarDecl *> NoEscapeViolations;
+
+  void reportNoescapeViolation(const ParmVarDecl *P, const Expr *) override {
+    NoEscapeViolations.insert(P);
+  }
+  void reportNoescapeViolation(const ParmVarDecl *P,
+                               const FieldDecl *) override {
+    NoEscapeViolations.insert(P);
+  }
+  void reportNoescapeViolation(const ParmVarDecl *P, const VarDecl *) override {
+    NoEscapeViolations.insert(P);
+  }
+  void reportNoescapeViolation(const ParmVarDecl *P,
+                               const CXXMethodDecl *) override {
+    NoEscapeViolations.insert(P);
+  }
 
   void reportUseAfterScope(const Expr *IssueExpr, const UseSite &Use,
                            const Expr *, SourceLocation,
@@ -1256,6 +1273,9 @@ const LifetimeProofs &LifetimeSafetyModel::findProven(
   AnalysisDeclContext AC(/*ADCMgr=*/nullptr, &FD);
   setSemaCFGBuildOptions(AC.getCFGBuildOptions(),
                          LangOpts.EnableLifetimeSafetyTUAnalysis);
+  // What the run says about `noescape` is kept for checkNoEscape.
+  std::optional<llvm::DenseSet<const ParmVarDecl *>> &NoEscape =
+      NoEscapeViolations[&FD];
   if (!AC.getCFG())
     return It->second;
 
@@ -1267,6 +1287,7 @@ const LifetimeProofs &LifetimeSafetyModel::findProven(
   // It skips functions with large CFGs.
   if (!Analysis.hasRun())
     return It->second;
+  NoEscape = Reports.NoEscapeViolations;
 
   ExactOriginAnalysis Exact(FD, AC, Analysis, Reports,
                             Analysis.getFactManager().hasMovedOriginFacts());
@@ -1280,4 +1301,37 @@ const LifetimeProofs &LifetimeSafetyModel::findProven(
   if (Exact.hasQueries() && Exact.prepare(Scanner))
     It->second = Exact.run();
   return It->second;
+}
+
+AnnotationCheck LifetimeSafetyModel::checkNoEscape(const FunctionDecl &FD,
+                                                   const ParmVarDecl &P) {
+  const DiagnosticsEngine &Diags = Ctx.getDiagnostics();
+  // Sema decides to check at the function (getLifetimeSafetyOpts), and warns
+  // at the parameter, where a pragma may ignore the warning.
+  if (!semaAnalyzes(FD) ||
+      Diags.isIgnored(diag::warn_lifetime_safety_noescape_escapes,
+                      FD.getBeginLoc()) ||
+      Diags.isIgnored(diag::warn_lifetime_safety_noescape_escapes,
+                      P.getBeginLoc()))
+    return AnnotationCheck::Disabled;
+  auto [It, Inserted] = NoEscapeViolations.try_emplace(&FD);
+  if (Inserted) {
+    const LangOptions &LangOpts = Ctx.getLangOpts();
+    AnalysisDeclContext AC(/*ADCMgr=*/nullptr, &FD);
+    setSemaCFGBuildOptions(AC.getCFGBuildOptions(),
+                           LangOpts.EnableLifetimeSafetyTUAnalysis);
+    if (AC.getCFG()) {
+      ReportRecorder Reports;
+      LifetimeSafetyAnalysis Analysis(
+          AC, &Reports, getLifetimeSafetyOpts(Diags, LangOpts, &FD));
+      Analysis.run();
+      // It skips functions with large CFGs.
+      if (Analysis.hasRun())
+        It->second = std::move(Reports.NoEscapeViolations);
+    }
+  }
+  if (!It->second)
+    return AnnotationCheck::NotAnalyzed;
+  return It->second->contains(&P) ? AnnotationCheck::Fired
+                                  : AnnotationCheck::Checked;
 }

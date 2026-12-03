@@ -336,6 +336,59 @@ ssaf::systemRootKindFromString(llvm::StringRef Name) {
       .Default(std::nullopt);
 }
 
+llvm::StringRef ssaf::toString(AnnotationKind K) {
+  switch (K) {
+  case AnnotationKind::NoEscape:
+    return "noescape";
+  }
+  llvm_unreachable("unknown AnnotationKind");
+}
+
+std::optional<AnnotationKind>
+ssaf::annotationKindFromString(llvm::StringRef Name) {
+  return llvm::StringSwitch<std::optional<AnnotationKind>>(Name)
+      .Case("noescape", AnnotationKind::NoEscape)
+      .Default(std::nullopt);
+}
+
+llvm::StringRef ssaf::toString(AnnotationCheck C) {
+  switch (C) {
+  case AnnotationCheck::Checked:
+    return "checked";
+  case AnnotationCheck::NotAnalyzed:
+    return "not-analyzed";
+  case AnnotationCheck::Disabled:
+    return "disabled";
+  case AnnotationCheck::Fired:
+    return "fired";
+  case AnnotationCheck::Violated:
+    return "violated";
+  }
+  llvm_unreachable("unknown AnnotationCheck");
+}
+
+AnnotationCheck ssaf::mergeAnnotationCheck(AnnotationCheck A,
+                                           AnnotationCheck B) {
+  auto IsViolated = [](AnnotationCheck C) {
+    return C == AnnotationCheck::Fired || C == AnnotationCheck::Violated;
+  };
+  if (!IsViolated(A) && !IsViolated(B) &&
+      (A == AnnotationCheck::Checked || B == AnnotationCheck::Checked))
+    return AnnotationCheck::Checked;
+  return std::max(A, B);
+}
+
+std::optional<AnnotationCheck>
+ssaf::annotationCheckFromString(llvm::StringRef Name) {
+  return llvm::StringSwitch<std::optional<AnnotationCheck>>(Name)
+      .Case("checked", AnnotationCheck::Checked)
+      .Case("not-analyzed", AnnotationCheck::NotAnalyzed)
+      .Case("disabled", AnnotationCheck::Disabled)
+      .Case("fired", AnnotationCheck::Fired)
+      .Case("violated", AnnotationCheck::Violated)
+      .Default(std::nullopt);
+}
+
 //===----------------------------------------------------------------------===//
 // Merging copies
 //===----------------------------------------------------------------------===//
@@ -609,11 +662,16 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
       mergeCall(It->second, C);
   }
 
-  if (Into.Definition)
+  if (Into.Definition) {
     Into.Definition->File = Files.IntoMap[Into.Definition->File];
+    for (CheckedAnnotation &A : Into.Definition->Annotations)
+      A.At.File = Files.IntoMap[A.At.File];
+  }
   if (From.Definition) {
     FunctionDefinition D = *From.Definition;
     D.File = Files.FromMap[D.File];
+    for (CheckedAnnotation &A : D.Annotations)
+      A.At.File = Files.FromMap[A.At.File];
     if (!Into.Definition) {
       Into.Definition = D;
     } else {
@@ -631,6 +689,24 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
       llvm::sort(I.TrustedParams);
       I.TrustedParams.erase(llvm::unique(I.TrustedParams),
                             I.TrustedParams.end());
+      // The copies of a definition checked the same annotation.
+      std::vector<CheckedAnnotation> Annotations;
+      auto II = I.Annotations.begin(), IE = I.Annotations.end();
+      auto DI = D.Annotations.begin(), DE = D.Annotations.end();
+      while (II != IE || DI != DE) {
+        if (DI == DE || (II != IE && II->key() < DI->key())) {
+          Annotations.push_back(*II++);
+        } else if (II == IE || DI->key() < II->key()) {
+          Annotations.push_back(*DI++);
+        } else {
+          CheckedAnnotation A = *II++;
+          A.At = std::min(A.At, DI->At);
+          A.Check = mergeAnnotationCheck(A.Check, DI->Check);
+          Annotations.push_back(A);
+          ++DI;
+        }
+      }
+      I.Annotations = std::move(Annotations);
     }
   }
 
