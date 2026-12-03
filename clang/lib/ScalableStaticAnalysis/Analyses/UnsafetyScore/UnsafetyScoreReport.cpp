@@ -61,10 +61,8 @@ void ScoreSection::add(const ScoreSection &O) {
   for (const auto &[K, T] : O.Origins)
     Origins[K].add(T);
   addTo(Indirect.Calls, O.Indirect.Calls);
-  addTo(Indirect.Levels, O.Indirect.Levels);
   addTo(Indirect.Penalty, O.Indirect.Penalty);
   addTo(Indirect.Allowlisted, O.Indirect.Allowlisted);
-  addTo(Indirect.CostingLevels, O.Indirect.CostingLevels);
 }
 
 std::map<std::string, ScoreTally> ScoreSection::byCategory() const {
@@ -431,9 +429,8 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
   llvm::StringRef Origin = toString(Ch.Origin);
 
   if (Ch.Origin == ChargeOrigin::IndirectCall) {
-    uint64_t W = C.Weight.ofIndirectCall(Ch.Unprotected);
+    uint64_t W = C.Weight.IndirectBase;
     addTo(S.Indirect.Calls, 1);
-    addTo(S.Indirect.Levels, Ch.Unprotected);
     if (std::optional<unsigned> Entry =
             ownersEntry(Ch, [](const UnsafetyScoreConfig::AllowlistEntry &E) {
               return E.IndirectCalls;
@@ -443,7 +440,6 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
       return;
     }
     addTo(S.Indirect.Penalty, W);
-    addTo(S.Indirect.CostingLevels, Ch.Unprotected);
     addTo(S.Penalty, W);
     S.Origins[Origin.str()].add(1, W);
     rankCost(F, Function, 0, W);
@@ -610,6 +606,7 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
     for (auto [I, M] : llvm::enumerate(ConditionalMechanisms))
       F.InForce[I] = C.isInForce(M, F.Rel);
   }
+  llvm::append_range(Out.Warnings, C.Warnings);
   if (Outside)
     Out.Warnings.push_back(std::to_string(Outside) + " of " +
                            std::to_string(R.Files.size()) +
@@ -807,8 +804,6 @@ static Object sectionToJSON(const ScoreSection &S) {
                 {"origins", tallyMapToJSON(S.Origins)},
                 {"indirect_calls",
                  Object{{"calls", amount(S.Indirect.Calls)},
-                        {"levels", amount(S.Indirect.Levels)},
-                        {"costing_levels", amount(S.Indirect.CostingLevels)},
                         {"penalty", amount(S.Indirect.Penalty)},
                         {"allowlisted", amount(S.Indirect.Allowlisted)}}}};
 }
@@ -829,10 +824,8 @@ static Object weightsToJSON(const UnsafetyScoreConfig::Weights &W) {
   for (unsigned I = 0; I < NumObligationCategories; ++I)
     Categories[toString(static_cast<ObligationCategory>(I))] =
         amount(W.Category[I]);
-  return Object{
-      {"categories", std::move(Categories)},
-      {"indirect_call", Object{{"base", amount(W.IndirectBase)},
-                               {"per_level", amount(W.IndirectPerLevel)}}}};
+  return Object{{"categories", std::move(Categories)},
+                {"indirect_call", Object{{"base", amount(W.IndirectBase)}}}};
 }
 
 static uint64_t allowlistCredit(const UnsafetyScoreReport &R) {
@@ -962,8 +955,10 @@ static llvm::Expected<uint64_t> readAmount(const Value *V,
 }
 
 /// Reads the weights a report writes (weightsToJSON). A category added since
-/// the first version of the report (Union) may be missing from it: it has
-/// the weight of \p Current then, so that it does not count as a change.
+/// the first version of the report (Union, Escape) may be missing from it: it
+/// has the weight of \p Current then, so that it does not count as a change.
+/// The weight per unprotected level of an indirect call that reports before
+/// analysis version 5 have is not read: indirect calls no longer have one.
 static llvm::Expected<UnsafetyScoreConfig::Weights>
 readWeights(const Object *Obj, const UnsafetyScoreConfig::Weights &Current) {
   UnsafetyScoreConfig::Weights W;
@@ -974,7 +969,8 @@ readWeights(const Object *Obj, const UnsafetyScoreConfig::Weights &Current) {
   for (unsigned I = 0; I < NumObligationCategories; ++I) {
     auto C = static_cast<ObligationCategory>(I);
     llvm::StringRef Name = toString(C);
-    if (C == ObligationCategory::Union && !Categories->get(Name)) {
+    if ((C == ObligationCategory::Union || C == ObligationCategory::Escape) &&
+        !Categories->get(Name)) {
       W.Category[I] = Current.Category[I];
       continue;
     }
@@ -983,13 +979,10 @@ readWeights(const Object *Obj, const UnsafetyScoreConfig::Weights &Current) {
       return N.takeError();
     W.Category[I] = *N;
   }
-  for (auto [Field, Key] : {std::pair{&W.IndirectBase, "base"},
-                            std::pair{&W.IndirectPerLevel, "per_level"}}) {
-    llvm::Expected<uint64_t> N = readAmount(Indirect->get(Key), Key);
-    if (!N)
-      return N.takeError();
-    *Field = *N;
-  }
+  llvm::Expected<uint64_t> Base = readAmount(Indirect->get("base"), "base");
+  if (!Base)
+    return Base.takeError();
+  W.IndirectBase = *Base;
   return W;
 }
 
@@ -1005,8 +998,6 @@ static uint64_t rescore(const ScoreSection &S,
   uint64_t Calls =
       Indirect == S.Origins.end() ? 0 : Indirect->second.Obligations;
   addTo(Total, llvm::SaturatingMultiply(W.IndirectBase, Calls));
-  addTo(Total,
-        llvm::SaturatingMultiply(W.IndirectPerLevel, S.Indirect.CostingLevels));
   return Total;
 }
 
@@ -1286,8 +1277,8 @@ void printSection(llvm::raw_ostream &OS, const ScoreSection &S,
   Tallies("by origin", S.Origins);
   if (S.Indirect.Calls)
     OS << Indent << "indirect calls: " << S.Indirect.Calls << " ("
-       << S.Indirect.Levels << " unprotected levels, " << S.Indirect.Allowlisted
-       << " allowlisted), penalty " << Points{S.Indirect.Penalty} << "\n";
+       << S.Indirect.Allowlisted << " allowlisted), penalty "
+       << Points{S.Indirect.Penalty} << "\n";
 }
 
 } // namespace

@@ -62,6 +62,9 @@ protected:
     Small[ExportCounts::CastArgument] = 1;
     Small[ExportCounts::UnionOpaque] = 3;
     Small[ExportCounts::BoundsContract] = 2;
+    Small[ExportCounts::EscapeArgument] = 4;
+    Small[ExportCounts::EscapeOpaque] = 5;
+    Small[ExportCounts::EscapeInto] = 6;
     // Above 2^53: written as a string.
     Huge[ExportCounts::LifetimeOpaque] = (uint64_t(1) << 60) + 1;
     R.Counts = {Small, Huge};
@@ -78,6 +81,8 @@ protected:
     Call.Param = 0;
     Call.Counts = 1;
     Call.Conditional = {{Mechanism::WebKitChecked, false}};
+    Call.EscapeBy = Mechanism::StaticStorage;
+    Call.IntoBy = Mechanism::OwnStorage;
     Call.Forwards = 2;
     Call.Owners = 2;
     Call.Own = 0;
@@ -93,7 +98,6 @@ protected:
     ChargedObligation Indirect;
     Indirect.Origin = ChargeOrigin::IndirectCall;
     Indirect.At = {0, 9, 2, 0, 0};
-    Indirect.Unprotected = 3;
     Indirect.Owners = 0;
     R.Charges = {Body, Call, Truncated, Fallback, Indirect};
     return R;
@@ -136,7 +140,8 @@ TEST_F(UnsafetyScoreFormatTest, RoundTrips) {
     EXPECT_EQ(Got->Charges[I].Counts, R.Charges[I].Counts);
     EXPECT_EQ(Got->Charges[I].Conditional, R.Charges[I].Conditional);
     EXPECT_EQ(Got->Charges[I].Forwards, R.Charges[I].Forwards);
-    EXPECT_EQ(Got->Charges[I].Unprotected, R.Charges[I].Unprotected);
+    EXPECT_EQ(Got->Charges[I].EscapeBy, R.Charges[I].EscapeBy);
+    EXPECT_EQ(Got->Charges[I].IntoBy, R.Charges[I].IntoBy);
     EXPECT_EQ(Got->Charges[I].Owners, R.Charges[I].Owners);
     EXPECT_EQ(Got->Charges[I].Own, R.Charges[I].Own);
     EXPECT_EQ(Got->Charges[I].Through, R.Charges[I].Through);

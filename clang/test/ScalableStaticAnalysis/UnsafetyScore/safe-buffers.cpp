@@ -36,7 +36,10 @@ void f(char *d, const char *s, int i) {
   COPY_IN_REGION(d, s); // expected-warning{{function 'memcpy' is unsafe}}
 }
 
-// The obligations of `f`, in traversal order.
+// The obligations of `f`, in traversal order (after its calls of `memcpy`,
+// which is declared here, not in a system header, and defined nowhere: what
+// it may do with its arguments is recorded for the whole-program step).
+// CHECK:       "obligations": [
 // WARNED:      "by": "safe-buffers-opt-out",
 // CHECK:       "category": "bounds",
 // CHECK-NEXT:  "column": 3,

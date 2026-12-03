@@ -43,9 +43,10 @@ void describeLocation(llvm::raw_ostream &OS, const ChargeLocation &L) {
 
 /// A charge, written compactly:
 ///  - body:category@line[=mechanism][?conditional[!]]
-///  - call@line[#param] [counts] [lifetime=..] [?..] [fwd=k]
+///  - call@line[#param] [counts] [lifetime=..] [?..] [escape=..] [into=..]
+///    [fwd=k]
 ///  - body-fallback@line[#param] [counts], likewise api-fallback
-///  - indirect-call@line[^unprotected]
+///  - indirect-call@line
 /// with line[:column][~expansion][.ordinal] for a location (column 1 and
 /// expansion 0 are left out) and counts as "slot=count,...".
 std::string describe(const ChargedObligation &C, const UnsafetyScoreResult &R) {
@@ -78,10 +79,12 @@ std::string describe(const ChargedObligation &C, const UnsafetyScoreResult &R) {
   for (const ConditionalVerdict &V : C.Conditional)
     OS << (C.Origin == ChargeOrigin::Body ? "?" : " ?") << toString(V.By)
        << (V.Suppressed ? "!" : "");
+  if (C.EscapeBy != Mechanism::None)
+    OS << " escape=" << toString(C.EscapeBy);
+  if (C.IntoBy != Mechanism::None)
+    OS << " into=" << toString(C.IntoBy);
   if (C.Forwards)
     OS << " fwd=" << *C.Forwards;
-  if (C.Unprotected)
-    OS << "^" << C.Unprotected;
   return S;
 }
 
@@ -173,10 +176,9 @@ protected:
     return A;
   }
 
-  static CallArgument known(unsigned Param, Mechanism Null,
+  static CallArgument known(unsigned Param,
                             Mechanism Lifetime = Mechanism::None) {
     CallArgument A{Param};
-    A.Null = Null;
     A.Lifetime = Lifetime;
     return A;
   }
@@ -265,6 +267,7 @@ protected:
   static constexpr auto Bounds = ObligationCategory::Bounds;
   static constexpr auto Cast = ObligationCategory::Cast;
   static constexpr auto Union = ObligationCategory::Union;
+  static constexpr auto Escape = ObligationCategory::Escape;
   static constexpr auto Overflow = ObligationCategory::Overflow;
   static constexpr auto AtCall = ChargeOrigin::Call;
 };
@@ -338,11 +341,8 @@ TEST_F(UnsafetyScoreAnalysisTest, WhatTheArgumentKnowsDecides) {
   exported("deref", Union, 1, 0);
   exported("deref", Lifetime, 1, 0);
   exported("deref", Bounds, 2, 0);
-  // Knowing that the argument is not null decides nothing the callee
-  // exports: it checks for null itself.
-  call("a", "deref", 10,
-       {known(0, Mechanism::KnownNonNull, Mechanism::LifetimeSafety)});
-  CallArgument Guarded = known(0, Mechanism::Sanitizer);
+  call("a", "deref", 10, {known(0, Mechanism::LifetimeSafety)});
+  CallArgument Guarded = known(0);
   Guarded.addConditional(Mechanism::WebKitRefCounted, false);
   call("b", "deref", 20, {Guarded});
   call("c", "deref", 30);
@@ -362,7 +362,7 @@ TEST_F(UnsafetyScoreAnalysisTest, WhatTheArgumentKnowsDecides) {
 TEST_F(UnsafetyScoreAnalysisTest, OpaqueExportsAreNotDecided) {
   exported("load", Lifetime, 1, 0, ExportKind::Opaque);
   exported("lambda", Lifetime, 2, std::nullopt, ExportKind::Opaque);
-  call("a", "load", 10, {known(0, Mechanism::None, Mechanism::LifetimeSafety)});
+  call("a", "load", 10, {known(0, Mechanism::LifetimeSafety)});
   call("a", "lambda", 11);
   EXPECT_EQ(charges(),
             (Charges{"call@10#0 [lifetime-opaque=1] lifetime=lifetime-safety",
@@ -421,17 +421,13 @@ TEST_F(UnsafetyScoreAnalysisTest, ForwardingArgumentDecidesSome) {
   CallArgument Guarded = forwards(0, 0);
   Guarded.addConditional(Mechanism::WebKitRefCounted, false);
   call("mid", "deref", 4, {Guarded});
-  // Nor is whether it is null.
-  CallArgument NonNull = forwards(0, 0);
-  NonNull.Null = Mechanism::KnownNonNull;
-  call("mid", "deref", 5, {NonNull});
   call("use", "mid", 3);
   EXPECT_EQ(charges(),
             (Charges{"call@2#0 [lifetime=1,cast=1] lifetime=lifetime-safety "
                      "fwd=0",
-                     "call@3#0 [lifetime=2,cast=3]"}));
-  EXPECT_EQ(unsafe(Cast, AtCall), 3u);
-  EXPECT_EQ(unsafe(Lifetime, AtCall), 2u);
+                     "call@3#0 [lifetime=1,cast=2]"}));
+  EXPECT_EQ(unsafe(Cast, AtCall), 2u);
+  EXPECT_EQ(unsafe(Lifetime, AtCall), 1u);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, ForwardingBetweenParameters) {
@@ -521,8 +517,7 @@ TEST_F(UnsafetyScoreAnalysisTest, CopiesOfACallTakeTheWorseCount) {
   for (int I = 0; I < 5; ++I)
     exported("x.1", Lifetime, 1 + I, 0);
   exported("x.2", Lifetime, 1, 0);
-  call("c.1", "x.1", 10,
-       {known(0, Mechanism::None, Mechanism::LifetimeSafety)});
+  call("c.1", "x.1", 10, {known(0, Mechanism::LifetimeSafety)});
   call("c.2", "x.2", 10);
   EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=1]"}));
 }
@@ -653,6 +648,44 @@ TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsWithoutDefinitionsAreIndirect) {
   EXPECT_EQ(calleeOf("indirect-call@11"), entity("NoSummary::f"));
 }
 
+TEST_F(UnsafetyScoreAnalysisTest, CallsReachingNoDefinitionChargeArguments) {
+  // What a callee may do with an argument (here, dereference it), as the
+  // call records it in case the link unit does not define the callee.
+  auto IfUnresolved = [](unsigned Line, std::optional<unsigned> Param) {
+    Obligation O{Lifetime, 0, Line, 5};
+    O.Ordinal = UnresolvedOrdinalBase;
+    if (Param) {
+      O.By = Mechanism::Exported;
+      O.Param = Param;
+    }
+    return std::vector<Obligation>{O};
+  };
+  // `ext` has no summary, `declared` one without a definition: charged.
+  call("use", "ext", 10).IfUnresolved = IfUnresolved(10, std::nullopt);
+  summary("declared").Definition.reset();
+  call("use", "declared", 15).IfUnresolved = IfUnresolved(15, std::nullopt);
+  // `lib` is defined: what it exports applies instead.
+  exported("lib", Bounds, 1, 0);
+  call("use", "lib", 20).IfUnresolved = IfUnresolved(20, std::nullopt);
+  // A virtual call of a family without a definition is also an indirect
+  // call; one of a family with a definition is the family's.
+  virtualMethod("Pure::f", {}, /*Defined=*/false);
+  call("use", "Pure::f", 30, {}, CallKind::Virtual).IfUnresolved =
+      IfUnresolved(30, std::nullopt);
+  virtualMethod("Impl::g");
+  call("use", "Impl::g", 35, {}, CallKind::Virtual).IfUnresolved =
+      IfUnresolved(35, std::nullopt);
+  // helper(q) { ext(q); }: exported for helper's parameter, charged at its
+  // calls as if inlined.
+  call("helper", "ext", 40).IfUnresolved = IfUnresolved(40, 0);
+  call("top", "helper", 50);
+  EXPECT_EQ(
+      charges(),
+      (Charges{"body:lifetime@10:5.1073741824", "body:lifetime@15:5.1073741824",
+               "body:lifetime@30:5.1073741824", "call@20#0 [bounds=1]",
+               "call@50#0 [lifetime=1]", "indirect-call@30"}));
+}
+
 TEST_F(UnsafetyScoreAnalysisTest, MemberPointerTakesTheFamily) {
   virtualMethod("B::get");
   virtualMethod("D::get", {"B::get"});
@@ -663,12 +696,79 @@ TEST_F(UnsafetyScoreAnalysisTest, MemberPointerTakesTheFamily) {
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, IndirectCalls) {
-  CallArgument A{0}, B{1};
-  A.Unprotected = 1;
-  B.Unprotected = 2;
-  call("use", std::nullopt, 10, {A, B});
+  // What the callee may do with the arguments is charged as obligations of
+  // the caller (see the extractor); the call itself is one record.
+  call("use", std::nullopt, 10);
   call("use", std::nullopt, 11);
-  EXPECT_EQ(charges(), (Charges{"indirect-call@10^3", "indirect-call@11"}));
+  body("use", Lifetime, 10);
+  EXPECT_EQ(charges(), (Charges{"body:lifetime@10", "indirect-call@10",
+                                "indirect-call@11"}));
+}
+
+//===----------------------------------------------------------------------===//
+// Escapes
+//===----------------------------------------------------------------------===//
+
+TEST_F(UnsafetyScoreAnalysisTest, EscapesAreDecidedByStaticArguments) {
+  // set(p) stores p in a global; what a call passes decides it if it only
+  // points to static storage, not if it is a live local.
+  exported("set", Escape, 1, 0);
+  exported("set", Lifetime, 2, 0);
+  CallArgument Static{0}, Live{0};
+  Static.Escape = Mechanism::StaticStorage;
+  Live.Lifetime = Mechanism::LifetimeSafety;
+  call("a", "set", 10, {Static});
+  call("b", "set", 20, {Live});
+  EXPECT_EQ(
+      charges(),
+      (Charges{"call@10#0 [lifetime=1,escape=1] escape=static-storage",
+               "call@20#0 [lifetime=1,escape=1] lifetime=lifetime-safety"}));
+  EXPECT_EQ(unsafe(Escape, AtCall), 1u);
+  EXPECT_EQ(unsafe(Lifetime, AtCall), 1u);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, EscapesAreForwardedLikeOtherExports) {
+  // helper(p) forwards to set(p): its callers are charged the escape, as if
+  // set were inlined, and one passing a string literal is not. An opaque
+  // escape (a pointer below the outer level) is not decided by it.
+  exported("set", Escape, 1, 0);
+  exported("set", Escape, 2, 0, ExportKind::Opaque);
+  call("helper", "set", 10, {forwards(0, 0)});
+  CallArgument Static{0};
+  Static.Escape = Mechanism::StaticStorage;
+  call("a", "helper", 20, {Static});
+  call("b", "helper", 30);
+  EXPECT_EQ(charges(), (Charges{"call@20#0 [escape=1,escape-opaque=1] "
+                                "escape=static-storage",
+                                "call@30#0 [escape=1,escape-opaque=1]"}));
+  EXPECT_EQ(unsafe(Escape, AtCall), 3u);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, EscapesIntoTheObjectAreDecidedByItsStorage) {
+  constexpr unsigned This = ImplicitObjectParam;
+  // S::set(p) { this->p = p; }: whether it escapes is up to where the object
+  // is, whatever is stored.
+  exported("set", Escape, 1, This, ExportKind::Into);
+  // S::init() { set(unknown()); } forwards its `this`.
+  call("init", "set", 10, {forwards(This, This)});
+  // local() { S s; s.init(); } global() { g.init(); }
+  CallArgument Own{This};
+  Own.Into = Mechanism::OwnStorage;
+  call("local", "init", 20, {Own});
+  call("global", "init", 30);
+  // ref(S &s) { s.set(unknown()); } forwards the object its parameter
+  // designates; b() { S s; ref(s); } c() { ref(g); }
+  call("ref", "set", 40, {forwards(This, 0)});
+  CallArgument OwnArgument{0};
+  OwnArgument.Into = Mechanism::OwnStorage;
+  call("b", "ref", 50, {OwnArgument});
+  call("c", "ref", 60);
+  EXPECT_EQ(charges(),
+            (Charges{"call@20#4294967295 [escape-into=1] into=own-storage",
+                     "call@30#4294967295 [escape-into=1]",
+                     "call@50#0 [escape-into=1] into=own-storage",
+                     "call@60#0 [escape-into=1]"}));
+  EXPECT_EQ(unsafe(Escape, AtCall), 2u);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, DeepChainIsLinear) {
@@ -1076,8 +1176,7 @@ TEST_F(UnsafetyScoreAnalysisTest, CopiesTakeTheSourcesOfTheWorseCount) {
   exported("B::f", Lifetime, 5, 0);
   exported("B::f", Cast, 6, 0);
   call("t<A>", "A::f", 10);
-  call("t<B>", "B::f", 10,
-       {known(0, Mechanism::None, Mechanism::LifetimeSafety)});
+  call("t<B>", "B::f", 10, {known(0, Mechanism::LifetimeSafety)});
   EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=1,cast=2]"}));
   EXPECT_EQ(sources(R.Charges[0]),
             (std::vector<std::string>{"A::f@1 lifetime=1", "A::f@2 cast=1",

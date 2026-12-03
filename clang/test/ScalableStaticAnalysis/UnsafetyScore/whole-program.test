@@ -114,6 +114,7 @@ int use() { return g(unknown(), unknown()); }
 // RUN:   %t/tu3.summary.json -o %t/lu.json
 // RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
 // RUN: FileCheck %s --check-prefix=LU --input-file=%t/wpa.json
+// RUN: FileCheck %s --check-prefix=LU-ARG --input-file=%t/wpa.json
 // The call of sderef in scall, whose copies in each translation unit call
 // the copy of sderef of their own, is charged once.
 // RUN: grep -c '"line": 7,' %t/wpa.json | FileCheck %s --check-prefix=SINGLE
@@ -207,13 +208,26 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "sources": [[#]],
 // LU-NEXT:     "through": [[#]]
 
-// The indirect call, with the pointer it passes.
+// The indirect call; what its callee may do with the pointer it passes
+// (dereference, index or store it) is charged to the caller, at the argument.
 // LU:          "column": 40,
 // LU-NEXT:     "file": 3,
 // LU-NEXT:     "line": 6,
 // LU-NEXT:     "origin": "indirect-call",
-// LU-NEXT:     "owners": [[#]],
-// LU-NEXT:     "unprotected": 1
+// LU-NEXT:     "owners": [[#]]
+// LU-NEXT:   }
+// LU-ARG:      "category": "lifetime",
+// LU-ARG-NEXT: "column": 43,
+// LU-ARG-NEXT: "file": 3,
+// LU-ARG-NEXT: "line": 6,
+// LU-ARG:      "category": "bounds",
+// LU-ARG-NEXT: "column": 43,
+// LU-ARG-NEXT: "file": 3,
+// LU-ARG-NEXT: "line": 6,
+// LU-ARG:      "category": "escape",
+// LU-ARG-NEXT: "column": 43,
+// LU-ARG-NEXT: "file": 3,
+// LU-ARG-NEXT: "line": 6,
 
 // The rows of counts, and the files the charges refer to, sorted. The unused
 // static function is dead: nothing refers to its line.

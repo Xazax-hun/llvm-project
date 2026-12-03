@@ -45,6 +45,15 @@
                   0,
                   4294967295
                 ]
+              },
+              {
+                "by": "exported",
+                "category": "escape",
+                "column": 7,
+                "export": "into",
+                "file": 0,
+                "line": 5,
+                "param": 4294967295
               }
             ]
           }
@@ -61,17 +70,21 @@
               {
                 "args": [
                   {
+                    "escape": "static-storage",
                     "forwards": 1,
                     "lifetime": "lifetime-safety",
-                    "null": "known-non-null",
                     "param": 0
                   },
                   {
                     "if": {
                       "webkit-ref-counted": "discharged"
                     },
-                    "null": "sanitizer",
                     "param": 2
+                  },
+                  {
+                    "into": "own-storage",
+                    "lifetime": "static-storage",
+                    "param": 3
                   }
                 ],
                 "callee": {
@@ -80,6 +93,24 @@
                 "column": 3,
                 "contract": 0,
                 "file": 0,
+                "if_unresolved": [
+                  {
+                    "category": "lifetime",
+                    "column": 5,
+                    "file": 0,
+                    "line": 3,
+                    "ordinal": 1073741824
+                  },
+                  {
+                    "by": "exported",
+                    "category": "escape",
+                    "column": 5,
+                    "file": 0,
+                    "line": 3,
+                    "ordinal": 1073741824,
+                    "param": 0
+                  }
+                ],
                 "kind": "direct",
                 "line": 6,
                 "ordinal": 1
@@ -94,12 +125,6 @@
                 "line": 7
               },
               {
-                "args": [
-                  {
-                    "param": 0,
-                    "unprotected": 2
-                  }
-                ],
                 "column": 4,
                 "file": 0,
                 "kind": "indirect",

@@ -78,6 +78,10 @@ ObligationCategory ExportCounts::getCategory(Slot S) {
   case UnionArgument:
   case UnionOpaque:
     return ObligationCategory::Union;
+  case EscapeArgument:
+  case EscapeOpaque:
+  case EscapeInto:
+    return ObligationCategory::Escape;
   case NullTrusted:
     return ObligationCategory::Null;
   case NumSlots:
@@ -92,15 +96,19 @@ ExportKind ExportCounts::getKind(Slot S) {
   case BoundsArgument:
   case CastArgument:
   case UnionArgument:
+  case EscapeArgument:
   case NullTrusted:
     return ExportKind::Argument;
   case LifetimeOpaque:
   case BoundsOpaque:
   case CastOpaque:
   case UnionOpaque:
+  case EscapeOpaque:
     return ExportKind::Opaque;
   case BoundsContract:
     return ExportKind::Contract;
+  case EscapeInto:
+    return ExportKind::Into;
   case NumSlots:
     break;
   }
@@ -113,6 +121,9 @@ std::optional<ExportCounts::Slot> ExportCounts::getSlot(ObligationCategory C,
   if (K == ExportKind::Contract)
     return C == ObligationCategory::Bounds ? std::optional(BoundsContract)
                                            : std::nullopt;
+  if (K == ExportKind::Into)
+    return C == ObligationCategory::Escape ? std::optional(EscapeInto)
+                                           : std::nullopt;
   switch (C) {
   case ObligationCategory::Lifetime:
     return Argument ? LifetimeArgument : LifetimeOpaque;
@@ -122,6 +133,8 @@ std::optional<ExportCounts::Slot> ExportCounts::getSlot(ObligationCategory C,
     return Argument ? CastArgument : CastOpaque;
   case ObligationCategory::Union:
     return Argument ? UnionArgument : UnionOpaque;
+  case ObligationCategory::Escape:
+    return Argument ? EscapeArgument : EscapeOpaque;
   default:
     return std::nullopt;
   }
@@ -147,12 +160,22 @@ llvm::StringRef ExportCounts::getName(Slot S) {
     return "union";
   case UnionOpaque:
     return "union-opaque";
+  case EscapeArgument:
+    return "escape";
+  case EscapeOpaque:
+    return "escape-opaque";
+  case EscapeInto:
+    return "escape-into";
   case NullTrusted:
     return "null-trusted";
   case NumSlots:
     break;
   }
   llvm_unreachable("unknown Slot");
+}
+
+bool ExportCounts::isForObject(Slot S) {
+  return S == EscapeInto || isExportedForObject(getCategory(S));
 }
 
 bool ExportCounts::empty() const {
@@ -189,8 +212,11 @@ static bool paysSlot(const ChargedObligation &C, ExportCounts::Slot S) {
   if (S == ExportCounts::BoundsContract)
     return false;
   // A forwarding argument charges only what it decides.
-  return !C.Forwards || (S == ExportCounts::LifetimeArgument &&
-                         C.LifetimeBy != Mechanism::None);
+  return !C.Forwards ||
+         (S == ExportCounts::LifetimeArgument &&
+          C.LifetimeBy != Mechanism::None) ||
+         (S == ExportCounts::EscapeArgument && C.EscapeBy != Mechanism::None) ||
+         (S == ExportCounts::EscapeInto && C.IntoBy != Mechanism::None);
 }
 
 void UnsafetyScoreResult::forEachPart(
@@ -221,6 +247,10 @@ void UnsafetyScoreResult::forEachPart(
       if (By == Mechanism::None && !C.Forwards)
         Conditional = C.Conditional;
     }
+    if (AtCall && S == ExportCounts::EscapeArgument)
+      By = C.EscapeBy;
+    if (AtCall && S == ExportCounts::EscapeInto)
+      By = C.IntoBy;
     Fn({Row[S], std::min(OwnRow[S], Row[S]), ExportCounts::getCategory(S), By,
         Conditional, S});
   }
@@ -288,11 +318,16 @@ findSCCs(const std::vector<std::vector<unsigned>> &Successors,
 // The graph of the link unit
 //===----------------------------------------------------------------------===//
 
+struct ExportSite;
+
 struct Call {
   CallKind Kind;
   std::optional<EntityId> Callee;
   ChargeLocation At;
   std::vector<CallArgument> Arguments;
+  /// CallSite::IfUnresolved: the body obligations, and the exports.
+  std::vector<ChargedObligation> UnresolvedBody = {};
+  std::vector<ExportSite> UnresolvedExports = {};
 };
 
 /// The parameters an export depends on (Obligation::Params), sorted.
@@ -561,11 +596,30 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
         R.Body.push_back(std::move(C));
       }
     llvm::sort(F.Exports);
-    for (const CallSite &C : S->Calls)
-      F.Calls.push_back(
-          {C.Kind, C.Callee,
-           Locate(C.File, C.Line, C.Column, C.Expansion, C.Ordinal),
-           C.Arguments});
+    for (const CallSite &C : S->Calls) {
+      Call &Made = F.Calls.emplace_back(
+          Call{C.Kind, C.Callee,
+               Locate(C.File, C.Line, C.Column, C.Expansion, C.Ordinal),
+               C.Arguments});
+      for (const Obligation &O : C.IfUnresolved) {
+        ChargeLocation At =
+            Locate(O.File, O.Line, O.Column, O.Expansion, O.Ordinal);
+        if (O.By == Mechanism::Exported) {
+          if (std::optional<ExportCounts::Slot> Slot =
+                  ExportCounts::getSlot(O.Category, O.Export))
+            Made.UnresolvedExports.push_back(
+                {O.Param, O.Param ? ParamSet() : O.Params, *Slot, At});
+          continue;
+        }
+        ChargedObligation Charge;
+        Charge.At = At;
+        Charge.Category = O.Category;
+        Charge.By = O.By;
+        Charge.Conditional = O.Conditional;
+        Charge.Owners = Owner;
+        Made.UnresolvedBody.push_back(std::move(Charge));
+      }
+    }
     llvm::append_range(R.AddressTaken, S->AddressTaken);
   }
   EntitySets Unions(&R.Owners);
@@ -694,13 +748,15 @@ private:
 
   /// An edge of the parameter graph: the argument of a call forwards the
   /// parameter of the source node to that of \c To, deciding its Lifetime
-  /// Argument exports or not. The edges from the node of an override
-  /// family to its methods decide nothing.
+  /// and Escape Argument and Into exports or not. The edges from the node of
+  /// an override family to its methods decide nothing.
   struct Edge {
     unsigned To;
     bool LifetimeDecided = false;
+    bool EscapeDecided = false;
+    bool IntoDecided = false;
     /// The source node is the implicit object parameter of the caller, which
-    /// only takes the exports that isExportedForObject: the others are
+    /// only takes the exports that ExportCounts::isForObject: the others are
     /// charged at the call.
     bool FromObject = false;
   };
@@ -708,6 +764,7 @@ private:
   enum class Fallback { None, Dead, Body, Api };
 
   void resolveCalls();
+  void addUnresolvedCalls();
   void findFallbacks();
   void buildParameterGraph();
   void propagate();
@@ -724,7 +781,7 @@ private:
   /// with the arguments \p Args is charged: what depends on none of the
   /// parameters an argument forwards; the rest, if \p Moved is set, to
   /// \p Moved, by the parameters of the caller forwarded (whose `this` only
-  /// takes the exports that isExportedForObject).
+  /// takes the exports that ExportCounts::isForObject).
   static void splitNoParam(llvm::ArrayRef<CallArgument> Args,
                            const NoParamOrigins &Exports, Origins &Charged,
                            NoParamOrigins *Moved);
@@ -793,6 +850,22 @@ private:
   llvm::DenseMap<EntityId, unsigned> FunctionIndex;
   /// Indexed like Graph.Functions, then like their calls.
   std::vector<std::vector<Target>> Targets;
+  /// What the calls that reach no function the link unit defines charge
+  /// (CallSite::IfUnresolved): their body obligations, and the exports of
+  /// each function, added to those of its summary.
+  std::vector<ChargedObligation> UnresolvedBody;
+  std::vector<std::map<unsigned, ExportCounts>> UnresolvedOwn;
+  std::vector<NoParamExports> UnresolvedNoParam;
+  /// The sorted export sites of the functions that have unresolved calls.
+  std::map<unsigned, std::vector<ExportSite>> UnresolvedSites;
+
+  /// \returns where the exports of the function \p Fn are, those of its
+  /// unresolved calls among them.
+  const std::vector<ExportSite> &exportsOf(unsigned Fn) const {
+    auto It = UnresolvedSites.find(Fn);
+    return It == UnresolvedSites.end() ? Graph.Functions[Fn].Exports
+                                       : It->second;
+  }
   std::vector<Fallback> Fallbacks;
   /// The methods of each override family that have a summary.
   std::map<EntityId, llvm::SmallVector<unsigned, 2>> Members;
@@ -881,7 +954,6 @@ void Charger::mergeCharge(ChargedObligation &Into,
     mergeBody(Into, From);
     return;
   case ChargeOrigin::IndirectCall:
-    Into.Unprotected = std::max(Into.Unprotected, From.Unprotected);
     return;
   case ChargeOrigin::BodyFallback:
   case ChargeOrigin::ApiFallback:
@@ -911,6 +983,13 @@ void Charger::mergeCharge(ChargedObligation &Into,
          getMergeRank(From.LifetimeBy, From.Conditional));
     mergeVerdict(Into.LifetimeBy, Into.Conditional, From.LifetimeBy,
                  From.Conditional);
+    std::vector<ConditionalVerdict> None;
+    Pick(ExportCounts::EscapeArgument, getMergeRank(Into.EscapeBy, None),
+         getMergeRank(From.EscapeBy, None));
+    mergeVerdict(Into.EscapeBy, None, From.EscapeBy, None);
+    Pick(ExportCounts::EscapeInto, getMergeRank(Into.IntoBy, None),
+         getMergeRank(From.IntoBy, None));
+    mergeVerdict(Into.IntoBy, None, From.IntoBy, None);
   }
   // What the callee exports itself is the same in every copy that has the
   // same callee; take the smaller, which an allowlist of the callee covers
@@ -993,7 +1072,7 @@ std::optional<unsigned> Charger::sourcesOf(const Origins &From,
       // The obligations of the origin, each standing for as many of N as
       // there are chains of calls to it.
       auto Sites =
-          std::equal_range(F.Exports.begin(), F.Exports.end(),
+          std::equal_range(exportsOf(Key.Fn).begin(), exportsOf(Key.Fn).end(),
                            ExportSite{Key.Param, Key.Params, S, {}},
                            [](const ExportSite &L, const ExportSite &R) {
                              return L.key() < R.key();
@@ -1056,6 +1135,7 @@ void Charger::run(UnsafetyScoreResult &Out) {
   for (auto [I, F] : llvm::enumerate(Graph.Functions))
     FunctionIndex[F.Id] = I;
   resolveCalls();
+  addUnresolvedCalls();
   findFallbacks();
   buildParameterGraph();
   propagate();
@@ -1063,6 +1143,7 @@ void Charger::run(UnsafetyScoreResult &Out) {
   propagateNoParam();
 
   Charges = Graph.Body;
+  llvm::append_range(Charges, UnresolvedBody);
   chargeCalls();
   chargeFallbacks();
   sortAndMerge(Charges, Owners,
@@ -1178,7 +1259,9 @@ bool Charger::carries(const Edge &E) const {
   for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
     auto S = static_cast<ExportCounts::Slot>(I);
     if (!Row[S] || (S == ExportCounts::LifetimeArgument && E.LifetimeDecided) ||
-        (E.FromObject && !isExportedForObject(ExportCounts::getCategory(S))))
+        (S == ExportCounts::EscapeArgument && E.EscapeDecided) ||
+        (S == ExportCounts::EscapeInto && E.IntoDecided) ||
+        (E.FromObject && !ExportCounts::isForObject(S)))
       continue;
     return true;
   }
@@ -1263,8 +1346,7 @@ void Charger::splitNoParam(llvm::ArrayRef<CallArgument> Args,
         auto S = static_cast<ExportCounts::Slot>(I);
         if (!Row[S])
           continue;
-        const ParamSet &To =
-            isExportedForObject(ExportCounts::getCategory(S)) ? All : NotObject;
+        const ParamSet &To = ExportCounts::isForObject(S) ? All : NotObject;
         uint64_t *Into = nullptr;
         if (To.empty())
           Into = &Charged[Key][S];
@@ -1281,6 +1363,8 @@ NoParamOrigins Charger::ownNoParam(unsigned Fn) const {
   NoParamOrigins Out;
   for (const auto &[Params, Row] : Graph.Functions[Fn].NoParam)
     Out[Params][OriginKey{Fn, std::nullopt, Params}] = Row;
+  for (const auto &[Params, Row] : UnresolvedNoParam[Fn])
+    Out[Params][OriginKey{Fn, std::nullopt, Params}].add(Row);
   return Out;
 }
 
@@ -1325,8 +1409,9 @@ void Charger::propagateNoParam() {
           const ThroughSet &Theirs = ThroughSets[NoParamThrough[To]];
           Set.Truncated |= Theirs.Truncated;
           llvm::append_range(Set.Functions, Theirs.Functions);
-          if (llvm::any_of(Graph.Functions[To].NoParam,
-                           [](const auto &E) { return !E.first.empty(); }))
+          auto HasParams = [](const auto &E) { return !E.first.empty(); };
+          if (llvm::any_of(Graph.Functions[To].NoParam, HasParams) ||
+              llvm::any_of(UnresolvedNoParam[To], HasParams))
             Set.Functions.push_back(To);
         }
       }
@@ -1382,6 +1467,38 @@ void Charger::resolveCalls() {
   }
 }
 
+void Charger::addUnresolvedCalls() {
+  size_t N = Graph.Functions.size();
+  UnresolvedOwn.assign(N, {});
+  UnresolvedNoParam.assign(N, {});
+  for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
+    for (auto [C, T] : llvm::zip_equal(F.Calls, Targets[Fn])) {
+      if (C.UnresolvedBody.empty() && C.UnresolvedExports.empty())
+        continue;
+      // A function of the link unit it may reach exports what it does with
+      // its arguments itself.
+      if (!T.Indirect && llvm::any_of(T.Functions, [&](unsigned Callee) {
+            return Graph.Functions[Callee].Definition.has_value();
+          }))
+        continue;
+      llvm::append_range(UnresolvedBody, C.UnresolvedBody);
+      if (C.UnresolvedExports.empty())
+        continue;
+      auto [It, Inserted] = UnresolvedSites.try_emplace(Fn);
+      if (Inserted)
+        It->second = F.Exports;
+      for (const ExportSite &Site : C.UnresolvedExports) {
+        ExportCounts &Row = Site.Param ? UnresolvedOwn[Fn][*Site.Param]
+                                       : UnresolvedNoParam[Fn][Site.Params];
+        ++Row[Site.Slot];
+        It->second.push_back(Site);
+      }
+    }
+  }
+  for (auto &[Fn, Sites] : UnresolvedSites)
+    llvm::sort(Sites);
+}
+
 void Charger::findFallbacks() {
   size_t N = Graph.Functions.size();
   std::vector<std::vector<unsigned>> Callees(N);
@@ -1431,6 +1548,9 @@ void Charger::buildParameterGraph() {
       unsigned Node = paramNode(Fn, Param);
       Own[Node] = Counts;
     }
+  for (auto [Fn, Params] : llvm::enumerate(UnresolvedOwn))
+    for (const auto &[Param, Counts] : Params)
+      Own[paramNode(Fn, Param)].add(Counts);
   // A parameter may export nothing itself yet forward to another call.
   for (auto [Fn, F] : llvm::enumerate(Graph.Functions))
     for (auto [C, T] : llvm::zip_equal(F.Calls, Targets[Fn]))
@@ -1455,8 +1575,9 @@ void Charger::buildParameterGraph() {
           continue;
         unsigned To = *calleeNode(T, A.Param);
         unsigned From = paramNode(Fn, *A.Forwards);
-        Edges[From].push_back({To, A.Lifetime != Mechanism::None,
-                               *A.Forwards == ImplicitObjectParam});
+        Edges[From].push_back(
+            {To, A.Lifetime != Mechanism::None, A.Escape != Mechanism::None,
+             A.Into != Mechanism::None, *A.Forwards == ImplicitObjectParam});
       }
     }
   }
@@ -1473,8 +1594,10 @@ void Charger::propagate() {
   };
   const Class Classes[] = {
       {{ExportCounts::LifetimeArgument}, &Edge::LifetimeDecided, false},
+      {{ExportCounts::EscapeArgument}, &Edge::EscapeDecided, false},
+      {{ExportCounts::EscapeInto}, &Edge::IntoDecided, true},
       {{ExportCounts::LifetimeOpaque, ExportCounts::BoundsArgument,
-        ExportCounts::BoundsOpaque},
+        ExportCounts::BoundsOpaque, ExportCounts::EscapeOpaque},
        nullptr,
        false},
       {{ExportCounts::CastArgument, ExportCounts::CastOpaque,
@@ -1535,8 +1658,6 @@ void Charger::chargeCalls() {
         Charge.At = C.At;
         Charge.Callee = C.Callee;
         Charge.Owners = Fn;
-        for (const CallArgument &A : C.Arguments)
-          Charge.Unprotected += A.Unprotected;
         Charges.push_back(std::move(Charge));
         continue;
       }
@@ -1605,22 +1726,26 @@ void Charger::chargeCalls() {
             A != C.Arguments.end()) {
           Charge.LifetimeBy = A->Lifetime;
           Charge.Conditional = A->Conditional;
+          Charge.EscapeBy = A->Escape;
+          Charge.IntoBy = A->Into;
           Charge.Forwards = A->Forwards;
         }
         ExportCounts OwnRow = Own[*Node];
         if (Charge.Forwards == ImplicitObjectParam) {
           // The caller's `this` only takes the exports that
-          // isExportedForObject (see propagate): the others are charged here.
+          // ExportCounts::isForObject (see propagate): the others are
+          // charged here.
           ExportCounts Row = Rows[*Node];
           for (unsigned I = 0; I < ExportCounts::NumSlots; ++I)
-            if (isExportedForObject(
-                    ExportCounts::getCategory(ExportCounts::Slot(I))))
+            if (ExportCounts::isForObject(ExportCounts::Slot(I)))
               Row.Counts[I] = OwnRow.Counts[I] = 0;
           if (Row.empty())
             continue;
           Charge.Counts = addRow(Row);
           Charge.Forwards = std::nullopt;
-        } else if (Charge.Forwards && Charge.LifetimeBy == Mechanism::None) {
+        } else if (Charge.Forwards && Charge.LifetimeBy == Mechanism::None &&
+                   Charge.EscapeBy == Mechanism::None &&
+                   Charge.IntoBy == Mechanism::None) {
           // What a forwarding argument does not decide is its caller's.
           continue;
         }

@@ -1,0 +1,112 @@
+// What the callee of an indirect call may do with its arguments, and what
+// escapes the function that has it, costs the same written inline as moved
+// into helpers: the helpers export it to their calls.
+
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/sys \
+// DEFINE:   -I %t --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %{extract} %t/inline.cpp --ssaf-compilation-unit-id=inline \
+// RUN:   --ssaf-tu-summary-file=%t/inline.summary.json
+// RUN: %{extract} %t/helper.cpp --ssaf-compilation-unit-id=helper \
+// RUN:   --ssaf-tu-summary-file=%t/helper.summary.json
+// RUN: clang-ssaf-linker %t/inline.summary.json -o %t/inline.lu.json
+// RUN: clang-ssaf-linker %t/helper.summary.json -o %t/helper.lu.json
+// RUN: clang-ssaf-analyzer %t/inline.lu.json -o %t/inline.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-analyzer %t/helper.lu.json -o %t/helper.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/inline.wpa.json --config %t/config.yaml \
+// RUN:   --format=text -o %t/inline.txt
+// RUN: clang-ssaf-unsafety-report %t/helper.wpa.json --config %t/config.yaml \
+// RUN:   --format=text -o %t/helper.txt
+// RUN: FileCheck %s --check-prefix=SAME --input-file=%t/inline.txt
+// RUN: FileCheck %s --check-prefix=SAME --input-file=%t/helper.txt
+
+// The indirect call passing a struct with two pointer fields: two Lifetime,
+// two Bounds and two Escape obligations; the one through a `noescape`
+// parameter: one Lifetime and one Bounds obligation. Storing an unknown
+// pointer in a global, and a closure capturing one in a global
+// `std::function`: one Escape obligation each. Storing the address of a
+// static variable is discharged; returning a pointer is no escape. Storing
+// into an object of static storage duration (a setter of it) escapes, into
+// a local object (through a helper given a reference to it) does not. The
+// lambda's dereference is charged once, for its unknown callers.
+// SAME:      by category (penalty, and obligations by outcome):
+// SAME-NEXT:   bounds                                          3.000  (3 unsafe)
+// SAME-NEXT:     unsafe                                  3
+// SAME-NEXT:   escape                                          5.000  (5 unsafe)
+// SAME-NEXT:     discharged:{{own|static}}-storage{{ +}}1  credit 1.000
+// SAME:          unsafe                                  5
+// SAME-NEXT:   lifetime                                        4.000  (4 unsafe)
+// SAME-NEXT:     unsafe                                  4
+// SAME-NEXT:   null                                            1.000  (1 unsafe)
+// SAME-NEXT:     unsafe                                  1
+
+//--- sys/functional
+namespace std {
+template <typename> class function;
+template <typename R, typename... A> class function<R(A...)> {
+  void *storage;
+public:
+  function();
+  template <class F> function &operator=(F &&) { return *this; }
+  R operator()(A...) const;
+};
+} // namespace std
+
+//--- decls.h
+#include <functional>
+struct Pair { int *a; int *b; };
+int *unknown();
+extern void (*sink)(Pair);
+extern void (*keep)(__attribute__((noescape)) int *);
+extern int *global;
+extern std::function<void()> callback;
+struct Box { int *p; void set(int *q) { p = q; } };
+extern Box gbox;
+
+//--- inline.cpp
+#include "decls.h"
+void use() {
+  Pair p{unknown(), unknown()};
+  sink(p);
+  keep(unknown());
+  global = unknown();
+  static int s;
+  global = &s;
+  int *x = unknown();
+  callback = [x] { (void)*x; };
+  int *r = unknown();
+  (void)r;
+  gbox.p = unknown();
+  Box b;
+  b.p = unknown();
+}
+
+//--- helper.cpp
+#include "decls.h"
+static void call(Pair q) { sink(q); }
+static void kept(int *q) { keep(q); }
+static void store(int *q) { global = q; }
+static void listen(int *x) { callback = [x] { (void)*x; }; }
+static int *id(int *q) { return q; }
+static void fill(Box &x, int *q) { x.set(q); }
+void use() {
+  Pair p{unknown(), unknown()};
+  call(p);
+  kept(unknown());
+  store(unknown());
+  static int s;
+  store(&s);
+  listen(unknown());
+  int *r = id(unknown());
+  (void)r;
+  gbox.set(unknown());
+  Box b;
+  fill(b, unknown());
+}
+
+//--- config.yaml
+version: 1

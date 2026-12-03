@@ -86,17 +86,23 @@ int use(int *q) {
 // LU-NEXT:       "by": "exported",
 // LU-NEXT:       "category": "lifetime",
 
-// `use` calls it twice: with the address of a local, which is not null, and
-// with its own parameter, to which the obligations are forwarded.
-// LU:              "null": "known-non-null",
-// LU-NEXT:         "param": 0
-// LU-NEXT:       }
-// LU-NEXT:     ],
+// `use` calls it twice: with the address of a local, about which nothing is
+// known here (whether it is null decides nothing the callee exports), and
+// with its own parameter, to which the obligations are forwarded. tu2 does
+// not define `deref`: it also records what `deref` may do with its argument
+// if the link unit did not define it either (it does: tu1).
+// LU:      "name": "other",
+// LU:      "calls": [
+// LU-NEXT:   {
 // LU-NEXT:     "callee": {
 // LU-NEXT:       "@": [[DEREF]]
 // LU-NEXT:     },
 // LU-NEXT:     "column": 10,
 // LU-NEXT:     "file": 0,
+// LU-NEXT:     "if_unresolved": [
+// LU-NEXT:       {
+// LU-NEXT:         "category": "lifetime",
+// LU:          ],
 // LU-NEXT:     "kind": "direct",
 // LU-NEXT:     "line": 7
 // LU-NEXT:   },
