@@ -149,9 +149,10 @@ llvm::Error AnalysisDriver::executeDerivedAnalysis(DerivedAnalysisBase &Derived,
   return llvm::Error::success();
 }
 
-llvm::Expected<WPASuite> AnalysisDriver::execute(
-    EntityIdTable IdTable,
-    llvm::ArrayRef<std::unique_ptr<AnalysisBase>> Sorted) const {
+llvm::Expected<WPASuite>
+AnalysisDriver::execute(EntityIdTable IdTable,
+                        llvm::ArrayRef<std::unique_ptr<AnalysisBase>> Sorted,
+                        llvm::ArrayRef<AnalysisName> Requested) const {
   WPASuite Suite;
   Suite.IdTable = std::move(IdTable);
 
@@ -176,6 +177,12 @@ llvm::Expected<WPASuite> AnalysisDriver::execute(
     Suite.Data.emplace(std::move(Name), std::move(*Analysis).takeResult());
   }
 
+  // Internal results only exist for the analyses that depend on them.
+  for (auto &Analysis : Sorted)
+    if (Analysis->hasInternalResult() &&
+        !llvm::is_contained(Requested, Analysis->getAnalysisName()))
+      Suite.Data.erase(Analysis->getAnalysisName());
+
   return std::move(Suite);
 }
 
@@ -184,7 +191,7 @@ llvm::Expected<WPASuite> AnalysisDriver::run() && {
   if (!ExpectedSorted) {
     return ExpectedSorted.takeError();
   }
-  return execute(std::move(LU->IdTable), *ExpectedSorted);
+  return execute(std::move(LU->IdTable), *ExpectedSorted, {});
 }
 
 llvm::Expected<WPASuite>
@@ -194,5 +201,5 @@ AnalysisDriver::run(llvm::ArrayRef<AnalysisName> Names) const {
     return ExpectedSorted.takeError();
   }
 
-  return execute(LU->IdTable, *ExpectedSorted);
+  return execute(LU->IdTable, *ExpectedSorted, Names);
 }

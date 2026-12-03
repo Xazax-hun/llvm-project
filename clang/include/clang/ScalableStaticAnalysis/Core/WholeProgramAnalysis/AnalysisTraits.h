@@ -31,6 +31,21 @@ struct HasAnalysisName<T, std::void_t<decltype(T::analysisName())>>
 template <typename T>
 inline constexpr bool HasAnalysisName_v = HasAnalysisName<T>::value;
 
+/// Type trait that checks whether the AnalysisResult subclass \p T declares
+/// itself internal with `static constexpr bool InternalResult = true;`: a
+/// result that only exists to be the dependency of other analyses. The
+/// AnalysisDriver drops it from the WPASuite once every analysis has run,
+/// unless it was requested by name, so it needs no serialization.
+template <typename T, typename = void>
+struct IsInternalResult : std::false_type {};
+
+template <typename T>
+struct IsInternalResult<T, std::void_t<decltype(T::InternalResult)>>
+    : std::bool_constant<T::InternalResult> {};
+
+template <typename T>
+inline constexpr bool IsInternalResult_v = IsInternalResult<T>::value;
+
 } // namespace clang::ssaf
 
 #endif // LLVM_CLANG_SCALABLESTATICANALYSIS_CORE_WHOLEPROGRAMANALYSIS_ANALYSISTRAITS_H
