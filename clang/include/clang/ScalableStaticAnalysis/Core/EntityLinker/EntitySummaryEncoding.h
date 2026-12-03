@@ -21,6 +21,8 @@
 
 namespace clang::ssaf {
 
+class EntityIdTable;
+
 /// Represents EntitySummary data in its serialized, format-specific encoding.
 ///
 /// This abstract base class allows the entity linker to manipulate serialized
@@ -39,10 +41,11 @@ public:
 
   /// Merges into this encoding \p Other, the encoding that another
   /// translation unit gives for the summary \p Name of the same entity (see
-  /// EntitySummaryMerger). Both are patched already. The default keeps this
-  /// encoding.
+  /// EntitySummaryMerger). Both are patched already, and \p IdTable is the
+  /// entity table of the link unit. The default keeps this encoding.
   virtual llvm::Error merge(const SummaryName &Name,
-                            EntitySummaryEncoding &Other) {
+                            EntitySummaryEncoding &Other,
+                            EntityIdTable &IdTable) {
     return llvm::Error::success();
   }
 };

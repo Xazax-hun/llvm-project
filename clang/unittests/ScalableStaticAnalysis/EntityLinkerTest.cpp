@@ -9,6 +9,7 @@
 #include "clang/ScalableStaticAnalysis/Core/EntityLinker/EntityLinker.h"
 #include "TestFixture.h"
 #include "clang/ScalableStaticAnalysis/Core/EntityLinker/EntitySummaryEncoding.h"
+#include "clang/ScalableStaticAnalysis/Core/EntityLinker/EntitySummaryMerger.h"
 #include "clang/ScalableStaticAnalysis/Core/EntityLinker/LUSummaryEncoding.h"
 #include "clang/ScalableStaticAnalysis/Core/EntityLinker/TUSummaryEncoding.h"
 #include "clang/ScalableStaticAnalysis/Core/Model/BuildNamespace.h"
@@ -51,8 +52,8 @@ public:
 
   /// Records what is merged into this encoding: the summary name, the id of
   /// the other encoding, and whether it was patched first.
-  llvm::Error merge(const SummaryName &Name,
-                    EntitySummaryEncoding &Other) override {
+  llvm::Error merge(const SummaryName &Name, EntitySummaryEncoding &Other,
+                    EntityIdTable &IdTable) override {
     auto &Mock = static_cast<MockEntitySummaryEncoding &>(Other);
     Merged.push_back(
         {Name.str().str(), Mock.getId(), !Mock.PatchedIds.empty()});
@@ -69,6 +70,15 @@ private:
 };
 
 size_t MockEntitySummaryEncoding::Index = 0;
+
+// Only the duplicates of summary kinds with a merger are merged.
+class NoOpMerger : public EntitySummaryMerger {
+public:
+  void merge(EntitySummary &, const EntitySummary &) const override {}
+};
+
+EntitySummaryMergerRegistry::Add<NoOpMerger>
+    RegisterNoOpMerger("EntityLinkerTestMergeable", "For EntityLinkerTest");
 
 class EntityLinkerTest : public TestFixture {
 protected:
@@ -344,20 +354,23 @@ TEST_F(EntityLinkerTest, MergesDuplicateExternalSummaries) {
 
   auto TU1 =
       createTUSummaryEncoding(BuildNamespaceKind::CompilationUnit, "TU1");
-  const auto TU1_P_Data =
-      addSummaryData(*TU1, addEntity(*TU1, "P", ExternalLinkage), "S1");
-  addSummaryData(*TU1, addEntity(*TU1, "A", InternalLinkage), "S1");
+  const auto TU1_P_Data = addSummaryData(
+      *TU1, addEntity(*TU1, "P", ExternalLinkage), "EntityLinkerTestMergeable");
+  addSummaryData(*TU1, addEntity(*TU1, "A", InternalLinkage),
+                 "EntityLinkerTestMergeable");
   ASSERT_THAT_ERROR(Linker.link(std::move(TU1)), llvm::Succeeded());
 
   auto TU2 =
       createTUSummaryEncoding(BuildNamespaceKind::CompilationUnit, "TU2");
-  const auto TU2_P_Data =
-      addSummaryData(*TU2, addEntity(*TU2, "P", ExternalLinkage), "S1");
-  addSummaryData(*TU2, addEntity(*TU2, "A", InternalLinkage), "S1");
+  const auto TU2_P_Data = addSummaryData(
+      *TU2, addEntity(*TU2, "P", ExternalLinkage), "EntityLinkerTestMergeable");
+  addSummaryData(*TU2, addEntity(*TU2, "A", InternalLinkage),
+                 "EntityLinkerTestMergeable");
   ASSERT_THAT_ERROR(Linker.link(std::move(TU2)), llvm::Succeeded());
 
   const auto Output = std::move(Linker).takeOutput();
-  const auto &Data = getData(Output).at(SummaryName("S1"));
+  const auto &Data =
+      getData(Output).at(SummaryName("EntityLinkerTestMergeable"));
   ASSERT_EQ(Data.size(), 3u);
   // The summary of TU2 for P is patched and merged into that of TU1; those of
   // the entities with internal linkage are not merged.
@@ -370,10 +383,38 @@ TEST_F(EntityLinkerTest, MergesDuplicateExternalSummaries) {
     }
     ++Merges;
     ASSERT_EQ(Mock->Merged.size(), 1u);
-    EXPECT_EQ(Mock->Merged[0], std::make_tuple(std::string("S1"), TU2_P_Data,
-                                               /*Patched=*/true));
+    EXPECT_EQ(Mock->Merged[0],
+              std::make_tuple(std::string("EntityLinkerTestMergeable"),
+                              TU2_P_Data,
+                              /*Patched=*/true));
   }
   EXPECT_EQ(Merges, 1u);
+}
+
+TEST_F(EntityLinkerTest, DoesNotMergeWithoutMerger) {
+  NestedBuildNamespace LUNamespace(
+      {BuildNamespace(BuildNamespaceKind::LinkUnit, "LU")});
+  EntityLinker Linker(llvm::Triple("arm64-apple-macosx"), LUNamespace);
+
+  auto TU1 =
+      createTUSummaryEncoding(BuildNamespaceKind::CompilationUnit, "TU1");
+  addSummaryData(*TU1, addEntity(*TU1, "P", ExternalLinkage), "S1");
+  addSummaryData(*TU1, addEntity(*TU1, "A", InternalLinkage), "S1");
+  ASSERT_THAT_ERROR(Linker.link(std::move(TU1)), llvm::Succeeded());
+
+  auto TU2 =
+      createTUSummaryEncoding(BuildNamespaceKind::CompilationUnit, "TU2");
+  addSummaryData(*TU2, addEntity(*TU2, "P", ExternalLinkage), "S1");
+  addSummaryData(*TU2, addEntity(*TU2, "A", InternalLinkage), "S1");
+  ASSERT_THAT_ERROR(Linker.link(std::move(TU2)), llvm::Succeeded());
+
+  const auto Output = std::move(Linker).takeOutput();
+  const auto &Data = getData(Output).at(SummaryName("S1"));
+  ASSERT_EQ(Data.size(), 3u);
+  // No merger is registered for S1: the first summary is kept.
+  for (const auto &[Id, Encoding] : Data)
+    EXPECT_TRUE(static_cast<const MockEntitySummaryEncoding *>(Encoding.get())
+                    ->Merged.empty());
 }
 
 TEST_F(EntityLinkerTest, LinksTwoTranslationUnits) {

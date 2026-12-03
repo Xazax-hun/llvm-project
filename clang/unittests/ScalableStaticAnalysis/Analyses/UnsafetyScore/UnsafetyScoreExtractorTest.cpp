@@ -770,6 +770,22 @@ int generic(int *p) {
               UnorderedElementsAre("null@3:33", "lifetime@3:33=exported:0"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, LambdaInGenericLambda) {
+  extract(R"cpp(
+int nested(int *p) {
+  return [](auto *x) { return [&] { return *x; }(); }(p);
+}
+)cpp");
+  // The lambda in the specialization of the generic lambda is a contributor.
+  using namespace ast_matchers;
+  std::vector<std::string> All;
+  for (const auto &M : match(cxxMethodDecl(hasName("operator()")).bind("m"),
+                             AST->getASTContext()))
+    for (std::string &O : obligationsOf(M.getNodeAs<CXXMethodDecl>("m")))
+      All.push_back(std::move(O));
+  EXPECT_THAT(All, testing::Contains("null@3:44"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, FileIncludedTwice) {
   AST = tooling::buildASTFromCodeWithArgs(
       R"cpp(

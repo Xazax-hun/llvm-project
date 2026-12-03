@@ -17,6 +17,7 @@
 #include "clang/ScalableStaticAnalysis/Core/Serialization/SerializationFormat.h"
 #include "clang/ScalableStaticAnalysis/Core/Serialization/SerializationFormatRegistry.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/ExtractorRegistry.h"
+#include "clang/ScalableStaticAnalysis/Core/TUSummary/TUSummaryBuilder.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/TUSummaryExtractor.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Error.h"
@@ -51,6 +52,26 @@ public:
 
 static TUSummaryExtractorRegistry::Add<NoOpExtractor>
     RegisterNoOp("NoOpExtractor", "No-op extractor for frontend action tests");
+
+namespace {
+/// Records whether the compilation is known when the extractor is created.
+class CompilationCheckingExtractor : public TUSummaryExtractor {
+public:
+  static inline bool SawCodeGenOptions = false;
+  static inline bool SawPreprocessor = false;
+
+  explicit CompilationCheckingExtractor(TUSummaryBuilder &Builder)
+      : TUSummaryExtractor(Builder) {
+    SawCodeGenOptions = Builder.getCodeGenOptions();
+    SawPreprocessor = Builder.getPreprocessor();
+  }
+  void HandleTranslationUnit(ASTContext &Ctx) override {}
+};
+} // namespace
+
+static TUSummaryExtractorRegistry::Add<CompilationCheckingExtractor>
+    RegisterCompilationChecking("CompilationCheckingExtractor",
+                                "Checks the compilation is known early");
 
 namespace {
 class FailingSerializationFormat final : public SerializationFormat {
@@ -442,6 +463,20 @@ TEST_F(TUSummaryExtractorFrontendActionTest,
 
   // The runner should have written output.
   EXPECT_TRUE(llvm::sys::fs::exists(Output));
+}
+
+TEST_F(TUSummaryExtractorFrontendActionTest,
+       ExtractorsSeeTheCompilationWhenCreated) {
+  std::string Output = makePath("output.MockSerializationFormat");
+  Compiler->getSSAFOpts().TUSummaryFile = Output;
+  Compiler->getSSAFOpts().ExtractSummaries = {"CompilationCheckingExtractor"};
+  Compiler->getSSAFOpts().CompilationUnitId = "test-cu";
+
+  TUSummaryExtractorFrontendAction ExtractorAction(
+      std::make_unique<RecordingAction>());
+  EXPECT_TRUE(Compiler->ExecuteAction(ExtractorAction));
+  EXPECT_TRUE(CompilationCheckingExtractor::SawCodeGenOptions);
+  EXPECT_TRUE(CompilationCheckingExtractor::SawPreprocessor);
 }
 
 // Use a custom action that checks whether the output path exists during
