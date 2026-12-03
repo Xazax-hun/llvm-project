@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreReport.h"
+#include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreHeatMap.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -142,8 +143,9 @@ unsigned rank(Verdict V) {
 
 class ReportBuilder {
 public:
-  ReportBuilder(const UnsafetyScoreResult &R, const UnsafetyScoreConfig &C)
-      : R(R), C(C) {}
+  ReportBuilder(const UnsafetyScoreResult &R, const UnsafetyScoreConfig &C,
+                UnsafetyScoreHeatMap *Heat)
+      : R(R), C(C), Heat(Heat) {}
 
   llvm::Expected<UnsafetyScoreReport> build(unsigned Top);
 
@@ -265,6 +267,12 @@ private:
   }
 
   void charge(const ChargedObligation &Ch);
+  /// Adds to the heat map N obligations (or an indirect call) of \p Ch that
+  /// cost, of which \p CalleeTrusted more of the callee's own are trusted.
+  void heat(const ChargedObligation &Ch, const FileInfo &F,
+            const std::string &Function, llvm::StringRef Category,
+            std::optional<ExportCounts::Slot> Slot, uint64_t N, uint64_t Weight,
+            uint64_t CalleeTrusted);
   void rankCost(const FileInfo &F, const std::string &Function, uint64_t Unsafe,
                 uint64_t Penalty);
   void credit(unsigned Entry, const FileInfo &F, uint64_t N, uint64_t W) {
@@ -281,6 +289,7 @@ private:
 
   const UnsafetyScoreResult &R;
   const UnsafetyScoreConfig &C;
+  UnsafetyScoreHeatMap *Heat;
 
   std::vector<FileInfo> Files;
   std::vector<ScoreSection> FileSections;
@@ -414,6 +423,7 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
     addTo(S.Penalty, W);
     S.Origins[Origin.str()].add(1, W);
     rankCost(F, Function, 0, W);
+    heat(Ch, F, Function, Origin, std::nullopt, 1, W, 0);
     return;
   }
 
@@ -487,11 +497,65 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
     addTo(S.Penalty, W);
     S.Origins[Origin.str()].add(N, W);
     rankCost(F, Function, N, W);
+    // What the callee exports itself is trusted, the rest costs.
+    heat(Ch, F, Function, toString(P.Category), P.Slot, N, Weight, Allowed);
   });
+}
+
+void ReportBuilder::heat(const ChargedObligation &Ch, const FileInfo &F,
+                         const std::string &Function, llvm::StringRef Category,
+                         std::optional<ExportCounts::Slot> Slot, uint64_t N,
+                         uint64_t Weight, uint64_t CalleeTrusted) {
+  if (!Heat || F.Excluded)
+    return;
+  auto Add = [&](UnsafetyScoreHeatMap::View V, const FileInfo &At,
+                 unsigned Line, const std::string &Fn, uint64_t Count) {
+    uint64_t P = llvm::SaturatingMultiply(Weight, Count);
+    if (At.Excluded) {
+      addTo(Heat->ExcludedSources, P);
+      return;
+    }
+    UnsafetyScoreHeatMap::ViewData &D = Heat->Views[V];
+    D.Lines[{At.Rel, Line}].add(Category, Count, P);
+    D.Functions[{At.Rel, Fn}].add(Category, Count, P);
+  };
+  Add(UnsafetyScoreHeatMap::Paid, F, Ch.At.Line, Function, N);
+  // The obligations of a call or a fallback come from its sources, in
+  // order, as many as each stands for; the first CalleeTrusted of those of
+  // the callee are trusted (the callee may bring more of its own, through
+  // its other parameters).
+  uint64_t Rest = N;
+  if (Slot && Ch.Sources) {
+    for (const ChargeSource &S : R.Sources[*Ch.Sources]) {
+      if (!Rest)
+        break;
+      if (S.Slot != *Slot)
+        continue;
+      uint64_t Count = S.Count;
+      if (Ch.Callee && S.Function == *Ch.Callee) {
+        uint64_t Trusted = std::min(Count, CalleeTrusted);
+        CalleeTrusted -= Trusted;
+        Count -= Trusted;
+      }
+      uint64_t Take = std::min(Count, Rest);
+      if (!Take)
+        continue;
+      Rest -= Take;
+      Add(UnsafetyScoreHeatMap::ComesFrom, Files[S.At.File], S.At.Line,
+          displayName(S.Function), Take);
+    }
+  }
+  if (!Rest)
+    return;
+  Add(UnsafetyScoreHeatMap::ComesFrom, F, Ch.At.Line, Function, Rest);
+  if (Slot)
+    addTo(Heat->Unattributed, llvm::SaturatingMultiply(Weight, Rest));
 }
 
 llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
   UnsafetyScoreReport Out;
+  if (Heat)
+    Heat->Root = C.Root;
   Out.Fingerprint = C.Fingerprint;
   Out.SectionFingerprints = C.SectionFingerprints;
   Out.RootAsWritten = C.RootAsWritten;
@@ -644,8 +708,8 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
 llvm::Expected<UnsafetyScoreReport>
 ssaf::computeUnsafetyScoreReport(const UnsafetyScoreResult &Result,
                                  const UnsafetyScoreConfig &Config,
-                                 unsigned Top) {
-  return ReportBuilder(Result, Config).build(Top);
+                                 unsigned Top, UnsafetyScoreHeatMap *HeatMap) {
+  return ReportBuilder(Result, Config, HeatMap).build(Top);
 }
 
 //===----------------------------------------------------------------------===//

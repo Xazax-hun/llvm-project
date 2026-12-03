@@ -10,11 +10,14 @@
 //  UnsafetyScoreResult of a link unit (clang-ssaf-analyzer -a
 //  UnsafetyScoreResult), applies the configuration of the project, and
 //  writes the report in JSON (the source of truth, which a later report can
-//  compare itself with) or as text. See UnsafetyScoreReport.h.
+//  compare itself with) or as text, and, with --heatmap, a heat map of where
+//  the penalty concentrates. See UnsafetyScoreReport.h and
+//  UnsafetyScoreHeatMap.h.
 //
 //===----------------------------------------------------------------------===//
 
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreAnalysis.h"
+#include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreHeatMap.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreReport.h"
 #include "clang/ScalableStaticAnalysis/Core/Serialization/SerializationFormat.h"
 #include "clang/ScalableStaticAnalysis/Core/WholeProgramAnalysis/WPASuite.h"
@@ -86,6 +89,14 @@ cl::opt<unsigned> Top("top",
                                "all; default 10)"),
                       cl::init(10), cl::cat(ReportCategory));
 
+cl::opt<std::string> HeatMapDir(
+    "heatmap",
+    cl::desc("Also write a heat map of where the penalty concentrates in "
+             "this directory: paid.info and comes-from.info (LCOV, by where "
+             "it is charged and by where the obligations it stands for "
+             "are), heatmap.sarif (SARIF 2.1.0) and treemap.json"),
+    cl::value_desc("dir"), cl::cat(ReportCategory));
+
 Expected<std::string> readFile(StringRef Path) {
   ErrorOr<std::unique_ptr<MemoryBuffer>> Buffer = MemoryBuffer::getFile(Path);
   if (!Buffer)
@@ -120,9 +131,13 @@ int main(int argc, const char **argv) {
   initTool(argc, argv, "0.1", ReportCategory, "SSAF Unsafety Score Report");
 
   // Like the other SSAF tools, do not overwrite an output (a file; writing
-  // to a device such as /dev/null is fine).
+  // to a device such as /dev/null is fine). Nothing is written unless every
+  // output can be.
   if (OutputPath != "-" && sys::fs::is_regular_file(OutputPath))
     fail("output file '{0}' already exists", OutputPath);
+  if (!HeatMapDir.empty())
+    if (Error Err = checkHeatMapOutputs(HeatMapDir))
+      fail(std::move(Err));
   if (!BaselineConfigPath.empty() && BaselinePath.empty())
     fail("--baseline-config needs --baseline");
 
@@ -137,8 +152,9 @@ int main(int argc, const char **argv) {
   if (!Result)
     fail(Result.takeError());
 
-  Expected<UnsafetyScoreReport> Report =
-      computeUnsafetyScoreReport(*Result, Config, Top);
+  UnsafetyScoreHeatMap HeatMap;
+  Expected<UnsafetyScoreReport> Report = computeUnsafetyScoreReport(
+      *Result, Config, Top, HeatMapDir.empty() ? nullptr : &HeatMap);
   if (!Report)
     fail(Report.takeError());
   Report->LinkUnit = LinkUnitName.empty() ? sys::path::stem(InputPath).str()
@@ -167,6 +183,12 @@ int main(int argc, const char **argv) {
   for (const std::string &W : Report->Warnings)
     WithColor::warning(errs(), getToolName()) << W << "\n";
 
+  // On failure, what this run wrote is removed: the output is a regular
+  // file only if this run created it (see above).
+  auto RemoveOutput = [] {
+    if (OutputPath != "-" && sys::fs::is_regular_file(OutputPath))
+      sys::fs::remove(OutputPath);
+  };
   std::error_code EC;
   raw_fd_ostream OS(OutputPath, EC, sys::fs::OF_TextWithCRLF);
   if (EC)
@@ -176,7 +198,14 @@ int main(int argc, const char **argv) {
   else
     OS << formatv("{0:2}", toJSON(*Report)) << "\n";
   OS.flush();
-  if (OS.has_error())
+  if (OS.has_error()) {
+    RemoveOutput();
     fail("cannot write '{0}': {1}", OutputPath, OS.error().message());
+  }
+  if (!HeatMapDir.empty())
+    if (Error Err = writeHeatMap(HeatMap, HeatMapDir)) {
+      RemoveOutput();
+      fail(std::move(Err));
+    }
   return 0;
 }

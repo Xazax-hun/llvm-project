@@ -59,7 +59,8 @@ int use() { return g(unknown(), unknown()); }
 // which a report trusting g does not trust.
 // HELPER-NEXT:   "own": [[#]],
 // SAME-NEXT:     "owners": [[#]],
-// SAME-NEXT:     "param": 0
+// SAME-NEXT:     "param": 0,
+// SAME-NEXT:     "sources": [[#]]
 // HELPER-NEXT:   "through": [[#]]
 // SAME:          "callee": {
 // SAME:          "column": 20,
@@ -80,6 +81,27 @@ int use() { return g(unknown(), unknown()); }
 // SAME:        "entities": [
 // HELPER:        "name": "deref"
 // INLINE:        "name": "f"
+// Where what the calls are charged comes from: the dereference of p in f,
+// or that in deref, for both calls of g.
+// SAME:        "sources": [
+// SAME-NEXT:     [
+// SAME-NEXT:       {
+// INLINE-NEXT:       "column": 32,
+// HELPER-NEXT:       "column": 28,
+// SAME-NEXT:         "count": 1,
+// SAME-NEXT:         "file": 0,
+// SAME-NEXT:         "function": {
+// SAME-NEXT:           "@": [[#]]
+// SAME-NEXT:         },
+// SAME-NEXT:         "line": 2,
+// SAME-NEXT:         "slot": "lifetime"
+// SAME-NEXT:       }
+// INLINE-NEXT:   ],
+// INLINE-NEXT:   [
+// INLINE-NEXT:     {
+// INLINE-NEXT:       "column": 37,
+// HELPER-NEXT:   ]{{$}}
+// HELPER-NEXT: ]{{$}}
 
 // Several translation units sharing a header.
 // RUN: %{extract} %t/tu1.cpp --ssaf-compilation-unit-id=tu1 \
@@ -169,6 +191,7 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "own": [[#]],
 // LU-NEXT:     "owners": [[#]],
 // LU-NEXT:     "param": 0,
+// LU-NEXT:     "sources": [[#]],
 // LU-NEXT:     "through": [[#]]
 
 // The virtual call is charged what the methods of the family of Base::get
@@ -181,6 +204,7 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "own": [[#]],
 // LU-NEXT:     "owners": [[#]],
 // LU-NEXT:     "param": 0,
+// LU-NEXT:     "sources": [[#]],
 // LU-NEXT:     "through": [[#]]
 
 // The indirect call, with the pointer it passes.
@@ -202,6 +226,16 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "{{.*}}tu3.cpp"
 // LU-NEXT:   ]
 // LU-NOT:    "line": 9,
+// What the call of twice is charged comes from the dereference in deref
+// (shared.h:3), once per call of deref in twice.
+// LU:        "sources": [
+// LU:          "count": 2,
+// LU-NEXT:     "file": 0,
+// LU-NEXT:     "function": {
+// LU-NEXT:       "@": [[#]]
+// LU-NEXT:     },
+// LU-NEXT:     "line": 3,
+// LU-NEXT:     "slot": "lifetime"
 
 // The same inline function compiled with a check that stops the program in
 // one translation unit only: whatever the link order, the copy without the
