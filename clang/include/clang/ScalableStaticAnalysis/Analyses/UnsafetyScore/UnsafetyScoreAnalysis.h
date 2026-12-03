@@ -18,15 +18,18 @@
 // units, keeping the worst copy (mergeVerdict).
 //
 // Exported obligations are charged where the callers provide what they depend
-// on. They are counted per parameter (ExportCounts): the exported
-// obligations of F that depend on its parameter k, plus, for every call of G
-// in F whose argument for j forwards k, those of (G, j) that the argument does
-// not decide. Each chain of forwarding calls counts, so that
+// on. Only caller-only obligations (isCallerOnly: Lifetime, Bounds, Cast,
+// Union) are exported; the others (Null among them) are body obligations of
+// the function that can check them. They are counted per parameter
+// (ExportCounts): the exported obligations of F that depend on its parameter
+// k, plus, for every call of G in F whose argument for j forwards k, those of
+// (G, j) that the argument does not decide. Each chain of forwarding calls
+// counts, so that
 // `int g(int *p) { return deref(p) + deref(p); }` costs its callers two
-// dereferences, as `*p + *p` would: moving code into a helper must not lower
-// the score. The counts are computed over the parameter-level graph once per
-// class of obligations that a forwarding argument may decide (Null Argument
-// exports, Lifetime Argument exports, the rest), callees first, one strongly
+// lifetime obligations, as `*p + *p` would: moving code into a helper must not
+// lower the score. The counts are computed over the parameter-level graph
+// once per class of obligations that a forwarding argument may decide
+// (Lifetime Argument exports, the rest), callees first, one strongly
 // connected component at a time: a component is treated as one inlined body,
 // so each of its parameters gets what every parameter of the component
 // exports plus what the edges leaving the component bring. This is linear and
@@ -35,17 +38,19 @@
 //
 // Each call is charged, once per parameter of the callee, the counts of that
 // parameter (one shared row of UnsafetyScoreResult::Counts) with what its
-// argument knows: Null Argument exports are decided by Null knowledge,
-// Lifetime Argument exports by Lifetime knowledge, or conditionally by
-// WebKit's; the other exports are not decided by the call. Contract exports
-// are never charged at calls (the Safe Buffers obligation of the call is
-// their charge). An argument that forwards a parameter of the caller is
-// charged only what it decides: the rest is the caller's.
+// argument knows: Lifetime Argument exports are decided by Lifetime
+// knowledge, or conditionally by WebKit's; the other exports (Bounds, Cast,
+// Union) are not decided by the call. Contract exports are never charged at
+// calls (the Safe Buffers obligation of the call is their charge). An
+// argument that forwards a parameter of the caller is charged only what it
+// decides: the rest is the caller's. The implicit object parameter of a
+// method (ImplicitObjectParam) only takes Cast and Union exports: an argument
+// forwarding `this` (`helper(this)`) is charged the others at the call.
 //
 // The callers of a function may not all be known. Then the known calls are
 // charged as usual and, for the unknown callers, a copy of what a call with
-// nothing known would be charged is charged at the definition of the
-// function (Contract exports included):
+// nothing known would be charged (its caller-only exports) is charged at the
+// definition of the function (Contract exports included):
 //  - BodyFallback, when its address is taken, it is `main`, it overrides a
 //    method of a system header, it is called by system code, or it is a
 //    lambda that is not called at once (UnsafetyScoreEntitySummary::
@@ -136,17 +141,22 @@ struct ChargeLocation {
 };
 
 /// How many exported obligations a charge stands for, by category and by how
-/// they are exported, which says what may decide them at a call.
+/// they are exported, which says what may decide them at a call. Only
+/// caller-only categories (isCallerOnly) are exported.
 struct ExportCounts {
   enum Slot : unsigned {
-    NullArgument,
-    NullOpaque,
     LifetimeArgument,
     LifetimeOpaque,
     BoundsArgument,
     BoundsOpaque,
     /// Never charged at calls.
     BoundsContract,
+    // Nothing at a call decides Cast and Union exports yet; their Argument
+    // and Opaque slots are kept apart for what may decide them later.
+    CastArgument,
+    CastOpaque,
+    UnionArgument,
+    UnionOpaque,
     NumSlots
   };
 
@@ -154,7 +164,9 @@ struct ExportCounts {
 
   static ObligationCategory getCategory(Slot S);
   static ExportKind getKind(Slot S);
-  static Slot getSlot(ObligationCategory C, ExportKind K);
+  /// \returns the slot of obligations of category \p C exported as \p K,
+  /// none if they cannot be exported (see isCallerOnly).
+  static std::optional<Slot> getSlot(ObligationCategory C, ExportKind K);
   static llvm::StringRef getName(Slot S);
 
   uint64_t &operator[](Slot S) { return Counts[S]; }
@@ -210,8 +222,7 @@ struct ChargedObligation {
   /// Call and the fallbacks: the index of their ExportCounts in
   /// UnsafetyScoreResult::Counts.
   unsigned Counts = 0;
-  /// Call: what decides the Null and Lifetime Argument exports.
-  Mechanism NullBy = Mechanism::None;
+  /// Call: what decides the Lifetime Argument exports.
   Mechanism LifetimeBy = Mechanism::None;
   /// Call: the parameter of the caller the argument forwards. Only what the
   /// argument decides is charged at the call; the rest is the caller's.
@@ -243,12 +254,11 @@ struct ChargedObligation {
 
   bool operator==(const ChargedObligation &O) const {
     return std::tie(Origin, At, Category, By, Conditional, Callee, Param,
-                    Counts, NullBy, LifetimeBy, Forwards, Unprotected, Owners,
-                    Own, Through, ThroughTruncated) ==
+                    Counts, LifetimeBy, Forwards, Unprotected, Owners, Own,
+                    Through, ThroughTruncated) ==
            std::tie(O.Origin, O.At, O.Category, O.By, O.Conditional, O.Callee,
-                    O.Param, O.Counts, O.NullBy, O.LifetimeBy, O.Forwards,
-                    O.Unprotected, O.Owners, O.Own, O.Through,
-                    O.ThroughTruncated);
+                    O.Param, O.Counts, O.LifetimeBy, O.Forwards, O.Unprotected,
+                    O.Owners, O.Own, O.Through, O.ThroughTruncated);
   }
 };
 

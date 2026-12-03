@@ -9,9 +9,11 @@
 // RUN: mkdir -p %t
 // RUN: split-file %s %t
 
-// Moving the dereferences into a helper does not change what is charged:
-// the calls of f and of g are charged one Null and one Lifetime obligation
-// per parameter.
+// Moving the dereferences into a helper does not change the Lifetime
+// obligations charged: the calls of f and of g are charged one per parameter.
+// Whether a pointer is null is checked where it is dereferenced: f is charged
+// two Null obligations, but deref only one, which one check fixes for both
+// calls.
 // RUN: %{extract} %t/inline.cpp --ssaf-compilation-unit-id=inline \
 // RUN:   --ssaf-tu-summary-file=%t/inline.summary.json
 // RUN: %{extract} %t/helper.cpp --ssaf-compilation-unit-id=helper \
@@ -26,6 +28,12 @@
 // RUN: FileCheck %s --check-prefixes=SAME,HELPER --input-file=%t/helper.wpa.json
 // The summaries are internal to the analysis: they are not in the output.
 // RUN: not grep -q '"obligations"' %t/helper.wpa.json
+// RUN: grep -c '"category": "null"' %t/inline.wpa.json \
+// RUN:   | FileCheck %s --check-prefix=TWO
+// RUN: grep -c '"category": "null"' %t/helper.wpa.json \
+// RUN:   | FileCheck %s --check-prefix=ONE
+// TWO: {{^}}2{{$}}
+// ONE: {{^}}1{{$}}
 
 //--- inline.cpp
 int *unknown();
@@ -65,8 +73,7 @@ int use() { return g(unknown(), unknown()); }
 // SAME:        "counts": [
 // HELPER-NEXT:   {},
 // SAME-NEXT:     {
-// SAME-NEXT:       "lifetime": 1,
-// SAME-NEXT:       "null": 1
+// SAME-NEXT:       "lifetime": 1
 // SAME-NEXT:     }
 // SAME-NEXT:   ],
 // The names the summaries give.
@@ -124,7 +131,7 @@ int callv(Base &b) { return b.get(unknown()); }
 int callind(int (*fp)(int *)) { return fp(unknown()); }
 
 // The call of sderef in scall, once, with the shared row of what a parameter
-// with one Null and one Lifetime export is charged.
+// with one Lifetime export is charged.
 // LU:          "column": 36,
 // LU-NEXT:     "counts": [[ROW1:[0-9]+]],
 // LU-NEXT:     "file": 0,
@@ -139,7 +146,6 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "file": 1,
 // LU-NEXT:     "lifetime": "lifetime-safety",
 // LU-NEXT:     "line": 2,
-// LU-NEXT:     "null": "known-non-null",
 // LU-NEXT:     "origin": "call",
 // LU-NEXT:     "owners": [[#]],
 // LU-NEXT:     "param": 0
@@ -154,8 +160,7 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "param": 0
 
 // The parameter of twice reaches the dereference in deref twice, so its call
-// is charged it twice. (In `*p + *p`, the first dereference would decide the
-// Null obligation of the second.)
+// is charged its Lifetime obligation twice.
 // LU:          "column": 21,
 // LU-NEXT:     "counts": [[ROW2:[0-9]+]],
 // LU-NEXT:     "file": 2,
@@ -189,7 +194,7 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // The rows of counts, and the files the charges refer to, sorted. The unused
 // static function is dead: nothing refers to its line.
 // LU:        "counts": [
-// LU:          "lifetime": [[#]],
+// LU:          "lifetime": [[#]]
 // LU:        "files": [
 // LU-NEXT:     "{{.*}}shared.h",
 // LU-NEXT:     "{{.*}}tu1.cpp",

@@ -32,6 +32,7 @@
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/SourceManager.h"
+#include "clang/Basic/TargetInfo.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/ExtractorRegistry.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/TUSummaryExtractor.h"
@@ -300,14 +301,55 @@ bool isLambdaCallOperator(const FunctionDecl *FD) {
          MD->getOverloadedOperator() == OO_Call;
 }
 
+/// \returns whether a parameter of type \p T may carry what a caller-only
+/// obligation of the function depends on (see isCallerOnly): a pointer (to an
+/// object, to a function, or a block pointer, which a cast may reinterpret),
+/// an object a reference designates, a class or union (which may hold
+/// pointers, or be a union whose active member the caller chose), a member
+/// pointer, or an integer wide enough to hold a pointer that may be
+/// converted to one. Obligations that only depend on other parameters (a
+/// `bool`, an `int`, a `double`) are charged in the body: converting such a
+/// value to a pointer is not something a caller can make safe.
+bool mayCarry(QualType T, const ASTContext &Ctx) {
+  if (T->isReferenceType())
+    return true;
+  T = T.getCanonicalType();
+  if (T->isAnyPointerType() || T->isBlockPointerType() ||
+      T->isMemberPointerType() || T->isRecordType())
+    return true;
+  return T->isIntegralOrEnumerationType() && !T->isBooleanType() &&
+         Ctx.getIntWidth(T) >=
+             Ctx.getTargetInfo().getPointerWidth(LangAS::Default);
+}
+
+/// \returns whether a parameter of type \p T passes an address: a pointer or
+/// a reference.
+bool passesAddress(QualType T) {
+  return T->isReferenceType() || T->isAnyPointerType() ||
+         T->isBlockPointerType();
+}
+
+/// \returns whether \p FD may export obligations about the object it is
+/// called on (ImplicitObjectParam): it is a method or a constructor, but not
+/// a destructor, whose calls are implicit, nor the call operator of a lambda,
+/// whose `this` is a capture.
+bool exportsForObject(const FunctionDecl *FD) {
+  const auto *MD = dyn_cast<CXXMethodDecl>(FD);
+  return MD && MD->isImplicitObjectMemberFunction() &&
+         !isa<CXXDestructorDecl>(MD) && !MD->getParent()->isLambda();
+}
+
 /// \returns whether \p FD may export obligations: it has a parameter that
-/// is a pointer or a reference to one, is annotated
-/// `[[clang::unsafe_buffer_usage]]`, or is the call operator of a lambda,
-/// whose captures may be what it dereferences.
+/// may carry what a caller-only obligation depends on (mayCarry), may export
+/// obligations about the object it is called on (exportsForObject), is
+/// annotated `[[clang::unsafe_buffer_usage]]`, or is the call operator of a
+/// lambda, whose captures may be what it dereferences.
 bool mayExport(const FunctionDecl *FD) {
+  const ASTContext &Ctx = FD->getASTContext();
   return FD->hasAttr<UnsafeBufferUsageAttr>() || isLambdaCallOperator(FD) ||
-         llvm::any_of(FD->parameters(), [](const ParmVarDecl *P) {
-           return isPointerLike(P->getType());
+         exportsForObject(FD) ||
+         llvm::any_of(FD->parameters(), [&](const ParmVarDecl *P) {
+           return mayCarry(P->getType(), Ctx);
          });
 }
 
@@ -327,7 +369,8 @@ public:
 
   /// \returns the functions outside system headers that may export
   /// obligations (see mayExport) and that the function \p FD of a system
-  /// header calls or names, directly or through other such functions.
+  /// header (or an implicit function) calls or names, directly or through
+  /// other such functions.
   const llvm::SmallVector<const FunctionDecl *, 4> &
   reach(const FunctionDecl *FD) {
     auto [It, Inserted] = Reached.try_emplace(FD);
@@ -384,7 +427,9 @@ private:
     void add(const FunctionDecl *FD) {
       if (!FD)
         return;
-      if (!S.isSystem(FD)) {
+      // An implicit function (a defaulted assignment, say) has no summary:
+      // what it calls is followed as for a system function.
+      if (!S.isSystem(FD) && !FD->isImplicit()) {
         if (mayExport(FD))
           Out.User.push_back(FD);
         return;
@@ -481,6 +526,13 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
     /// Whether it is in a default argument or block.
     bool EmittedElsewhere = false;
     llvm::SmallVector<PendingArgument, 4> Args;
+    /// The object a method is called on, if the callee may export
+    /// obligations about it (exportsForObject): a pointer (`p->f()`), or the
+    /// object (`o.f()`, `o + 1`).
+    const Expr *Object = nullptr;
+    /// Whether it constructs a base or member of the object the contributor,
+    /// a constructor, constructs, or delegates to another constructor.
+    bool ConstructsThis = false;
   };
 
 public:
@@ -533,9 +585,18 @@ public:
     NullObligations.clear();
     LifetimeObligations.clear();
     BoundsObligations.clear();
+    CastObligations.clear();
+    UnionObligations.clear();
+    UnionWrites.clear();
     FullExpressionOf.clear();
     CallOn.clear();
     PendingCalls.clear();
+    ThisConstructions.clear();
+    if (const auto *Ctor = dyn_cast_or_null<CXXConstructorDecl>(FD))
+      for (const CXXCtorInitializer *Init : Ctor->inits())
+        if (const auto *Construct =
+                dyn_cast<CXXConstructExpr>(Init->getInit()->IgnoreImplicit()))
+          ThisConstructions.insert(Construct);
     size_t FirstObligation = Out.Obligations.size();
     TraverseDecl(Contributor);
     // The initializers Sema adds (of bases and members a constructor does
@@ -662,7 +723,36 @@ public:
   // An implicit loop copying an array (into a lambda capture or a structured
   // binding) stays within the bounds of the array.
   bool TraverseArrayInitLoopExpr(const ArrayInitLoopExpr *E) override {
+    addImplicitCalls(E->getSubExpr());
     return TraverseStmt(E->getCommonExpr()->getSourceExpr());
+  }
+
+  // Implicit code is not traversed, but the functions it calls are noted:
+  // those of the iteration of a range-based for, of the promise and the
+  // awaiters of a coroutine, and of a tuple-like structured binding.
+  bool TraverseCXXForRangeStmt(const CXXForRangeStmt *S) override {
+    addImplicitCalls(S->getBeginStmt());
+    addImplicitCalls(S->getEndStmt());
+    addImplicitCalls(S->getCond());
+    addImplicitCalls(S->getInc());
+    return ConstDynamicRecursiveASTVisitor::TraverseCXXForRangeStmt(S);
+  }
+  bool TraverseCoroutineBodyStmt(const CoroutineBodyStmt *S) override {
+    addImplicitCalls(S, S->getBody());
+    return ConstDynamicRecursiveASTVisitor::TraverseCoroutineBodyStmt(S);
+  }
+  bool VisitCoroutineSuspendExpr(const CoroutineSuspendExpr *E) override {
+    for (const Stmt *Implicit :
+         {E->getReadyExpr(), E->getSuspendExpr(), E->getResumeExpr()})
+      addImplicitCalls(Implicit);
+    if (const auto *Common = dyn_cast<OpaqueValueExpr>(E->getCommonExpr()))
+      addImplicitCalls(Common->getSourceExpr(), E->getOperand());
+    return true;
+  }
+  bool VisitBindingDecl(const BindingDecl *B) override {
+    if (const VarDecl *Holding = B->getHoldingVar())
+      addImplicitCalls(Holding->getInit());
+    return true;
   }
 
   // Unevaluated operands and constant expressions cannot have undefined
@@ -796,6 +886,8 @@ public:
     QualType Computation = BO->getType();
     if (BO->isAssignmentOp())
       LoadedOrStored.insert(LHS->IgnoreParens());
+    if (BO->getOpcode() == BO_Assign)
+      noteUnionWrite(LHS);
     if (const auto *CAO = dyn_cast<CompoundAssignOperator>(BO)) {
       Computation = CAO->getComputationResultType();
       // The result is converted back to the type of the left-hand side.
@@ -867,10 +959,17 @@ public:
       if (!isThis(LHS))
         addDereference(BO, LHS, Loc, /*Trapped=*/false);
       [[fallthrough]];
-    case BO_PtrMemD:
+    case BO_PtrMemD: {
       // The member pointer may be null.
       add(ObligationCategory::Null, Loc);
+      QualType Object = BO->getOpcode() == BO_PtrMemI
+                            ? LHS->getType()->getPointeeType()
+                            : LHS->getType();
+      if (const auto *MPT = RHS->getType()->getAs<MemberPointerType>();
+          MPT && MPT->isMemberDataPointer() && Object->isUnionType())
+        addUnionRead(BO, Loc);
       break;
+    }
     default:
       break;
     }
@@ -907,6 +1006,7 @@ public:
     const auto *Method = dyn_cast<CXXMethodDecl>(Member);
     bool IsField = isa<FieldDecl, IndirectFieldDecl>(Member);
     noteFunctionReference(E);
+    addUnionRead(E);
     if (!E->isArrow()) {
       LoadedOrStored.insert(Base->IgnoreParens());
       return true;
@@ -949,6 +1049,18 @@ public:
     // keys whichever operator it instantiates with.
     const auto *Op = dyn_cast<CXXOperatorCallExpr>(Call);
     SourceLocation Loc = Op ? Op->getOperatorLoc() : Call->getExprLoc();
+    // A trivial assignment of a union member of class type makes it the
+    // active member, as a built-in assignment does; so does constructing an
+    // object in its storage.
+    if (Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2)
+      if (const auto *MD =
+              dyn_cast_or_null<CXXMethodDecl>(Op->getDirectCallee());
+          MD && MD->isTrivial())
+        noteUnionWrite(Op->getArg(0));
+    if (const FunctionDecl *FD = Call->getDirectCallee();
+        FD && Call->getNumArgs() && FD->isInStdNamespace() &&
+        FD->getIdentifier() && FD->getName() == "construct_at")
+      noteUnionConstruction(Call->getArg(0));
     std::optional<unsigned> Contract;
     if (!addLibraryPrecondition(Call, Loc) &&
         addSafeBuffersObligation(Call, Loc))
@@ -999,8 +1111,16 @@ public:
       Unchecked = isUncheckedCastKind(Step, Ctx);
       E = Step->getSubExpr();
     }
-    if (Unchecked)
-      add(ObligationCategory::Cast, CE->getExprLoc());
+    if (Unchecked && add(ObligationCategory::Cast, CE->getExprLoc()))
+      CastObligations.push_back({CE, Out.Obligations.size() - 1});
+    return true;
+  }
+
+  // Constructing an object in the storage of a union member makes it the
+  // active member.
+  bool VisitCXXNewExpr(const CXXNewExpr *E) override {
+    if (E->getNumPlacementArgs() == 1)
+      noteUnionConstruction(E->getPlacementArg(0));
     return true;
   }
 
@@ -1135,6 +1255,94 @@ private:
     return Out.Obligations.back().Ordinal;
   }
 
+  /// Notes that the glvalue \p E is assigned: if it designates a union
+  /// member (or a subobject of one, through `.` and array indexing), the
+  /// assignment makes it the active member rather than reading it.
+  void noteUnionWrite(const Expr *E) {
+    while (true) {
+      E = E->IgnoreParens();
+      if (const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
+          ICE && ICE->getCastKind() == CK_NoOp) {
+        E = ICE->getSubExpr();
+        continue;
+      }
+      if (const auto *ME = dyn_cast<MemberExpr>(E)) {
+        UnionWrites.insert(ME);
+        if (ME->isArrow())
+          return;
+        E = ME->getBase();
+        continue;
+      }
+      if (const auto *BO = dyn_cast<BinaryOperator>(E);
+          BO && BO->isPtrMemOp()) {
+        UnionWrites.insert(BO);
+        if (BO->getOpcode() == BO_PtrMemI)
+          return;
+        E = BO->getLHS();
+        continue;
+      }
+      if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E);
+          ASE && isArray(ASE->getBase())) {
+        E = ASE->getBase()->IgnoreParenImpCasts();
+        continue;
+      }
+      return;
+    }
+  }
+
+  /// Notes that an object is constructed at the address \p Address: if it is
+  /// `&m` for a union member m, it makes m the active member.
+  void noteUnionConstruction(const Expr *Address) {
+    Address = Address->IgnoreParenImpCasts();
+    if (const auto *UO = dyn_cast<UnaryOperator>(Address);
+        UO && UO->getOpcode() == UO_AddrOf)
+      noteUnionWrite(UO->getSubExpr());
+  }
+
+  /// \returns whether reading an object of type \p T may read a trap
+  /// representation if its bytes are those of another type: a pointer, a
+  /// `bool`, or an aggregate holding one.
+  bool mayHaveTrapRepresentation(QualType T, unsigned Depth = 0) const {
+    T = T.getCanonicalType();
+    if (T->isAnyPointerType() || T->isBlockPointerType() ||
+        T->isMemberPointerType() || T->isBooleanType())
+      return true;
+    if (const ArrayType *AT = Ctx.getAsArrayType(T))
+      return mayHaveTrapRepresentation(AT->getElementType(), Depth + 1);
+    const RecordDecl *RD = T->getAsRecordDecl();
+    if (!RD || !(RD = RD->getDefinition()))
+      return false;
+    if (Depth > 8)
+      return true;
+    return llvm::any_of(RD->fields(), [&](const FieldDecl *F) {
+      return mayHaveTrapRepresentation(F->getType(), Depth + 1);
+    });
+  }
+
+  /// Adds the Union obligation of \p E if it names a member of a union and
+  /// is not assigned (which makes it the active member).
+  void addUnionRead(const MemberExpr *E) {
+    const auto *Field = dyn_cast<FieldDecl>(E->getMemberDecl());
+    if (Field && Field->getParent()->isUnion())
+      addUnionRead(E, E->getMemberLoc());
+  }
+
+  /// Adds the Union obligation of \p E, which reads a member of a union (a
+  /// member access, or `.*` or `->*`) at \p Loc, unless it is assigned.
+  /// Taking its address or binding a reference to it counts as reading it:
+  /// what is done with the address is not followed. In C, where reading
+  /// another member than the last one stored reinterprets its bytes (C11
+  /// 6.5.2.3p3), only a member that may have a trap representation counts.
+  void addUnionRead(const Expr *E, SourceLocation Loc) {
+    if (UnionWrites.contains(E))
+      return;
+    if (!Ctx.getLangOpts().CPlusPlus &&
+        !mayHaveTrapRepresentation(E->getType()))
+      return;
+    if (add(ObligationCategory::Union, Loc))
+      UnionObligations.push_back({E, Out.Obligations.size() - 1});
+  }
+
   /// Adds the Bounds obligation of the operation \p S, decided by \p By. If
   /// nothing decides it, it is suppressed when the developer suppressed the
   /// -Wunsafe-buffer-usage warning about \p S. If nothing decides it, it
@@ -1150,10 +1358,12 @@ private:
       BoundsObligations.push_back({Buffer, Out.Obligations.size() - 1});
   }
 
-  /// Exports the obligations of \p FD, from the one at \p First on, that
-  /// nothing decides and whose operand depends on what the callers provide,
-  /// per \p Origins, or, if \p FD is annotated
-  /// `[[clang::unsafe_buffer_usage]]`, its Bounds obligations.
+  /// Exports the caller-only obligations (see isCallerOnly) of \p FD, from
+  /// the one at \p First on, that nothing decides and whose operand depends
+  /// on what the callers provide, per \p Origins, or, if \p FD is annotated
+  /// `[[clang::unsafe_buffer_usage]]`, its Bounds obligations. Null
+  /// obligations, and the other obligations the function can check itself,
+  /// stay in the body.
   void exportObligations(const FunctionDecl &FD,
                          const ParameterOrigins &Origins, size_t First) {
     // The parameters whose object an operation in the function may end. The
@@ -1179,32 +1389,45 @@ private:
     // A coroutine may use its parameters after it first suspends, when the
     // caller's objects may have ended.
     bool Coroutine = isa_and_nonnull<CoroutineBodyStmt>(FD.getBody());
-    auto Export = [&](size_t Index, const Expr *Pointer) {
+    auto Export = [&](size_t Index, const ParameterOrigin &Origin) {
       Obligation &O = Out.Obligations[Index];
-      if (O.By != Mechanism::None || !O.Conditional.empty())
+      assert(isCallerOnly(O.Category) && "exporting what the callee checks");
+      if (O.By != Mechanism::None || !O.Conditional.empty() ||
+          !Origin.dependsOnCaller())
         return;
-      ParameterOrigin From = Origins.trace(Pointer);
-      if (!From.dependsOnCaller())
+      // Only the parameters that may carry what the obligation is about.
+      ParameterOrigin From = Origin;
+      for (unsigned I : Origin.Params.set_bits())
+        if (!mayExportFor(FD, I, O.Category))
+          From.Params.reset(I);
+      if (From.Params.none() && !From.Closure)
         return;
       O.By = Mechanism::Exported;
-      O.Param = From.getParam();
-      O.Export = From.K == ParameterOrigin::Exact ? ExportKind::Argument
-                                                  : ExportKind::Opaque;
+      O.Param = getParam(From, FD);
+      // What a call knows about its argument is about an address: a value
+      // passed by value (an integer, a union) is Opaque.
+      O.Export = From.K == ParameterOrigin::Exact && O.Param &&
+                         (*O.Param == ImplicitObjectParam ||
+                          passesAddress(FD.getParamDecl(*O.Param)->getType()))
+                     ? ExportKind::Argument
+                     : ExportKind::Opaque;
       if (O.Category == ObligationCategory::Lifetime &&
           O.Export == ExportKind::Argument &&
           (Coroutine || MayBeEnded(*O.Param)))
         O.Export = ExportKind::Opaque;
     };
-    for (auto [Site, Pointer, Index] : NullObligations)
-      Export(Index, Pointer);
     for (auto [Site, Pointer, Index] : LifetimeObligations)
-      Export(Index, Pointer);
+      Export(Index, Origins.trace(Pointer));
+    for (auto [Cast, Index] : CastObligations)
+      Export(Index, traceCastOperand(Cast, Origins));
+    for (auto [Member, Index] : UnionObligations)
+      Export(Index, traceUnionObject(Member, FD, Origins));
     if (!FD.hasAttr<UnsafeBufferUsageAttr>()) {
       // The extent of an array is that of its type, whatever the caller
       // passes.
       for (auto [Buffer, Index] : BoundsObligations)
         if (!isArray(Buffer))
-          Export(Index, Buffer);
+          Export(Index, Origins.trace(Buffer));
       return;
     }
     for (size_t I = First; I < Out.Obligations.size(); ++I) {
@@ -1215,6 +1438,85 @@ private:
         O.Export = ExportKind::Contract;
       }
     }
+  }
+
+  /// \returns whether obligations of category \p C (any category, if none)
+  /// that depend on the origin \p I of \p FD (a parameter, or `this`
+  /// numbered after them; see ParameterOrigin) may be exported for it.
+  bool mayExportFor(const FunctionDecl &FD, unsigned I,
+                    std::optional<ObligationCategory> C) const {
+    if (I == FD.getNumParams())
+      return exportsForObject(&FD) && (!C || isExportedForObject(*C));
+    return I < FD.getNumParams() &&
+           mayCarry(FD.getParamDecl(I)->getType(), Ctx);
+  }
+
+  /// \returns the parameter of \p FD that \p O depends on, if one, with
+  /// `this` as ImplicitObjectParam.
+  static std::optional<unsigned> getParam(const ParameterOrigin &O,
+                                          const FunctionDecl &FD) {
+    std::optional<unsigned> Param = O.getParam();
+    if (Param && *Param == FD.getNumParams())
+      return ImplicitObjectParam;
+    return Param;
+  }
+
+  /// \returns the origin of what the unchecked cast \p CE converts: the
+  /// value of its operand (an integer parameter converted to a pointer is
+  /// Derived from it), or, for a cast to a reference type, the object it
+  /// designates (reinterpreting the function's own copy of a parameter is
+  /// not up to the caller).
+  static ParameterOrigin traceCastOperand(const ExplicitCastExpr *CE,
+                                          const ParameterOrigins &Origins) {
+    const Expr *Operand = CE->getSubExprAsWritten();
+    return CE->isGLValue() ? Origins.traceObject(Operand)
+                           : Origins.trace(Operand);
+  }
+
+  /// \returns the origin of the union whose member \p E (a member access, or
+  /// `.*` or `->*`) reads: the pointer it is reached through, if any, or the
+  /// parameter of \p FD it is (part of) if it is passed by value, whose
+  /// active member the caller chose. A reference parameter is traced exactly
+  /// (it is never rebound), so a read through it is an Argument export, as
+  /// one through a pointer.
+  static ParameterOrigin traceUnionObject(const Expr *E, const FunctionDecl &FD,
+                                          const ParameterOrigins &Origins) {
+    const Expr *Base;
+    bool IsArrow;
+    if (const auto *ME = dyn_cast<MemberExpr>(E)) {
+      Base = ME->getBase();
+      IsArrow = ME->isArrow();
+    } else {
+      const auto *BO = cast<BinaryOperator>(E);
+      Base = BO->getLHS();
+      IsArrow = BO->getOpcode() == BO_PtrMemI;
+    }
+    if (IsArrow)
+      return Origins.trace(Base);
+    const Expr *Root = Base;
+    while (true) {
+      Root = Root->IgnoreParenImpCasts();
+      if (const auto *ME = dyn_cast<MemberExpr>(Root); ME && !ME->isArrow()) {
+        Root = ME->getBase();
+        continue;
+      }
+      if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(Root);
+          ASE && isArray(ASE->getBase())) {
+        Root = ASE->getBase();
+        continue;
+      }
+      break;
+    }
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(Root))
+      if (const auto *P = dyn_cast<ParmVarDecl>(DRE->getDecl());
+          P && !P->getType()->isReferenceType() &&
+          P->getDeclContext() == static_cast<const DeclContext *>(&FD)) {
+        ParameterOrigin O = ParameterOrigin::exact(P->getFunctionScopeIndex(),
+                                                   FD.getNumParams());
+        O.downgrade();
+        return O;
+      }
+    return Origins.traceObject(Base);
   }
 
   /// Notes that the function \p E names, if any, may be called where no
@@ -1322,6 +1624,35 @@ private:
       addAddressTaken(Fn);
   }
 
+  /// Notes that \p Callee is called where no call is recorded: by implicit
+  /// code, or as an implicit function (a defaulted assignment, say), which
+  /// has no summary, in which case it is what it calls.
+  void addImplicitCall(const FunctionDecl *Callee) {
+    if (System.isSystem(Callee) || Callee->isImplicit())
+      addSystemCall(Callee, {});
+    else
+      addAddressTaken(Callee);
+  }
+
+  /// Notes the calls in \p S, implicit code that is not traversed (the calls
+  /// of `begin`, `end` and the iterator a range-based for makes, say), but
+  /// not those in \p Skip, which is.
+  void addImplicitCalls(const Stmt *S, const Stmt *Skip = nullptr) {
+    llvm::SmallVector<const Stmt *, 8> Worklist{S};
+    while (!Worklist.empty()) {
+      S = Worklist.pop_back_val();
+      if (!S || S == Skip || isa<LambdaExpr>(S))
+        continue;
+      if (const auto *Call = dyn_cast<CallExpr>(S)) {
+        if (const FunctionDecl *Callee = Call->getDirectCallee())
+          addImplicitCall(Callee);
+      } else if (const auto *Construct = dyn_cast<CXXConstructExpr>(S)) {
+        addImplicitCall(Construct->getConstructor());
+      }
+      llvm::append_range(Worklist, S->children());
+    }
+  }
+
   /// Notes the functions named in \p S, which is not traversed.
   bool findFunctionReferences(const Stmt *S) {
     if (S)
@@ -1390,9 +1721,12 @@ private:
                       llvm::ArrayRef(Call->getArgs(), Call->getNumArgs()));
         return;
       }
-      // Functions without code of their own are not summarized.
-      if (Callee->isImplicit())
+      // Functions without code of their own are not summarized: what they
+      // call is called where no call shows it.
+      if (Callee->isImplicit()) {
+        addImplicitCall(Callee);
         return;
+      }
       Kind = isa<CXXOperatorCallExpr>(Call) ? CallKind::Operator
                                             : CallKind::Direct;
       if (const auto *MD = dyn_cast<CXXMethodDecl>(Callee);
@@ -1405,6 +1739,10 @@ private:
 
     if (Signature) {
       Pending.Args = getArguments(Call, *Signature);
+      if (lifetimes::FunctionCallInfo Info(Call);
+          exportsForObject(Signature) &&
+          lifetimes::hasImplicitObjectArg(*Signature) && !Info.Args.empty())
+        Pending.Object = Info.Args.front();
     } else {
       const FunctionProtoType *Proto = getIndirectPrototype(Call);
       for (auto [I, Arg] : llvm::enumerate(Call->arguments()))
@@ -1469,6 +1807,7 @@ private:
     PendingCall Pending;
     Pending.Call = Construct;
     Pending.Args = getArguments(Construct, *Ctor);
+    Pending.ConstructsThis = ThisConstructions.contains(Construct);
     addCallSite(CallKind::Constructor, Ctor, Construct->getExprLoc(), Contract,
                 std::move(Pending));
   }
@@ -1530,6 +1869,15 @@ private:
   void finishCalls(const FunctionDecl *FD, const NonNullResults &NonNull,
                    const LifetimeProofs *Proven,
                    const ParameterOrigins &Origins) {
+    // The parameter of FD (ImplicitObjectParam for `this`) whose exports an
+    // argument with the origin From forwards, if any.
+    auto Forwarded = [&](const ParameterOrigin &From) {
+      std::optional<unsigned> Param;
+      if (FD && From.K == ParameterOrigin::Exact &&
+          mayExportFor(*FD, *From.getParam(), std::nullopt))
+        Param = getParam(From, *FD);
+      return Param;
+    };
     for (const PendingCall &Call : PendingCalls) {
       CallSite &Site = Out.Calls[Call.Index];
       bool Indirect = Site.Kind == CallKind::Indirect;
@@ -1547,10 +1895,9 @@ private:
                    Arg.ParamType->isObjectPointerType())
             SaferCpp.decideArgument(*FD, Call.Call, Arg.Arg, Arg.ParamType,
                                     Call.FullExpression, A);
-          if (ParameterOrigin From = Origins.trace(Arg.Arg);
-              !Indirect && From.K == ParameterOrigin::Exact)
-            A.Forwards = From.getParam();
         }
+        if (!Indirect && mayCarry(Arg.ParamType, Ctx))
+          A.Forwards = Forwarded(traceArgument(Arg, Origins));
         if (Indirect) {
           unsigned Levels = getIndirectionLevels(Arg.ParamType);
           bool OuterValid = (IsReference || A.Null != Mechanism::None) &&
@@ -1561,7 +1908,39 @@ private:
             !A.Conditional.empty() || A.Forwards || A.Unprotected)
           Site.Arguments.push_back(std::move(A));
       }
+      // The object a method is called on, or a constructor constructs, is
+      // only recorded when it is the caller's own (or the object a pointer
+      // parameter points to, a reference parameter designates).
+      std::optional<unsigned> Object;
+      if (Call.ConstructsThis && FD && exportsForObject(FD))
+        Object = ImplicitObjectParam;
+      else if (Call.Object && !Indirect)
+        Object = Forwarded(Call.Object->getType()->isPointerType()
+                               ? Origins.trace(Call.Object)
+                               : Origins.traceObject(Call.Object));
+      if (Object) {
+        CallArgument A{ImplicitObjectParam};
+        A.Forwards = Object;
+        Site.Arguments.push_back(std::move(A));
+      }
     }
+  }
+
+  /// \returns the origin of what the argument \p Arg passes: the pointer
+  /// (or the pointer a reference to one designates), the object a reference
+  /// designates, or the value of anything else, an object of class type
+  /// passed by value being a copy of the one its constructor copies.
+  static ParameterOrigin traceArgument(const PendingArgument &Arg,
+                                       const ParameterOrigins &Origins) {
+    if (isPointerLike(Arg.ParamType))
+      return Origins.trace(Arg.Arg);
+    if (Arg.ParamType->isReferenceType())
+      return Origins.traceObject(Arg.Arg);
+    const Expr *Value = Arg.Arg->IgnoreImplicit();
+    if (const auto *Copy = dyn_cast<CXXConstructExpr>(Value);
+        Copy && Copy->getConstructor()->isCopyOrMoveConstructor())
+      Value = Copy->getArg(0);
+    return Origins.trace(Value);
   }
 
   /// \returns ConstantIndex if \p E indexes a `std::array` by a constant
@@ -1776,6 +2155,19 @@ private:
   /// The Bounds obligations of indexing a pointer or of arithmetic on it in
   /// the current contributor: the pointer, and the index of the obligation.
   std::vector<std::pair<const Expr *, size_t>> BoundsObligations;
+  /// The Cast obligations of the current contributor: the cast, and the
+  /// index of the obligation.
+  std::vector<std::pair<const ExplicitCastExpr *, size_t>> CastObligations;
+  /// The Union obligations of the current contributor: the member read (a
+  /// member access, or `.*` or `->*`), and the index of the obligation.
+  std::vector<std::pair<const Expr *, size_t>> UnionObligations;
+  /// The member accesses that are assigned, which make a union member
+  /// active rather than read it.
+  llvm::DenseSet<const Expr *> UnionWrites;
+  /// The constructions of the bases and members of the object the current
+  /// contributor, a constructor, constructs (and of the object itself, by a
+  /// delegating constructor).
+  llvm::DenseSet<const CXXConstructExpr *> ThisConstructions;
   std::vector<PendingCall> PendingCalls;
   /// The expressions naming the callee of a call.
   llvm::DenseSet<const Expr *> CalleeReferences;

@@ -63,58 +63,67 @@ std::optional<ChargeOrigin> ssaf::chargeOriginFromString(llvm::StringRef Name) {
 
 ObligationCategory ExportCounts::getCategory(Slot S) {
   switch (S) {
-  case NullArgument:
-  case NullOpaque:
-    return ObligationCategory::Null;
   case LifetimeArgument:
   case LifetimeOpaque:
     return ObligationCategory::Lifetime;
   case BoundsArgument:
   case BoundsOpaque:
   case BoundsContract:
-  case NumSlots:
     return ObligationCategory::Bounds;
+  case CastArgument:
+  case CastOpaque:
+    return ObligationCategory::Cast;
+  case UnionArgument:
+  case UnionOpaque:
+    return ObligationCategory::Union;
+  case NumSlots:
+    break;
   }
   llvm_unreachable("unknown Slot");
 }
 
 ExportKind ExportCounts::getKind(Slot S) {
   switch (S) {
-  case NullArgument:
   case LifetimeArgument:
   case BoundsArgument:
+  case CastArgument:
+  case UnionArgument:
     return ExportKind::Argument;
-  case NullOpaque:
   case LifetimeOpaque:
   case BoundsOpaque:
+  case CastOpaque:
+  case UnionOpaque:
     return ExportKind::Opaque;
   case BoundsContract:
-  case NumSlots:
     return ExportKind::Contract;
+  case NumSlots:
+    break;
   }
   llvm_unreachable("unknown Slot");
 }
 
-ExportCounts::Slot ExportCounts::getSlot(ObligationCategory C, ExportKind K) {
-  if (K == ExportKind::Contract)
-    return BoundsContract;
+std::optional<ExportCounts::Slot> ExportCounts::getSlot(ObligationCategory C,
+                                                        ExportKind K) {
   bool Argument = K == ExportKind::Argument;
+  if (K == ExportKind::Contract)
+    return C == ObligationCategory::Bounds ? std::optional(BoundsContract)
+                                           : std::nullopt;
   switch (C) {
-  case ObligationCategory::Null:
-    return Argument ? NullArgument : NullOpaque;
   case ObligationCategory::Lifetime:
     return Argument ? LifetimeArgument : LifetimeOpaque;
-  default:
+  case ObligationCategory::Bounds:
     return Argument ? BoundsArgument : BoundsOpaque;
+  case ObligationCategory::Cast:
+    return Argument ? CastArgument : CastOpaque;
+  case ObligationCategory::Union:
+    return Argument ? UnionArgument : UnionOpaque;
+  default:
+    return std::nullopt;
   }
 }
 
 llvm::StringRef ExportCounts::getName(Slot S) {
   switch (S) {
-  case NullArgument:
-    return "null";
-  case NullOpaque:
-    return "null-opaque";
   case LifetimeArgument:
     return "lifetime";
   case LifetimeOpaque:
@@ -125,6 +134,14 @@ llvm::StringRef ExportCounts::getName(Slot S) {
     return "bounds-opaque";
   case BoundsContract:
     return "bounds-contract";
+  case CastArgument:
+    return "cast";
+  case CastOpaque:
+    return "cast-opaque";
+  case UnionArgument:
+    return "union";
+  case UnionOpaque:
+    return "union-opaque";
   case NumSlots:
     break;
   }
@@ -181,9 +198,7 @@ void UnsafetyScoreResult::forEachPart(
       continue;
     Mechanism By = Mechanism::None;
     llvm::ArrayRef<ConditionalVerdict> Conditional;
-    if (AtCall && S == ExportCounts::NullArgument) {
-      By = C.NullBy;
-    } else if (AtCall && S == ExportCounts::LifetimeArgument) {
+    if (AtCall && S == ExportCounts::LifetimeArgument) {
       By = C.LifetimeBy;
       if (By == Mechanism::None && !C.Forwards)
         Conditional = C.Conditional;
@@ -440,16 +455,22 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       F.Definition->File = FileMap[F.Definition->File];
     }
     for (const Obligation &O : S->Obligations) {
-      if (O.By == Mechanism::Exported) {
+      std::optional<ExportCounts::Slot> Slot =
+          O.By == Mechanism::Exported
+              ? ExportCounts::getSlot(O.Category, O.Export)
+              : std::nullopt;
+      if (Slot) {
         ExportCounts &Counts = O.Param && O.Export != ExportKind::Contract
                                    ? F.Own[*O.Param]
                                    : F.NoParam;
-        ++Counts[ExportCounts::getSlot(O.Category, O.Export)];
+        ++Counts[*Slot];
         continue;
       }
       ChargedObligation C;
       C.At = Locate(O.File, O.Line, O.Column, O.Expansion, O.Ordinal);
       C.Category = O.Category;
+      assert(O.By != Mechanism::Exported &&
+             "the format rejects an export of what the callee checks");
       C.By = O.By;
       C.Conditional = O.Conditional;
       C.Owners = Owner;
@@ -497,13 +518,16 @@ private:
   };
 
   /// An edge of the parameter graph: the argument of a call forwards the
-  /// parameter of the source node to that of \c To, deciding its Null and
-  /// Lifetime Argument exports or not. The edges from the node of an override
+  /// parameter of the source node to that of \c To, deciding its Lifetime
+  /// Argument exports or not. The edges from the node of an override
   /// family to its methods decide nothing.
   struct Edge {
     unsigned To;
-    bool NullDecided = false;
     bool LifetimeDecided = false;
+    /// The source node is the implicit object parameter of the caller, which
+    /// only takes the exports that isExportedForObject: the others are
+    /// charged at the call.
+    bool FromObject = false;
   };
 
   enum class Fallback { None, Dead, Body, Api };
@@ -662,13 +686,9 @@ void Charger::mergeCharge(ChargedObligation &Into,
       if (MineRank != TheirRank)
         Row[S] = MineRank < TheirRank ? Mine[S] : Theirs[S];
     };
-    Pick(ExportCounts::NullArgument, getMergeRank(Into.NullBy, {}),
-         getMergeRank(From.NullBy, {}));
     Pick(ExportCounts::LifetimeArgument,
          getMergeRank(Into.LifetimeBy, Into.Conditional),
          getMergeRank(From.LifetimeBy, From.Conditional));
-    std::vector<ConditionalVerdict> NoConditional;
-    mergeVerdict(Into.NullBy, NoConditional, From.NullBy, {});
     mergeVerdict(Into.LifetimeBy, Into.Conditional, From.LifetimeBy,
                  From.Conditional);
   }
@@ -970,8 +990,8 @@ void Charger::buildParameterGraph() {
           continue;
         unsigned To = *calleeNode(T, A.Param);
         unsigned From = paramNode(Fn, *A.Forwards);
-        Edges[From].push_back(
-            {To, A.Null != Mechanism::None, A.Lifetime != Mechanism::None});
+        Edges[From].push_back({To, A.Lifetime != Mechanism::None,
+                               *A.Forwards == ImplicitObjectParam});
       }
     }
   }
@@ -979,17 +999,23 @@ void Charger::buildParameterGraph() {
 
 void Charger::propagate() {
   // The obligations of a class are decided by the same forwarding
-  // arguments, so they propagate over the same edges.
+  // arguments, and taken by the same parameters, so they propagate over the
+  // same edges.
   struct Class {
     llvm::SmallVector<ExportCounts::Slot, 4> Slots;
     bool Edge::*DecidedBy;
+    bool ForObject;
   };
   const Class Classes[] = {
-      {{ExportCounts::NullArgument}, &Edge::NullDecided},
-      {{ExportCounts::LifetimeArgument}, &Edge::LifetimeDecided},
-      {{ExportCounts::NullOpaque, ExportCounts::LifetimeOpaque,
-        ExportCounts::BoundsArgument, ExportCounts::BoundsOpaque},
-       nullptr},
+      {{ExportCounts::LifetimeArgument}, &Edge::LifetimeDecided, false},
+      {{ExportCounts::LifetimeOpaque, ExportCounts::BoundsArgument,
+        ExportCounts::BoundsOpaque},
+       nullptr,
+       false},
+      {{ExportCounts::CastArgument, ExportCounts::CastOpaque,
+        ExportCounts::UnionArgument, ExportCounts::UnionOpaque},
+       nullptr,
+       true},
   };
   Rows.assign(Own.size(), ExportCounts());
   std::vector<std::vector<unsigned>> Successors(Own.size());
@@ -998,7 +1024,8 @@ void Charger::propagate() {
     for (size_t N = 0; N < Own.size(); ++N) {
       Successors[N].clear();
       for (const Edge &E : Edges[N])
-        if (!K.DecidedBy || !(E.*K.DecidedBy))
+        if ((!K.DecidedBy || !(E.*K.DecidedBy)) &&
+            (K.ForObject || !E.FromObject))
           Successors[N].push_back(E.To);
     }
     // Callees first, so every edge leaving a component reaches a component
@@ -1071,17 +1098,29 @@ void Charger::chargeCalls() {
                                      return A.Param == Param;
                                    });
             A != C.Arguments.end()) {
-          Charge.NullBy = A->Null;
           Charge.LifetimeBy = A->Lifetime;
           Charge.Conditional = A->Conditional;
           Charge.Forwards = A->Forwards;
         }
-        // What a forwarding argument does not decide is its caller's.
-        if (Charge.Forwards && Charge.NullBy == Mechanism::None &&
-            Charge.LifetimeBy == Mechanism::None)
+        ExportCounts OwnRow = Own[*Node];
+        if (Charge.Forwards == ImplicitObjectParam) {
+          // The caller's `this` only takes the exports that
+          // isExportedForObject (see propagate): the others are charged here.
+          ExportCounts Row = Rows[*Node];
+          for (unsigned I = 0; I < ExportCounts::NumSlots; ++I)
+            if (isExportedForObject(
+                    ExportCounts::getCategory(ExportCounts::Slot(I))))
+              Row.Counts[I] = OwnRow.Counts[I] = 0;
+          if (Row.empty())
+            continue;
+          Charge.Counts = addRow(Row);
+          Charge.Forwards = std::nullopt;
+        } else if (Charge.Forwards && Charge.LifetimeBy == Mechanism::None) {
+          // What a forwarding argument does not decide is its caller's.
           continue;
+        }
         const ThroughSet &Through = ThroughSets[NodeThrough[*Node]];
-        attribute(Charge, Own[*Node], Through.Functions, Through.Truncated);
+        attribute(Charge, OwnRow, Through.Functions, Through.Truncated);
         Charges.push_back(std::move(Charge));
       }
     }

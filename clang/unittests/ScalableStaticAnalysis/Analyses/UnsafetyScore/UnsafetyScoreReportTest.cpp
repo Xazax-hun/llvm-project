@@ -519,15 +519,19 @@ TEST_F(UnsafetyScoreReportFixture, CountsExportsAtCalls) {
   EntityId F = entity("f");
   EntityId G = entity("g");
   ExportCounts Row;
-  Row[ExportCounts::NullArgument] = 2;
+  Row[ExportCounts::CastArgument] = 2;
+  Row[ExportCounts::UnionOpaque] = 1;
   Row[ExportCounts::LifetimeArgument] = 3;
   ChargedObligation &Call = charge(ChargeOrigin::Call, "/p/a.cpp", G, Row);
-  Call.NullBy = Mechanism::KnownNonNull;
+  Call.LifetimeBy = Mechanism::LifetimeSafety;
   Call.Owners = set({F});
   UnsafetyScoreReport Rep = report("version: 1\n");
   EXPECT_EQ(Rep.Total.Penalty, 3000u);
-  EXPECT_EQ(cell(Rep.Total, "null", "discharged:known-non-null").Obligations,
-            2u);
+  EXPECT_EQ(
+      cell(Rep.Total, "lifetime", "discharged:lifetime-safety").Obligations,
+      3u);
+  EXPECT_EQ(cell(Rep.Total, "cast", "unsafe").Obligations, 2u);
+  EXPECT_EQ(cell(Rep.Total, "union", "unsafe").Obligations, 1u);
   EXPECT_EQ(Rep.Total.Origins["call"].Obligations, 3u);
 }
 
@@ -535,7 +539,7 @@ TEST_F(UnsafetyScoreReportFixture, OpenApi) {
   EntityId Api = entity("WebKit::WKPageLoad");
   EntityId Other = entity("helper");
   ExportCounts Row;
-  Row[ExportCounts::NullArgument] = 1;
+  Row[ExportCounts::CastArgument] = 1;
   charge(ChargeOrigin::ApiFallback, "/p/src/a.cpp", Api, Row);
   charge(ChargeOrigin::ApiFallback, "/p/src/b.cpp", Other, Row);
   charge(ChargeOrigin::ApiFallback, "/p/api/c.cpp", Other, Row);
@@ -549,7 +553,7 @@ root: /p
 open_api: { paths: [ "api/*" ], functions: [ "WebKit::WK*" ] }
 )");
   EXPECT_EQ(Rep.Total.Penalty, 3000u);
-  EXPECT_EQ(cell(Rep.Total, "null", "not-counted").Obligations, 1u);
+  EXPECT_EQ(cell(Rep.Total, "cast", "not-counted").Obligations, 1u);
 }
 
 TEST_F(UnsafetyScoreReportFixture, AllowlistByOwners) {
@@ -598,11 +602,11 @@ TEST_F(UnsafetyScoreReportFixture, AllowlistByCallee) {
   EntityId Leak = entity("WebCore::leak");
   EntityId Use = entity("use");
   ExportCounts Row;
-  Row[ExportCounts::NullArgument] = 2;
+  Row[ExportCounts::CastArgument] = 2;
   Row[ExportCounts::LifetimeArgument] = 1;
   ExportCounts OwnRow;
-  OwnRow[ExportCounts::NullArgument] = 1;
-  // The constructor exports one Null itself and forwards to adoptRef...
+  OwnRow[ExportCounts::CastArgument] = 1;
+  // The constructor exports one Cast itself and forwards to adoptRef...
   ChargedObligation &Trusted =
       charge(ChargeOrigin::Call, "/p/a.cpp", Ctor, Row);
   Trusted.Owners = set({Use});
@@ -623,15 +627,15 @@ TEST_F(UnsafetyScoreReportFixture, AllowlistByCallee) {
 version: 1
 allowlist:
   - name: WTF
-    discharges: [ null, lifetime ]
+    discharges: [ cast, lifetime ]
     justification: Trusted.
     owner: me
 )");
-  // All of the first; the own Null of the others.
+  // All of the first; the own Cast of the others.
   EXPECT_EQ(Rep.Allowlist[0].Obligations, 3u + 1u + 1u);
   EXPECT_EQ(Rep.Total.Penalty, 2u * 2000u);
   EXPECT_EQ(cell(Rep.Total, "lifetime", "unsafe").Obligations, 2u);
-  EXPECT_EQ(cell(Rep.Total, "null", "unsafe").Obligations, 2u);
+  EXPECT_EQ(cell(Rep.Total, "cast", "unsafe").Obligations, 2u);
 }
 
 TEST_F(UnsafetyScoreReportFixture, AllowlistOfInternalEntities) {
@@ -772,6 +776,45 @@ allowlist:
 
   EXPECT_THAT_ERROR(compareWithBaseline(Rep, llvm::json::Object{}),
                     llvm::Failed());
+}
+
+TEST_F(UnsafetyScoreReportFixture, ComparesWithABaselineOfAnOlderAnalysis) {
+  EntityId Use = entity("use");
+  body("/p/a.cpp", Null, {Use});
+  llvm::StringRef Config =
+      "version: 1\nweights: { categories: { union: 2000 } }\n";
+  UnsafetyScoreReport BaseReport = report(Config);
+  llvm::json::Value Baseline = toJSON(BaseReport);
+  // A report of the first version of the analysis, which had no Union
+  // category, nor recorded its version.
+  llvm::json::Object &Root = *Baseline.getAsObject();
+  Root.erase("analysis_version");
+  Root.getObject("config")
+      ->getObject("weights")
+      ->getObject("categories")
+      ->erase("union");
+
+  body("/p/a.cpp", Null, {Use});
+  UnsafetyScoreReport Rep = report(Config);
+  ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Succeeded());
+  // The missing category has the current weight; the analysis, not the
+  // code, explains the change.
+  EXPECT_FALSE(Rep.Compared->WeightsChanged);
+  EXPECT_EQ(Rep.Compared->BaselineAnalysisVersion, 1u);
+  EXPECT_EQ(Rep.Compared->Attribution,
+            (std::map<std::string, int64_t>{{"analysis", 1000}}));
+  std::string Text;
+  llvm::raw_string_ostream OS(Text);
+  printText(OS, Rep);
+  EXPECT_NE(Text.find("the analysis changed (version 1 -> 2)"),
+            std::string::npos);
+
+  // Any other missing category is an error.
+  Root.getObject("config")
+      ->getObject("weights")
+      ->getObject("categories")
+      ->erase("null");
+  EXPECT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Failed());
 }
 
 TEST_F(UnsafetyScoreReportFixture, WritesAmountsAsStrings) {

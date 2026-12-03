@@ -37,8 +37,32 @@ llvm::StringRef ssaf::toString(ObligationCategory C) {
     return "conversion";
   case ObligationCategory::Precondition:
     return "precondition";
+  case ObligationCategory::Union:
+    return "union";
   }
   llvm_unreachable("unknown ObligationCategory");
+}
+
+bool ssaf::isCallerOnly(ObligationCategory C) {
+  switch (C) {
+  case ObligationCategory::Lifetime:
+  case ObligationCategory::Bounds:
+  case ObligationCategory::Cast:
+  case ObligationCategory::Union:
+    return true;
+  case ObligationCategory::Null:
+  case ObligationCategory::Overflow:
+  case ObligationCategory::DivByZero:
+  case ObligationCategory::Shift:
+  case ObligationCategory::Conversion:
+  case ObligationCategory::Precondition:
+    return false;
+  }
+  llvm_unreachable("unknown ObligationCategory");
+}
+
+bool ssaf::isExportedForObject(ObligationCategory C) {
+  return C == ObligationCategory::Cast || C == ObligationCategory::Union;
 }
 
 Verdict ssaf::getVerdict(Mechanism M) {
@@ -217,6 +241,7 @@ ssaf::categoryFromString(llvm::StringRef Name) {
       .Case("cast", ObligationCategory::Cast)
       .Case("conversion", ObligationCategory::Conversion)
       .Case("precondition", ObligationCategory::Precondition)
+      .Case("union", ObligationCategory::Union)
       .Default(std::nullopt);
 }
 

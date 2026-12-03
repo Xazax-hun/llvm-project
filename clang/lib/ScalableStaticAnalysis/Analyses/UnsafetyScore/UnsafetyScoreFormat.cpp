@@ -327,6 +327,13 @@ static llvm::Expected<Obligation> readObligation(const llvm::json::Value &V,
     return makeSawButExpectedError(
         *Obj, "an argument export with a parameter, or a bounds contract "
               "export without one");
+  // What the function can check itself is charged in its body.
+  if (O.By == Mechanism::Exported && !isCallerOnly(O.Category))
+    return makeSawButExpectedError(
+        *Obj,
+        "an exported obligation of a category only the caller can "
+        "guarantee, not '%s'",
+        toString(O.Category).str().c_str());
   if (llvm::Error Err = readConditional(*Obj, O.By != Mechanism::None, "by", O))
     return std::move(Err);
   if (llvm::Error Err = readExpansion(*Obj, O.Expansion))
@@ -680,8 +687,6 @@ static Object serializeResult(const UnsafetyScoreResult &R,
       serializeConditional(Obj, C.Conditional);
       break;
     case ChargeOrigin::Call:
-      if (C.NullBy != Mechanism::None)
-        Obj["null"] = toString(C.NullBy);
       if (C.LifetimeBy != Mechanism::None)
         Obj["lifetime"] = toString(C.LifetimeBy);
       serializeConditional(Obj, C.Conditional);
@@ -834,12 +839,8 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     break;
   }
   case ChargeOrigin::Call: {
-    Allowed.append({"null", "lifetime", "if", "forwards", "owners"});
+    Allowed.append({"lifetime", "if", "forwards", "owners"});
     CallArgument A{0};
-    if (llvm::Error Err = readMechanism(
-            *Obj, "null", {Mechanism::KnownNonNull, Mechanism::Sanitizer},
-            A.Null))
-      return std::move(Err);
     if (llvm::Error Err = readMechanism(
             *Obj, "lifetime", {Mechanism::LifetimeSafety}, A.Lifetime))
       return std::move(Err);
@@ -848,7 +849,6 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
       return std::move(Err);
     if (llvm::Error Err = readOptionalUnsigned(*Obj, "forwards", A.Forwards))
       return std::move(Err);
-    C.NullBy = A.Null;
     C.LifetimeBy = A.Lifetime;
     C.Conditional = std::move(A.Conditional);
     C.Forwards = A.Forwards;

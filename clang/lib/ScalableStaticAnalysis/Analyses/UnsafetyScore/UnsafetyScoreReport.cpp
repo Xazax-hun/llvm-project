@@ -767,6 +767,7 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
 
   Object Root{
       {"version", ReportVersion},
+      {"analysis_version", UnsafetyScoreAnalysisVersion},
       {"link_unit", R.LinkUnit},
       {"config", std::move(Config)},
       {"total", sectionToJSON(R.Total)},
@@ -802,6 +803,7 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
                {"config_changed", D->ConfigChanged},
                {"changed_sections", strings(D->ChangedSections)},
                {"weights_changed", D->WeightsChanged},
+               {"analysis_changed", D->BaselineAnalysisVersion.has_value()},
                {"exact", D->Exact},
                {"penalty", ChangeToJSON(D->Penalty)},
                {"excluded_penalty", ChangeToJSON(D->ExcludedPenalty)},
@@ -832,16 +834,23 @@ static llvm::Expected<uint64_t> readAmount(const Value *V,
                                  What.str().c_str());
 }
 
-/// Reads the weights a report writes (weightsToJSON).
+/// Reads the weights a report writes (weightsToJSON). A category added since
+/// the first version of the report (Union) may be missing from it: it has
+/// the weight of \p Current then, so that it does not count as a change.
 static llvm::Expected<UnsafetyScoreConfig::Weights>
-readWeights(const Object *Obj) {
+readWeights(const Object *Obj, const UnsafetyScoreConfig::Weights &Current) {
   UnsafetyScoreConfig::Weights W;
   const Object *Categories = Obj ? Obj->getObject("categories") : nullptr;
   const Object *Indirect = Obj ? Obj->getObject("indirect_call") : nullptr;
   if (!Categories || !Indirect)
     return llvm::createStringError("baseline report: expected weights");
   for (unsigned I = 0; I < NumObligationCategories; ++I) {
-    llvm::StringRef Name = toString(static_cast<ObligationCategory>(I));
+    auto C = static_cast<ObligationCategory>(I);
+    llvm::StringRef Name = toString(C);
+    if (C == ObligationCategory::Union && !Categories->get(Name)) {
+      W.Category[I] = Current.Category[I];
+      continue;
+    }
     llvm::Expected<uint64_t> N = readAmount(Categories->get(Name), Name);
     if (!N)
       return N.takeError();
@@ -928,10 +937,16 @@ llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
       if (Sections->getString(K) != llvm::StringRef(V))
         D.ChangedSections.push_back(K);
   llvm::Expected<UnsafetyScoreConfig::Weights> BaselineWeights =
-      readWeights(Config->getObject("weights"));
+      readWeights(Config->getObject("weights"), R.Weight);
   if (!BaselineWeights)
     return BaselineWeights.takeError();
   D.WeightsChanged = !(*BaselineWeights == R.Weight);
+  // Reports before the version of the analysis was recorded are version 1.
+  int64_t AnalysisVersion = Root->getInteger("analysis_version").value_or(1);
+  if (AnalysisVersion != UnsafetyScoreAnalysisVersion)
+    D.BaselineAnalysisVersion = static_cast<unsigned>(AnalysisVersion);
+  // The change the configuration does not explain.
+  std::string RestKey = D.BaselineAnalysisVersion ? "analysis" : "code";
 
   auto Read = [](const Object *O, llvm::StringRef Key) {
     return readAmount(O ? O->get(Key) : nullptr, Key);
@@ -996,7 +1011,7 @@ llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
     D.Attribution["config"] =
         UnsafetyScoreReport::Change{Rescored->Total.Penalty, R.Total.Penalty}
             .delta();
-    D.Attribution["code"] =
+    D.Attribution[RestKey] =
         UnsafetyScoreReport::Change{*Penalty, Rescored->Total.Penalty}.delta();
     R.Compared = std::move(D);
     return llvm::Error::success();
@@ -1056,7 +1071,7 @@ llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
                   D.WeightsChanged ? rescore(R.Excluded, *BaselineWeights)
                                    : D.ExcludedPenalty.After}
                    .delta());
-  D.Attribution["code"] = Rest;
+  D.Attribution[RestKey] = Rest;
   R.Compared = std::move(D);
   return llvm::Error::success();
 }
@@ -1198,6 +1213,9 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
          << "\n";
     if (D->WeightsChanged)
       OS << "  the weights changed\n";
+    if (D->BaselineAnalysisVersion)
+      OS << "  the analysis changed (version " << *D->BaselineAnalysisVersion
+         << " -> " << UnsafetyScoreAnalysisVersion << ")\n";
     OS << "  excluded penalty: " << SignedPoints{D->ExcludedPenalty.delta()}
        << "\n";
     OS << "  allowlist credit: " << SignedPoints{D->AllowlistCredit.delta()}

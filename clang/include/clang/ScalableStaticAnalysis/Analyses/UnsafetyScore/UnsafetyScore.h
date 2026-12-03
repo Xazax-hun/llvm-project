@@ -19,18 +19,34 @@
 // counted once after linking, while each expansion of a macro counts.
 //
 // The score must not drop when code is moved into a helper function: wrapping
-// `*p` in `T &deref(T *p) { return *p; }` must not hide the dereference. So an
-// obligation whose operand depends on what the callers provide (a parameter,
-// or a capture of a lambda), and that nothing in the function decides, is
-// exported: it is not counted in the body, but charged at each call of the
-// function, unless the call decides it for the argument it passes. When in
-// doubt, an obligation is exported rather than charged once in the body:
-// charging every call costs at least as much as the body (which is charged
-// instead when there is no known call). The summary records what each call
-// knows about its arguments for that (CallSite), and the functions that may
-// be called where no call shows it (AddressTaken). Whether code outside the
-// link unit may call a function is recorded in its FunctionDefinition, and
-// virtual calls are resolved with the VirtualMethod summaries.
+// `*p` in `T &deref(T *p) { return *p; }` must not hide the dereference. Each
+// obligation is charged where it can be fixed:
+//  - Callee-checkable obligations (Null, Overflow, DivByZero, Shift,
+//    Conversion, Precondition) are about values the function can check
+//    itself, whatever its callers pass: one check in `deref` fixes every
+//    call. They are charged once in the body, never exported, so
+//    `deref(p) + deref(q)` costs one Null obligation.
+//  - Caller-only obligations (isCallerOnly: Lifetime, Bounds, Cast, Union)
+//    are about what only the caller knows: whether the object a parameter
+//    points to is alive, how large its buffer is, what type the object it
+//    passes really has, which member of a union it passes is active. One
+//    whose operand depends on what the callers provide (a parameter, or a
+//    capture of a lambda), and that nothing in the function decides, is
+//    exported: it is not counted in the body, but charged at each call of
+//    the function, unless the call decides it for the argument it passes.
+//    When in doubt, it is exported rather than charged once in the body:
+//    charging every call costs at least as much as the body (which is
+//    charged instead when there is no known call). A Cast or Union
+//    obligation about the object a method is called on (`this`) is exported
+//    too (ImplicitObjectParam), and charged where the call names the object;
+//    `this` is otherwise assumed valid in the body, its Lifetime being
+//    charged where the call names the object, as the dereference in
+//    `p->f()`.
+// The summary records what each call knows about its arguments for that
+// (CallSite), and the functions that may be called where no call shows it
+// (AddressTaken). Whether code outside the link unit may call a function is
+// recorded in its FunctionDefinition, and virtual calls are resolved with the
+// VirtualMethod summaries.
 //
 // Deduplication: an obligation seen in several translation units (an inline
 // function, a template instantiated with the same arguments) is deduplicated
@@ -84,7 +100,30 @@ enum class ObligationCategory : uint8_t {
   /// A library operation whose other precondition may not hold, e.g.
   /// accessing the value of an empty `std::optional`.
   Precondition,
+  /// Reading a member of a union that may not be its active member (in C,
+  /// where reading another member reinterprets its bytes, only a member
+  /// that may have a trap representation, e.g. a pointer).
+  Union,
 };
+
+/// \returns whether only the caller can guarantee obligations of category
+/// \p C about what it passes (the lifetime and bounds of what a pointer
+/// points to, the type of an object, the active member of a union), so that
+/// those that depend on a parameter are exported to the calls. The others
+/// can be checked by the function itself and are charged in its body.
+bool isCallerOnly(ObligationCategory C);
+
+/// The parameter index (Obligation::Param, CallArgument) of the implicit
+/// object parameter of a method: the object it is called on, `this`. Only
+/// Cast and Union obligations are exported for it (isExportedForObject).
+constexpr unsigned ImplicitObjectParam = ~0u;
+
+/// \returns whether obligations of category \p C about `this` are exported
+/// for the implicit object parameter: what type the object really has and
+/// which member of a union in it is active is up to the code naming it. The
+/// lifetime of `this` is charged where the call names the object, as the
+/// dereference in `p->f()`, and its bounds are those of its type.
+bool isExportedForObject(ObligationCategory C);
 
 /// What is known about whether an obligation holds.
 enum class Verdict : uint8_t {
@@ -142,22 +181,26 @@ enum class Mechanism : uint8_t {
   Exported,
 };
 
-/// How an exported obligation is charged at the calls of the function.
+/// How an exported obligation is charged at the calls of the function. Only
+/// caller-only obligations (isCallerOnly) are exported.
 enum class ExportKind : uint8_t {
-  /// A Null or Lifetime obligation of a dereference (`*p`, `p->m`, `p[i]`,
-  /// `p->*m`), or a Bounds obligation of indexing or of arithmetic (`p[i]`,
-  /// `p + i`), of a pointer whose every value is that of the parameter
+  /// A Lifetime obligation of a dereference (`*p`, `p->m`, `p[i]`, `p->*m`),
+  /// a Bounds obligation of indexing or of arithmetic (`p[i]`, `p + i`), a
+  /// Cast obligation of a cast of a pointer (`static_cast<T *>(p)`), or a
+  /// Union obligation of reading a member of a union it points to
+  /// (`p->m`), of a pointer whose every value is that of the parameter
   /// Obligation::Param as the caller passed it (possibly copied, offset or
   /// chosen by a conditional; see ParameterOrigin). A call is charged it
   /// unless what the call knows about the argument decides it
-  /// (CallArgument), or it forwards it to a parameter of the caller.
+  /// (CallArgument; only Lifetime obligations can be decided so far), or it
+  /// forwards it to a parameter of the caller.
   Argument,
   /// Likewise, but what the call knows about the argument does not decide
-  /// it: the pointer is computed from the parameter in another way (loaded
-  /// through it, say), or from a capture of the lambda (no parameter), or,
-  /// for a Lifetime obligation, the function is a coroutine or may end the
-  /// object before the dereference. A call is charged it unless it forwards
-  /// it.
+  /// it: the operand is computed from the parameter in another way (loaded
+  /// through it, converted from an integer, a union passed by value, say),
+  /// or from a capture of the lambda (no parameter), or, for a Lifetime
+  /// obligation, the function is a coroutine or may end the object before
+  /// the dereference. A call is charged it unless it forwards it.
   Opaque,
   /// A Bounds obligation, without a parameter, of a function annotated
   /// `[[clang::unsafe_buffer_usage]]`. The attribute is the contract that
@@ -229,6 +272,7 @@ struct Obligation {
   /// The index of the parameter of the function on which an exported
   /// obligation depends: always one for Argument, never one for Contract,
   /// and for Opaque, unless it depends on several or on lambda captures.
+  /// ImplicitObjectParam for a Cast or Union obligation about `this`.
   std::optional<unsigned> Param = std::nullopt;
   /// Identifies the chain of macro expansions the operation comes from (see
   /// getExpansionKey), 0 if it is not in a macro. With the location and the
@@ -290,8 +334,8 @@ std::optional<CallKind> callKindFromString(llvm::StringRef Name);
 /// obligations the callee exports for the parameter it initializes. An
 /// exported obligation of category C for parameter k is, at a call:
 ///  - for an Argument export, decided by what the argument for k decides
-///    about C (Null, Lifetime and Conditional; nothing decides Bounds), if
-///    anything;
+///    about C (Lifetime and Conditional; nothing decides Bounds, Cast or
+///    Union), if anything;
 ///  - otherwise, exported by the caller for its own parameter, if the
 ///    argument forwards it (Forwards), as an Opaque export if it was one;
 ///  - otherwise, charged at the call.
@@ -299,18 +343,30 @@ std::optional<CallKind> callKindFromString(llvm::StringRef Name);
 /// is known where the call is made: once the callee runs, it is the callee's
 /// obligations that say what it does with the argument.
 ///
+/// Whether the argument is null decides no exported obligation (the callee
+/// checks for null itself); it says, for an indirect call, whether the outer
+/// level of indirection of the argument is valid (Unprotected).
+///
+/// A cast the callee exports is not decided at calls: that the argument's
+/// static type is already the target type, or that it is the address of an
+/// object of that type, would decide it, but an exported cast does not
+/// record its target type, and the argument may still be converted on the
+/// way (to `void *`, say). Likewise, nothing at a call tells which member of
+/// a union is active.
+///
 /// For a parameter that is a reference to a pointer (`T *&`, `T *&&`,
 /// `T *const &`, as forwarding functions take them), what is known is about
 /// the pointer the argument designates.
 struct CallArgument {
   /// The index of the parameter of the callee (of the type of the callee, for
-  /// an indirect call) that the argument initializes. The implicit object
-  /// argument initializes none: the callee does not export obligations
-  /// about `this`, they are charged where the call names the object, as the
-  /// dereference in `p->f()`.
+  /// an indirect call) that the argument initializes, or ImplicitObjectParam
+  /// for the object a method is called on (or the base or member a
+  /// constructor initializer constructs), which is only recorded when it
+  /// forwards the caller's own.
   unsigned Param;
-  /// What decides the Null obligations: KnownNonNull, or Sanitizer when the
-  /// parameter is declared non-null and passing null stops the program.
+  /// What is known about whether the argument is null: KnownNonNull, or
+  /// Sanitizer when the parameter is declared non-null and passing null
+  /// stops the program. It decides no exported obligation.
   Mechanism Null = Mechanism::None;
   /// What decides the Lifetime obligations: LifetimeSafety when every value
   /// the argument may have is the address of an object of the caller's own
@@ -435,9 +491,13 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   std::vector<Obligation> Obligations;
 
   /// The calls the contributor makes, in traversal order: only those whose
-  /// callee may export obligations (it has a pointer parameter or a
-  /// reference to one, is annotated `[[clang::unsafe_buffer_usage]]`, or is
-  /// the call operator of a lambda), or that are virtual or indirect.
+  /// callee may export obligations, or that are virtual or indirect. A
+  /// callee may export obligations if it has a parameter that may carry
+  /// what a caller-only obligation depends on (a pointer, a reference, a
+  /// class or union, a member pointer, or an integer as wide as a pointer),
+  /// is a method or constructor (about the object, ImplicitObjectParam), is
+  /// annotated `[[clang::unsafe_buffer_usage]]`, or is the call operator of
+  /// a lambda.
   std::vector<CallSite> Calls;
 
   /// The functions that may export obligations and that may be called where
