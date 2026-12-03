@@ -316,10 +316,14 @@ TEST_F(VirtualMethodFamilyAnalysisRoundTrip, SingleFamilyRoundTrips) {
   EntityId P1 = addEntity(IdTable, AST.findParam("Base::foo", 0));
   EntityId P2 = addEntity(IdTable, AST.findParam("Derived::foo", 0));
 
-  const VirtualMethodFamilyAnalysisResult Expected = createResult({
+  VirtualMethodFamilyAnalysisResult Expected = createResult({
       {P1, /*FamilyId=*/P1},
       {P2, /*FamilyId=*/P1},
   });
+  EntityId M1 = addEntity(IdTable, AST.fn("Base::foo"));
+  EntityId M2 = addEntity(IdTable, AST.fn("Derived::foo"));
+  Expected.MethodFamilies.insert({M1, M1});
+  Expected.MethodFamilies.insert({M2, M1});
 
   std::vector<std::pair<AnalysisName, std::unique_ptr<AnalysisResult>>> Entries;
   Entries.emplace_back(

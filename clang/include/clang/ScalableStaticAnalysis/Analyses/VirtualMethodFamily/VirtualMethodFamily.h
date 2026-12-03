@@ -64,8 +64,15 @@ struct VirtualMethodFamilyAnalysisResult final : AnalysisResult {
   /// The family ID is the smallest slot ID in the family.
   llvm::DenseMap<EntityId, EntityId> RetAndParamData;
 
+  /// Maps each method with a VirtualMethodSummary to the ID of its override
+  /// family: the methods connected by overriding. The family ID is the
+  /// smallest method ID in the family. A method that overrides nothing and
+  /// that nothing overrides is a family of its own.
+  llvm::DenseMap<EntityId, EntityId> MethodFamilies;
+
   bool operator==(const VirtualMethodFamilyAnalysisResult &Other) const {
-    return RetAndParamData == Other.RetAndParamData;
+    return RetAndParamData == Other.RetAndParamData &&
+           MethodFamilies == Other.MethodFamilies;
   }
 
   bool operator!=(const VirtualMethodFamilyAnalysisResult &Other) const {

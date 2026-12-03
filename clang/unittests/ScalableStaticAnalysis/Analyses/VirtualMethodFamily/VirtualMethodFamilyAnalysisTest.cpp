@@ -80,6 +80,17 @@ protected:
 
   const VirtualMethodFamilyAnalysisResult &result() const { return *R; }
 
+  /// The result without its method families.
+  VirtualMethodFamilyAnalysisResult slots() const {
+    VirtualMethodFamilyAnalysisResult Slots = *R;
+    Slots.MethodFamilies.clear();
+    return Slots;
+  }
+
+  EntityId method(llvm::StringRef NameOrSignature) {
+    return require(entityIdOf(AST.fn(NameOrSignature)), NameOrSignature);
+  }
+
 private:
   // EntityId has no default constructor, so report the miss and fall back to
   // an arbitrary id; the ADD_FAILURE() above makes the test fail regardless.
@@ -126,16 +137,16 @@ TEST_F(VirtualMethodFamilyAnalysisTest, ChainOneFamily) {
   EntityId MidFooR = ret("Mid::foo");
   EntityId DerFooR = ret("Der::foo");
 
-  EXPECT_EQ(result(), createResult({
-                          // Params
-                          {BaseFooP, /*FamilyId=*/BaseFooP},
-                          {MidFooP, /*FamilyId=*/BaseFooP},
-                          {DerFooP, /*FamilyId=*/BaseFooP},
-                          // Returns
-                          {BaseFooR, /*FamilyId=*/BaseFooR},
-                          {MidFooR, /*FamilyId=*/BaseFooR},
-                          {DerFooR, /*FamilyId=*/BaseFooR},
-                      }))
+  EXPECT_EQ(slots(), createResult({
+                         // Params
+                         {BaseFooP, /*FamilyId=*/BaseFooP},
+                         {MidFooP, /*FamilyId=*/BaseFooP},
+                         {DerFooP, /*FamilyId=*/BaseFooP},
+                         // Returns
+                         {BaseFooR, /*FamilyId=*/BaseFooR},
+                         {MidFooR, /*FamilyId=*/BaseFooR},
+                         {DerFooR, /*FamilyId=*/BaseFooR},
+                     }))
       << legend();
 }
 
@@ -166,16 +177,16 @@ TEST_F(VirtualMethodFamilyAnalysisTest, UnrelatedMultipleInheritanceMerges) {
   EntityId Base2FooR = ret("Base2::foo");
   EntityId DerFooR = ret("Der::foo");
 
-  EXPECT_EQ(result(), createResult({
-                          // Params
-                          {Base1FooP, /*FamilyId=*/Base1FooP},
-                          {Base2FooP, /*FamilyId=*/Base1FooP},
-                          {DerFooP, /*FamilyId=*/Base1FooP},
-                          // Returns
-                          {Base1FooR, /*FamilyId=*/Base1FooR},
-                          {Base2FooR, /*FamilyId=*/Base1FooR},
-                          {DerFooR, /*FamilyId=*/Base1FooR},
-                      }))
+  EXPECT_EQ(slots(), createResult({
+                         // Params
+                         {Base1FooP, /*FamilyId=*/Base1FooP},
+                         {Base2FooP, /*FamilyId=*/Base1FooP},
+                         {DerFooP, /*FamilyId=*/Base1FooP},
+                         // Returns
+                         {Base1FooR, /*FamilyId=*/Base1FooR},
+                         {Base2FooR, /*FamilyId=*/Base1FooR},
+                         {DerFooR, /*FamilyId=*/Base1FooR},
+                     }))
       << legend();
 }
 
@@ -208,7 +219,7 @@ TEST_F(VirtualMethodFamilyAnalysisTest, OverloadsNotMerged) {
   });
   // "Base::foo(char *)" is not mentioned because that is not overridden by
   // anyone.
-  EXPECT_EQ(result(), Expected) << legend();
+  EXPECT_EQ(slots(), Expected) << legend();
 }
 
 // Covariant returns have the same family.
@@ -226,10 +237,10 @@ TEST_F(VirtualMethodFamilyAnalysisTest, CovariantReturnUnifiesReturnSlots) {
   EntityId BaseCloneR = ret("Base::clone");
   EntityId DerCloneR = ret("Der::clone");
 
-  EXPECT_EQ(result(), createResult({
-                          {BaseCloneR, /*FamilyId=*/BaseCloneR},
-                          {DerCloneR, /*FamilyId=*/BaseCloneR},
-                      }))
+  EXPECT_EQ(slots(), createResult({
+                         {BaseCloneR, /*FamilyId=*/BaseCloneR},
+                         {DerCloneR, /*FamilyId=*/BaseCloneR},
+                     }))
       << legend();
 }
 
@@ -264,18 +275,18 @@ TEST_F(VirtualMethodFamilyAnalysisTest, DiamondOneFamily) {
   EntityId RightFooR = ret("Right::foo");
   EntityId DiaFooR = ret("Dia::foo");
 
-  EXPECT_EQ(result(), createResult({
-                          // Params
-                          {BaseFooP, /*FamilyId=*/BaseFooP},
-                          {LeftFooP, /*FamilyId=*/BaseFooP},
-                          {RightFooP, /*FamilyId=*/BaseFooP},
-                          {DiaFooP, /*FamilyId=*/BaseFooP},
-                          // Returns
-                          {BaseFooR, /*FamilyId=*/BaseFooR},
-                          {LeftFooR, /*FamilyId=*/BaseFooR},
-                          {RightFooR, /*FamilyId=*/BaseFooR},
-                          {DiaFooR, /*FamilyId=*/BaseFooR},
-                      }))
+  EXPECT_EQ(slots(), createResult({
+                         // Params
+                         {BaseFooP, /*FamilyId=*/BaseFooP},
+                         {LeftFooP, /*FamilyId=*/BaseFooP},
+                         {RightFooP, /*FamilyId=*/BaseFooP},
+                         {DiaFooP, /*FamilyId=*/BaseFooP},
+                         // Returns
+                         {BaseFooR, /*FamilyId=*/BaseFooR},
+                         {LeftFooR, /*FamilyId=*/BaseFooR},
+                         {RightFooR, /*FamilyId=*/BaseFooR},
+                         {DiaFooR, /*FamilyId=*/BaseFooR},
+                     }))
       << legend();
 }
 
@@ -286,7 +297,36 @@ TEST_F(VirtualMethodFamilyAnalysisTest, NoFamilies) {
     };
   )cpp");
   // No methods are overridden => empty map.
-  EXPECT_EQ(result(), createResult({})) << legend();
+  EXPECT_EQ(slots(), createResult({})) << legend();
+  // The method is a family of its own.
+  EntityId F = method("A::f");
+  EXPECT_EQ(result().MethodFamilies.at(F), F) << legend();
+}
+
+TEST_F(VirtualMethodFamilyAnalysisTest, MethodFamilies) {
+  // Base <- Der, Other unrelated, and methods without parameters or returns.
+  analyze(R"cpp(
+    struct Base {
+      virtual void foo();
+    };
+    struct Der : Base {
+      void foo() override;
+    };
+    struct Other {
+      virtual void foo();
+    };
+  )cpp");
+
+  EntityId BaseFoo = method("Base::foo");
+  EntityId DerFoo = method("Der::foo");
+  EntityId OtherFoo = method("Other::foo");
+  EXPECT_EQ(result().MethodFamilies.size(), 3u) << legend();
+  EXPECT_EQ(result().MethodFamilies.at(DerFoo),
+            result().MethodFamilies.at(BaseFoo))
+      << legend();
+  EXPECT_EQ(result().MethodFamilies.at(BaseFoo), std::min(BaseFoo, DerFoo))
+      << legend();
+  EXPECT_EQ(result().MethodFamilies.at(OtherFoo), OtherFoo) << legend();
 }
 
 } // namespace
