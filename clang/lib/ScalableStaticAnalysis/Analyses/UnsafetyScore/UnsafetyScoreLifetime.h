@@ -9,7 +9,9 @@
 // Finds the dereferences whose Lifetime obligation clang's lifetime safety
 // analysis (-Wlifetime-safety) vouches for, so it is discharged, and the call
 // arguments it vouches for, which discharge the Lifetime obligations the
-// callee exports for them.
+// callee exports for them. It also tells whether the analysis checks the
+// `noescape` annotations of a definition (-Wlifetime-safety-noescape), which
+// the score only trusts if it does.
 //
 //===----------------------------------------------------------------------===//
 
@@ -17,9 +19,11 @@
 #define LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORELIFETIME_H
 
 #include "UnsafetyScoreNonNull.h"
+#include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -27,6 +31,7 @@ namespace clang {
 class ASTContext;
 class Expr;
 class FunctionDecl;
+class ParmVarDecl;
 
 namespace ssaf {
 
@@ -120,12 +125,28 @@ public:
   findProven(const FunctionDecl &FD, const DereferenceSites &Sites,
              llvm::ArrayRef<std::pair<const Expr *, const Expr *>> Arguments);
 
+  /// \returns how -Wlifetime-safety-noescape checks the parameter \p P of
+  /// the definition \p FD declared `noescape`, as Sema runs the analysis:
+  /// Disabled if Sema does not run it on \p FD or the warning is ignored at
+  /// \p FD (where Sema decides to check) or at \p P (where it warns);
+  /// NotAnalyzed if the analysis does not run (no CFG, or too large);
+  /// Fired if it reports \p P; Checked otherwise. The analysis runs at most
+  /// once per function, for this and findProven, if findProven runs it
+  /// first. The warning only sees a parameter escape through a return, into
+  /// a field, a global or the object (`this`).
+  AnnotationCheck checkNoEscape(const FunctionDecl &FD, const ParmVarDecl &P);
+
 private:
   /// \returns whether Sema runs the analysis on \p FD.
   bool semaAnalyzes(const FunctionDecl &FD) const;
 
   ASTContext &Ctx;
   llvm::DenseMap<const FunctionDecl *, LifetimeProofs> Proven;
+  /// The parameters the analysis reports escaping despite `noescape`, for
+  /// each function it ran on or could not run on (none then).
+  llvm::DenseMap<const FunctionDecl *,
+                 std::optional<llvm::DenseSet<const ParmVarDecl *>>>
+      NoEscapeViolations;
 };
 
 } // namespace ssaf

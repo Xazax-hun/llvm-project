@@ -84,7 +84,7 @@
 // TEXT-NEXT:     defined at vec.h:1:45
 // TEXT-NOT:    Plain
 
-// JSON:      "analysis_version": 6,
+// JSON:      "analysis_version": 7,
 // JSON:      "owner_invariant": "4000"
 // JSON:      "owner_invariants": [
 // JSON-NEXT:   {

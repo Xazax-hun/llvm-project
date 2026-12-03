@@ -34,6 +34,9 @@ protected:
     for (ChargedObligation &C : R.Charges)
       if (C.Origin != ChargeOrigin::Body)
         C.Callee = F;
+    // Annotations are of g.
+    for (AnnotationRecord &A : R.Annotations)
+      A.Function = G;
     // Sets of owners: {f} < {f, g} < {g}, as the ids are assigned in order.
     if (R.Owners.empty())
       R.Owners = {{F}, {F, G}, {G}};
@@ -150,6 +153,31 @@ TEST_F(UnsafetyScoreFormatTest, RoundTrips) {
     EXPECT_EQ(Got->Charges[I].Callee.has_value(),
               R.Charges[I].Origin != ChargeOrigin::Body);
   }
+}
+
+TEST_F(UnsafetyScoreFormatTest, RoundTripsAnnotations) {
+  UnsafetyScoreResult R = sample();
+  CheckedAnnotation Checked, Fired;
+  Checked.At = {1, 2, 12, 0};
+  Fired.Param = 1;
+  Fired.At = {1, 2, 20, 0x42};
+  Fired.Check = AnnotationCheck::Fired;
+  // roundTrip gives them their function.
+  EntityIdTable Placeholders;
+  EntityId Placeholder = Placeholders.getId(EntityName("c:@F@x", "", {}));
+  R.Annotations = {{Placeholder, Checked}, {Placeholder, Fired}};
+  auto Round = roundTrip(R);
+  ASSERT_THAT_EXPECTED(Round, llvm::Succeeded());
+  auto Got = Round->get<UnsafetyScoreResult>();
+  ASSERT_THAT_EXPECTED(Got, llvm::Succeeded());
+  ASSERT_EQ(Got->Annotations.size(), 2u);
+  EXPECT_EQ(Got->Annotations[0].Function, Got->Entities[1].Id);
+  EXPECT_EQ(Got->Annotations[0].Annotation, Checked);
+  EXPECT_EQ(Got->Annotations[1].Annotation, Fired);
+
+  // Sorted by function and key.
+  std::swap(R.Annotations[0], R.Annotations[1]);
+  EXPECT_THAT_EXPECTED(roundTrip(R), llvm::Failed());
 }
 
 TEST_F(UnsafetyScoreFormatTest, RejectsUnsortedCharges) {

@@ -28,7 +28,10 @@
 //    "owner_invariant": {"file": 0, "line": 1, "column": 21},
 //    "definition": {"file": 0, "line": 1, "column": 5,
 //                   "visibility": "external", "virtual": true,
-//                   "trusted_params": [0]},
+//                   "trusted_params": [0],
+//                   "annotations": [{"kind": "noescape", "param": 0,
+//                                    "file": 0, "line": 1, "column": 12,
+//                                    "check": "checked"}]},
 //    "name": "WebCore::Node::ref", "name_file": 0, "internal": true}
 //
 // and the summary of the marker entity of a translation unit
@@ -75,7 +78,10 @@
 // (Obligation::Expansion) as "expansion", 16 hexadecimal digits (a string:
 // JSON numbers above 2^53 are not exact everywhere). "virtual" is omitted
 // when false, "trusted_params" when empty, "definition" for a contributor
-// that is not a function with a body.
+// that is not a function with a body. "annotations" (FunctionDefinition::
+// Annotations), omitted when empty, are sorted by kind and parameter, each
+// located where the parameter is declared, with how the warning checking it
+// fared ("checked", "not-analyzed", "disabled", "fired", "violated").
 //
 // "name" is omitted when empty, "name_file" when unknown and "internal" when
 // false.
@@ -130,6 +136,13 @@ static void serializeLocation(Object &Obj, const DeclarationLocation &L) {
   Obj["line"] = L.Line;
   Obj["column"] = L.Column;
   serializeExpansion(Obj, L.Expansion);
+}
+
+static Object serializeAnnotation(const CheckedAnnotation &A) {
+  Object Obj{{"kind", toString(A.Kind)}, {"param", A.Param}};
+  serializeLocation(Obj, A.At);
+  Obj["check"] = toString(A.Check);
+  return Obj;
 }
 
 static Array serializeRoots(const std::vector<SystemRoot> &Roots) {
@@ -306,6 +319,11 @@ static Object serialize(const EntitySummary &S,
       Def["virtual"] = true;
     if (!D->TrustedParams.empty())
       Def["trusted_params"] = Array(D->TrustedParams);
+    Array Annotations;
+    for (const CheckedAnnotation &A : D->Annotations)
+      Annotations.push_back(serializeAnnotation(A));
+    if (!Annotations.empty())
+      Def["annotations"] = std::move(Annotations);
     Result["definition"] = std::move(Def);
   }
   if (!Summary.ReadableName.empty())
@@ -376,6 +394,37 @@ static llvm::Expected<DeclarationLocation> readLocation(const Object &Obj,
   if (llvm::Error Err = readExpansion(Obj, L.Expansion))
     return std::move(Err);
   return L;
+}
+
+/// Reads the annotation \p V (CheckedAnnotation), located in one of
+/// \p NumFiles files.
+static llvm::Expected<CheckedAnnotation>
+readAnnotation(const llvm::json::Value &V, size_t NumFiles) {
+  const Object *Obj = V.getAsObject();
+  if (!Obj)
+    return makeSawButExpectedError(V, "an annotation object");
+  CheckedAnnotation A;
+  std::optional<AnnotationKind> Kind;
+  if (std::optional<llvm::StringRef> K = Obj->getString("kind"))
+    Kind = annotationKindFromString(*K);
+  if (!Kind)
+    return makeSawButExpectedError(V, "an annotation 'kind'");
+  A.Kind = *Kind;
+  llvm::Expected<unsigned> Param = readUnsigned(*Obj, "param");
+  if (!Param)
+    return Param.takeError();
+  A.Param = *Param;
+  llvm::Expected<DeclarationLocation> At = readLocation(*Obj, NumFiles);
+  if (!At)
+    return At.takeError();
+  A.At = *At;
+  std::optional<AnnotationCheck> Check;
+  if (std::optional<llvm::StringRef> C = Obj->getString("check"))
+    Check = annotationCheckFromString(*C);
+  if (!Check)
+    return makeSawButExpectedError(V, "an annotation 'check'");
+  A.Check = *Check;
+  return A;
 }
 
 /// Reads the mechanism at \p Key into \p Out, if there is one. It must be one
@@ -925,6 +974,22 @@ deserialize(const Object &Data, EntityIdTable &,
     if (llvm::Error Err =
             readIncreasing(*Def, "trusted_params", D.TrustedParams))
       return std::move(Err);
+    if (const llvm::json::Value *AnnotationsValue = Def->get("annotations")) {
+      const Array *Annotations = AnnotationsValue->getAsArray();
+      if (!Annotations)
+        return makeSawButExpectedError(*AnnotationsValue,
+                                       "an array at key 'annotations'");
+      for (const llvm::json::Value &V : *Annotations) {
+        llvm::Expected<CheckedAnnotation> A =
+            readAnnotation(V, Summary->Files.size());
+        if (!A)
+          return A.takeError();
+        if (!D.Annotations.empty() && D.Annotations.back().key() >= A->key())
+          return makeSawButExpectedError(
+              V, "annotations sorted by kind and parameter, and unique");
+        D.Annotations.push_back(*A);
+      }
+    }
     Summary->Definition = D;
   }
 
@@ -1038,10 +1103,13 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // defined as "owner_invariant", located as a declaration). "system_roots"
 // lists the distinct sets of system roots of the translation units, each as
 // {"roots": [...], "translation_units": 2} with the roots as a translation
-// unit records them, sorted by roots (omitted when none). Old results
-// without "owners", "entities", "sources" or "system_roots"
-// are read as having none. Keys with their default value are omitted.
-// The rows, the sets of owners and the sets of sources are sorted and
+// unit records them, sorted by roots (omitted when none). "annotations"
+// (UnsafetyScoreResult::Annotations, omitted when none) lists each as a
+// definition of a summary does, with the function it annotates (one of
+// "entities") as "function", sorted by function, kind and parameter. Old
+// results without "owners", "entities", "sources", "system_roots" or
+// "annotations" are read as having none. Keys with their default value are
+// omitted. The rows, the sets of owners and the sets of sources are sorted and
 // unique, and the charges sorted by key and unique.
 
 static void serializeLocation(Object &Obj, const ChargeLocation &L) {
@@ -1169,6 +1237,14 @@ static Object serializeResult(const UnsafetyScoreResult &R,
                             {"translation_units", S.TranslationUnits}});
     Result["system_roots"] = std::move(Sets);
   }
+  Array Annotations;
+  for (const AnnotationRecord &A : R.Annotations) {
+    Object Obj = serializeAnnotation(A.Annotation);
+    Obj["function"] = ToJSON(A.Function);
+    Annotations.push_back(std::move(Obj));
+  }
+  if (!Annotations.empty())
+    Result["annotations"] = std::move(Annotations);
   return Result;
 }
 
@@ -1566,6 +1642,36 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
         return makeSawButExpectedError(
             SetValue, "sets of system roots sorted and unique");
       Result->SystemRoots.push_back(std::move(S));
+    }
+  }
+  if (const llvm::json::Value *V = Obj.get("annotations")) {
+    const Array *Annotations = V->getAsArray();
+    if (!Annotations)
+      return makeSawButExpectedError(*V, "an array at key 'annotations'");
+    for (const llvm::json::Value &AV : *Annotations) {
+      llvm::Expected<CheckedAnnotation> A =
+          readAnnotation(AV, Result->Files.size());
+      if (!A)
+        return A.takeError();
+      const Object *FunctionObj = AV.getAsObject()->getObject("function");
+      if (!FunctionObj)
+        return makeSawButExpectedError(
+            AV, "an annotation with an entity id at key 'function'");
+      llvm::Expected<EntityId> Function = FromJSON(*FunctionObj);
+      if (!Function)
+        return Function.takeError();
+      if (!Result->getEntity(*Function))
+        return makeSawButExpectedError(
+            AV, "an annotation of a function among 'entities'");
+      AnnotationRecord R{*Function, *A};
+      if (!Result->Annotations.empty() &&
+          std::make_tuple(Result->Annotations.back().Function,
+                          Result->Annotations.back().Annotation.key()) >=
+              std::make_tuple(R.Function, R.Annotation.key()))
+        return makeSawButExpectedError(
+            AV, "annotations sorted by function, kind and parameter, and "
+                "unique");
+      Result->Annotations.push_back(R);
     }
   }
   return std::move(Result);

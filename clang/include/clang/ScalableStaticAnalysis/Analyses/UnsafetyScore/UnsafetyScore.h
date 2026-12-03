@@ -72,9 +72,9 @@
 // pointers and references nest, a cycle counts as one more), and what a
 // conversion to `void *` hides. For each, a Lifetime obligation (the callee
 // may dereference it), a Bounds obligation (it may index it) and an Escape
-// obligation (it may store it), but no Escape obligation for a parameter the
-// type of the callee declares `noescape` (which does not keep the callee
-// from dereferencing it during the call), and only the Escape obligation for
+// obligation (it may store it), even for a parameter the type of the callee
+// declares `noescape`, which no warning checks against the functions the
+// call may reach (see Checked annotations), and only the Escape obligation for
 // the object a reference designates (a body is charged neither a
 // dereference nor indexing of a reference parameter). A null pointer
 // constant passes nothing; a `void *`, or an owner that is not a template
@@ -95,9 +95,13 @@
 // (and about the object of a member function, or the object a constructor
 // constructs, of which only the escape: the call is charged the
 // dereference, `p->f()`), decided the same way
-// (`noescape` parameters, static storage, null, what the lifetime analysis
-// or WebKit's rules prove about the outer level) and exported the same way
-// (a helper calling such a function costs as much as the call inline). Only
+// (static storage, null, what the lifetime analysis or WebKit's rules prove
+// about the outer level; not `noescape`, which nothing in the link unit
+// checks then) and exported the same way
+// (a helper calling such a function costs as much as the call inline). The
+// result of such a call that its declaration says is non-null (`_Nonnull`,
+// `returns_nonnull`) is one Null obligation of the call: no return of the
+// callee converting to it is charged. Only
 // the whole-program step knows what the link unit defines, so a translation
 // unit records them with each call of a function it does not define itself
 // (CallSite::IfUnresolved), and the whole-program step charges them only if
@@ -117,8 +121,9 @@
 // it points to is still alive, so each level of indirection of what is
 // stored (as for indirect calls) is an Escape obligation where it is stored:
 // exported if what is stored depends on a parameter (unless the parameter is
-// declared `noescape`, which promises the callers it does not escape: the
-// function is charged its escapes), decided for the outer level of a pointer
+// declared `noescape`, which promises the callers it does not escape: if the
+// annotation is checked, the function is charged its escapes, see Checked
+// annotations), decided for the outer level of a pointer
 // if it only points to objects of static storage duration, or is null
 // (Mechanism::StaticStorage), at the store or, for an exported one, at the
 // call by what the argument is. A null pointer constant, and a
@@ -285,6 +290,64 @@
 // (DeclaredNonNull, relying on Obligation::Assumes) keeps no owner invariant
 // to fall back on: if translation units see those declarations differently,
 // it is unsafe rather than trusting the class.
+//
+// Checked annotations: an annotation that changes what is charged is only
+// trusted where the warning that validates it checked it: the warning is
+// enabled at the annotated declaration (DiagnosticsEngine::isIgnored, so
+// `-Wno-...`, `#pragma clang diagnostic ignored` and clang's suppression of
+// warnings in what it calls system headers all disable it), the analysis
+// emitting it ran on the definition, and it reported nothing about the
+// declaration; nor may the score itself see the annotation violated. Each
+// translation unit defining the function records how the annotation fared
+// there (FunctionDefinition::Annotations), and the copies merge
+// (mergeAnnotationCheck): violated in any is untrusted, otherwise checked in
+// any is trusted (the definitions are the same code, and a translation unit
+// may not run the analysis at all, as an Objective-C++ one does not).
+// Otherwise its credit is withdrawn by the whole-program step, and reports
+// list it as untrusted, with why. These annotations are:
+//  - `noescape` on a parameter of a function definition, validated by
+//    -Wlifetime-safety-noescape (the lifetime safety analysis), which only
+//    sees the parameter escape through a return, into a field, a global or
+//    the object (`this`). An escape the score itself sees (a store where it
+//    outlives the function, `*out = p`, `new S{p}`, a store into a system
+//    container or into what `new` allocates, a constructor initializer, a
+//    coroutine frame; any Escape obligation depending on the parameter, at
+//    any level, but those charged for what a callee that is not known may
+//    do with its arguments) makes it violated: only escapes the score cannot
+//    be sure of are left to the promise. If trusted, the escapes of the
+//    parameter itself (Argument exports for it: its outer level, exactly)
+//    are charged in the body instead of being exported to the calls, and so
+//    are those a callee exports for an argument that forwards the parameter
+//    (charged at that call, as in the body), so that a callee the link unit
+//    defines costs what one it does not define does. What the parameter
+//    points to, and what is computed from it (Opaque exports), is not what
+//    the annotation covers: it stays exported. The extractor exports the
+//    escapes as for any parameter; the whole-program step moves them. An
+//    annotation is only recorded for a parameter on which some Escape
+//    obligation depends, or that some call forwards.
+// Annotations that nothing in the link unit can check are not trusted at
+// all: `noescape` in the type of the callee of an indirect call, and on a
+// parameter of a function the link unit does not define.
+// Other annotations need no warning:
+//  - `_Nonnull`, `nonnull` and `returns_nonnull` are paid for where values
+//    are converted to what they declare (see UnsafetyScoreNullability.h):
+//    the conversions are charged whether or not a warning checks them. The
+//    result a callee declares non-null is charged at the call where no
+//    return converting it is: one Null obligation at an indirect call whose
+//    function type declares it, and at the call of a function the link unit
+//    does not define (or a virtual call none of whose overriders it
+//    defines; see Unresolved calls). Not paid: a variable declared
+//    `_Nonnull` (`extern int *_Nonnull g;`) that no translation unit of the
+//    link unit defines, whose initialization is not seen; the summaries do
+//    not record which translation unit defines a variable;
+//  - `lifetimebound` and `lifetime_capture_by` decide nothing: the lifetime
+//    analysis credits no value a call returns, the WebKit rules the score
+//    uses do not follow `lifetimebound`, and `lifetime_capture_by` is only
+//    read on system functions (as their model), where it adds escapes;
+//  - `[[clang::unsafe_buffer_usage]]` moves Bounds obligations to the calls
+//    (ExportKind::Contract), which are charged;
+//  - owner classes (see Owner invariants) are trusted unchecked, as no
+//    warning validates them, and listed by reports for review.
 //
 //===----------------------------------------------------------------------===//
 
@@ -782,6 +845,81 @@ enum class FunctionVisibility : uint8_t {
 llvm::StringRef toString(FunctionVisibility V);
 std::optional<FunctionVisibility> visibilityFromString(llvm::StringRef Name);
 
+/// Where a declaration is, as an obligation is located: an index into
+/// UnsafetyScoreEntitySummary::Files, its line, column and expansion.
+struct DeclarationLocation {
+  unsigned File = 0;
+  unsigned Line = 0;
+  unsigned Column = 0;
+  uint64_t Expansion = 0;
+
+  auto asTuple() const { return std::tie(File, Line, Column, Expansion); }
+  bool operator==(const DeclarationLocation &O) const {
+    return asTuple() == O.asTuple();
+  }
+  bool operator<(const DeclarationLocation &O) const {
+    return asTuple() < O.asTuple();
+  }
+};
+
+/// An annotation whose credit depends on a warning checking it (see Checked
+/// annotations in the file comment).
+enum class AnnotationKind : uint8_t {
+  /// `noescape` (`[[clang::noescape]]`, `__attribute__((noescape))`) on a
+  /// parameter, checked by -Wlifetime-safety-noescape.
+  NoEscape,
+};
+
+llvm::StringRef toString(AnnotationKind K);
+std::optional<AnnotationKind> annotationKindFromString(llvm::StringRef Name);
+
+/// How the warning validating an annotation fared. The copies of a
+/// definition merge with mergeAnnotationCheck.
+enum class AnnotationCheck : uint8_t {
+  /// The warning was enabled at the declaration, its analysis ran on the
+  /// definition, and it reported nothing: the annotation is trusted.
+  Checked,
+  /// The warning was enabled, but its analysis did not run on the
+  /// definition (its CFG could not be built, or is larger than the
+  /// analysis's budget).
+  NotAnalyzed,
+  /// The warning was disabled at the declaration or the definition (or
+  /// clang does not run the analysis on it at all).
+  Disabled,
+  /// The warning reported a violation of the annotation.
+  Fired,
+  /// The score itself sees the annotation violated (for `noescape`, an
+  /// escape of the parameter it charges), whatever the warning says.
+  Violated,
+};
+
+llvm::StringRef toString(AnnotationCheck C);
+std::optional<AnnotationCheck> annotationCheckFromString(llvm::StringRef Name);
+
+/// \returns how an annotation that the copies of a definition checked as
+/// \p A and \p B fared: violated (Fired, then Violated, the worse) if
+/// either is; otherwise Checked if either is, since the copies are the same
+/// code; otherwise the worse of the two (Disabled after NotAnalyzed).
+AnnotationCheck mergeAnnotationCheck(AnnotationCheck A, AnnotationCheck B);
+
+/// An annotation of a function definition whose credit depends on a warning
+/// checking it.
+struct CheckedAnnotation {
+  AnnotationKind Kind = AnnotationKind::NoEscape;
+  /// The parameter annotated.
+  unsigned Param = 0;
+  /// Where the parameter is declared in the definition, as for Obligation.
+  DeclarationLocation At;
+  AnnotationCheck Check = AnnotationCheck::Checked;
+
+  /// The copies of a definition have one annotation per key.
+  auto key() const { return std::make_tuple(Kind, Param); }
+  bool operator==(const CheckedAnnotation &O) const {
+    return std::tie(Kind, Param, At, Check) ==
+           std::tie(O.Kind, O.Param, O.At, O.Check);
+  }
+};
+
 /// The definition of a function contributor.
 struct FunctionDefinition {
   /// Where the function is defined (the location of its name), as for
@@ -802,29 +940,18 @@ struct FunctionDefinition {
   /// call passes is charged, so a report that treats the exported API as
   /// open charges a Null obligation for each of them at the definition.
   std::vector<unsigned> TrustedParams = {};
+  /// The annotations of the definition whose credit depends on a warning
+  /// checking them, sorted by key and unique (see Checked annotations in the
+  /// file comment). A summary with any is kept even if it has nothing else,
+  /// so that how every copy of the definition fared is merged.
+  std::vector<CheckedAnnotation> Annotations = {};
 
   bool operator==(const FunctionDefinition &Other) const {
-    return std::tie(File, Line, Column, Expansion, Vis, Virtual,
-                    TrustedParams) ==
+    return std::tie(File, Line, Column, Expansion, Vis, Virtual, TrustedParams,
+                    Annotations) ==
            std::tie(Other.File, Other.Line, Other.Column, Other.Expansion,
-                    Other.Vis, Other.Virtual, Other.TrustedParams);
-  }
-};
-
-/// Where a declaration is, as an obligation is located: an index into
-/// UnsafetyScoreEntitySummary::Files, its line, column and expansion.
-struct DeclarationLocation {
-  unsigned File = 0;
-  unsigned Line = 0;
-  unsigned Column = 0;
-  uint64_t Expansion = 0;
-
-  auto asTuple() const { return std::tie(File, Line, Column, Expansion); }
-  bool operator==(const DeclarationLocation &O) const {
-    return asTuple() == O.asTuple();
-  }
-  bool operator<(const DeclarationLocation &O) const {
-    return asTuple() < O.asTuple();
+                    Other.Vis, Other.Virtual, Other.TrustedParams,
+                    Other.Annotations);
   }
 };
 
@@ -1038,7 +1165,9 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   bool empty() const {
     return Obligations.empty() && Calls.empty() && AddressTaken.empty() &&
            Views.empty() && OpenNonNull.empty() && !OwnerInvariant &&
-           !(Definition && Definition->Virtual) && !TranslationUnit;
+           !(Definition &&
+             (Definition->Virtual || !Definition->Annotations.empty())) &&
+           !TranslationUnit;
   }
 
   bool operator==(const UnsafetyScoreEntitySummary &Other) const {
@@ -1093,8 +1222,9 @@ std::optional<EntityId> mergeTrusts(Mechanism By, Mechanism IntoBy,
 /// what either does if they have the same, Obligation::Assumes), and of the
 /// functions whose address they take, their views of declarations, the
 /// declarations open to code outside the link unit and the parameters their
-/// definitions rely on. The result is sorted, so it does not depend on the
-/// order of the merges.
+/// definitions rely on, and the annotations of their definitions, each with
+/// the checks of the copies merged (mergeAnnotationCheck). The result is
+/// sorted, so it does not depend on the order of the merges.
 void mergeSummaries(UnsafetyScoreEntitySummary &Into,
                     const UnsafetyScoreEntitySummary &From);
 

@@ -1,0 +1,172 @@
+// A `noescape` parameter keeps its escapes in the body of its function only
+// if -Wlifetime-safety-noescape checked the annotation: enabled at the
+// declaration (not ignored by -Wno-..., a pragma, or clang's suppression of
+// warnings in what it calls a system header) and silent in some translation
+// unit defining the function, silent in all of them, and the score itself
+// sees no escape of the parameter it is sure of. Otherwise its escapes are
+// exported to the calls, as any parameter's, and the report lists it as
+// untrusted.
+
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore
+// DEFINE: %{report} = clang-ssaf-unsafety-report --config %t/config.yaml \
+// DEFINE:   --format=text
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %{extract} -Wlifetime-safety-noescape %t/one.cpp \
+// RUN:   --ssaf-compilation-unit-id=one --ssaf-tu-summary-file=%t/one.json \
+// RUN:   2>&1 | FileCheck %s --check-prefix=SEMA
+// RUN: %{extract} -Wlifetime-safety-noescape %t/two.cpp \
+// RUN:   --ssaf-compilation-unit-id=two --ssaf-tu-summary-file=%t/two.json
+// RUN: %{extract} -Wlifetime-safety-noescape -Wno-lifetime-safety-noescape \
+// RUN:   %t/two.cpp --ssaf-compilation-unit-id=two \
+// RUN:   --ssaf-tu-summary-file=%t/two-unchecked.json
+// RUN: %{extract} -Wlifetime-safety-noescape -x objective-c++ %t/two.cpp \
+// RUN:   --ssaf-compilation-unit-id=two --ssaf-tu-summary-file=%t/two-objc.json
+// RUN: %{extract} %t/one.cpp --ssaf-compilation-unit-id=one \
+// RUN:   --ssaf-tu-summary-file=%t/one-unchecked.json
+
+// RUN: clang-ssaf-linker %t/one.json %t/two.json -o %t/checked.lu.json
+// RUN: clang-ssaf-analyzer %t/checked.lu.json -o %t/checked.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/checked.wpa.json -o %t/checked.txt
+// RUN: FileCheck %s --check-prefix=CHECKED --input-file=%t/checked.txt
+
+// One translation unit defining `keepInline` did not check it (the warning
+// is disabled, or it is Objective-C++, where the analysis does not run), the
+// other did: it is trusted, whichever is linked first.
+// RUN: clang-ssaf-linker %t/one.json %t/two-unchecked.json \
+// RUN:   -o %t/mixed.lu.json
+// RUN: clang-ssaf-analyzer %t/mixed.lu.json -o %t/mixed.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/mixed.wpa.json -o %t/mixed.txt
+// RUN: FileCheck %s --check-prefix=CHECKED --input-file=%t/mixed.txt
+// RUN: clang-ssaf-linker %t/two-unchecked.json %t/one.json \
+// RUN:   -o %t/mixed2.lu.json
+// RUN: clang-ssaf-analyzer %t/mixed2.lu.json -o %t/mixed2.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/mixed2.wpa.json -o %t/mixed2.txt
+// RUN: diff %t/mixed.txt %t/mixed2.txt
+// RUN: clang-ssaf-linker %t/two-objc.json %t/one.json -o %t/objc.lu.json
+// RUN: clang-ssaf-analyzer %t/objc.lu.json -o %t/objc.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/objc.wpa.json -o %t/objc.txt
+// RUN: FileCheck %s --check-prefix=CHECKED --input-file=%t/objc.txt
+
+// RUN: clang-ssaf-linker %t/one-unchecked.json %t/two-unchecked.json \
+// RUN:   -o %t/unchecked.lu.json
+// RUN: clang-ssaf-analyzer %t/unchecked.lu.json -o %t/unchecked.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/unchecked.wpa.json -o %t/unchecked.txt
+// RUN: FileCheck %s --check-prefix=UNCHECKED --input-file=%t/unchecked.txt
+
+// What escapes through a callee costs the same whether the link unit defines
+// it or not.
+// RUN: %{extract} -Wlifetime-safety-noescape %t/defined.cpp \
+// RUN:   --ssaf-compilation-unit-id=defined \
+// RUN:   --ssaf-tu-summary-file=%t/defined.json
+// RUN: %{extract} -Wlifetime-safety-noescape %t/undefined.cpp \
+// RUN:   --ssaf-compilation-unit-id=undefined \
+// RUN:   --ssaf-tu-summary-file=%t/undefined.json
+// RUN: clang-ssaf-linker %t/defined.json -o %t/defined.lu.json
+// RUN: clang-ssaf-analyzer %t/defined.lu.json -o %t/defined.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/defined.wpa.json -o %t/defined.txt
+// RUN: FileCheck %s --check-prefix=CALLEE --input-file=%t/defined.txt
+// RUN: clang-ssaf-linker %t/undefined.json -o %t/undefined.lu.json
+// RUN: clang-ssaf-analyzer %t/undefined.lu.json -o %t/undefined.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/undefined.wpa.json -o %t/undefined.txt
+// RUN: FileCheck %s --check-prefix=CALLEE --input-file=%t/undefined.txt
+
+// SEMA: one.cpp:4:13: warning: parameter is marked {{.*}} but escapes
+// SEMA-NOT: warning:
+
+// `passes` and `keepInline` give their parameter to a function no
+// translation unit defines, which the warning does not see as an escape:
+// trusted, those escapes are charged in their bodies (2), not at the calls.
+// `stores` (the warning fires), `out` (the score sees it store the
+// parameter through a pointer, which the warning does not see), `ignored` (a
+// pragma ignores it) and `sysLike` (a header that claims to be a system
+// header, which the score still scores) are charged at their calls (4).
+// CHECKED:      escape 6.000 (6 unsafe)
+// CHECKED:      Trusted annotations
+// CHECKED-NEXT:   noescape keepInline param 0 at {{.*}}noescape.h:3:55: checked
+// CHECKED-NEXT:   noescape passes param 0 at {{.*}}one.cpp:3:44: checked
+// CHECKED-EMPTY:
+// CHECKED-NEXT: Untrusted annotations (credit withdrawn)
+// CHECKED-NEXT:   noescape stores param 0 at {{.*}}one.cpp:4:44: fired
+// CHECKED-NEXT:   noescape out param 0 at {{.*}}one.cpp:5:41: violated
+// CHECKED-NEXT:   noescape ignored param 0 at {{.*}}one.cpp:8:45: disabled
+// CHECKED-NEXT:   noescape sysLike param 0 at {{.*}}sys_like.h:2:52: disabled
+// CHECKED-EMPTY:
+
+// Nothing is checked without the warning: every escape is charged at the
+// calls (7, `keepInline`'s twice); what the score sees escape is violated
+// all the same.
+// UNCHECKED:      escape 7.000 (7 unsafe)
+// UNCHECKED-NOT:  Trusted annotations
+// UNCHECKED:      Untrusted annotations (credit withdrawn)
+// UNCHECKED-NEXT:   noescape keepInline param 0 at {{.*}}noescape.h:3:55: disabled
+// UNCHECKED-NEXT:   noescape passes param 0 at {{.*}}one.cpp:3:44: disabled
+// UNCHECKED-NEXT:   noescape stores param 0 at {{.*}}one.cpp:4:44: violated
+// UNCHECKED-NEXT:   noescape out param 0 at {{.*}}one.cpp:5:41: violated
+// UNCHECKED-NEXT:   noescape ignored param 0 at {{.*}}one.cpp:8:45: disabled
+// UNCHECKED-NEXT:   noescape sysLike param 0 at {{.*}}sys_like.h:2:52: disabled
+
+// Once, in `f`: at its call of `keep`, or for the call it may not reach.
+// CALLEE:      escape 1.000 (1 unsafe)
+// CALLEE:      Trusted annotations
+// CALLEE-NEXT:   noescape f param 0 at {{.*}}.cpp:3:39: checked
+
+//--- noescape.h
+int *ext(int *);
+extern int *g;
+inline void keepInline(__attribute__((noescape)) int *p) { ext(p); }
+
+//--- sys_like.h
+#pragma clang system_header
+inline void sysLike(__attribute__((noescape)) int *p) { ext(p); }
+
+//--- one.cpp
+#include "noescape.h"
+#include "sys_like.h"
+void passes(__attribute__((noescape)) int *p) { ext(p); }
+void stores(__attribute__((noescape)) int *p) { g = p; }
+void out(__attribute__((noescape)) int *p, int **o) { *o = p; }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wlifetime-safety-noescape"
+void ignored(__attribute__((noescape)) int *p) { ext(p); }
+#pragma clang diagnostic pop
+void use() {
+  int x;
+  passes(&x);
+  stores(&x);
+  int *l;
+  out(&x, &l);
+  ignored(&x);
+  keepInline(&x);
+  sysLike(&x);
+}
+
+//--- two.cpp
+#include "noescape.h"
+void other() { int y; keepInline(&y); }
+
+//--- defined.cpp
+extern int *g;
+void keep(int *q) { g = q; }
+void f(__attribute__((noescape)) int *p) { keep(p); }
+void u1() { int x; f(&x); }
+void u2() { int x; f(&x); }
+
+//--- undefined.cpp
+extern int *g;
+void keep(int *q);
+void f(__attribute__((noescape)) int *p) { keep(p); }
+void u1() { int x; f(&x); }
+void u2() { int x; f(&x); }
+
+//--- config.yaml
+version: 1

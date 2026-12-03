@@ -225,6 +225,20 @@ struct UnsafetyScoreExtractorTest : TestFixture {
   /// no definition in the link unit (CallSite::IfUnresolved), each as
   /// "callee:" and the obligation, its ordinal counted from
   /// UnresolvedOrdinalBase.
+  /// \returns the annotations of the definition of \p Name, as
+  /// "kind:param@line:column=check".
+  std::vector<std::string> annotationsOf(StringRef Name) {
+    std::vector<std::string> Result;
+    if (const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name)))
+      if (S->Definition)
+        for (const CheckedAnnotation &A : S->Definition->Annotations)
+          Result.push_back(
+              toString(A.Kind).str() + ":" + std::to_string(A.Param) + "@" +
+              std::to_string(A.At.Line) + ":" + std::to_string(A.At.Column) +
+              "=" + toString(A.Check).str());
+    return Result;
+  }
+
   std::vector<std::string> unresolvedOf(StringRef Name) {
     std::vector<std::string> Result;
     if (const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name)))
@@ -4949,14 +4963,16 @@ TEST_F(UnsafetyScoreExtractorTest, NoEscapeParametersOfIndirectCalls) {
 void calls(void (*fp)(__attribute__((noescape)) int *, int *), int *p) {
   fp(p, p);
 }
-)cpp");
-  // `noescape` keeps the callee from storing it, not from dereferencing it.
-  // That the callee may end the object it is given is the callee's own: the
-  // lifetime of what the call passes is decided by what it passes.
+)cpp",
+          {"-std=c++20", "-Wlifetime-safety-noescape"});
+  // `noescape` in the type of the callee is not trusted: no warning checks
+  // it against the functions the call may reach. That the callee may end the
+  // object it is given is the callee's own: the lifetime of what the call
+  // passes is decided by what it passes.
   EXPECT_THAT(obligationsOf("calls"),
               ElementsAre("lifetime@3:6=exported:1", "bounds@3:6=exported:1",
-                          "lifetime@3:9=exported:1", "bounds@3:9=exported:1",
-                          "escape@3:9=exported:1"));
+                          "escape@3:6=exported:1", "lifetime@3:9=exported:1",
+                          "bounds@3:9=exported:1", "escape@3:9=exported:1"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, EscapesToGlobalsAndFields) {
@@ -5061,14 +5077,145 @@ int *local() { int x; return &x; }
   EXPECT_THAT(ofCategory(obligationsOf("local"), "escape"), IsEmpty());
 }
 
-TEST_F(UnsafetyScoreExtractorTest, NoEscapeParametersAreChargedInTheBody) {
+TEST_F(UnsafetyScoreExtractorTest, NoEscapeParametersAreExported) {
   extract(R"cpp(
+int *ext(int *);
 int *g;
-void keep(__attribute__((noescape)) int *p) { g = p; }
+void keep(__attribute__((noescape)) int *p) { ext(p); }
+void store(__attribute__((noescape)) int *p) { g = p; }
 void call(int *q) { keep(q); }
 )cpp");
-  // The function promises its callers not to let it escape: it is charged.
-  EXPECT_THAT(obligationsOf("keep"), ElementsAre("escape@3:49"));
+  // The function promises its callers not to let it escape, which the
+  // whole-program step only trusts, and then charges the function, if it is
+  // checked: the extractor exports it as for any parameter, and records how
+  // the warning checking it fared; without the warning, the escape the
+  // score itself sees still violates it.
+  EXPECT_THAT(unresolvedOf("keep"),
+              testing::Contains("ext:escape@4:51=exported:0"));
+  EXPECT_THAT(annotationsOf("keep"), ElementsAre("noescape:0@4:42=disabled"));
+  EXPECT_THAT(obligationsOf("store"), ElementsAre("escape@5:50=exported:0"));
+  EXPECT_THAT(annotationsOf("store"), ElementsAre("noescape:0@5:43=violated"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NoEscapeIsCheckedByItsWarning) {
+  extract(R"cpp(
+int *g;
+int *ext(int *);
+void stores(__attribute__((noescape)) int *p) { g = p; }
+void passes(__attribute__((noescape)) int *p) { ext(p); }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wlifetime-safety-noescape"
+void ignored(__attribute__((noescape)) int *p) { ext(p); }
+#pragma clang diagnostic pop
+void several(int *a, __attribute__((noescape)) int *b,
+             __attribute__((noescape)) int *c) { ext(b); g = c; }
+template <class T> void tmpl(__attribute__((noescape)) T *p) { g = p; }
+void callsTmpl(int *q) { tmpl(q); }
+void unused(__attribute__((noescape)) int *p) { (void)*p; }
+)cpp",
+          {"-std=c++20", "-Wlifetime-safety-noescape"});
+  // Enabled where the function and the parameter are: the warning fires for
+  // a parameter stored in a global, not for one passed to a call (the
+  // escape the score sees there is then charged in the body), nor for an
+  // ignored one, whose warning is disabled where it would be emitted. Each
+  // parameter is checked on its own; an instantiation is checked as Sema
+  // analyzes it. A parameter no escape depends on, and that no call
+  // forwards, has no annotation that would change anything.
+  EXPECT_THAT(annotationsOf("stores"), ElementsAre("noescape:0@4:44=fired"));
+  EXPECT_THAT(annotationsOf("passes"), ElementsAre("noescape:0@5:44=checked"));
+  EXPECT_THAT(annotationsOf("ignored"),
+              ElementsAre("noescape:0@8:45=disabled"));
+  EXPECT_THAT(annotationsOf("several"), ElementsAre("noescape:1@10:53=checked",
+                                                    "noescape:2@11:45=fired"));
+  EXPECT_THAT(annotationsOf("tmpl"), ElementsAre("noescape:0@12:59=fired"));
+  EXPECT_THAT(annotationsOf("unused"), IsEmpty());
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NoEscapeTheScoreSeesViolated) {
+  extract(R"cpp(
+# 1 "system.h" 3
+namespace std {
+template <class T> struct vector { void push_back(const T &); T *p; };
+}
+# 6 "input.cc"
+int *g;
+int *ext(int *);
+struct S { int *m; };
+std::vector<int *> gv;
+void out(__attribute__((noescape)) int *p, int **o) { *o = p; }
+void heap(__attribute__((noescape)) int *p) { new S{p}; }
+void push(__attribute__((noescape)) int *p) { gv.push_back(p); }
+void inner(__attribute__((noescape)) int **pp) { g = *pp; }
+void fresh(__attribute__((noescape)) int *p) { int **o = new int *; *o = p; }
+void ignored(__attribute__((noescape)) int *p) { g = p; }
+void indirect(__attribute__((noescape)) int *p, void (*f)(int *)) { f(p); }
+void forwards(__attribute__((noescape)) int *p) { ext(p); }
+)cpp",
+          {"-std=c++20", "-Wlifetime-safety-noescape"});
+  // The warning only sees a parameter escape through a return, into a
+  // field, a global or the object. Any other escape the score itself is sure
+  // of (a store through a pointer, into what `new` allocates, into a system
+  // container, of what the parameter points to) makes the annotation
+  // violated, whatever the warning says. What a callee that is not known may
+  // do with its arguments is left to the promise.
+  EXPECT_THAT(annotationsOf("out"), ElementsAre("noescape:0@11:41=violated"));
+  EXPECT_THAT(annotationsOf("heap"), ElementsAre("noescape:0@12:42=violated"));
+  EXPECT_THAT(annotationsOf("push"), ElementsAre("noescape:0@13:42=violated"));
+  EXPECT_THAT(annotationsOf("inner"), ElementsAre("noescape:0@14:44=violated"));
+  EXPECT_THAT(annotationsOf("fresh"), ElementsAre("noescape:0@15:43=violated"));
+  EXPECT_THAT(annotationsOf("indirect"),
+              ElementsAre("noescape:0@17:46=checked"));
+  EXPECT_THAT(annotationsOf("forwards"),
+              ElementsAre("noescape:0@18:46=checked"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NonNullResultsOfFunctionsNotDefinedHere) {
+  extract(R"cpp(
+int *_Nonnull declared();
+int *attributed() __attribute__((returns_nonnull));
+int *_Nonnull defined() { static int x; return &x; }
+int *nullable();
+int use() { return *declared() + *attributed() + *defined() + *nullable(); }
+)cpp");
+  // Nothing in the translation unit converts what a function it does not
+  // define returns: if the link unit does not define it either, its call is
+  // charged one Null obligation, as a conversion. The dereferences trust
+  // the declarations.
+  EXPECT_THAT(unresolvedOf("use"),
+              ElementsAre("declared:null@6:21", "attributed:null@6:35"));
+  EXPECT_THAT(ofCategory(obligationsOf("use"), "null"),
+              ElementsAre("null@6:20=declared-non-null",
+                          "null@6:34=declared-non-null",
+                          "null@6:50=declared-non-null", "null@6:63"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NonNullResultsOfIndirectCalls) {
+  extract(R"cpp(
+int *_Nonnull (*fp)();
+int *(*nullable)();
+int use() { return *fp() + *nullable(); }
+)cpp");
+  // No return converts to what the type of an indirect callee declares: the
+  // call is charged it (its dereference trusts it).
+  EXPECT_THAT(ofCategory(obligationsOf("use"), "null"),
+              ElementsAre("null@4:21", "null@4:28"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NoEscapeOfLargeFunctionsIsNotAnalyzed) {
+  extract(R"cpp(
+int *g;
+int *ext(int *);
+void big(__attribute__((noescape)) int *p, int n) {
+  if (n) g = nullptr;
+  if (n > 1) g = nullptr;
+  ext(p);
+}
+)cpp",
+          {"-std=c++20", "-Wlifetime-safety-noescape", "-Xclang",
+           "-lifetime-safety-max-cfg-blocks=2"});
+  // The analysis skips a function whose CFG is larger than its budget.
+  EXPECT_THAT(annotationsOf("big"),
+              ElementsAre("noescape:0@4:41=not-analyzed"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ArgumentsOutlivingAnyStorage) {
@@ -5411,7 +5558,8 @@ void calls(int *q, O &o, O *po) {
   // arguments is recorded with the call, as an indirect call charges it,
   // for the whole-program step to charge if the link unit does not define
   // it either: a parameter's (exported), the object a reference designates
-  // (only its escape, nothing for `noescape`), the address of a global
+  // (only its escape), a `noescape` parameter's (whose annotation nothing in
+  // the link unit checks then), the address of a global
   // (alive and outliving anything), the object of a member function (only
   // its escape). Nothing for a callee defined here, nor for a system one.
   EXPECT_THAT(
@@ -5422,12 +5570,12 @@ void calls(int *q, O &o, O *po) {
           "declared:escape@12:12=exported:0", "declared:lifetime@12:15=opaque",
           "declared:bounds@12:15=opaque", "declared:escape@12:15",
           "declared:escape@12:15#1=opaque", "declared:lifetime@12:22",
-          "declared:bounds@12:22", "declared:lifetime@13:12=static-storage",
-          "declared:bounds@13:12", "declared:escape@13:12=static-storage",
-          "declared:lifetime@13:16", "declared:bounds@13:16",
-          "declared:escape@13:16", "declared:escape@13:16#1",
-          "O::m:escape@16:3=exported:1", "O::m:lifetime@16:7",
-          "O::m:bounds@16:7", "O::m:escape@16:7",
+          "declared:bounds@12:22", "declared:escape@12:22",
+          "declared:lifetime@13:12=static-storage", "declared:bounds@13:12",
+          "declared:escape@13:12=static-storage", "declared:lifetime@13:16",
+          "declared:bounds@13:16", "declared:escape@13:16",
+          "declared:escape@13:16#1", "O::m:escape@16:3=exported:1",
+          "O::m:lifetime@16:7", "O::m:bounds@16:7", "O::m:escape@16:7",
           "O::v:escape@17:3=exported:2"));
   EXPECT_THAT(callsOf("calls"), testing::Contains("direct:defined@14:3"));
 }

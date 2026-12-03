@@ -87,6 +87,20 @@
 // nothing relies on it any more. These are charged where they are, not at
 // the mismatching call or store, which the summaries do not locate.
 //
+// Checked annotations (see UnsafetyScore.h): for a parameter declared
+// `noescape` whose annotation is trusted (FunctionDefinition::Annotations
+// merged to AnnotationCheck::Checked), the Escape obligations the function
+// exports as the parameter's very value (Argument exports for it) are
+// charged in its body instead, before anything propagates, and what a call
+// forwarding the parameter brings in Escape Argument exports does not
+// propagate to it either: it is charged at that call (with what the
+// argument decides), as an escape in the body would be. So a callee the link
+// unit defines costs the same as one it does not define (whose escapes the
+// call records as the caller's, CallSite::IfUnresolved). What the parameter
+// points to, and Opaque exports, stay exported, as do the escapes of an
+// annotation that is not trusted. Every such annotation is listed
+// (UnsafetyScoreResult::Annotations) for reports.
+//
 // Virtual calls: a call that may reach the overriders of the method it names
 // charges the sum of what the methods of its override family
 // (VirtualMethodFamilyAnalysisResult::MethodFamilies) that have a definition
@@ -415,6 +429,21 @@ struct SystemRootSet {
   }
 };
 
+/// An annotation of a function definition whose credit depends on a warning
+/// checking it, as the definitions of the link unit checked it together
+/// (FunctionDefinition::Annotations, merged across translation units).
+struct AnnotationRecord {
+  /// The function whose definition is annotated; UnsafetyScoreResult names
+  /// it.
+  EntityId Function;
+  /// With At.File an index into UnsafetyScoreResult::Files.
+  CheckedAnnotation Annotation;
+
+  bool operator==(const AnnotationRecord &O) const {
+    return Function == O.Function && Annotation == O.Annotation;
+  }
+};
+
 struct UnsafetyScoreResult final : AnalysisResult {
   static AnalysisName analysisName() {
     return AnalysisName("UnsafetyScoreResult");
@@ -431,8 +460,8 @@ struct UnsafetyScoreResult final : AnalysisResult {
   std::vector<std::vector<EntityId>> Owners;
 
   /// The entities that own charges, are their callees, are in their Through
-  /// sets, export their Sources or are trusted by them, and that have a
-  /// summary, sorted by id.
+  /// sets, export their Sources, are trusted by them or have Annotations,
+  /// and that have a summary, sorted by id.
   std::vector<ChargedEntity> Entities;
 
   /// The sets of sources the charges share (ChargedObligation::Sources),
@@ -447,6 +476,12 @@ struct UnsafetyScoreResult final : AnalysisResult {
   /// if they did not all trust the same code. The translation units are
   /// counted by their marker entities (TranslationUnitMarkerUSR).
   std::vector<SystemRootSet> SystemRoots;
+
+  /// The annotations of the function definitions of the link unit whose
+  /// credit depends on a warning checking them, trusted (Checked) or not,
+  /// sorted by function, then by key. What an untrusted one would have
+  /// discharged is charged.
+  std::vector<AnnotationRecord> Annotations;
 
   /// The most functions a Through set lists, and the most origins the
   /// counts of a parameter are decomposed by.
@@ -473,7 +508,8 @@ struct UnsafetyScoreResult final : AnalysisResult {
   bool operator==(const UnsafetyScoreResult &O) const {
     return Files == O.Files && Counts == O.Counts && Owners == O.Owners &&
            Entities == O.Entities && Sources == O.Sources &&
-           Charges == O.Charges && SystemRoots == O.SystemRoots;
+           Charges == O.Charges && SystemRoots == O.SystemRoots &&
+           Annotations == O.Annotations;
   }
 };
 

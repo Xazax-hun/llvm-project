@@ -771,6 +771,81 @@ TEST_F(UnsafetyScoreAnalysisTest, EscapesIntoTheObjectAreDecidedByItsStorage) {
   EXPECT_EQ(unsafe(Escape, AtCall), 2u);
 }
 
+TEST_F(UnsafetyScoreAnalysisTest, CheckedNoEscapeKeepsEscapesInTheBody) {
+  auto Annotate = [&](llvm::StringRef Fn, unsigned Param,
+                      AnnotationCheck Check) {
+    CheckedAnnotation A;
+    A.Param = Param;
+    A.At = {0, 50, 1, 0};
+    A.Check = Check;
+    summary(Fn).Definition->Annotations.push_back(A);
+  };
+  // checked(noescape p, q), unchecked(noescape p) and fired(noescape p)
+  // store p; checked also stores what it computes from p and q.
+  exported("checked", Escape, 1, 0);
+  exported("checked", Escape, 2, std::nullopt, ExportKind::Opaque, {0, 1});
+  exported("checked", Lifetime, 3, 0);
+  Annotate("checked", 0, AnnotationCheck::Checked);
+  exported("unchecked", Escape, 4, 0);
+  Annotate("unchecked", 0, AnnotationCheck::Disabled);
+  exported("fired", Escape, 5, 0);
+  Annotate("fired", 0, AnnotationCheck::Fired);
+  for (llvm::StringRef Callee : {"checked", "unchecked", "fired"})
+    call("use", Callee, 10 + Callee.size());
+  // The promise kept, the escape of p itself is the body's; what is
+  // computed from p and q (an Opaque export) is not what the annotation
+  // covers, and the dereference is exported as before. The others' callers
+  // are charged.
+  EXPECT_EQ(charges(),
+            (Charges{"body:escape@1", "call@15#0 [escape=1]",
+                     "call@17 [escape-opaque=1]", "call@17#0 [lifetime=1]",
+                     "call@19#0 [escape=1]"}));
+  ASSERT_EQ(R.Annotations.size(), 3u);
+  EXPECT_EQ(R.Annotations[0].Function, entity("checked"));
+  EXPECT_EQ(R.Annotations[1].Annotation.Check, AnnotationCheck::Disabled);
+  EXPECT_NE(R.getEntity(entity("fired")), nullptr);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, CheckedNoEscapeKeepsEscapesOfItsCallees) {
+  CheckedAnnotation A;
+  A.At = {0, 50, 1, 0};
+  // defined(noescape p) { keep(p); }, keep storing its parameter and
+  // dereferencing it; undefined(noescape p) { unknown(p); }, whose call
+  // records the escape as the caller's export in case unknown has no
+  // definition.
+  for (llvm::StringRef Fn : {"defined", "undefined"})
+    summary(Fn).Definition->Annotations.push_back(A);
+  exported("keep", Escape, 1, 0);
+  exported("keep", Lifetime, 2, 0);
+  call("defined", "keep", 10, {forwards(0, 0)});
+  Obligation Unresolved{Escape, 0, 20, 1, UnresolvedOrdinalBase};
+  Unresolved.By = Mechanism::Exported;
+  Unresolved.Param = 0;
+  call("undefined", "unknown", 20).IfUnresolved.push_back(Unresolved);
+  for (llvm::StringRef Fn : {"defined", "undefined"})
+    for (unsigned I = 0; I < 2; ++I)
+      call("use", Fn, Fn.size() * 10 + I);
+  // Either way the escape is charged once, in the function trusting its
+  // parameter (at its call of keep, or as its body's); the dereference keep
+  // exports is still its callers'.
+  EXPECT_EQ(charges(),
+            (Charges{"body:escape@20.1073741824", "call@10#0 [escape=1]",
+                     "call@70#0 [lifetime=1]", "call@71#0 [lifetime=1]"}));
+  EXPECT_EQ(unsafe(Escape, AtCall) + unsafe(Escape, ChargeOrigin::Body), 2u);
+}
+
+TEST(UnsafetyScoreResultTest, AnnotationChecksOfCopiesMerge) {
+  using C = AnnotationCheck;
+  // A violation anywhere withdraws the credit; otherwise a check anywhere
+  // gives it (an Objective-C++ translation unit never runs the analysis).
+  EXPECT_EQ(mergeAnnotationCheck(C::Checked, C::Disabled), C::Checked);
+  EXPECT_EQ(mergeAnnotationCheck(C::NotAnalyzed, C::Checked), C::Checked);
+  EXPECT_EQ(mergeAnnotationCheck(C::Checked, C::Fired), C::Fired);
+  EXPECT_EQ(mergeAnnotationCheck(C::Violated, C::Checked), C::Violated);
+  EXPECT_EQ(mergeAnnotationCheck(C::Fired, C::Violated), C::Violated);
+  EXPECT_EQ(mergeAnnotationCheck(C::NotAnalyzed, C::Disabled), C::Disabled);
+}
+
 TEST_F(UnsafetyScoreAnalysisTest, DeepChainIsLinear) {
   // f0 calls f1 ... calls fN, each exporting one dereference and forwarding
   // its parameter: the call of f0 is charged N + 1 dereferences, from one row
