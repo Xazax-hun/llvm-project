@@ -95,7 +95,7 @@ int64_t UnsafetyScoreReport::Change::delta() const {
 /// The credit of the conditional mechanisms in \p S.
 static uint64_t conditionalCredit(const ScoreSection &S) {
   uint64_t Total = 0;
-  for (Mechanism M : {Mechanism::WebKitRefCounted, Mechanism::WebKitChecked})
+  for (Mechanism M : ConditionalMechanisms)
     for (Verdict V : {Verdict::Discharged, Verdict::Trapped})
       addTo(Total, S.credit((toString(V) + ":" + toString(M)).str()));
   return Total;
@@ -121,8 +121,6 @@ static bool matchesScope(const ScorePattern &P, llvm::StringRef Name) {
 namespace {
 
 constexpr llvm::StringLiteral Unassigned = "(unassigned)";
-constexpr Mechanism ConditionalMechanisms[] = {Mechanism::WebKitRefCounted,
-                                               Mechanism::WebKitChecked};
 /// How many warnings of one kind are given, and how many names an allowlist
 /// entry shows.
 constexpr size_t MaxWarnings = 20;
@@ -227,13 +225,14 @@ private:
     return std::nullopt;
   }
 
-  /// \returns whether the entry \p E matches every function the part of
-  /// \p Ch the callee does not export itself comes from.
-  bool coversThrough(const ChargedObligation &Ch, unsigned E) const {
+  /// \returns whether every function the part of \p Ch the callee does not
+  /// export itself comes from matches an entry that covers it.
+  bool coversThrough(const ChargedObligation &Ch, Covers Cover) const {
     if (Ch.ThroughTruncated || !Ch.Through)
       return false;
     return llvm::all_of(R.Owners[*Ch.Through], [&](EntityId Id) {
-      return llvm::is_contained(entriesOf(Id), E);
+      return llvm::any_of(entriesOf(Id),
+                          [&](unsigned E) { return Cover(C.Allowlist[E]); });
     });
   }
 
@@ -329,8 +328,9 @@ void ReportBuilder::matchAllowlist() {
       llvm::append_range(Matched, Scopes.find(Scope)->second);
     };
     if (E.Name.isLiteral()) {
-      if (Scopes.count(E.Name.text()))
-        AddScope(E.Name.text());
+      // Without its escapes, as `WTF::RefPtr::operator\*`.
+      if (Scopes.count(E.Name.literalPrefix()))
+        AddScope(E.Name.literalPrefix());
     } else {
       llvm::StringRef Prefix = E.Name.literalPrefix();
       for (auto It = llvm::lower_bound(Sorted, Prefix);
@@ -377,7 +377,7 @@ void ReportBuilder::matchAllowlist() {
 
 void ReportBuilder::rankCost(const FileInfo &F, const std::string &Function,
                              uint64_t Unsafe, uint64_t Penalty) {
-  if (F.Excluded || !Penalty)
+  if (F.Excluded || (!Penalty && !Unsafe))
     return;
   for (auto [Map, Key] :
        {std::pair{&FileCosts, &F.Rel}, std::pair{&FunctionCosts, &Function}}) {
@@ -449,10 +449,12 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
     if (Entry) {
       Allowed = P.Count;
     } else if (HasCallee) {
+      uint64_t All =
+          P.Count > P.Own && coversThrough(Ch, Cover) ? P.Count : P.Own;
       for (unsigned E : entriesOf(*Ch.Callee))
         if (Cover(C.Allowlist[E])) {
           Entry = E;
-          Allowed = P.Count > P.Own && coversThrough(Ch, E) ? P.Count : P.Own;
+          Allowed = All;
           break;
         }
     }
@@ -494,7 +496,9 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
   Out.SectionFingerprints = C.SectionFingerprints;
   Out.RootAsWritten = C.RootAsWritten;
   Out.Weight = C.Weight;
-  Out.OpenApiAll = C.Api.All;
+  Out.OpenApi = C.Api.All                                          ? "open"
+                : !C.Api.Paths.empty() || !C.Api.Functions.empty() ? "partial"
+                                                                   : "closed";
   for (const UnsafetyScoreConfig::Family &Fam : C.Conditional)
     Out.InForce.push_back(toString(Fam.By).str());
 
@@ -537,20 +541,27 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
                                    "' of " + toString(Fam.By).str() +
                                    " matches no file of the link unit");
     for (const auto &[Source, Lines] : Fam.Expectations) {
-      size_t Matched = 0;
-      for (const UnsafetyScoreConfig::ExpectedFile &E : Lines) {
-        if (RelPaths.contains(E.Path)) {
-          ++Matched;
-          continue;
-        }
-        warn("expectations", Source + ":" + std::to_string(E.Line) + ": '" +
-                                 E.Path + "' matches no file of the link unit");
+      size_t Matched = llvm::count_if(
+          Lines, [&](const UnsafetyScoreConfig::ExpectedFile &E) {
+            return RelPaths.contains(E.Path);
+          });
+      if (!Lines.empty() && !Matched) {
+        if (!Lines.front().Optional)
+          return llvm::createStringError(
+              "no path that the expectations file '%s' lists (e.g. '%s') is "
+              "a file of the link unit; is its prefix right?",
+              Source.c_str(), Lines.front().Path.c_str());
+        // A configuration shared by link units lists the expectations files
+        // of others.
+        warn("expectations", "no path that the optional expectations file '" +
+                                 Source + "' lists is a file of the link unit");
+        continue;
       }
-      if (!Lines.empty() && !Matched)
-        return llvm::createStringError(
-            "no path that the expectations file '%s' lists (e.g. '%s') is a "
-            "file of the link unit; is its prefix right?",
-            Source.c_str(), Lines.front().Path.c_str());
+      for (const UnsafetyScoreConfig::ExpectedFile &E : Lines)
+        if (!RelPaths.contains(E.Path))
+          warn("expectations", Source + ":" + std::to_string(E.Line) + ": '" +
+                                   E.Path +
+                                   "' matches no file of the link unit");
     }
   }
   for (const ScorePattern &P : C.Exclude)
@@ -746,7 +757,8 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
                 {"root", R.RootAsWritten},
                 {"weights", weightsToJSON(R.Weight)},
                 {"conditional_in_force", strings(R.InForce)},
-                {"open_api", R.OpenApiAll}};
+                {"open_api", R.OpenApi == "open"},
+                {"open_api_scope", R.OpenApi}};
 
   Array Components;
   for (const UnsafetyScoreReport::Component &C : R.Components)
@@ -902,7 +914,7 @@ static uint64_t creditUnder(const ScoreSection &S,
 
 static std::vector<std::string> conditionalOutcomes() {
   std::vector<std::string> Out;
-  for (Mechanism M : {Mechanism::WebKitRefCounted, Mechanism::WebKitChecked})
+  for (Mechanism M : ConditionalMechanisms)
     for (Verdict V : {Verdict::Discharged, Verdict::Trapped})
       Out.push_back((toString(V) + ":" + toString(M)).str());
   return Out;
@@ -1005,6 +1017,12 @@ llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
   for (const UnsafetyScoreReport::AllowlistCredit &A : R.Allowlist)
     D.Allowlist[A.Key].After = A.Penalty;
 
+  if (Rescored && Rescored->Fingerprint != D.BaselineFingerprint) {
+    R.Warnings.push_back("the baseline configuration is not the one the "
+                         "baseline report was computed with; the change is "
+                         "estimated");
+    Rescored = nullptr;
+  }
   if (Rescored) {
     // Exact: the current code under both configurations.
     D.Exact = true;
@@ -1027,12 +1045,17 @@ llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
     if (!D.WeightsChanged)
       return Now;
     uint64_t AtCurrent = creditUnder(R.Total, Prefixes, R.Weight);
-    return Now - std::min(Now, AtCurrent) +
-           creditUnder(R.Total, Prefixes, *BaselineWeights);
+    return llvm::SaturatingAdd(
+        Now - std::min(Now, AtCurrent),
+        creditUnder(R.Total, Prefixes, *BaselineWeights));
   };
   auto Attribute = [&](llvm::StringRef Name, int64_t Part) {
     D.Attribution[Name.str()] = Part;
-    Rest -= Part;
+    int64_t Diff;
+    if (llvm::SubOverflow(Rest, Part, Diff))
+      Diff = Part > 0 ? std::numeric_limits<int64_t>::min()
+                      : std::numeric_limits<int64_t>::max();
+    Rest = Diff;
   };
   if (D.WeightsChanged)
     Attribute("weights",
@@ -1159,7 +1182,7 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
   OS << "  configuration " << llvm::StringRef(R.Fingerprint).take_front(16)
      << ", conditional mechanisms in force: "
      << (R.InForce.empty() ? std::string("none") : llvm::join(R.InForce, ", "))
-     << ", exported API: " << (R.OpenApiAll ? "open" : "closed") << "\n";
+     << ", exported API: " << R.OpenApi << "\n";
   for (const std::string &W : R.Warnings)
     OS << "warning: " << W << "\n";
   OS << "\nTotal\n";
@@ -1208,8 +1231,9 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
        << Points{D->Penalty.After} << ")\n";
     if (D->ConfigChanged)
       OS << "  the configuration changed: "
-         << (D->ChangedSections.empty() ? std::string("(expectations files)")
-                                        : llvm::join(D->ChangedSections, ", "))
+         << (D->ChangedSections.empty()
+                 ? std::string("(formatting or allowlist metadata)")
+                 : llvm::join(D->ChangedSections, ", "))
          << "\n";
     if (D->WeightsChanged)
       OS << "  the weights changed\n";

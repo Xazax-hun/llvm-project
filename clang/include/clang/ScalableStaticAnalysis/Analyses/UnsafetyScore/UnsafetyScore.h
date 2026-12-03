@@ -198,9 +198,10 @@ enum class ExportKind : uint8_t {
   /// Likewise, but what the call knows about the argument does not decide
   /// it: the operand is computed from the parameter in another way (loaded
   /// through it, converted from an integer, a union passed by value, say),
-  /// or from a capture of the lambda (no parameter), or, for a Lifetime
-  /// obligation, the function is a coroutine or may end the object before
-  /// the dereference. A call is charged it unless it forwards it.
+  /// or from several parameters or the captures of the lambda
+  /// (Obligation::Params), or, for a Lifetime obligation, the function is a
+  /// coroutine or may end the object before the dereference. A call is
+  /// charged it unless it forwards (one of) what it depends on.
   Opaque,
   /// A Bounds obligation, without a parameter, of a function annotated
   /// `[[clang::unsafe_buffer_usage]]`. The attribute is the contract that
@@ -215,6 +216,10 @@ std::optional<ExportKind> exportKindFromString(llvm::StringRef Name);
 
 /// \returns the verdict that \p M decides.
 Verdict getVerdict(Mechanism M);
+
+/// The conditional mechanisms: their checkers run in a separate build.
+inline constexpr Mechanism ConditionalMechanisms[] = {
+    Mechanism::WebKitRefCounted, Mechanism::WebKitChecked};
 
 /// \returns whether \p M is conditional: whether it is in force cannot be
 /// known when the summary is extracted, e.g. because it is a checker that runs
@@ -274,6 +279,11 @@ struct Obligation {
   /// and for Opaque, unless it depends on several or on lambda captures.
   /// ImplicitObjectParam for a Cast or Union obligation about `this`.
   std::optional<unsigned> Param = std::nullopt;
+  /// For an Opaque export without a Param, the parameters it depends on,
+  /// sorted, ImplicitObjectParam standing for `this` or the captures of a
+  /// lambda: a call that forwards none of them is charged it. Empty
+  /// otherwise.
+  std::vector<unsigned> Params = {};
   /// Identifies the chain of macro expansions the operation comes from (see
   /// getExpansionKey), 0 if it is not in a macro. With the location and the
   /// ordinal, it makes the key of an obligation: the same in every
@@ -295,10 +305,10 @@ struct Obligation {
 
   bool operator==(const Obligation &Other) const {
     return std::tie(Category, File, Line, Column, Ordinal, By, Conditional,
-                    Export, Param, Expansion) ==
+                    Export, Param, Params, Expansion) ==
            std::tie(Other.Category, Other.File, Other.Line, Other.Column,
                     Other.Ordinal, Other.By, Other.Conditional, Other.Export,
-                    Other.Param, Other.Expansion);
+                    Other.Param, Other.Params, Other.Expansion);
   }
 };
 

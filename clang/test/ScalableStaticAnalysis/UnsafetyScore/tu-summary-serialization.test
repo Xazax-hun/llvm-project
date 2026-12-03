@@ -135,6 +135,14 @@
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARGUMENT-WITHOUT-PARAM
 // CHECK-ARGUMENT-WITHOUT-PARAM: but expected an argument export with a parameter, or a bounds contract export without one
 
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-opaque-without-params.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-OPAQUE-WITHOUT-PARAMS
+// CHECK-OPAQUE-WITHOUT-PARAMS: but expected an opaque export with a key 'param' or 'params'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-params-unsorted.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-PARAMS-UNSORTED
+// CHECK-PARAMS-UNSORTED: saw 0 but expected a parameter index greater than the previous one
+
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-contract-with-param.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-CONTRACT-WITH-PARAM
 // CHECK-CONTRACT-WITH-PARAM: but expected an argument export with a parameter, or a bounds contract export without one

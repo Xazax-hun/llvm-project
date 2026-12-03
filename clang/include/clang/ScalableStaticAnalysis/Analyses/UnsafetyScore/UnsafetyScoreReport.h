@@ -27,6 +27,7 @@
 //       expectations:              # files listing one path per line
 //         - file: Source/WebCore/SaferCPPExpectations/UncountedExpectations
 //           prefix: Source/WebCore/  # what the paths it lists are under
+//           optional: false  # true: it may list only other link units' files
 //   open_api:                      # whether api-fallback charges count
 //     all: false
 //     paths: [ "Source/WebKit/UIProcess/API/**" ]
@@ -59,9 +60,10 @@
 // configuration if it has none. The report warns about the lines of
 // expectations files, `excluded_files` and `exclude` patterns that match no
 // file of the link unit, and fails if no line of an expectations file does
-// (its prefix is probably wrong). A file belongs to the component whose
-// matching pattern has the longest literal prefix (the first one declared
-// on a tie, with a warning).
+// (its prefix is probably wrong), unless it is `optional` (a configuration
+// shared by link units lists the expectations files of all). A file belongs
+// to the component whose matching pattern has the longest literal prefix
+// (the first one declared on a tie, with a warning).
 //
 // The configuration is fingerprinted (SHA-256 of the file and of the
 // expectations files it reads, and of each section: the root as written,
@@ -201,6 +203,9 @@ struct UnsafetyScoreConfig {
     std::string Path;
     std::string Source;
     unsigned Line = 0;
+    /// Whether the expectations file it is listed in is optional: it may
+    /// list only files of other link units.
+    bool Optional = false;
   };
 
   struct Family {
@@ -392,7 +397,9 @@ struct UnsafetyScoreReport {
   std::string RootAsWritten;
   UnsafetyScoreConfig::Weights Weight;
   std::vector<std::string> InForce;
-  bool OpenApiAll = false;
+  /// How much of the exported API is open: "closed", "partial" (some paths
+  /// or functions) or "open".
+  std::string OpenApi = "closed";
 
   ScoreSection Total;
   ScoreSection Excluded;

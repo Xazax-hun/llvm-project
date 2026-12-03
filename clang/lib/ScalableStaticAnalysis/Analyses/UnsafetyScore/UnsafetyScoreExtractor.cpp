@@ -1502,6 +1502,14 @@ private:
           O.Export == ExportKind::Argument &&
           (Coroutine || MayBeEnded(*O.Param)))
         O.Export = ExportKind::Opaque;
+      // A call forwarding none of the parameters (or captures) it depends on
+      // decides it: its caller provides none of them.
+      if (!O.Param) {
+        for (unsigned I : From.Params.set_bits())
+          O.Params.push_back(I == FD.getNumParams() ? ImplicitObjectParam : I);
+        if (From.Closure && !llvm::is_contained(O.Params, ImplicitObjectParam))
+          O.Params.push_back(ImplicitObjectParam);
+      }
     };
     for (auto [Site, Pointer, Index] : LifetimeObligations)
       Export(Index, Origins.trace(Pointer));
@@ -1652,8 +1660,22 @@ private:
       Def.Vis = FunctionVisibility::Internal;
       break;
     case GVA_AvailableExternally:
-    case GVA_DiscardableODR:
       Def.Vis = FunctionVisibility::Discardable;
+      break;
+    case GVA_DiscardableODR:
+      // An inline function of a header may be called by code that includes
+      // the header outside the link unit, unless it is hidden (or local to a
+      // function). An implicit instantiation is that code's own: one API
+      // copy for each instantiation would make the cost of a template that
+      // of how often the link unit instantiates it.
+      Def.Vis = !SM.isInMainFile(SM.getExpansionLoc(FD->getLocation())) &&
+                        FD->isExternallyVisible() &&
+                        FD->getVisibility() != HiddenVisibility &&
+                        !FD->getParentFunctionOrMethod() &&
+                        FD->getTemplateSpecializationKind() !=
+                            TSK_ImplicitInstantiation
+                    ? FunctionVisibility::External
+                    : FunctionVisibility::Discardable;
       break;
     case GVA_StrongExternal:
     case GVA_StrongODR:

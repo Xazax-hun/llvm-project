@@ -23,6 +23,7 @@
 #include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
@@ -53,12 +54,13 @@ llvm::StringRef ssaf::toString(ChargeOrigin O) {
 }
 
 std::optional<ChargeOrigin> ssaf::chargeOriginFromString(llvm::StringRef Name) {
-  for (ChargeOrigin O :
-       {ChargeOrigin::Body, ChargeOrigin::Call, ChargeOrigin::BodyFallback,
-        ChargeOrigin::ApiFallback, ChargeOrigin::IndirectCall})
-    if (toString(O) == Name)
-      return O;
-  return std::nullopt;
+  return llvm::StringSwitch<std::optional<ChargeOrigin>>(Name)
+      .Case("body", ChargeOrigin::Body)
+      .Case("call", ChargeOrigin::Call)
+      .Case("body-fallback", ChargeOrigin::BodyFallback)
+      .Case("api-fallback", ChargeOrigin::ApiFallback)
+      .Case("indirect-call", ChargeOrigin::IndirectCall)
+      .Default(std::nullopt);
 }
 
 ObligationCategory ExportCounts::getCategory(Slot S) {
@@ -280,6 +282,12 @@ struct Call {
   std::vector<CallArgument> Arguments;
 };
 
+/// The parameters an export depends on (Obligation::Params), sorted.
+using ParamSet = std::vector<unsigned>;
+/// Exports that depend on no single parameter, by the parameters they depend
+/// on: none for Contract exports.
+using NoParamExports = std::map<ParamSet, ExportCounts>;
+
 struct Function {
   explicit Function(EntityId Id) : Id(Id) {}
 
@@ -288,8 +296,8 @@ struct Function {
   std::optional<FunctionDefinition> Definition;
   /// The exported obligations that depend on each parameter.
   std::map<unsigned, ExportCounts> Own;
-  /// Those that depend on no single parameter, and Contract exports.
-  ExportCounts NoParam;
+  /// Those that depend on several parameters, and Contract exports.
+  NoParamExports NoParam;
   std::vector<Call> Calls;
   /// As the summary names it, with NameFile an index into the files of the
   /// link unit.
@@ -331,9 +339,6 @@ public:
     Union.erase(llvm::unique(Union), Union.end());
     return intern(std::move(Union));
   }
-
-  /// Adds \p Set, known to be new.
-  void push_back(std::vector<EntityId> Set) { Added.push_back(std::move(Set)); }
 
   std::vector<std::vector<EntityId>> takeAdded() { return std::move(Added); }
 
@@ -462,7 +467,7 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       if (Slot) {
         ExportCounts &Counts = O.Param && O.Export != ExportKind::Contract
                                    ? F.Own[*O.Param]
-                                   : F.NoParam;
+                                   : F.NoParam[O.Params];
         ++Counts[*Slot];
         continue;
       }
@@ -537,8 +542,22 @@ private:
   void buildParameterGraph();
   void propagate();
   void findThrough();
+  void propagateNoParam();
   void chargeCalls();
   void chargeFallbacks();
+
+  /// \returns whether the edge \p E of the parameter graph brings something
+  /// its source node does not decide.
+  bool carries(const Edge &E) const;
+
+  /// Adds to \p Charged what of the exports \p Exports of a callee a call
+  /// with the arguments \p Args is charged: what depends on none of the
+  /// parameters an argument forwards; the rest, if \p Moved is set, to
+  /// \p Moved, by the parameters of the caller forwarded (whose `this` only
+  /// takes the exports that isExportedForObject).
+  static void splitNoParam(llvm::ArrayRef<CallArgument> Args,
+                           const NoParamExports &Exports, ExportCounts &Charged,
+                           NoParamExports *Moved);
 
   unsigned newNode() {
     Own.emplace_back();
@@ -606,6 +625,16 @@ private:
   std::vector<std::vector<Edge>> Edges;
   /// The counts of the charges: first those of the nodes, once propagated.
   std::vector<ExportCounts> Rows;
+  /// Indexed like Graph.Functions: what depends on no single parameter of
+  /// the function, its own and what the calls of the functions it forwards
+  /// some of those parameters to bring (as if they were inlined, where it
+  /// would depend on its parameters), transitively, by the parameters of the
+  /// function it depends on; the functions it comes from, as an index into
+  /// ThroughSets; the component of the graph of the calls forwarding some
+  /// parameter.
+  std::vector<NoParamExports> NoParamRows;
+  std::vector<unsigned> NoParamThrough;
+  std::vector<unsigned> NoParamComponent;
   std::vector<ChargedObligation> Charges;
 };
 
@@ -663,15 +692,10 @@ void Charger::mergeCharge(ChargedObligation &Into,
   case ChargeOrigin::Call:
     break;
   }
-  if (Into.Forwards != From.Forwards) {
-    // The copy that charges what it does not decide is the worse.
-    if (Into.Forwards) {
-      std::optional<EntityId> Callee = Into.Callee;
-      Into = From;
-      Into.Callee = Callee;
-    }
-    return;
-  }
+  // A copy that does not forward charges what it does not decide; merged
+  // with one that does, everything is charged, with the worse verdicts.
+  if (Into.Forwards != From.Forwards)
+    Into.Forwards = std::nullopt;
   // Each count is that of the copy that decides it worse, so that a
   // discharged ×5 and an unsafe ×1 do not make an unsafe ×5; the larger at
   // the same verdict.
@@ -693,13 +717,14 @@ void Charger::mergeCharge(ChargedObligation &Into,
                  From.Conditional);
   }
   // What the callee exports itself is the same in every copy that has the
-  // same callee; take the larger, within the counts.
+  // same callee; take the smaller, which an allowlist of the callee covers
+  // in either copy.
   const ExportCounts &MyOwn = Into.Own ? Rows[*Into.Own] : Mine;
   const ExportCounts &TheirOwn = From.Own ? Rows[*From.Own] : Theirs;
   ExportCounts OwnRow;
   for (unsigned S = 0; S < ExportCounts::NumSlots; ++S)
     OwnRow.Counts[S] =
-        std::min(std::max(MyOwn.Counts[S], TheirOwn.Counts[S]), Row.Counts[S]);
+        std::min({MyOwn.Counts[S], TheirOwn.Counts[S], Row.Counts[S]});
   Into.Counts = addRow(Row);
   Into.Own = OwnRow == Row ? std::nullopt : std::optional(addRow(OwnRow));
   // The functions the rest comes from in either copy.
@@ -728,7 +753,7 @@ void Charger::attribute(ChargedObligation &C, const ExportCounts &OwnRow,
     Clamped.Counts[S] = std::min(OwnRow.Counts[S], Row.Counts[S]);
   if (!(Clamped == Row))
     C.Own = addRow(Clamped);
-  if (Truncated) {
+  if (Truncated || Through.size() > UnsafetyScoreResult::MaxThrough) {
     C.ThroughTruncated = true;
     return;
   }
@@ -749,6 +774,7 @@ void Charger::run(UnsafetyScoreResult &Out) {
   buildParameterGraph();
   propagate();
   findThrough();
+  propagateNoParam();
 
   Charges = Graph.Body;
   chargeCalls();
@@ -829,14 +855,30 @@ void Charger::run(UnsafetyScoreResult &Out) {
   Out.Charges = std::move(Charges);
 }
 
+bool Charger::carries(const Edge &E) const {
+  const ExportCounts &Row = Rows[E.To];
+  for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
+    auto S = static_cast<ExportCounts::Slot>(I);
+    if (!Row[S] || (S == ExportCounts::LifetimeArgument && E.LifetimeDecided) ||
+        (E.FromObject && !isExportedForObject(ExportCounts::getCategory(S))))
+      continue;
+    return true;
+  }
+  return false;
+}
+
 void Charger::findThrough() {
   std::vector<std::optional<unsigned>> NodeFunction(Own.size());
   for (const auto &[Key, Node] : ParamNodes)
     NodeFunction[Node] = Key.first;
+  // Only what brings something: a callee that exports nothing for the
+  // parameter, or only what the argument decides, is not where the charge
+  // comes from.
   std::vector<std::vector<unsigned>> Successors(Own.size());
   for (size_t N = 0; N < Own.size(); ++N)
     for (const Edge &E : Edges[N])
-      Successors[N].push_back(E.To);
+      if (carries(E))
+        Successors[N].push_back(E.To);
 
   std::map<std::pair<std::vector<unsigned>, bool>, unsigned> Index;
   auto Intern = [&](ThroughSet Set) {
@@ -882,6 +924,92 @@ void Charger::findThrough() {
     NodeThrough[N] = ComponentSet[Of[N]];
 }
 
+void Charger::splitNoParam(llvm::ArrayRef<CallArgument> Args,
+                           const NoParamExports &Exports, ExportCounts &Charged,
+                           NoParamExports *Moved) {
+  for (const auto &[Params, Row] : Exports) {
+    ParamSet All, NotObject;
+    for (const CallArgument &A : Args)
+      if (A.Forwards && llvm::binary_search(Params, A.Param)) {
+        All.push_back(*A.Forwards);
+        if (*A.Forwards != ImplicitObjectParam)
+          NotObject.push_back(*A.Forwards);
+      }
+    for (ParamSet *Set : {&All, &NotObject}) {
+      llvm::sort(*Set);
+      Set->erase(llvm::unique(*Set), Set->end());
+    }
+    for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
+      auto S = static_cast<ExportCounts::Slot>(I);
+      if (!Row[S])
+        continue;
+      const ParamSet &To =
+          isExportedForObject(ExportCounts::getCategory(S)) ? All : NotObject;
+      if (To.empty())
+        Charged[S] = llvm::SaturatingAdd(Charged[S], Row[S]);
+      else if (Moved)
+        (*Moved)[To][S] = llvm::SaturatingAdd((*Moved)[To][S], Row[S]);
+    }
+  }
+}
+
+void Charger::propagateNoParam() {
+  size_t N = Graph.Functions.size();
+  // The calls forwarding some parameter of the caller.
+  std::vector<std::vector<unsigned>> Successors(N);
+  for (size_t Fn = 0; Fn < N; ++Fn) {
+    for (auto [C, T] : llvm::zip_equal(Graph.Functions[Fn].Calls, Targets[Fn]))
+      if (!T.Indirect && llvm::any_of(C.Arguments, [](const CallArgument &A) {
+            return A.Forwards;
+          }))
+        llvm::append_range(Successors[Fn], T.Functions);
+    llvm::sort(Successors[Fn]);
+    Successors[Fn].erase(llvm::unique(Successors[Fn]), Successors[Fn].end());
+  }
+  NoParamRows.assign(N, NoParamExports());
+  NoParamThrough.assign(N, 0);
+  // Callees first. The calls within a component move nothing: what they
+  // would move would come back to them, and, but for a recursive call, they
+  // are charged everything instead (see chargeCalls).
+  for (const std::vector<unsigned> &Component :
+       findSCCs(Successors, NoParamComponent)) {
+    for (unsigned Fn : Component) {
+      NoParamExports &Row = NoParamRows[Fn];
+      Row = Graph.Functions[Fn].NoParam;
+      ThroughSet Set;
+      for (auto [C, T] :
+           llvm::zip_equal(Graph.Functions[Fn].Calls, Targets[Fn])) {
+        if (T.Indirect)
+          continue;
+        for (unsigned To : T.Functions) {
+          if (NoParamComponent[To] == NoParamComponent[Fn])
+            continue;
+          ExportCounts Charged;
+          NoParamExports Moved;
+          splitNoParam(C.Arguments, NoParamRows[To], Charged, &Moved);
+          if (Moved.empty())
+            continue;
+          for (const auto &[Params, Counts] : Moved)
+            Row[Params].add(Counts);
+          const ThroughSet &Theirs = ThroughSets[NoParamThrough[To]];
+          Set.Truncated |= Theirs.Truncated;
+          llvm::append_range(Set.Functions, Theirs.Functions);
+          if (llvm::any_of(Graph.Functions[To].NoParam,
+                           [](const auto &E) { return !E.first.empty(); }))
+            Set.Functions.push_back(To);
+        }
+      }
+      llvm::sort(Set.Functions);
+      Set.Functions.erase(llvm::unique(Set.Functions), Set.Functions.end());
+      if (Set.Truncated ||
+          Set.Functions.size() > UnsafetyScoreResult::MaxThrough)
+        Set = {{}, true};
+      ThroughSets.push_back(std::move(Set));
+      NoParamThrough[Fn] = ThroughSets.size() - 1;
+    }
+  }
+}
+
 void Charger::resolveCalls() {
   for (const auto &[Method, Family] : Families.MethodFamilies)
     if (auto It = FunctionIndex.find(Method); It != FunctionIndex.end())
@@ -902,8 +1030,12 @@ void Charger::resolveCalls() {
         auto It = Family == Families.MethodFamilies.end()
                       ? Members.end()
                       : Members.find(Family->second);
-        // No family, or none of its methods has a definition.
-        if (It == Members.end()) {
+        // No family, or none of its methods has a definition (a pure
+        // virtual method with a default argument has a summary).
+        if (It == Members.end() ||
+            llvm::none_of(It->second, [&](unsigned Method) {
+              return Graph.Functions[Method].Definition.has_value();
+            })) {
           T.Indirect = true;
           continue;
         }
@@ -1065,10 +1197,29 @@ void Charger::chargeCalls() {
       if (T.Functions.empty())
         continue;
 
-      ExportCounts NoParam;
-      for (unsigned Callee : T.Functions)
-        NoParam.add(Graph.Functions[Callee].NoParam);
-      NoParam[ExportCounts::BoundsContract] = 0;
+      // What depends on no single parameter of the callee is the caller's
+      // when the call forwards some parameter it depends on (see
+      // propagateNoParam). Within a component of that graph, nothing is,
+      // but what a recursive call forwards, which its caller has already.
+      ExportCounts NoParam, OwnNoParam;
+      std::vector<unsigned> Through;
+      bool Truncated = false;
+      for (unsigned Callee : T.Functions) {
+        llvm::ArrayRef<CallArgument> Args = C.Arguments;
+        if (Callee != Fn && NoParamComponent[Callee] == NoParamComponent[Fn])
+          Args = {};
+        ExportCounts Charged;
+        splitNoParam(Args, NoParamRows[Callee], Charged, nullptr);
+        Charged[ExportCounts::BoundsContract] = 0;
+        if (Charged.empty())
+          continue;
+        NoParam.add(Charged);
+        splitNoParam(Args, Graph.Functions[Callee].NoParam, OwnNoParam,
+                     nullptr);
+        const ThroughSet &Theirs = ThroughSets[NoParamThrough[Callee]];
+        Truncated |= Theirs.Truncated;
+        llvm::append_range(Through, Theirs.Functions);
+      }
       if (!NoParam.empty()) {
         ChargedObligation Charge;
         Charge.Origin = ChargeOrigin::Call;
@@ -1077,8 +1228,13 @@ void Charger::chargeCalls() {
         Charge.Owners = Fn;
         Charge.Counts = addRow(NoParam);
         // The methods of a family are not the callee the call names.
-        if (T.Family)
-          attribute(Charge, ExportCounts(), T.Functions, false);
+        if (T.Family) {
+          OwnNoParam = ExportCounts();
+          llvm::append_range(Through, T.Functions);
+        }
+        llvm::sort(Through);
+        Through.erase(llvm::unique(Through), Through.end());
+        attribute(Charge, OwnNoParam, Through, Truncated);
         Charges.push_back(std::move(Charge));
       }
 
@@ -1144,12 +1300,25 @@ void Charger::chargeFallbacks() {
     ChargedObligation Charge;
     Charge.Origin = Origin;
     Charge.Callee = F.Id;
+    // A function without a definition (that has no location) is charged
+    // in the file naming it.
     if (F.Definition)
       Charge.At = {F.Definition->File, F.Definition->Line, F.Definition->Column,
                    F.Definition->Expansion, 0};
-    if (!F.NoParam.empty()) {
-      Charge.Counts = addRow(F.NoParam);
-      Charges.push_back(Charge);
+    else if (F.NameFile)
+      Charge.At = {*F.NameFile, 0, 0, 0, 0};
+    else
+      continue;
+    ExportCounts NoParamRow, OwnNoParam;
+    splitNoParam({}, NoParamRows[Fn], NoParamRow, nullptr);
+    splitNoParam({}, F.NoParam, OwnNoParam, nullptr);
+    if (!NoParamRow.empty()) {
+      ChargedObligation NoParamCharge = Charge;
+      NoParamCharge.Counts = addRow(NoParamRow);
+      const ThroughSet &Through = ThroughSets[NoParamThrough[Fn]];
+      attribute(NoParamCharge, OwnNoParam, Through.Functions,
+                Through.Truncated);
+      Charges.push_back(std::move(NoParamCharge));
     }
     for (auto It = ParamNodes.lower_bound({Fn, 0});
          It != ParamNodes.end() && It->first.first == Fn; ++It) {

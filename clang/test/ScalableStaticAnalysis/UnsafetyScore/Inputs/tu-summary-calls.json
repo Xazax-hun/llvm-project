@@ -33,6 +33,18 @@
                 "file": 0,
                 "line": 2,
                 "param": 0
+              },
+              {
+                "by": "exported",
+                "category": "lifetime",
+                "column": 10,
+                "export": "opaque",
+                "file": 0,
+                "line": 4,
+                "params": [
+                  0,
+                  4294967295
+                ]
               }
             ]
           }

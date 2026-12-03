@@ -88,7 +88,7 @@ Verdict ssaf::getVerdict(Mechanism M) {
 }
 
 bool ssaf::isConditional(Mechanism M) {
-  return M == Mechanism::WebKitRefCounted || M == Mechanism::WebKitChecked;
+  return llvm::is_contained(ConditionalMechanisms, M);
 }
 
 /// \returns how favorable \p V is to the code: a discharged or trapped
@@ -380,22 +380,39 @@ auto callKey(const CallSite &C) {
 }
 
 void mergeObligation(Obligation &Into, const Obligation &From) {
-  bool BothExported =
-      Into.By == Mechanism::Exported && From.By == Mechanism::Exported;
+  bool IntoExported = Into.By == Mechanism::Exported;
+  bool FromExported = From.By == Mechanism::Exported;
   mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
   if (Into.By != Mechanism::Exported) {
     Into.Export = ExportKind::Argument;
     Into.Param = std::nullopt;
+    Into.Params.clear();
     return;
   }
-  if (!BothExported)
+  // The exported copy is the worse: it is how the obligation is exported.
+  if (!IntoExported) {
+    Into.Export = From.Export;
+    Into.Param = From.Param;
+    Into.Params = From.Params;
     return;
-  if (Into.Param != From.Param) {
-    Into.Export = ExportKind::Opaque;
+  }
+  if (!FromExported ||
+      (Into.Param == From.Param && From.Export != ExportKind::Opaque))
+    return;
+  // Opaque, depending on what either copy depends on.
+  if (Into.Param != From.Param || !Into.Param) {
+    std::vector<unsigned> Params;
+    for (const Obligation *O : {&std::as_const(Into), &From}) {
+      if (O->Param)
+        Params.push_back(*O->Param);
+      llvm::append_range(Params, O->Params);
+    }
+    llvm::sort(Params);
+    Params.erase(llvm::unique(Params), Params.end());
     Into.Param = std::nullopt;
-  } else if (From.Export == ExportKind::Opaque) {
-    Into.Export = ExportKind::Opaque;
+    Into.Params = std::move(Params);
   }
+  Into.Export = ExportKind::Opaque;
 }
 
 void mergeArgument(CallArgument &Into, const CallArgument *From) {
@@ -416,32 +433,49 @@ bool knowsNothing(const CallArgument &A) {
 }
 
 void mergeCall(CallSite &Into, const CallSite &From) {
-  if (!Into.ContractOrdinal)
+  // Deterministically, whichever copy comes first.
+  if (From.ContractOrdinal &&
+      (!Into.ContractOrdinal || *From.ContractOrdinal < *Into.ContractOrdinal))
     Into.ContractOrdinal = From.ContractOrdinal;
-  std::map<unsigned, CallArgument> Args;
-  for (const CallArgument &A : Into.Arguments)
-    Args.emplace(A.Param, A);
-  for (const CallArgument &A : From.Arguments)
-    Args.try_emplace(A.Param, CallArgument{A.Param});
-  for (auto &[Param, A] : Args) {
-    auto IsFor = [P = Param](const CallArgument &Arg) {
-      return Arg.Param == P;
-    };
-    auto It = llvm::find_if(From.Arguments, IsFor);
-    bool InInto = llvm::any_of(Into.Arguments, IsFor);
-    if (!InInto) {
-      // Only From knows something: merging with nothing known.
-      CallArgument Known = *It;
-      mergeArgument(Known, nullptr);
-      A = Known;
-      continue;
+  // A copy that knows the callee less (a virtual call, an indirect one
+  // still less) is the worse; otherwise, deterministically, the larger kind.
+  auto KnowsLess = [](CallKind K) {
+    switch (K) {
+    case CallKind::Indirect:
+      return 2;
+    case CallKind::Virtual:
+      return 1;
+    case CallKind::Direct:
+    case CallKind::Operator:
+    case CallKind::Constructor:
+      return 0;
     }
-    mergeArgument(A, It == From.Arguments.end() ? nullptr : &*It);
-  }
-  Into.Arguments.clear();
-  for (auto &[Param, A] : Args)
+    llvm_unreachable("unknown CallKind");
+  };
+  if (std::pair(KnowsLess(From.Kind), From.Kind) >
+      std::pair(KnowsLess(Into.Kind), Into.Kind))
+    Into.Kind = From.Kind;
+  // Both are sorted by parameter; an argument only one copy knows something
+  // about is merged with nothing known.
+  std::vector<CallArgument> Merged;
+  auto I = Into.Arguments.begin(), IE = Into.Arguments.end();
+  auto F = From.Arguments.begin(), FE = From.Arguments.end();
+  while (I != IE || F != FE) {
+    CallArgument A{0};
+    if (F == FE || (I != IE && I->Param < F->Param)) {
+      A = *I++;
+      mergeArgument(A, nullptr);
+    } else if (I == IE || F->Param < I->Param) {
+      A = *F++;
+      mergeArgument(A, nullptr);
+    } else {
+      A = *I++;
+      mergeArgument(A, &*F++);
+    }
     if (!knowsNothing(A))
-      Into.Arguments.push_back(std::move(A));
+      Merged.push_back(std::move(A));
+  }
+  Into.Arguments = std::move(Merged);
 }
 } // namespace
 

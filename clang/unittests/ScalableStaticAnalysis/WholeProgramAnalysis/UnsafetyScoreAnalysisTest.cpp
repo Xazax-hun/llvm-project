@@ -139,14 +139,18 @@ protected:
     return summary(Fn).Obligations.emplace_back(O);
   }
 
-  /// Adds to \p Fn an obligation at \p Line exported for \p Param.
+  /// Adds to \p Fn an obligation at \p Line exported for \p Param, or, if it
+  /// is Opaque without one, for \p Params.
   void exported(llvm::StringRef Fn, ObligationCategory Cat, unsigned Line,
                 std::optional<unsigned> Param,
-                ExportKind Kind = ExportKind::Argument) {
+                ExportKind Kind = ExportKind::Argument,
+                std::vector<unsigned> Params = {0, 1}) {
     Obligation O{Cat, 0, Line, 1};
     O.By = Mechanism::Exported;
     O.Export = Kind;
     O.Param = Param;
+    if (Kind == ExportKind::Opaque && !Param)
+      O.Params = std::move(Params);
     summary(Fn).Obligations.push_back(O);
   }
 
@@ -792,6 +796,160 @@ TEST_F(UnsafetyScoreAnalysisTest, LongChainsAreTruncated) {
   EXPECT_FALSE(R.Charges[1].ThroughTruncated);
   ASSERT_TRUE(R.Charges[1].Through);
   EXPECT_EQ(R.Owners[*R.Charges[1].Through].size(), 2u);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, NoParamExportsAreTheForwardingCallers) {
+  // helper(a, b, c) { return *(c ? a : b); } depends on two parameters;
+  // wrap(a, b, c) { return helper(a, b, c); } is called twice. As if helper
+  // were inlined, it is charged at each call of wrap.
+  exported("helper", Lifetime, 1, std::nullopt, ExportKind::Opaque);
+  call("wrap", "helper", 2, {forwards(0, 0), forwards(1, 1)});
+  call("u1", "wrap", 10);
+  call("u2", "wrap", 11);
+  EXPECT_EQ(charges(), (Charges{"call@10 [lifetime-opaque=1]",
+                                "call@11 [lifetime-opaque=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, NoParamExportsStayWhereNothingTheyNeedIs) {
+  // h(a, b, u) { return *(cond() ? a : b) + (u != 0); }
+  // w(p) { int z, y; return h(&z, &y, p); }, called by x1, x2 and x3.
+  // w forwards p, but not to what the dereference depends on: as if h were
+  // inlined, it is charged once, at the call in w.
+  exported("h", Lifetime, 1, std::nullopt, ExportKind::Opaque, {0, 1});
+  call("w", "h", 2, {forwards(2, 0)});
+  for (llvm::StringRef X : {"x1", "x2", "x3"}) {
+    call(X, "w", 10, {forwards(0, 0)});
+    define(X, 20, FunctionVisibility::External);
+  }
+  EXPECT_EQ(charges(), (Charges{"call@2 [lifetime-opaque=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, NoParamExportsTakeTheForwardedParameters) {
+  // h(a, b, c) { return *(c ? a : b); }  w(p, q) { return h(p, 0, q); }
+  // v(r, s) { return w(s, r); }: what h depends on is p in w, s in v, which
+  // the calls of v decide: u(t) { v(t, 0); v(0, t); }, an external function,
+  // is charged it at the first call, and its callers at the second.
+  exported("h", Lifetime, 1, std::nullopt, ExportKind::Opaque, {0, 1});
+  call("w", "h", 2, {forwards(0, 0), forwards(2, 1)});
+  call("v", "w", 3, {forwards(0, 1), forwards(1, 0)});
+  call("u", "v", 10, {forwards(0, 0)});
+  call("u", "v", 11, {forwards(1, 0)});
+  define("u", 50, FunctionVisibility::External);
+  EXPECT_EQ(charges(), (Charges{"call@10 [lifetime-opaque=1]",
+                                "api-fallback@50 [lifetime-opaque=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, NoParamExportsOfTheObject) {
+  // T::m() { h(this, ...); }: the caller's `this` only takes the exports
+  // that isExportedForObject.
+  exported("h", Lifetime, 1, std::nullopt, ExportKind::Opaque, {0, 1});
+  exported("h", Cast, 2, std::nullopt, ExportKind::Opaque, {0, 1});
+  call("m", "h", 3, {forwards(0, ImplicitObjectParam)});
+  call("use", "m", 10);
+  EXPECT_EQ(charges(),
+            (Charges{"call@3 [lifetime-opaque=1]", "call@10 [cast-opaque=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, NoParamExportsOfRecursiveFunctions) {
+  // f(a, b) { *(c ? a : b); f(a, b); g(b, a); }  g(a, b) { f(a, b); }
+  // The recursive call forwards what f has already; the call of g, in the
+  // same cycle, is charged what g exports.
+  exported("f", Lifetime, 1, std::nullopt, ExportKind::Opaque, {0, 1});
+  call("f", "f", 2, {forwards(0, 0), forwards(1, 1)});
+  call("f", "g", 3, {forwards(0, 1), forwards(1, 0)});
+  exported("g", Cast, 4, std::nullopt, ExportKind::Opaque, {0, 1});
+  call("g", "f", 5, {forwards(0, 0), forwards(1, 1)});
+  call("use", "f", 10, {forwards(0, 0)});
+  call("use", "f", 11);
+  EXPECT_EQ(charges(),
+            (Charges{"call@3 [cast-opaque=1]", "call@5 [lifetime-opaque=1]",
+                     "call@11 [lifetime-opaque=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, CopiesOfACallForwardingDifferently) {
+  // Copies of a call, one forwarding the parameter of its caller (and
+  // deciding the lifetime of what it passes), one not, whose callees export
+  // different counts: everything is charged, by the larger count.
+  for (int I = 0; I < 5; ++I)
+    exported("x.1", Cast, 1 + I, 0);
+  exported("x.2", Cast, 1, 0);
+  CallArgument Forwarding = forwards(0, 0);
+  Forwarding.Lifetime = Mechanism::LifetimeSafety;
+  call("c.1", "x.1", 10, {Forwarding});
+  call("c.2", "x.2", 10);
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [cast=5]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, FallbacksOfFunctionsAtOneLocation) {
+  // Two specializations of a template, defined at the same location, whose
+  // addresses are taken: the unknown callers of each are charged.
+  exported("read<int>", Cast, 1, 0);
+  exported("read<double>", Cast, 1, 0);
+  define("read<int>", 50, FunctionVisibility::Discardable);
+  define("read<double>", 50, FunctionVisibility::Discardable);
+  addressTaken("use", "read<int>");
+  addressTaken("use", "read<double>");
+  EXPECT_EQ(charges(), (Charges{"body-fallback@50#0 [cast=1]",
+                                "body-fallback@50#0 [cast=1]"}));
+  EXPECT_NE(R.Charges[0].Callee, R.Charges[1].Callee);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, FallbackWithoutDefinition) {
+  exported("f", Cast, 1, 0);
+  summary("f").Definition.reset();
+  summary("f").Files.push_back("z.cpp");
+  summary("f").NameFile = 1;
+  charges();
+  ASSERT_EQ(R.Charges.size(), 1u);
+  EXPECT_EQ(R.Charges[0].Origin, ChargeOrigin::ApiFallback);
+  EXPECT_EQ(R.Files[R.Charges[0].At.File], "z.cpp");
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsOfDeclaredFamiliesAreIndirect) {
+  // A pure virtual method whose default argument gives it a summary.
+  virtualMethod("Pure::f", {}, /*Defined=*/false);
+  exported("Pure::f", Cast, 1, 0);
+  summary("Pure::f").Definition.reset();
+  call("use", "Pure::f", 10, {}, CallKind::Virtual);
+  // Its exports are charged once, as for any external function.
+  EXPECT_EQ(charges(),
+            (Charges{"api-fallback@0:0#0 [cast=1]", "indirect-call@10"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, ThroughIsOnlyWhatBringsSomething) {
+  exported("wrap", Cast, 1, 0);
+  // `noop` exports nothing for what wrap forwards it.
+  call("wrap", "noop", 2, {forwards(0, 0)});
+  body("noop", Null, 5);
+  call("use", "wrap", 3);
+  charges();
+  for (const ChargedObligation &C : R.Charges)
+    if (C.Origin == ChargeOrigin::Call) {
+      EXPECT_FALSE(C.Through);
+      EXPECT_FALSE(C.ThroughTruncated);
+    }
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, LargeFamiliesTruncateThrough) {
+  std::vector<llvm::StringRef> Base = {"B::f"};
+  virtualMethod("B::f");
+  std::vector<std::string> Names;
+  for (unsigned I = 0; I <= UnsafetyScoreResult::MaxThrough; ++I)
+    Names.push_back("D" + std::to_string(I) + "::f");
+  for (const std::string &Name : Names) {
+    virtualMethod(Name, Base);
+    exported(Name, Cast, 1, std::nullopt, ExportKind::Opaque);
+  }
+  call("use", "B::f", 10, {}, CallKind::Virtual);
+  charges();
+  bool Found = false;
+  for (const ChargedObligation &C : R.Charges)
+    if (C.Origin == ChargeOrigin::Call) {
+      Found = true;
+      EXPECT_TRUE(C.ThroughTruncated);
+      EXPECT_FALSE(C.Through);
+    }
+  EXPECT_TRUE(Found);
 }
 
 } // namespace

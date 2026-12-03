@@ -141,9 +141,8 @@ int main(int argc, const char **argv) {
       computeUnsafetyScoreReport(*Result, Config, Top);
   if (!Report)
     fail(Report.takeError());
-  Report->LinkUnit = LinkUnitName.empty()
-                         ? sys::path::stem(sys::path::stem(InputPath)).str()
-                         : LinkUnitName.getValue();
+  Report->LinkUnit = LinkUnitName.empty() ? sys::path::stem(InputPath).str()
+                                          : LinkUnitName.getValue();
 
   if (!BaselinePath.empty()) {
     Expected<std::string> Text = readFile(BaselinePath);
@@ -176,5 +175,8 @@ int main(int argc, const char **argv) {
     printText(OS, *Report);
   else
     OS << formatv("{0:2}", toJSON(*Report)) << "\n";
+  OS.flush();
+  if (OS.has_error())
+    fail("cannot write '{0}': {1}", OutputPath, OS.error().message());
   return 0;
 }

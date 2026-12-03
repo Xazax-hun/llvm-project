@@ -275,6 +275,34 @@ TEST_F(UnsafetyScoreConfigTest, RejectsInvalidConfigurations) {
   EXPECT_THAT(error("version: 1\nconditional: [ { family: webkit-checked, "
                     "expectations: [ { file: missing } ] } ]\n"),
               HasSubstr("cannot read the expectations file"));
+  EXPECT_THAT(error("version: 1\nallowlist: [ { name: '::f', "
+                    "discharges: [null], justification: ok, owner: me } ]\n"),
+              HasSubstr("needs a literal leading scope"));
+  EXPECT_THAT(error("version: 1\nallowlist: [ { name: f, "
+                    "discharges: [null, null], justification: ok, owner: me "
+                    "} ]\n"),
+              HasSubstr("discharges 'null' twice"));
+  EXPECT_THAT(error("version: 1\nexclude: [ '' ]\n"), HasSubstr("it is empty"));
+  // A global operator, escaped, has a literal leading scope.
+  EXPECT_EQ(error("version: 1\nallowlist: [ { name: 'operator\\*', "
+                  "discharges: [null], justification: ok, owner: me } ]\n"),
+            "");
+}
+
+TEST_F(UnsafetyScoreConfigTest, RootsAndPrefixes) {
+  llvm::Expected<UnsafetyScoreConfig> C = parse("version: 1\nroot: /\n");
+  ASSERT_THAT_EXPECTED(C, llvm::Succeeded());
+  EXPECT_TRUE(C->isUnderRoot("/p/a.cpp"));
+  EXPECT_EQ(C->relativePath("/p/a.cpp"), "p/a.cpp");
+  C = parse("version: 1\nroot: /nonexistent/dir/\n");
+  ASSERT_THAT_EXPECTED(C, llvm::Succeeded());
+  EXPECT_EQ(C->relativePath("/nonexistent/dir/a.cpp"), "a.cpp");
+  // A prefix names a directory, with or without its '/'.
+  Files["/project/Tools/expectations"] = "a.cpp\n";
+  C = parse("version: 1\nconditional: [ { family: webkit-checked, "
+            "expectations: [ { file: expectations, prefix: src } ] } ]\n");
+  ASSERT_THAT_EXPECTED(C, llvm::Succeeded());
+  EXPECT_FALSE(C->isInForce(Mechanism::WebKitChecked, "src/a.cpp"));
 }
 
 //===----------------------------------------------------------------------===//
@@ -825,6 +853,95 @@ TEST_F(UnsafetyScoreReportFixture, WritesAmountsAsStrings) {
   const llvm::json::Object *Total = V.getAsObject()->getObject("total");
   ASSERT_TRUE(Total);
   EXPECT_EQ(Total->getString("penalty"), "18446744073709551615");
+}
+
+TEST_F(UnsafetyScoreReportFixture, AllowlistOfEscapedOperators) {
+  EntityId Star = entity("WTF::RefPtr::operator*", "/p/RefPtr.h");
+  body("/p/RefPtr.h", Null, {Star});
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+allowlist:
+  - name: 'WTF::RefPtr::operator\*'
+    discharges: [ null ]
+    justification: Trusted.
+    owner: me
+)");
+  EXPECT_EQ(Rep.Allowlist[0].Obligations, 1u);
+  EXPECT_EQ(Rep.Total.Penalty, 0u);
+}
+
+TEST_F(UnsafetyScoreReportFixture, AllowlistThroughSeveralEntries) {
+  EntityId Get = entity("WTF::RefPtr::get", "/p/RefPtr.h");
+  EntityId Unwrap = entity("WTF::RawPtrTraits::unwrap", "/p/RefPtr.h");
+  EntityId Use = entity("use");
+  ExportCounts Row;
+  Row[ExportCounts::CastArgument] = 2;
+  ExportCounts OwnRow;
+  // get forwards both to unwrap, which another entry trusts.
+  ChargedObligation &Call = charge(ChargeOrigin::Call, "/p/a.cpp", Get, Row);
+  Call.Owners = set({Use});
+  Call.Own = row(OwnRow);
+  Call.Through = set({Unwrap});
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+allowlist:
+  - name: WTF::RefPtr::get
+    discharges: [ cast ]
+    justification: Trusted.
+    owner: me
+  - name: WTF::RawPtrTraits
+    discharges: [ cast ]
+    justification: Trusted too.
+    owner: me
+)");
+  EXPECT_EQ(Rep.Total.Penalty, 0u);
+  EXPECT_EQ(Rep.Allowlist[0].Obligations, 2u);
+}
+
+TEST_F(UnsafetyScoreReportFixture, PartiallyOpenApi) {
+  EXPECT_EQ(report("version: 1\n").OpenApi, "closed");
+  EXPECT_EQ(report("version: 1\nopen_api: { all: true }\n").OpenApi, "open");
+  EXPECT_EQ(report("version: 1\nopen_api: { paths: [ 'api/*' ] }\n").OpenApi,
+            "partial");
+}
+
+TEST_F(UnsafetyScoreReportFixture, ExpectationsOfOtherLinkUnits) {
+  EntityId F = entity("f");
+  body("/p/src/a.cpp", Null, {F});
+  Expectations = "b.cpp\n";
+  // No file of this link unit is listed: the prefix may be wrong, unless
+  // the expectations file is optional (that of another link unit).
+  llvm::Expected<UnsafetyScoreReport> Wrong = tryReport(R"(
+version: 1
+root: /p
+conditional:
+  - family: webkit-checked
+    expectations: [ { file: expectations, prefix: WebKit/ } ]
+)");
+  EXPECT_THAT_EXPECTED(Wrong, llvm::FailedWithMessage(
+                                  testing::HasSubstr("is its prefix right?")));
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+root: /p
+conditional:
+  - family: webkit-checked
+    expectations: [ { file: expectations, prefix: WebKit/, optional: true } ]
+)");
+  EXPECT_TRUE(warns(Rep, "optional expectations file"));
+}
+
+TEST_F(UnsafetyScoreReportFixture, BaselineConfigurationMustMatch) {
+  EntityId Use = entity("use");
+  body("/p/a.cpp", Null, {Use});
+  UnsafetyScoreReport BaseReport = report("version: 1\n");
+  llvm::json::Value Baseline = toJSON(BaseReport);
+  UnsafetyScoreReport Rescored =
+      report("version: 1\nweights: { default: 3000 }\n");
+  UnsafetyScoreReport Rep = report("version: 1\n");
+  ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline, &Rescored),
+                    llvm::Succeeded());
+  EXPECT_FALSE(Rep.Compared->Exact);
+  EXPECT_TRUE(warns(Rep, "the change is estimated"));
 }
 
 } // namespace
