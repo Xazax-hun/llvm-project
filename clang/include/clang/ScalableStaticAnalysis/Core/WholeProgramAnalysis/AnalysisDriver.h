@@ -46,13 +46,14 @@ public:
 
   /// Runs all registered analyses in topological dependency order.
   /// Returns an error if any registered analysis has no matching entity data
-  /// in the LUSummary.
+  /// in the LUSummary. Internal results are not kept.
   ///
   /// Requires an rvalue driver (std::move(Driver).run()) because this
   /// exhausts all remaining LUSummary data.
   [[nodiscard]] llvm::Expected<WPASuite> run() &&;
 
   /// Runs only the named analyses (plus their transitive dependencies).
+  /// The results of the dependencies are kept too, unless they are internal.
   ///
   /// Returns an error if any listed AnalysisName has no registered analysis
   /// or if a required SummaryAnalysis has no matching entity data in the
@@ -78,10 +79,12 @@ private:
   toposort(llvm::ArrayRef<AnalysisName> Roots);
 
   /// Executes a topologically-sorted analysis list and returns a WPASuite.
-  /// \p IdTable is moved into the returned WPASuite.
+  /// \p IdTable is moved into the returned WPASuite. Internal results (see
+  /// IsInternalResult) are dropped from it unless they are in \p Requested.
   llvm::Expected<WPASuite>
   execute(EntityIdTable IdTable,
-          llvm::ArrayRef<std::unique_ptr<AnalysisBase>> Sorted) const;
+          llvm::ArrayRef<std::unique_ptr<AnalysisBase>> Sorted,
+          llvm::ArrayRef<AnalysisName> Requested) const;
 
   llvm::Error executeSummaryAnalysis(SummaryAnalysisBase &Summary,
                                      WPASuite &Suite) const;

@@ -88,6 +88,8 @@ const AnalysisName Analysis2Name("Analysis2");
 const AnalysisName Analysis3Name("Analysis3");
 const AnalysisName Analysis4Name("Analysis4");
 const AnalysisName Analysis5Name("Analysis5");
+const AnalysisName InternalName("Internal");
+const AnalysisName UsesInternalName("UsesInternal");
 const AnalysisName CycleAName("CycleA");
 const AnalysisName CycleBName("CycleB");
 
@@ -138,6 +140,21 @@ public:
   std::vector<std::pair<EntityId, int>> Analysis1Entries;
   std::vector<std::pair<EntityId, int>> Analysis2Entries;
   std::vector<std::pair<EntityId, int>> Analysis4Entries;
+};
+
+// Internal is a summary analysis whose result is internal: it is dropped from
+// the WPASuite unless requested. UsesInternal depends on it.
+class HiddenResult final : public AnalysisResult {
+public:
+  static AnalysisName analysisName() { return InternalName; }
+  static constexpr bool InternalResult = true;
+  int Count = 0;
+};
+
+class UsesInternalResult final : public AnalysisResult {
+public:
+  static AnalysisName analysisName() { return UsesInternalName; }
+  int Count = 0;
 };
 
 // CycleA and CycleB form a dependency cycle (CycleA → CycleB → CycleA).
@@ -262,6 +279,31 @@ public:
 };
 
 static AnalysisRegistry::Add<Analysis5> RegAnalysis5("Analysis for Analysis5");
+
+class Internal final
+    : public SummaryAnalysis<HiddenResult, Analysis1EntitySummary> {
+public:
+  llvm::Error add(EntityId, const Analysis1EntitySummary &) override {
+    ++getResult().Count;
+    return llvm::Error::success();
+  }
+};
+
+static AnalysisRegistry::Add<Internal>
+    RegInternal("Analysis with an internal result");
+
+class UsesInternal final
+    : public DerivedAnalysis<UsesInternalResult, HiddenResult> {
+public:
+  llvm::Error initialize(const HiddenResult &R) override {
+    getResult().Count = R.Count;
+    return llvm::Error::success();
+  }
+  llvm::Expected<bool> step() override { return false; }
+};
+
+static AnalysisRegistry::Add<UsesInternal>
+    RegUsesInternal("Analysis depending on an internal result");
 
 class CycleA final : public DerivedAnalysis<CycleAResult, CycleBResult> {
 public:
@@ -497,6 +539,26 @@ TEST_F(AnalysisDriverTest, RunByNameErrorMissingAnalysis) {
       Driver.run({AnalysisName("Analysis3")}),
       llvm::FailedWithMessage(
           "no analysis registered for 'AnalysisName(Analysis3)'"));
+}
+
+// run<ResultTs...>() — internal results are only kept when requested.
+TEST_F(AnalysisDriverTest, InternalResultsAreDropped) {
+  auto LU = makeLUSummary();
+  insertSummary<Analysis1EntitySummary>(*LU, "Analysis1",
+                                        addEntity(*LU, "Entity1"));
+  AnalysisDriver Driver(std::move(LU));
+
+  auto WPAOrErr = Driver.run<UsesInternalResult>();
+  ASSERT_THAT_EXPECTED(WPAOrErr, llvm::Succeeded());
+  auto R = WPAOrErr->get<UsesInternalResult>();
+  ASSERT_THAT_EXPECTED(R, llvm::Succeeded());
+  EXPECT_EQ(R->Count, 1);
+  EXPECT_FALSE(WPAOrErr->contains<HiddenResult>());
+
+  auto RequestedOrErr = Driver.run<HiddenResult, UsesInternalResult>();
+  ASSERT_THAT_EXPECTED(RequestedOrErr, llvm::Succeeded());
+  EXPECT_TRUE(RequestedOrErr->contains<HiddenResult>());
+  EXPECT_TRUE(RequestedOrErr->contains<UsesInternalResult>());
 }
 
 // run<ResultTs...>() — type-safe subset.

@@ -53,6 +53,9 @@ public:
   /// Transfers ownership of the built result. Called once after finalize().
   /// The rvalue ref-qualifier enforces single use.
   virtual std::unique_ptr<AnalysisResult> takeResult() && = 0;
+
+  /// Whether the result is internal (see IsInternalResult).
+  virtual bool hasInternalResult() const = 0;
 };
 
 } // namespace clang::ssaf
