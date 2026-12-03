@@ -31,6 +31,7 @@ add_distinct_clang_unittest(ClangScalableAnalysisTests
   Serialization/JSONFormatTest/LUSummaryTest.cpp
   Serialization/JSONFormatTest/SharedLexicalRepresentationFormatTest.cpp
   Serialization/JSONFormatTest/TUSummaryTest.cpp
+  Serialization/JSONFormatTest/UnsafetyScoreFormatTest.cpp
   Serialization/JSONFormatTest/VirtualMethodFamilyFormatTest.cpp
   SourceTransformation/CppBoundedBuffersTest.cpp
   SourceTransformation/EmitterTest.cpp
@@ -43,6 +44,7 @@ add_distinct_clang_unittest(ClangScalableAnalysisTests
   TUSummaryBuilderTest.cpp
   WholeProgramAnalysis/AnalysisDriverTest.cpp
   WholeProgramAnalysis/UnsafeBufferReachableAnalysisTest.cpp
+  WholeProgramAnalysis/UnsafetyScoreAnalysisTest.cpp
 
   CLANG_LIBS
   clangAST

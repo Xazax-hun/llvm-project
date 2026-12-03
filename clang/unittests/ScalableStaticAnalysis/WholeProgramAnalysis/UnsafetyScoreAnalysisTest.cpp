@@ -1,0 +1,632 @@
+//===- UnsafetyScoreAnalysisTest.cpp --------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreAnalysis.h"
+#include "../TestFixture.h"
+#include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
+#include "clang/ScalableStaticAnalysis/Analyses/VirtualMethodFamily/VirtualMethodFamily.h"
+#include "clang/ScalableStaticAnalysis/Core/EntityLinker/LUSummary.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/BuildNamespace.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityId.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityLinkage.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityName.h"
+#include "clang/ScalableStaticAnalysis/Core/WholeProgramAnalysis/AnalysisDriver.h"
+#include "clang/ScalableStaticAnalysis/Core/WholeProgramAnalysis/WPASuite.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/raw_ostream.h"
+#include "gtest/gtest.h"
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+using namespace clang;
+using namespace ssaf;
+
+namespace {
+
+void describeLocation(llvm::raw_ostream &OS, const ChargeLocation &L) {
+  OS << L.Line;
+  if (L.Column != 1)
+    OS << ":" << L.Column;
+  if (L.Expansion)
+    OS << "~" << L.Expansion;
+  if (L.Ordinal)
+    OS << "." << L.Ordinal;
+}
+
+/// A charge, written compactly:
+///  - body:category@line[=mechanism][?conditional[!]]
+///  - call@line[#param] [counts] [null=..] [lifetime=..] [?..] [fwd=k]
+///  - body-fallback@line[#param] [counts], likewise api-fallback
+///  - indirect-call@line[^unprotected]
+/// with line[:column][~expansion][.ordinal] for a location (column 1 and
+/// expansion 0 are left out) and counts as "slot=count,...".
+std::string describe(const ChargedObligation &C, const UnsafetyScoreResult &R) {
+  std::string S;
+  llvm::raw_string_ostream OS(S);
+  OS << toString(C.Origin);
+  if (C.Origin == ChargeOrigin::Body)
+    OS << ":" << toString(C.Category);
+  OS << "@";
+  describeLocation(OS, C.At);
+  if (C.Param)
+    OS << "#" << *C.Param;
+  if (C.Origin != ChargeOrigin::Body &&
+      C.Origin != ChargeOrigin::IndirectCall) {
+    OS << " [";
+    bool First = true;
+    for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
+      auto Slot = static_cast<ExportCounts::Slot>(I);
+      if (uint64_t N = R.Counts[C.Counts][Slot]) {
+        OS << (First ? "" : ",") << ExportCounts::getName(Slot) << "=" << N;
+        First = false;
+      }
+    }
+    OS << "]";
+  }
+  if (C.By != Mechanism::None)
+    OS << "=" << toString(C.By);
+  if (C.NullBy != Mechanism::None)
+    OS << " null=" << toString(C.NullBy);
+  if (C.LifetimeBy != Mechanism::None)
+    OS << " lifetime=" << toString(C.LifetimeBy);
+  for (const ConditionalVerdict &V : C.Conditional)
+    OS << (C.Origin == ChargeOrigin::Body ? "?" : " ?") << toString(V.By)
+       << (V.Suppressed ? "!" : "");
+  if (C.Forwards)
+    OS << " fwd=" << *C.Forwards;
+  if (C.Unprotected)
+    OS << "^" << C.Unprotected;
+  return S;
+}
+
+class UnsafetyScoreAnalysisTest : public TestFixture {
+protected:
+  UnsafetyScoreAnalysisTest() {
+    NestedBuildNamespace NS(
+        {BuildNamespace(BuildNamespaceKind::LinkUnit, "TestLU")});
+    LU = std::make_unique<LUSummary>(llvm::Triple("arm64-apple-macosx"), NS);
+  }
+
+  EntityId entity(llvm::StringRef Name) {
+    auto It = Entities.find(Name.str());
+    if (It != Entities.end())
+      return It->second;
+    NestedBuildNamespace NS(
+        {BuildNamespace(BuildNamespaceKind::LinkUnit, "TestLU")});
+    EntityId Id = getIdTable(*LU).getId(EntityName(Name.str(), "", NS));
+    getLinkageTable(*LU).insert(
+        {Id, EntityLinkage(EntityLinkageType::External)});
+    Entities.emplace(Name.str(), Id);
+    return Id;
+  }
+
+  /// The summary of \p Name, created on first use, in "f.cpp": a function
+  /// defined at line 900 + n (the n-th summary), Discardable unless set.
+  UnsafetyScoreEntitySummary &summary(llvm::StringRef Name) {
+    auto &Data = getData(*LU)[UnsafetyScoreEntitySummary::summaryName()];
+    auto &S = Data[entity(Name)];
+    if (!S) {
+      auto New = std::make_unique<UnsafetyScoreEntitySummary>();
+      New->Files.push_back("f.cpp");
+      FunctionDefinition Def;
+      Def.Line = 900 + Data.size();
+      Def.Column = 1;
+      Def.Vis = FunctionVisibility::Discardable;
+      New->Definition = Def;
+      S = std::move(New);
+    }
+    return static_cast<UnsafetyScoreEntitySummary &>(*S);
+  }
+
+  void define(llvm::StringRef Fn, unsigned Line, FunctionVisibility Vis) {
+    summary(Fn).Definition->Line = Line;
+    summary(Fn).Definition->Vis = Vis;
+  }
+
+  /// Adds to \p Fn an obligation at \p Line decided by \p By.
+  Obligation &body(llvm::StringRef Fn, ObligationCategory Cat, unsigned Line,
+                   Mechanism By = Mechanism::None, unsigned Column = 1) {
+    Obligation O{Cat, 0, Line, Column};
+    O.By = By;
+    return summary(Fn).Obligations.emplace_back(O);
+  }
+
+  /// Adds to \p Fn an obligation at \p Line exported for \p Param.
+  void exported(llvm::StringRef Fn, ObligationCategory Cat, unsigned Line,
+                std::optional<unsigned> Param,
+                ExportKind Kind = ExportKind::Argument) {
+    Obligation O{Cat, 0, Line, 1};
+    O.By = Mechanism::Exported;
+    O.Export = Kind;
+    O.Param = Param;
+    summary(Fn).Obligations.push_back(O);
+  }
+
+  /// Adds to \p Caller a call at \p Line of \p Callee (none: indirect).
+  CallSite &call(llvm::StringRef Caller, std::optional<llvm::StringRef> Callee,
+                 unsigned Line, std::vector<CallArgument> Args = {},
+                 CallKind Kind = CallKind::Direct) {
+    CallSite C{Kind, std::nullopt, 0, Line, 1};
+    if (Callee)
+      C.Callee = entity(*Callee);
+    else
+      C.Kind = CallKind::Indirect;
+    C.Arguments = std::move(Args);
+    return summary(Caller).Calls.emplace_back(std::move(C));
+  }
+
+  static CallArgument forwards(unsigned Param, unsigned From) {
+    CallArgument A{Param};
+    A.Forwards = From;
+    return A;
+  }
+
+  static CallArgument known(unsigned Param, Mechanism Null,
+                            Mechanism Lifetime = Mechanism::None) {
+    CallArgument A{Param};
+    A.Null = Null;
+    A.Lifetime = Lifetime;
+    return A;
+  }
+
+  void addressTaken(llvm::StringRef By, llvm::StringRef Fn) {
+    summary(By).AddressTaken.push_back(entity(Fn));
+  }
+
+  /// Declares the virtual method \p Method with one parameter, overriding
+  /// \p Overrides, and defines it unless \p Defined is false.
+  void virtualMethod(llvm::StringRef Method,
+                     std::vector<llvm::StringRef> Overrides = {},
+                     bool Defined = true) {
+    auto S = std::make_unique<VirtualMethodSummary>();
+    S->ParamEntities.push_back(entity((Method + ".p").str()));
+    for (llvm::StringRef O : Overrides)
+      S->OverriddenMethods.push_back(entity(O));
+    getData(*LU)[VirtualMethodSummary::summaryName()][entity(Method)] =
+        std::move(S);
+    if (Defined)
+      summary(Method).Definition->Virtual = true;
+  }
+
+  /// Runs the analysis and \returns the charges, described.
+  std::vector<std::string> charges() {
+    AnalysisDriver Driver(std::move(LU));
+    auto Suite = Driver.run<UnsafetyScoreResult>();
+    if (!Suite) {
+      ADD_FAILURE() << llvm::toString(Suite.takeError());
+      return {};
+    }
+    auto Result = Suite->get<UnsafetyScoreResult>();
+    if (!Result) {
+      ADD_FAILURE() << llvm::toString(Result.takeError());
+      return {};
+    }
+    R = *Result;
+    std::vector<std::string> Out;
+    for (const ChargedObligation &C : R.Charges)
+      Out.push_back(describe(C, R));
+    return Out;
+  }
+
+  /// \returns the obligations of \p Cat the charges of \p Origin count as
+  /// unsafe (with no conditional mechanism in force), once charges() ran.
+  uint64_t unsafe(ObligationCategory Cat, ChargeOrigin Origin) const {
+    uint64_t Total = 0;
+    for (const ChargedObligation &C : R.Charges)
+      if (C.Origin == Origin)
+        R.forEachPart(C, [&](uint64_t N, ObligationCategory Category,
+                             Mechanism By, llvm::ArrayRef<ConditionalVerdict>) {
+          if (Category == Cat && By == Mechanism::None)
+            Total += N;
+        });
+    return Total;
+  }
+
+  /// \returns the callee of the only charge described as \p Description.
+  std::optional<EntityId> calleeOf(llvm::StringRef Description) const {
+    for (const ChargedObligation &C : R.Charges)
+      if (describe(C, R) == Description)
+        return C.Callee;
+    return std::nullopt;
+  }
+
+  std::unique_ptr<LUSummary> LU;
+  std::map<std::string, EntityId> Entities;
+  UnsafetyScoreResult R;
+
+  static constexpr auto Null = ObligationCategory::Null;
+  static constexpr auto Lifetime = ObligationCategory::Lifetime;
+  static constexpr auto Bounds = ObligationCategory::Bounds;
+  static constexpr auto Overflow = ObligationCategory::Overflow;
+  static constexpr auto AtCall = ChargeOrigin::Call;
+};
+
+using Charges = std::vector<std::string>;
+
+TEST(UnsafetyScoreResultTest, ChargeOriginNames) {
+  for (ChargeOrigin O :
+       {ChargeOrigin::Body, ChargeOrigin::Call, ChargeOrigin::BodyFallback,
+        ChargeOrigin::ApiFallback, ChargeOrigin::IndirectCall})
+    EXPECT_EQ(chargeOriginFromString(toString(O)), O);
+  EXPECT_EQ(chargeOriginFromString("nonsense"), std::nullopt);
+}
+
+//===----------------------------------------------------------------------===//
+// Body obligations
+//===----------------------------------------------------------------------===//
+
+TEST_F(UnsafetyScoreAnalysisTest, BodyObligationsAreDeduplicated) {
+  // Two instantiations of a template: the same locations.
+  for (llvm::StringRef Fn : {"t<int>", "t<long>"}) {
+    body(Fn, Overflow, 1);
+    body(Fn, Lifetime, 3, Mechanism::LifetimeSafety);
+  }
+  body("t<int>", Null, 2, Mechanism::KnownNonNull);
+  body("t<long>", Null, 2);
+  body("t<int>", Null, 4)
+      .addConditional(Mechanism::WebKitRefCounted, /*Suppressed=*/false);
+  body("t<long>", Null, 4, Mechanism::KnownNonNull);
+  EXPECT_EQ(charges(), (Charges{"body:overflow@1", "body:null@2",
+                                "body:lifetime@3=lifetime-safety",
+                                "body:null@4?webkit-ref-counted"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, LocationsColumnsOrdinalsAndExpansions) {
+  body("f", Null, 1);
+  body("f", Null, 1).Ordinal = 1;
+  body("f", Null, 1, Mechanism::None, 5);
+  // The functions of distinct expansions of a macro.
+  body("a", Null, 2).Expansion = 7;
+  body("b", Null, 2).Expansion = 8;
+  EXPECT_EQ(charges(), (Charges{"body:null@1", "body:null@1.1", "body:null@1:5",
+                                "body:null@2~7", "body:null@2~8"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, ExportedAreNotMergedWithBodyObligations) {
+  // One instantiation exports what another charges in its body.
+  exported("t<int*>", Null, 1, 0);
+  body("t<int[]>", Null, 1);
+  call("use", "t<int*>", 5);
+  EXPECT_EQ(charges(), (Charges{"body:null@1", "call@5#0 [null=1]"}));
+}
+
+//===----------------------------------------------------------------------===//
+// Charging at calls
+//===----------------------------------------------------------------------===//
+
+TEST_F(UnsafetyScoreAnalysisTest, ChargedAtEachCallWithASharedRow) {
+  exported("deref", Null, 1, 0);
+  exported("deref", Lifetime, 1, 0);
+  call("a", "deref", 10);
+  call("b", "deref", 20);
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [null=1,lifetime=1]",
+                                "call@20#0 [null=1,lifetime=1]"}));
+  EXPECT_EQ(R.Counts.size(), 1u);
+  EXPECT_EQ(calleeOf("call@10#0 [null=1,lifetime=1]"), entity("deref"));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, WhatTheArgumentKnowsDecides) {
+  exported("deref", Null, 1, 0);
+  exported("deref", Lifetime, 1, 0);
+  exported("deref", Bounds, 2, 0);
+  call("a", "deref", 10,
+       {known(0, Mechanism::KnownNonNull, Mechanism::LifetimeSafety)});
+  CallArgument Guarded = known(0, Mechanism::Sanitizer);
+  Guarded.addConditional(Mechanism::WebKitRefCounted, false);
+  call("b", "deref", 20, {Guarded});
+  call("c", "deref", 30);
+  EXPECT_EQ(charges(),
+            (Charges{"call@10#0 [null=1,lifetime=1,bounds=1] "
+                     "null=known-non-null lifetime=lifetime-safety",
+                     "call@20#0 [null=1,lifetime=1,bounds=1] null=sanitizer "
+                     "?webkit-ref-counted",
+                     "call@30#0 [null=1,lifetime=1,bounds=1]"}));
+  EXPECT_EQ(unsafe(Null, AtCall), 1u);
+  // The conditional decides when in force; nothing does at 30.
+  EXPECT_EQ(unsafe(Lifetime, AtCall), 2u);
+  EXPECT_EQ(unsafe(Bounds, AtCall), 3u);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, OpaqueExportsAreNotDecided) {
+  exported("load", Null, 1, 0, ExportKind::Opaque);
+  exported("lambda", Null, 2, std::nullopt, ExportKind::Opaque);
+  call("a", "load", 10, {known(0, Mechanism::KnownNonNull)});
+  call("a", "lambda", 11);
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [null-opaque=1] null=known-non-null",
+                                "call@11 [null-opaque=1]"}));
+  EXPECT_EQ(unsafe(Null, AtCall), 2u);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, ContractsAreChargedByTheCall) {
+  exported("unsafe", Bounds, 1, std::nullopt, ExportKind::Contract);
+  exported("unsafe", Bounds, 2, std::nullopt, ExportKind::Contract);
+  // The Safe Buffers obligation of the call is the charge of the contract.
+  body("a", Bounds, 10);
+  call("a", "unsafe", 10).ContractOrdinal = 0;
+  EXPECT_EQ(charges(), (Charges{"body:bounds@10"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, ForwardingChains) {
+  exported("deref", Null, 1, 0);
+  exported("deref", Lifetime, 1, 0);
+  // mid(p) { return deref(p); }, top(p) { return mid(p); }
+  call("mid", "deref", 2, {forwards(0, 0)});
+  call("top", "mid", 3, {forwards(0, 0)});
+  call("use", "top", 4);
+  EXPECT_EQ(charges(), (Charges{"call@4#0 [null=1,lifetime=1]"}));
+  EXPECT_EQ(calleeOf("call@4#0 [null=1,lifetime=1]"), entity("top"));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, ForwardingArgumentDecidesSome) {
+  exported("deref", Null, 1, 0);
+  exported("deref", Lifetime, 1, 0);
+  // mid(p) { if (p) return deref(p); ... }
+  CallArgument Checked = forwards(0, 0);
+  Checked.Null = Mechanism::KnownNonNull;
+  // What a forwarding argument conditionally knows is not used.
+  Checked.addConditional(Mechanism::WebKitRefCounted, false);
+  call("mid", "deref", 2, {Checked});
+  call("use", "mid", 3);
+  EXPECT_EQ(charges(), (Charges{"call@2#0 [null=1,lifetime=1] "
+                                "null=known-non-null ?webkit-ref-counted fwd=0",
+                                "call@3#0 [lifetime=1]"}));
+  EXPECT_EQ(unsafe(Null, AtCall), 0u);
+  EXPECT_EQ(unsafe(Lifetime, AtCall), 1u);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, ForwardingBetweenParameters) {
+  exported("deref", Null, 1, 0);
+  // swap(a, b) { return deref(b); }
+  call("swap", "deref", 2, {forwards(0, 1)});
+  call("use", "swap", 3);
+  EXPECT_EQ(charges(), (Charges{"call@3#1 [null=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, EveryChainCounts) {
+  exported("deref", Null, 1, 0);
+  // twice(p) { return deref(p) + deref(p); }
+  call("twice", "deref", 2, {forwards(0, 0)});
+  call("twice", "deref", 2, {forwards(0, 0)}).Ordinal = 1;
+  // four(p) { return twice(p) + twice(p); }
+  call("four", "twice", 3, {forwards(0, 0)});
+  call("four", "twice", 4, {forwards(0, 0)});
+  call("use", "twice", 5);
+  call("use", "four", 6);
+  EXPECT_EQ(charges(), (Charges{"call@5#0 [null=2]", "call@6#0 [null=4]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, Recursion) {
+  // f(p) { *p; if (...) f(p); }
+  exported("f", Null, 1, 0);
+  call("f", "f", 2, {forwards(0, 0)});
+  call("use", "f", 3);
+  // g(p) { h(p); }, h(p) { *p; g(p); }: g reaches *p through h.
+  exported("h", Null, 4, 0);
+  call("g", "h", 5, {forwards(0, 0)});
+  call("h", "g", 6, {forwards(0, 0)});
+  call("use", "g", 7);
+  EXPECT_EQ(charges(), (Charges{"call@3#0 [null=1]", "call@7#0 [null=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, RecursiveComponentIsOneInlinedBody) {
+  exported("deref", Null, 1, 0);
+  exported("deref", Lifetime, 1, 0);
+  // a(p) { deref(p); b(p); }, b(p) { if (p) deref(p); a(p); }: a component
+  // whose two members reach deref. The edge from b decides Null, so it only
+  // brings the Lifetime export.
+  call("a", "deref", 2, {forwards(0, 0)});
+  call("a", "b", 3, {forwards(0, 0)});
+  CallArgument Checked = forwards(0, 0);
+  Checked.Null = Mechanism::KnownNonNull;
+  call("b", "deref", 4, {Checked});
+  call("b", "a", 5, {forwards(0, 0)});
+  call("use", "a", 6);
+  call("use", "b", 7);
+  EXPECT_EQ(charges(),
+            (Charges{"call@4#0 [null=1,lifetime=1] null=known-non-null fwd=0",
+                     "call@6#0 [null=1,lifetime=2]",
+                     "call@7#0 [null=1,lifetime=2]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, RecursionLeavingByTwoChains) {
+  exported("deref", Null, 1, 0);
+  // r(p) { deref(p); deref(p); r(p); }
+  call("r", "deref", 2, {forwards(0, 0)});
+  call("r", "deref", 3, {forwards(0, 0)});
+  call("r", "r", 4, {forwards(0, 0)});
+  call("use", "r", 5);
+  EXPECT_EQ(charges(), (Charges{"call@5#0 [null=2]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, SameCallInSeveralTranslationUnits) {
+  // A static inline function in a header: one copy of the caller and of the
+  // callee per translation unit, at the same locations.
+  for (llvm::StringRef TU : {"1", "2"}) {
+    std::string Callee = ("sderef." + TU).str();
+    exported(Callee, Null, 1, 0);
+    exported(Callee, Lifetime, 1, 0);
+    define(Callee, 50, FunctionVisibility::Internal);
+    call(("scall." + TU).str(), Callee, 2);
+  }
+  EXPECT_EQ(charges(), (Charges{"call@2#0 [null=1,lifetime=1]"}));
+  // The copies call different entities, so the callee is left out.
+  EXPECT_EQ(calleeOf("call@2#0 [null=1,lifetime=1]"), std::nullopt);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, CopiesOfACallTakeTheWorseCount) {
+  // The copies of a call in the translation units know different things,
+  // and their callees export different counts: a discharged x5 and an
+  // unsafe x1 make an unsafe x1, not x5.
+  for (int I = 0; I < 5; ++I)
+    exported("x.1", Null, 1 + I, 0);
+  exported("x.2", Null, 1, 0);
+  call("c.1", "x.1", 10, {known(0, Mechanism::KnownNonNull)});
+  call("c.2", "x.2", 10);
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [null=1]"}));
+}
+
+//===----------------------------------------------------------------------===//
+// Callers that are not all known
+//===----------------------------------------------------------------------===//
+
+TEST_F(UnsafetyScoreAnalysisTest, AddressTakenKeepsTheCalls) {
+  exported("deref", Null, 1, 0);
+  call("a", "deref", 10);
+  call("a", "deref", 11);
+  addressTaken("b", "deref");
+  define("deref", 50, FunctionVisibility::Internal);
+  // The calls, and once for the unknown callers.
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [null=1]", "call@11#0 [null=1]",
+                                "body-fallback@50#0 [null=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, FallbackCopyHasEverythingAParameterReaches) {
+  exported("deref", Null, 1, 0);
+  exported("deref", Lifetime, 1, 0);
+  exported("mid", Bounds, 3, 0);
+  exported("mid", Bounds, 4, std::nullopt, ExportKind::Contract);
+  exported("mid", Null, 5, std::nullopt, ExportKind::Opaque);
+  // mid(p) { p[1]; if (p) return deref(p); }, whose address is taken.
+  CallArgument Checked = forwards(0, 0);
+  Checked.Null = Mechanism::KnownNonNull;
+  call("mid", "deref", 2, {Checked});
+  addressTaken("a", "mid");
+  define("mid", 50, FunctionVisibility::Internal);
+  EXPECT_EQ(charges(),
+            (Charges{"call@2#0 [null=1,lifetime=1] null=known-non-null fwd=0",
+                     "body-fallback@50 [null-opaque=1,bounds-contract=1]",
+                     "body-fallback@50#0 [lifetime=1,bounds=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, CallsOfFallbackFunctionsAreCharged) {
+  exported("deref", Null, 1, 0);
+  // escape(q) { deref(unknown()); deref(q); }, whose address is taken.
+  call("escape", "deref", 2);
+  call("escape", "deref", 3, {forwards(0, 0)});
+  addressTaken("a", "escape");
+  define("escape", 50, FunctionVisibility::Internal);
+  EXPECT_EQ(charges(),
+            (Charges{"call@2#0 [null=1]", "body-fallback@50#0 [null=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, ExternalFunctionsHaveAnApiCopy) {
+  exported("api", Null, 1, 0);
+  define("api", 50, FunctionVisibility::External);
+  call("use", "api", 10);
+  EXPECT_EQ(charges(),
+            (Charges{"call@10#0 [null=1]", "api-fallback@50#0 [null=1]"}));
+  EXPECT_EQ(unsafe(Null, AtCall), 1u);
+  EXPECT_EQ(unsafe(Null, ChargeOrigin::ApiFallback), 1u);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, UncallableFunctionsAreDead) {
+  exported("internal", Null, 1, 0);
+  define("internal", 50, FunctionVisibility::Internal);
+  exported("inline", Null, 2, 0);
+  define("inline", 51, FunctionVisibility::Discardable);
+  // Recursion without callers from outside.
+  exported("f", Null, 3, 0);
+  exported("g", Null, 4, 0);
+  call("f", "g", 5, {forwards(0, 0)});
+  call("g", "f", 6, {forwards(0, 0)});
+  // Its body obligations still count.
+  body("internal", Overflow, 7);
+  EXPECT_EQ(charges(), (Charges{"body:overflow@7"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, ExternalRecursionWithoutCallers) {
+  exported("f", Null, 1, 0);
+  define("f", 50, FunctionVisibility::External);
+  call("f", "f", 2, {forwards(0, 0)});
+  EXPECT_EQ(charges(), (Charges{"api-fallback@50#0 [null=1]"}));
+}
+
+//===----------------------------------------------------------------------===//
+// Virtual and indirect calls
+//===----------------------------------------------------------------------===//
+
+TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsChargeTheFamily) {
+  virtualMethod("Base::f");
+  virtualMethod("Derived::f", {"Base::f"});
+  virtualMethod("Other::f");
+  exported("Base::f", Null, 1, 0);
+  exported("Derived::f", Lifetime, 2, 0);
+  exported("Other::f", Null, 3, 0);
+  call("use", "Base::f", 10, {}, CallKind::Virtual);
+  // A method without overriders: a call of it.
+  call("use", "Other::f", 11, {}, CallKind::Virtual);
+  EXPECT_EQ(charges(),
+            (Charges{"call@10#0 [null=1,lifetime=1]", "call@11#0 [null=1]"}));
+  EXPECT_EQ(calleeOf("call@10#0 [null=1,lifetime=1]"), entity("Base::f"));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsSumTheMembers) {
+  // B::get(p) { d(p); }, D::get(p) { d(p) + d(p); }: as inlined, a call of
+  // the family reaches three dereferences, forwarded or not.
+  virtualMethod("B::get");
+  virtualMethod("D::get", {"B::get"});
+  exported("d", Null, 1, 0);
+  call("B::get", "d", 2, {forwards(0, 0)});
+  call("D::get", "d", 3, {forwards(0, 0)});
+  call("D::get", "d", 4, {forwards(0, 0)});
+  call("use", "B::get", 10, {}, CallKind::Virtual);
+  call("mid", "B::get", 11, {forwards(0, 0)}, CallKind::Virtual);
+  call("use", "mid", 12);
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [null=3]", "call@12#0 [null=3]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsWithoutDefinitionsAreIndirect) {
+  // A pure virtual method without overriders; a method without a
+  // VirtualMethod summary.
+  virtualMethod("Pure::f", {}, /*Defined=*/false);
+  exported("NoSummary::f", Null, 1, 0);
+  call("use", "Pure::f", 10, {}, CallKind::Virtual);
+  call("use", "NoSummary::f", 11, {}, CallKind::Virtual);
+  EXPECT_EQ(charges(), (Charges{"indirect-call@10", "indirect-call@11"}));
+  EXPECT_EQ(calleeOf("indirect-call@11"), entity("NoSummary::f"));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, MemberPointerTakesTheFamily) {
+  virtualMethod("B::get");
+  virtualMethod("D::get", {"B::get"});
+  exported("D::get", Null, 1, 0);
+  define("D::get", 50, FunctionVisibility::Discardable);
+  addressTaken("use", "B::get");
+  EXPECT_EQ(charges(), (Charges{"body-fallback@50#0 [null=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, IndirectCalls) {
+  CallArgument A{0}, B{1};
+  A.Unprotected = 1;
+  B.Unprotected = 2;
+  call("use", std::nullopt, 10, {A, B});
+  call("use", std::nullopt, 11);
+  EXPECT_EQ(charges(), (Charges{"indirect-call@10^3", "indirect-call@11"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, DeepChainIsLinear) {
+  // f0 calls f1 ... calls fN, each exporting one dereference and forwarding
+  // its parameter: the call of f0 is charged N + 1 dereferences, from one row
+  // per depth rather than a quadratic table of items.
+  constexpr unsigned N = 2000;
+  for (unsigned I = 0; I <= N; ++I) {
+    std::string F = "f" + std::to_string(I);
+    exported(F, Lifetime, 10 + I, 0);
+    if (I < N)
+      call(F, "f" + std::to_string(I + 1), 10 + I, {forwards(0, 0)});
+  }
+  call("use", "f0", 5);
+  Charges C = charges();
+  ASSERT_EQ(C.size(), 1u);
+  EXPECT_EQ(C[0], "call@5#0 [lifetime=" + std::to_string(N + 1) + "]");
+}
+
+} // namespace

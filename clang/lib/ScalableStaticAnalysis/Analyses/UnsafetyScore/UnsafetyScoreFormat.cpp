@@ -6,7 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// JSON serialization of UnsafetyScoreEntitySummary:
+// JSON serialization of UnsafetyScoreEntitySummary, and of the whole-program
+// results of UnsafetyScoreAnalysis.h (see below):
 //
 //   {"files": ["/path/a.cpp"],
 //    "obligations": [{"category": "null", "file": 0, "line": 3, "column": 5,
@@ -54,6 +55,7 @@
 
 #include "SSAFAnalysesCommon.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
+#include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreAnalysis.h"
 #include "clang/ScalableStaticAnalysis/Core/EntityLinker/EntitySummaryMerger.h"
 #include "clang/ScalableStaticAnalysis/Core/Serialization/JSONFormat.h"
 #include "llvm/ADT/STLExtras.h"
@@ -560,6 +562,314 @@ struct UnsafetyScoreMerger final : EntitySummaryMerger {
 static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
     RegisterMerger(UnsafetyScoreEntitySummary::Name,
                    "Merges the UnsafetyScore summaries of an entity");
+
+//===----------------------------------------------------------------------===//
+// Whole-program result
+//===----------------------------------------------------------------------===//
+//
+// UnsafetyScoreResult:
+//
+//   {"files": ["/path/a.cpp"],
+//    "counts": [{"null": 2, "lifetime-opaque": 1}],
+//    "charges": [
+//      {"category": "null", "file": 0, "line": 3, "column": 5,
+//       "by": "known-non-null"},
+//      {"origin": "call", "file": 0, "line": 4, "column": 3, "ordinal": 1,
+//       "callee": <entity id>, "param": 0, "counts": 0,
+//       "null": "known-non-null", "lifetime": "lifetime-safety",
+//       "if": {...}, "forwards": 1},
+//      {"origin": "body-fallback", "file": 0, "line": 1, "column": 5,
+//       "callee": <entity id>, "param": 0, "counts": 0},
+//      {"origin": "indirect-call", "file": 0, "line": 6, "column": 3,
+//       "unprotected": 2}]}
+//
+// A charge is located as an obligation, with "expansion" and "ordinal" when
+// they are not 0, and "origin" omitted for "body". A body charge has its
+// "category", and "by" and "if" as an obligation. The other charges but
+// indirect calls have the index of their row of "counts", which maps the
+// name of each slot of ExportCounts to its count, omitted when 0: a number,
+// or a string of decimal digits above 2^53, which JSON numbers do not
+// represent exactly everywhere. A call has what its argument knows as an
+// argument of a summary does. Keys with their default value are omitted.
+// The rows are sorted and unique, and the charges sorted by key and unique.
+
+static void serializeLocation(Object &Obj, const ChargeLocation &L) {
+  Obj["file"] = L.File;
+  Obj["line"] = L.Line;
+  Obj["column"] = L.Column;
+  serializeExpansion(Obj, L.Expansion);
+  if (L.Ordinal)
+    Obj["ordinal"] = L.Ordinal;
+}
+
+static llvm::json::Value serializeCount(uint64_t N) {
+  constexpr uint64_t Exact = uint64_t(1) << 53;
+  if (N <= Exact)
+    return static_cast<int64_t>(N);
+  return std::to_string(N);
+}
+
+static Object serializeResult(const UnsafetyScoreResult &R,
+                              JSONFormat::EntityIdToJSONFn ToJSON) {
+  Array Files;
+  for (const std::string &F : R.Files)
+    Files.push_back(F);
+  Array Counts;
+  for (const ExportCounts &Row : R.Counts) {
+    Object Obj;
+    for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
+      auto S = static_cast<ExportCounts::Slot>(I);
+      if (Row[S])
+        Obj[ExportCounts::getName(S)] = serializeCount(Row[S]);
+    }
+    Counts.push_back(std::move(Obj));
+  }
+  Array Charges;
+  for (const ChargedObligation &C : R.Charges) {
+    Object Obj;
+    if (C.Origin != ChargeOrigin::Body)
+      Obj["origin"] = toString(C.Origin);
+    serializeLocation(Obj, C.At);
+    switch (C.Origin) {
+    case ChargeOrigin::Body:
+      Obj["category"] = toString(C.Category);
+      if (C.By != Mechanism::None)
+        Obj["by"] = toString(C.By);
+      serializeConditional(Obj, C.Conditional);
+      break;
+    case ChargeOrigin::Call:
+      if (C.NullBy != Mechanism::None)
+        Obj["null"] = toString(C.NullBy);
+      if (C.LifetimeBy != Mechanism::None)
+        Obj["lifetime"] = toString(C.LifetimeBy);
+      serializeConditional(Obj, C.Conditional);
+      if (C.Forwards)
+        Obj["forwards"] = *C.Forwards;
+      [[fallthrough]];
+    case ChargeOrigin::BodyFallback:
+    case ChargeOrigin::ApiFallback:
+      if (C.Param)
+        Obj["param"] = *C.Param;
+      Obj["counts"] = C.Counts;
+      break;
+    case ChargeOrigin::IndirectCall:
+      if (C.Unprotected)
+        Obj["unprotected"] = C.Unprotected;
+      break;
+    }
+    if (C.Callee)
+      Obj["callee"] = ToJSON(*C.Callee);
+    Charges.push_back(std::move(Obj));
+  }
+  return Object{{"files", std::move(Files)},
+                {"counts", std::move(Counts)},
+                {"charges", std::move(Charges)}};
+}
+
+static llvm::Expected<uint64_t> readCount(const llvm::json::Value &V) {
+  if (std::optional<int64_t> Int = V.getAsInteger(); Int && *Int > 0)
+    return static_cast<uint64_t>(*Int);
+  uint64_t N = 0;
+  if (std::optional<llvm::StringRef> Str = V.getAsString();
+      Str && !Str->getAsInteger(10, N) && N > (uint64_t(1) << 53))
+    return N;
+  return makeSawButExpectedError(
+      V, "a positive count, as a string of digits above 2^53");
+}
+
+static llvm::Expected<ExportCounts> readCounts(const llvm::json::Value &V) {
+  const Object *Obj = V.getAsObject();
+  if (!Obj)
+    return makeSawButExpectedError(V, "an object");
+  ExportCounts Row;
+  for (const auto &[Key, Value] : *Obj) {
+    std::optional<ExportCounts::Slot> Slot;
+    for (unsigned I = 0; I < ExportCounts::NumSlots; ++I)
+      if (ExportCounts::getName(static_cast<ExportCounts::Slot>(I)) ==
+          llvm::StringRef(Key))
+        Slot = static_cast<ExportCounts::Slot>(I);
+    if (!Slot)
+      return makeSawButExpectedError(
+          *Obj, "a count of an export slot, not '%s'", Key.str().c_str());
+    llvm::Expected<uint64_t> N = readCount(Value);
+    if (!N)
+      return N.takeError();
+    Row[*Slot] = *N;
+  }
+  return Row;
+}
+
+static llvm::Expected<ChargedObligation>
+readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
+           JSONFormat::EntityIdFromJSONFn FromJSON) {
+  const Object *Obj = V.getAsObject();
+  if (!Obj)
+    return makeSawButExpectedError(V, "an object");
+  ChargedObligation C;
+  if (const llvm::json::Value *Origin = Obj->get("origin")) {
+    std::optional<llvm::StringRef> Name = Origin->getAsString();
+    std::optional<ChargeOrigin> O =
+        Name ? chargeOriginFromString(*Name) : std::nullopt;
+    if (!O || *O == ChargeOrigin::Body)
+      return makeSawButExpectedError(*Origin, "a charge origin, not 'body'");
+    C.Origin = *O;
+  }
+  for (auto [Field, Key] :
+       {std::pair{&C.At.File, "file"}, std::pair{&C.At.Line, "line"},
+        std::pair{&C.At.Column, "column"}}) {
+    llvm::Expected<unsigned> Value = readUnsigned(*Obj, Key);
+    if (!Value)
+      return Value.takeError();
+    *Field = *Value;
+  }
+  if (C.At.File >= NumFiles)
+    return makeSawButExpectedError(*Obj->get("file"),
+                                   "a file index less than %zu", NumFiles);
+  if (llvm::Error Err = readExpansion(*Obj, C.At.Expansion))
+    return std::move(Err);
+  std::optional<unsigned> Ordinal;
+  if (llvm::Error Err = readOptionalUnsigned(*Obj, "ordinal", Ordinal))
+    return std::move(Err);
+  C.At.Ordinal = Ordinal.value_or(0);
+
+  // The keys each origin may have.
+  llvm::SmallVector<llvm::StringRef, 12> Allowed = {
+      "origin", "file", "line", "column", "expansion", "ordinal", "callee"};
+  switch (C.Origin) {
+  case ChargeOrigin::Body: {
+    Allowed.append({"category", "by", "if"});
+    const llvm::json::Value *Category = Obj->get("category");
+    std::optional<llvm::StringRef> Name =
+        Category ? Category->getAsString() : std::nullopt;
+    std::optional<ObligationCategory> Cat =
+        Name ? categoryFromString(*Name) : std::nullopt;
+    if (!Cat)
+      return makeSawButExpectedError(*Obj, "a category at key 'category'");
+    C.Category = *Cat;
+    if (const llvm::json::Value *By = Obj->get("by")) {
+      std::optional<llvm::StringRef> ByName = By->getAsString();
+      std::optional<Mechanism> M =
+          ByName ? mechanismFromString(*ByName) : std::nullopt;
+      if (!M || isConditional(*M) || *M == Mechanism::Exported)
+        return makeSawButExpectedError(*By, "a mechanism");
+      C.By = *M;
+    }
+    struct Reader {
+      std::vector<ConditionalVerdict> &Out;
+      void addConditional(Mechanism M, bool Suppressed) {
+        Out.push_back({M, Suppressed});
+      }
+    } R{C.Conditional};
+    if (llvm::Error Err =
+            readConditional(*Obj, C.By != Mechanism::None, "by", R))
+      return std::move(Err);
+    break;
+  }
+  case ChargeOrigin::Call: {
+    Allowed.append({"null", "lifetime", "if", "forwards"});
+    CallArgument A{0};
+    if (llvm::Error Err = readMechanism(
+            *Obj, "null", {Mechanism::KnownNonNull, Mechanism::Sanitizer},
+            A.Null))
+      return std::move(Err);
+    if (llvm::Error Err = readMechanism(
+            *Obj, "lifetime", {Mechanism::LifetimeSafety}, A.Lifetime))
+      return std::move(Err);
+    if (llvm::Error Err =
+            readConditional(*Obj, A.Lifetime != Mechanism::None, "lifetime", A))
+      return std::move(Err);
+    if (llvm::Error Err = readOptionalUnsigned(*Obj, "forwards", A.Forwards))
+      return std::move(Err);
+    C.NullBy = A.Null;
+    C.LifetimeBy = A.Lifetime;
+    C.Conditional = std::move(A.Conditional);
+    C.Forwards = A.Forwards;
+    [[fallthrough]];
+  }
+  case ChargeOrigin::BodyFallback:
+  case ChargeOrigin::ApiFallback: {
+    Allowed.append({"param", "counts"});
+    if (llvm::Error Err = readOptionalUnsigned(*Obj, "param", C.Param))
+      return std::move(Err);
+    llvm::Expected<unsigned> Row = readUnsigned(*Obj, "counts");
+    if (!Row)
+      return Row.takeError();
+    if (*Row >= NumRows)
+      return makeSawButExpectedError(*Obj->get("counts"),
+                                     "a row of counts less than %zu", NumRows);
+    C.Counts = *Row;
+    break;
+  }
+  case ChargeOrigin::IndirectCall: {
+    Allowed.push_back("unprotected");
+    std::optional<unsigned> Unprotected;
+    if (llvm::Error Err =
+            readOptionalUnsigned(*Obj, "unprotected", Unprotected))
+      return std::move(Err);
+    C.Unprotected = Unprotected.value_or(0);
+    break;
+  }
+  }
+  for (const auto &[Key, Value] : *Obj)
+    if (!llvm::is_contained(Allowed, llvm::StringRef(Key)))
+      return makeSawButExpectedError(*Obj, "no key '%s' in a charge from '%s'",
+                                     Key.str().c_str(),
+                                     toString(C.Origin).str().c_str());
+  if (Obj->get("callee")) {
+    const Object *Callee = Obj->getObject("callee");
+    if (!Callee)
+      return makeSawButExpectedError(*Obj, "an entity id at key 'callee'");
+    llvm::Expected<EntityId> Id = FromJSON(*Callee);
+    if (!Id)
+      return Id.takeError();
+    C.Callee = *Id;
+  }
+  return C;
+}
+
+static llvm::Expected<std::unique_ptr<AnalysisResult>>
+deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
+  auto Result = std::make_unique<UnsafetyScoreResult>();
+  const Array *Files = Obj.getArray("files");
+  if (!Files)
+    return makeSawButExpectedError(Obj, "an array at key 'files'");
+  for (const llvm::json::Value &F : *Files) {
+    std::optional<llvm::StringRef> Path = F.getAsString();
+    if (!Path)
+      return makeSawButExpectedError(F, "a string");
+    if (!Result->Files.empty() && Result->Files.back() >= *Path)
+      return makeSawButExpectedError(F, "a file after '%s'",
+                                     Result->Files.back().c_str());
+    Result->Files.push_back(Path->str());
+  }
+  const Array *Counts = Obj.getArray("counts");
+  if (!Counts)
+    return makeSawButExpectedError(Obj, "an array at key 'counts'");
+  for (const llvm::json::Value &V : *Counts) {
+    llvm::Expected<ExportCounts> Row = readCounts(V);
+    if (!Row)
+      return Row.takeError();
+    if (!Result->Counts.empty() && !(Result->Counts.back() < *Row))
+      return makeSawButExpectedError(V, "rows of counts sorted and unique");
+    Result->Counts.push_back(*Row);
+  }
+  const Array *Charges = Obj.getArray("charges");
+  if (!Charges)
+    return makeSawButExpectedError(Obj, "an array at key 'charges'");
+  for (const llvm::json::Value &V : *Charges) {
+    llvm::Expected<ChargedObligation> C =
+        readCharge(V, Result->Files.size(), Result->Counts.size(), FromJSON);
+    if (!C)
+      return C.takeError();
+    if (!Result->Charges.empty() && !(Result->Charges.back().key() < C->key()))
+      return makeSawButExpectedError(V, "charges sorted by key and unique");
+    Result->Charges.push_back(std::move(*C));
+  }
+  return std::move(Result);
+}
+
+static JSONFormat::AnalysisResultRegistry::Add<UnsafetyScoreResult>
+    RegisterResult(serializeResult, deserializeResult);
 
 namespace clang::ssaf {
 // NOLINTNEXTLINE(misc-use-internal-linkage)

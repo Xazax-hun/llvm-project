@@ -1,0 +1,251 @@
+//===- UnsafetyScoreAnalysis.h ----------------------------------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// The whole-program step of the unsafety score: from the UnsafetyScore
+// summaries of a link unit, the obligations the link unit is charged, each
+// once. It does not depend on the configuration of a report (weights, which
+// conditional mechanisms are in force, whether the exported API of the link
+// unit may be called from outside, allowlists, components): a report applies
+// those to UnsafetyScoreResult.
+//
+// Body obligations (those not exported) are deduplicated by their key
+// (location, expansion, ordinal, category) across entities and translation
+// units, keeping the worst copy (mergeVerdict).
+//
+// Exported obligations are charged where the callers provide what they depend
+// on. They are counted per parameter (ExportCounts): the exported
+// obligations of F that depend on its parameter k, plus, for every call of G
+// in F whose argument for j forwards k, those of (G, j) that the argument does
+// not decide. Each chain of forwarding calls counts, so that
+// `int g(int *p) { return deref(p) + deref(p); }` costs its callers two
+// dereferences, as `*p + *p` would: moving code into a helper must not lower
+// the score. The counts are computed over the parameter-level graph once per
+// class of obligations that a forwarding argument may decide (Null Argument
+// exports, Lifetime Argument exports, the rest), callees first, one strongly
+// connected component at a time: a component is treated as one inlined body,
+// so each of its parameters gets what every parameter of the component
+// exports plus what the edges leaving the component bring. This is linear and
+// needs no fixpoint. What a forwarding argument conditionally knows (WebKit's
+// rules) is not used: the callers of F decide what they pass.
+//
+// Each call is charged, once per parameter of the callee, the counts of that
+// parameter (one shared row of UnsafetyScoreResult::Counts) with what its
+// argument knows: Null Argument exports are decided by Null knowledge,
+// Lifetime Argument exports by Lifetime knowledge, or conditionally by
+// WebKit's; the other exports are not decided by the call. Contract exports
+// are never charged at calls (the Safe Buffers obligation of the call is
+// their charge). An argument that forwards a parameter of the caller is
+// charged only what it decides: the rest is the caller's.
+//
+// The callers of a function may not all be known. Then the known calls are
+// charged as usual and, for the unknown callers, a copy of what a call with
+// nothing known would be charged is charged at the definition of the
+// function (Contract exports included):
+//  - BodyFallback, when its address is taken, it is `main`, it overrides a
+//    method of a system header, it is called by system code, or it is a
+//    lambda that is not called at once (UnsafetyScoreEntitySummary::
+//    AddressTaken), or it is a virtual method of an override family one of
+//    whose methods has its address taken (a member pointer);
+//  - ApiFallback, when code outside the link unit may call it
+//  (FunctionVisibility::
+//    External), so that a report can choose whether the exported API is
+//    open. A function with Discardable or Internal visibility that no call
+//    reaches from outside its strongly connected component of the call graph
+//    and whose address is not taken is dead: nothing is charged for what it
+//    exports.
+//
+// Virtual calls: a call that may reach the overriders of the method it names
+// charges the sum of what the methods of its override family
+// (VirtualMethodFamilyAnalysisResult::MethodFamilies) that have a definition
+// export, as if every one of them were inlined, and is a call of each of
+// them. This assumes the link unit has every overrider. A virtual call whose
+// callee has no family, or whose family has no definition, is charged as an
+// indirect call.
+//
+// Indirect calls charge an IndirectCall record with the number of
+// unprotected indirection levels of their arguments; the report weighs it.
+//
+// Every charge is deduplicated by its key (origin, location, category,
+// parameter). The callee is not part of the key, so that a call in a header to
+// a function with internal linkage, seen in several translation units, is
+// charged once (the callee is then left out if the copies disagree, so the
+// result does not depend on the link order).
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_CLANG_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREANALYSIS_H
+#define LLVM_CLANG_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREANALYSIS_H
+
+#include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityId.h"
+#include "clang/ScalableStaticAnalysis/Core/WholeProgramAnalysis/AnalysisName.h"
+#include "clang/ScalableStaticAnalysis/Core/WholeProgramAnalysis/AnalysisResult.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/StringRef.h"
+#include <array>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace clang::ssaf {
+
+/// The location of an obligation, a call or a definition, as in the
+/// summaries, with \c File an index into UnsafetyScoreResult::Files.
+struct ChargeLocation {
+  unsigned File = 0;
+  unsigned Line = 0;
+  unsigned Column = 0;
+  uint64_t Expansion = 0;
+  /// The ordinal of the obligation (for a category), or of the call.
+  unsigned Ordinal = 0;
+
+  auto asTuple() const {
+    return std::tie(File, Line, Column, Expansion, Ordinal);
+  }
+  bool operator==(const ChargeLocation &O) const {
+    return asTuple() == O.asTuple();
+  }
+  bool operator<(const ChargeLocation &O) const {
+    return asTuple() < O.asTuple();
+  }
+};
+
+/// How many exported obligations a charge stands for, by category and by how
+/// they are exported, which says what may decide them at a call.
+struct ExportCounts {
+  enum Slot : unsigned {
+    NullArgument,
+    NullOpaque,
+    LifetimeArgument,
+    LifetimeOpaque,
+    BoundsArgument,
+    BoundsOpaque,
+    /// Never charged at calls.
+    BoundsContract,
+    NumSlots
+  };
+
+  std::array<uint64_t, NumSlots> Counts = {};
+
+  static ObligationCategory getCategory(Slot S);
+  static ExportKind getKind(Slot S);
+  static Slot getSlot(ObligationCategory C, ExportKind K);
+  static llvm::StringRef getName(Slot S);
+
+  uint64_t &operator[](Slot S) { return Counts[S]; }
+  uint64_t operator[](Slot S) const { return Counts[S]; }
+  bool empty() const;
+  /// Adds \p Other, saturating.
+  void add(const ExportCounts &Other);
+
+  bool operator==(const ExportCounts &O) const { return Counts == O.Counts; }
+  bool operator<(const ExportCounts &O) const { return Counts < O.Counts; }
+};
+
+/// Why an obligation is charged where it is.
+enum class ChargeOrigin : uint8_t {
+  /// An obligation of a body that is not exported.
+  Body,
+  /// The exported obligations of the callee charged at a call.
+  Call,
+  /// The exported obligations of a function whose callers are not all known
+  /// in the link unit, charged at its definition for its unknown callers.
+  BodyFallback,
+  /// Likewise, for a function that code outside the link unit may call; a
+  /// report counts them only if it treats the exported API as open.
+  ApiFallback,
+  /// A call whose callee is not known.
+  IndirectCall,
+};
+
+llvm::StringRef toString(ChargeOrigin O);
+std::optional<ChargeOrigin> chargeOriginFromString(llvm::StringRef Name);
+
+/// One charge of the link unit.
+struct ChargedObligation {
+  ChargeOrigin Origin = ChargeOrigin::Body;
+  /// The obligation (Body), the call (Call, IndirectCall), or the definition
+  /// of the function (BodyFallback, ApiFallback).
+  ChargeLocation At;
+
+  /// Body: the obligation.
+  ObligationCategory Category = ObligationCategory::Null;
+  /// Body: what decides the obligation whatever the configuration.
+  Mechanism By = Mechanism::None;
+  /// Body: what conditional mechanisms decide, as Obligation::Conditional.
+  /// Call: what they decide about the Lifetime Argument exports.
+  std::vector<ConditionalVerdict> Conditional;
+
+  /// Call: the callee the call names; the fallbacks: the function. Left out
+  /// when copies of the charge disagree.
+  std::optional<EntityId> Callee;
+  /// Call and the fallbacks: the parameter the counts are for; none for the
+  /// exports that depend on no single parameter (and Contract exports).
+  std::optional<unsigned> Param;
+  /// Call and the fallbacks: the index of their ExportCounts in
+  /// UnsafetyScoreResult::Counts.
+  unsigned Counts = 0;
+  /// Call: what decides the Null and Lifetime Argument exports.
+  Mechanism NullBy = Mechanism::None;
+  Mechanism LifetimeBy = Mechanism::None;
+  /// Call: the parameter of the caller the argument forwards. Only what the
+  /// argument decides is charged at the call; the rest is the caller's.
+  std::optional<unsigned> Forwards;
+
+  /// IndirectCall: the unprotected indirection levels of its arguments.
+  unsigned Unprotected = 0;
+
+  /// What identifies a charge.
+  auto key() const { return std::make_tuple(Origin, At, Category, Param); }
+
+  bool operator==(const ChargedObligation &O) const {
+    return std::tie(Origin, At, Category, By, Conditional, Callee, Param,
+                    Counts, NullBy, LifetimeBy, Forwards, Unprotected) ==
+           std::tie(O.Origin, O.At, O.Category, O.By, O.Conditional, O.Callee,
+                    O.Param, O.Counts, O.NullBy, O.LifetimeBy, O.Forwards,
+                    O.Unprotected);
+  }
+};
+
+struct UnsafetyScoreResult final : AnalysisResult {
+  static AnalysisName analysisName() {
+    return AnalysisName("UnsafetyScoreResult");
+  }
+
+  /// The files the charges refer to, sorted.
+  std::vector<std::string> Files;
+
+  /// The counts the charges share, sorted and unique.
+  std::vector<ExportCounts> Counts;
+
+  /// Every charge once, sorted by key.
+  std::vector<ChargedObligation> Charges;
+
+  /// Calls \p Fn for each part of \p C that counts in one category with one
+  /// verdict: the number of obligations, their category, and what decides
+  /// them whatever the configuration and if conditional mechanisms are in
+  /// force (as Obligation::By and Obligation::Conditional). Nothing for an
+  /// IndirectCall.
+  void
+  forEachPart(const ChargedObligation &C,
+              llvm::function_ref<void(uint64_t, ObligationCategory, Mechanism,
+                                      llvm::ArrayRef<ConditionalVerdict>)>
+                  Fn) const;
+
+  bool operator==(const UnsafetyScoreResult &O) const {
+    return Files == O.Files && Counts == O.Counts && Charges == O.Charges;
+  }
+};
+
+} // namespace clang::ssaf
+
+#endif // LLVM_CLANG_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREANALYSIS_H
