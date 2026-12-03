@@ -1646,10 +1646,11 @@ unsigned views(unsigned *p, std::wrap_iter<unsigned> it, unsigned long n,
       makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
   Extractor->HandleTranslationUnit(AST->getASTContext());
   // The constructions from a pointer and the subscript are library
-  // preconditions; only the span built from an iterator is not.
+  // preconditions; only the span built from an iterator is not. Indexing a
+  // smart pointer dereferences it.
   EXPECT_THAT(obligationsOf("views"),
               UnorderedElementsAre("bounds@5:23", "bounds@6:23", "bounds@7:20",
-                                   "bounds@8:13"));
+                                   "bounds@8:13", "null@8:13"));
 }
 
 /// \returns the Lifetime obligations among \p Obligations.
@@ -3856,6 +3857,312 @@ int *use(WTF::RefPtr<int> r) { return r; }
                        {"WTF::f", "internal"},
                        {"WTF::RefPtr::operator (conversion)", "external"},
                        {"use", "external"}}));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SanitizerGapsDoNotTrap) {
+  compiled();
+  extract(R"cpp(
+struct S { int m; static int sm; void f(); };
+void parenthesized(int i) {
+  int arr[4] = {};
+  (arr[i]) = 1;
+  int x = (arr[i]);
+  arr[i]++;
+  ++arr[i];
+  --arr[i];
+}
+void members(S *p, int i) {
+  S a[4];
+  a[i].f();
+  (void)a[i].sm;
+  (void)(*p).sm;
+  (*p).f();
+  (*p).~S();
+}
+void increments(int *p) {
+  (*p)++;
+  --(*p);
+}
+)cpp",
+          {"-std=c++20", "-fsanitize=null,array-bounds"});
+  // Code generation allows one past the end of a parenthesized subscript and
+  // of the operand of `++` and `--`, which it does not null-check either; it
+  // checks neither the base of a method call nor that of a static member.
+  for (const char *Name : {"parenthesized", "members", "increments"})
+    for (const std::string &O : obligationsOf(Name))
+      EXPECT_THAT(O, testing::Not(testing::HasSubstr("sanitizer"))) << Name;
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullSanitizerIsDroppedInCoroutines) {
+  compiled();
+  extract(R"cpp(
+namespace std {
+template <typename R, typename...> struct coroutine_traits {
+  using promise_type = typename R::promise_type;
+};
+template <typename P = void> struct coroutine_handle {
+  static coroutine_handle from_address(void *) noexcept;
+};
+template <> struct coroutine_handle<void> {
+  template <typename P> coroutine_handle(coroutine_handle<P>) noexcept;
+  static coroutine_handle from_address(void *) noexcept;
+};
+} // namespace std
+struct Awaiter {
+  bool await_ready() noexcept;
+  void await_suspend(std::coroutine_handle<>) noexcept;
+  void await_resume() noexcept;
+};
+struct Task {
+  struct promise_type {
+    Task get_return_object();
+    Awaiter initial_suspend() noexcept;
+    Awaiter final_suspend() noexcept;
+    void return_value(int);
+    void unhandled_exception();
+  };
+};
+Task co(int *p) {
+  *p = 1;
+  co_return 0;
+}
+int function(int *p) { return *p; }
+)cpp",
+          {"-std=c++20", "-fsanitize=null"});
+  EXPECT_EQ(countOf(obligationsOf("co"), "null"), 1u);
+  for (const std::string &O : obligationsOf("co"))
+    EXPECT_THAT(O, testing::Not(testing::HasSubstr("sanitizer")));
+  EXPECT_THAT(obligationsOf("function"),
+              testing::Contains("null@32:31=sanitizer"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, TrapvOnlyWhereEmitted) {
+  compiled();
+  extract(R"cpp(
+int h(int x = __INT_MAX__ + 0);
+int defaults(int i) { return h(); }
+int lambdas(int i) { return [i] { return i + 1; }(); }
+)cpp",
+          {"-std=c++20", "-ftrapv"});
+  // A default argument is emitted by each caller, which may be compiled
+  // without -ftrapv; the numbered name of a lambda only matters to the
+  // ignorelist, which -ftrapv does not consult.
+  EXPECT_THAT(obligationsOf("h"), ElementsAre("overflow@2:27"));
+  EXPECT_THAT(obligationsOf("operator()"), ElementsAre("overflow@4:44=trapv"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ShiftsOnlyNeedTheExponentCheck) {
+  compiled();
+  extract(R"cpp(
+int right(int a, int b) { return a >> b; }
+unsigned left(unsigned a, int b) { return a << b; }
+int signedLeft(int a, int b) { return a << b; }
+)cpp",
+          {"-std=c++17", "-fsanitize=shift-exponent"});
+  EXPECT_THAT(obligationsOf("right"), ElementsAre("shift@2:36=sanitizer"));
+  EXPECT_THAT(obligationsOf("left"), ElementsAre("shift@3:45=sanitizer"));
+  // Before C++20, a signed left shift may overflow too.
+  EXPECT_THAT(obligationsOf("signedLeft"), ElementsAre("shift@4:41"));
+}
+
+constexpr StringRef HardeningEdgeCasesHeader = R"cpp(
+#pragma clang system_header
+[[noreturn]] void __verbose_abort(const char *);
+namespace std {
+constexpr bool is_constant_evaluated() noexcept {
+  return __builtin_is_constant_evaluated();
+}
+template <typename T> struct vector {
+  T *data_;
+  unsigned long size_;
+  T &operator[](unsigned long n) {
+    if constexpr (sizeof(T) == 0) {
+      if (n >= size_)
+        __verbose_abort("");
+    }
+    return data_[n];
+  }
+  T &front() {
+    if (!std::is_constant_evaluated()) {
+      if (size_ == 0)
+        ((void)"", __builtin_trap());
+    }
+    return data_[0];
+  }
+};
+template <typename T> struct unique_ptr;
+template <typename T> struct unique_ptr<T[]> {
+  T *p_;
+  T &operator[](unsigned long i) const {
+    if (i == ~0ul)
+      __verbose_abort("");
+    return p_[i];
+  }
+};
+template <typename T> struct __wrap_iter {
+  T *p;
+  T &operator*() const { return *p; }
+  __wrap_iter &operator++() { ++p; return *this; }
+};
+template <typename T> __wrap_iter<T> operator+(long n, __wrap_iter<T> it) {
+  it.p += n;
+  return it;
+}
+template <typename T> struct __bounded_iter {
+  T *p, *e;
+  T &operator*() const {
+    if (p == e)
+      __verbose_abort("");
+    return *p;
+  }
+};
+} // namespace std
+)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, HardeningEdgeCases) {
+  AST = tooling::buildASTFromCodeWithArgs(
+      R"cpp(
+#include "edge.h"
+int edges(std::vector<int> &v, std::unique_ptr<int[]> &u,
+          std::__wrap_iter<int> it, std::__bounded_iter<int> b,
+          unsigned long i) {
+  return v[i] + v.front() + u[i] + *it + *(1 + it) + *++it + *b;
+}
+)cpp",
+      {"-std=c++20", "-I/sys"}, "input.cc", "clang-tool",
+      std::make_shared<PCHContainerOperations>(),
+      tooling::getClangStripDependencyFileAdjuster(),
+      {{"/sys/edge.h", HardeningEdgeCasesHeader.str()}});
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  // The check in a discarded `if constexpr` branch does not run; the one
+  // under `!is_constant_evaluated()` does. Indexing a `unique_ptr<T[]>` is
+  // not trusted to check its bounds, and dereferences it. Iterators are
+  // charged when moved or dereferenced, and only a bounded one checks.
+  EXPECT_THAT(obligationsOf("edges"),
+              UnorderedElementsAre(
+                  "bounds@6:13", "overflow@6:15", "bounds@6:19=hardening",
+                  "overflow@6:27", "bounds@6:32", "null@6:32", "overflow@6:34",
+                  "bounds@6:36", "overflow@6:40", "bounds@6:42", "bounds@6:46",
+                  "overflow@6:52", "bounds@6:54", "bounds@6:55",
+                  "overflow@6:60", "bounds@6:62=hardening"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LibraryIterators) {
+  constexpr const char *Header = R"cpp(
+#pragma clang system_header
+[[noreturn]] void __verbose_abort(const char *);
+namespace std {
+inline namespace __1 {
+struct output_iterator_tag {};
+struct random_access_iterator_tag {};
+template <typename T> struct __wrap_iter {
+  using iterator_category = random_access_iterator_tag;
+  T *p;
+  T &operator*() const { return *p; }
+  __wrap_iter &operator++() { ++p; return *this; }
+  __wrap_iter &operator--() { --p; return *this; }
+  bool operator!=(const __wrap_iter &o) const { return p != o.p; }
+};
+template <typename T>
+long operator-(__wrap_iter<T> a, __wrap_iter<T> b) { return a.p - b.p; }
+template <typename T> __wrap_iter<T> operator-(__wrap_iter<T> a, long n) {
+  a.p -= n;
+  return a;
+}
+template <typename T> struct __bounded_iter {
+  T *p, *b, *e;
+  T &operator*() const {
+    if (p == e)
+      __verbose_abort("");
+    return *p;
+  }
+  __bounded_iter &operator--() {
+    if (p == b)
+      __verbose_abort("");
+    --p;
+    return *this;
+  }
+};
+template <typename It> struct reverse_iterator {
+  It current;
+  decltype(*current) operator*() const {
+    It tmp = current;
+    return *--tmp;
+  }
+};
+template <typename T> struct vector {
+  using value_type = T;
+  T *b, *e;
+  __wrap_iter<T> begin() { return {b}; }
+  __wrap_iter<T> end() { return {e}; }
+  void push_back(const T &);
+};
+template <typename C> struct back_insert_iterator {
+  using iterator_category = output_iterator_tag;
+  C *c;
+  back_insert_iterator &operator=(const typename C::value_type &);
+  back_insert_iterator &operator*() { return *this; }
+  back_insert_iterator &operator++() { return *this; }
+};
+namespace ranges {
+template <typename V> struct transform_view {
+  struct __iterator {
+    int &operator*() const;
+    __iterator &operator++();
+  };
+};
+} // namespace ranges
+} // namespace __1
+} // namespace std
+)cpp";
+  AST = tooling::buildASTFromCodeWithArgs(
+      R"cpp(
+#include "iter.h"
+int loop(std::vector<int> &v) {
+  int s = 0;
+  for (int x : v) s ^= x;
+  for (auto it = v.begin(); it != v.end(); ++it) s ^= 1;
+  return s;
+}
+long diff(std::__wrap_iter<int> a, std::__wrap_iter<int> b) { return a - b; }
+int back(std::__wrap_iter<int> a) { return *(a - 1L); }
+void insert(std::back_insert_iterator<std::vector<int>> o) { *o; ++o; }
+int view(std::ranges::transform_view<int>::__iterator it) { return *it; }
+int rev(std::reverse_iterator<std::__bounded_iter<int>> r,
+        std::reverse_iterator<std::__wrap_iter<int>> w) { return *r + *w; }
+)cpp",
+      {"-std=c++20", "-I/sys"}, "input.cc", "clang-tool",
+      std::make_shared<PCHContainerOperations>(),
+      tooling::getClangStripDependencyFileAdjuster(),
+      {{"/sys/iter.h", Header}});
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  auto Bounds = [&](StringRef Name) {
+    std::vector<std::string> Out;
+    for (const std::string &O : obligationsOf(Name))
+      if (StringRef(O).starts_with("bounds@"))
+        Out.push_back(O);
+    return Out;
+  };
+  // Iterating a whole vector stays in its range; comparing iterators is not
+  // charged, moving one is.
+  EXPECT_THAT(Bounds("loop"), ElementsAre("bounds@6:44"));
+  // The difference of two iterators moves neither; `a - 1` moves one.
+  EXPECT_THAT(Bounds("diff"), testing::IsEmpty());
+  EXPECT_THAT(Bounds("back"),
+              UnorderedElementsAre("bounds@10:44", "bounds@10:48"));
+  // An inserter has no range.
+  EXPECT_THAT(Bounds("insert"), testing::IsEmpty());
+  // The iterators of views are in namespaces nested in std.
+  EXPECT_THAT(Bounds("view"), UnorderedElementsAre("bounds@12:68"));
+  // An adaptor checks what the iterator it adapts checks.
+  EXPECT_THAT(Bounds("rev"),
+              UnorderedElementsAre("bounds@14:66=hardening", "bounds@14:71"));
 }
 
 } // namespace

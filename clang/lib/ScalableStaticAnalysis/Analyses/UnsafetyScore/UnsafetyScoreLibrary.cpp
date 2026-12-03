@@ -20,15 +20,97 @@
 using namespace clang;
 using namespace ssaf;
 
-/// \returns the name of the standard library class \p RD, or an empty string
-/// if it is not one.
-static StringRef getStdClassName(const CXXRecordDecl *RD) {
-  if (!RD->isInStdNamespace() || !RD->getIdentifier())
+StringRef ssaf::getStdClassName(const CXXRecordDecl *RD) {
+  if (!RD || !RD->isInStdNamespace() || !RD->getIdentifier())
     return "";
   return RD->getName();
 }
 
-static std::optional<LibraryPrecondition>
+/// \returns whether \p D is declared in namespace `std`, possibly in a
+/// namespace or class nested in it (`std::__1::ranges`, `std::__fs`).
+static bool isNestedInStd(const Decl *D) {
+  for (const DeclContext *DC = D->getDeclContext(); DC; DC = DC->getParent())
+    if (DC->isStdNamespace())
+      return true;
+  return false;
+}
+
+/// \returns whether the iterator class \p RD is an output iterator, as an
+/// inserter is, whose operators only write through a container's interface:
+/// its `iterator_category`, possibly inherited (from the deprecated
+/// `std::iterator`), is `std::output_iterator_tag`.
+static bool isOutputIterator(const CXXRecordDecl *RD) {
+  if (!RD || !RD->hasDefinition())
+    return false;
+  RD = RD->getDefinition();
+  IdentifierInfo &Category =
+      RD->getASTContext().Idents.get("iterator_category");
+  for (const NamedDecl *ND : RD->lookup(&Category))
+    if (const auto *TD = dyn_cast<TypedefNameDecl>(ND)) {
+      const CXXRecordDecl *Tag = TD->getUnderlyingType()->getAsCXXRecordDecl();
+      return Tag && Tag->getIdentifier() &&
+             Tag->getName() == "output_iterator_tag" && isNestedInStd(Tag);
+    }
+  return llvm::any_of(RD->bases(), [](const CXXBaseSpecifier &Base) {
+    return isOutputIterator(Base.getType()->getAsCXXRecordDecl());
+  });
+}
+
+/// \returns whether \p RD is an iterator of the standard library (libc++'s
+/// `std::__wrap_iter` and `std::__bounded_iter`, libstdc++'s
+/// `__gnu_cxx::__normal_iterator`, the iterators of the containers and of
+/// the views, adaptors like `std::reverse_iterator`): using one outside its
+/// range is undefined behavior, which only a bounded iterator checks. Output
+/// iterators (`std::back_insert_iterator`, `std::ostream_iterator`) have no
+/// range.
+static bool isLibraryIterator(const CXXRecordDecl *RD) {
+  if (!RD || !RD->getIdentifier())
+    return false;
+  const auto *NS = dyn_cast<NamespaceDecl>(RD->getEnclosingNamespaceContext());
+  if (!isNestedInStd(RD) &&
+      !(NS && NS->getIdentifier() && NS->getName() == "__gnu_cxx"))
+    return false;
+  StringRef Name = RD->getName();
+  return (Name.ends_with_insensitive("iterator") || Name.ends_with("_iter")) &&
+         !isOutputIterator(RD);
+}
+
+/// \returns whether the call \p Call of the operator \p Op on an iterator
+/// moves or dereferences it: not the difference of two iterators.
+static bool movesOrDereferences(const CallExpr *Call,
+                                OverloadedOperatorKind Op) {
+  switch (Op) {
+  case OO_Star:
+  case OO_Arrow:
+  case OO_Subscript:
+  case OO_Plus:
+  case OO_PlusEqual:
+  case OO_MinusEqual:
+  case OO_PlusPlus:
+  case OO_MinusMinus:
+    return true;
+  case OO_Minus:
+    return Call->getNumArgs() == 2 &&
+           Call->getArg(1)->getType()->isIntegralOrUnscopedEnumerationType();
+  default:
+    return false;
+  }
+}
+
+/// \returns whether \p MD is a slicing member function template of a
+/// `std::span` of static extent, `first<N>()` say, which checks its bounds
+/// at compile time.
+static bool slicesStaticSpanStatically(const CXXMethodDecl *MD) {
+  const auto *Spec = dyn_cast<ClassTemplateSpecializationDecl>(MD->getParent());
+  if (!MD->getPrimaryTemplate() || !Spec ||
+      Spec->getTemplateArgs().size() != 2 ||
+      Spec->getTemplateArgs()[1].getKind() != TemplateArgument::Integral)
+    return false;
+  // std::dynamic_extent is the largest size_t.
+  return !Spec->getTemplateArgs()[1].getAsIntegral().isMaxValue();
+}
+
+static llvm::SmallVector<LibraryPrecondition, 2>
 getConstructionPrecondition(const CXXConstructExpr *Construct) {
   const CXXConstructorDecl *Ctor = Construct->getConstructor();
   StringRef Class = getStdClassName(Ctor->getParent());
@@ -39,27 +121,38 @@ getConstructionPrecondition(const CXXConstructExpr *Construct) {
       Ctor->getParamDecl(0)->getType().getNonReferenceType()->isPointerType();
   if (FromPointer &&
       llvm::is_contained({"span", "basic_string_view", "basic_string"}, Class))
-    return LibraryPrecondition{ObligationCategory::Bounds, Ctor,
-                               /*Checkable=*/false};
-  return std::nullopt;
+    return {{ObligationCategory::Bounds, Ctor, /*Checkable=*/false}};
+  return {};
 }
 
-std::optional<LibraryPrecondition> ssaf::getLibraryPrecondition(const Expr *E) {
+llvm::SmallVector<LibraryPrecondition, 2>
+ssaf::getLibraryPrecondition(const Expr *E) {
   if (const auto *Construct = dyn_cast<CXXConstructExpr>(E))
     return getConstructionPrecondition(Construct);
   const auto *Call = dyn_cast<CallExpr>(E);
   if (!Call)
-    return std::nullopt;
-  const auto *MD = dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee());
+    return {};
+  const FunctionDecl *Callee = Call->getDirectCallee();
+  if (!Callee)
+    return {};
+  OverloadedOperatorKind Op = Callee->getOverloadedOperator();
+  // An iterator's operator may be a member or not (`n + it`).
+  if (movesOrDereferences(Call, Op) &&
+      llvm::any_of(Call->arguments(), [](const Expr *Arg) {
+        return isLibraryIterator(
+            Arg->getType().getNonReferenceType()->getAsCXXRecordDecl());
+      }))
+    return {{ObligationCategory::Bounds, Callee, /*Checkable=*/true}};
+  const auto *MD = dyn_cast<CXXMethodDecl>(Callee);
   if (!MD)
-    return std::nullopt;
+    return {};
   StringRef Class = getStdClassName(MD->getParent());
   if (Class.empty())
-    return std::nullopt;
-  OverloadedOperatorKind Op = MD->getOverloadedOperator();
+    return {};
   StringRef Name = MD->getIdentifier() ? MD->getName() : "";
-  auto Precondition = [MD](ObligationCategory C) {
-    return LibraryPrecondition{C, MD, /*Checkable=*/true};
+  auto Precondition = [MD](ObligationCategory C,
+                           bool Checkable = true) -> LibraryPrecondition {
+    return {C, MD, Checkable};
   };
 
   bool IsSequence = llvm::is_contained(
@@ -68,34 +161,40 @@ std::optional<LibraryPrecondition> ssaf::getLibraryPrecondition(const Expr *E) {
   // Note that `basic_string::operator[]` accepts the position of the null
   // terminator, which may only be read.
   if (IsSequence && Op == OO_Subscript)
-    return Precondition(ObligationCategory::Bounds);
+    return {Precondition(ObligationCategory::Bounds)};
   // Accessing or removing the first or last element of an empty sequence, and
   // slicing one beyond its end.
   if ((IsSequence || Class == "list") &&
       llvm::is_contained({"front", "back"}, Name))
-    return Precondition(ObligationCategory::Bounds);
+    return {Precondition(ObligationCategory::Bounds)};
   if (llvm::is_contained({"vector", "deque", "basic_string", "list"}, Class) &&
       llvm::is_contained({"pop_back", "pop_front"}, Name))
-    return Precondition(ObligationCategory::Bounds);
+    return {Precondition(ObligationCategory::Bounds)};
   if (Class == "basic_string_view" &&
       llvm::is_contained({"remove_prefix", "remove_suffix"}, Name))
-    return Precondition(ObligationCategory::Bounds);
-  if (Class == "span" && llvm::is_contained({"first", "last", "subspan"}, Name))
-    return Precondition(ObligationCategory::Bounds);
+    return {Precondition(ObligationCategory::Bounds)};
+  if (Class == "span" &&
+      llvm::is_contained({"first", "last", "subspan"}, Name) &&
+      !slicesStaticSpanStatically(MD))
+    return {Precondition(ObligationCategory::Bounds)};
 
   bool IsDereference = Op == OO_Star || Op == OO_Arrow;
   // Accessing the value of an empty optional.
   if (Class == "optional" && IsDereference)
-    return Precondition(ObligationCategory::Precondition);
+    return {Precondition(ObligationCategory::Precondition)};
   // Unlike raw pointers, smart pointers are not tracked by the known-non-null
   // analysis; their lifetime is that of the smart pointer itself.
   if (Class == "unique_ptr" || Class == "shared_ptr") {
     if (IsDereference)
-      return Precondition(ObligationCategory::Null);
+      return {Precondition(ObligationCategory::Null)};
+    // Indexing dereferences the pointer too. The checks of `operator[]` are
+    // only about its bounds, which libc++ cannot check for trivially
+    // destructible elements (no array cookie records the extent).
     if (Op == OO_Subscript)
-      return Precondition(ObligationCategory::Bounds);
+      return {Precondition(ObligationCategory::Bounds, /*Checkable=*/false),
+              Precondition(ObligationCategory::Null, /*Checkable=*/false)};
   }
-  return std::nullopt;
+  return {};
 }
 
 /// \returns whether \p S calls `std::is_constant_evaluated` or the like.
@@ -113,6 +212,34 @@ static bool mentionsConstantEvaluation(const Stmt *S) {
   return llvm::any_of(S->children(), mentionsConstantEvaluation);
 }
 
+/// \returns whether \p Cond tests whether the code is being constant
+/// evaluated: true if it holds exactly then, false if it holds exactly
+/// otherwise (`!std::is_constant_evaluated()`).
+static std::optional<bool> testsConstantEvaluation(const Stmt *Cond) {
+  bool Holds = true;
+  while (true) {
+    const auto *E = dyn_cast_or_null<Expr>(Cond);
+    if (!E)
+      return std::nullopt;
+    E = E->IgnoreParenImpCasts();
+    if (const auto *UO = dyn_cast<UnaryOperator>(E);
+        UO && UO->getOpcode() == UO_LNot) {
+      Holds = !Holds;
+      Cond = UO->getSubExpr();
+      continue;
+    }
+    if (const auto *Call = dyn_cast<CallExpr>(E)) {
+      if (Call->getBuiltinCallee() == Builtin::BI__builtin_expect) {
+        Cond = Call->getArg(0);
+        continue;
+      }
+      if (Call->getNumArgs() == 0 && mentionsConstantEvaluation(Call))
+        return Holds;
+    }
+    return std::nullopt;
+  }
+}
+
 /// \returns whether executing \p S starts by calling a function that does
 /// not return, as an assertion handler does.
 static bool stops(const Stmt *S) {
@@ -126,6 +253,10 @@ static bool stops(const Stmt *S) {
       S = Cast->getSubExpr();
     else if (const auto *Paren = dyn_cast_or_null<ParenExpr>(S))
       S = Paren->getSubExpr();
+    // `((void)message, __builtin_trap())`, as libc++'s _LIBCPP_VERBOSE_TRAP.
+    else if (const auto *Comma = dyn_cast_or_null<BinaryOperator>(S);
+             Comma && Comma->getOpcode() == BO_Comma)
+      S = Comma->getRHS();
     else
       break;
   }
@@ -142,39 +273,61 @@ static bool stops(const Stmt *S) {
   return Callee && Callee->isNoReturn();
 }
 
+static bool containsStoppingCheck(const Stmt *S, bool ConstantEvaluation,
+                                  const ASTContext &Ctx);
+
+/// \returns whether the branch on \p Cond to \p Then or \p Else contains a
+/// check that stops the program at run time (see containsStoppingCheck).
+static bool branchContainsStoppingCheck(const Stmt *Cond, const Stmt *Then,
+                                        const Stmt *Else,
+                                        bool ConstantEvaluation,
+                                        const ASTContext &Ctx) {
+  bool ThenConstant = ConstantEvaluation, ElseConstant = ConstantEvaluation;
+  if (std::optional<bool> Holds = testsConstantEvaluation(Cond))
+    (*Holds ? ThenConstant : ElseConstant) = true;
+  else if (mentionsConstantEvaluation(Cond))
+    ThenConstant = ElseConstant = true;
+  if ((!ThenConstant && stops(Then)) || (!ElseConstant && stops(Else)))
+    return true;
+  return containsStoppingCheck(Cond, ConstantEvaluation, Ctx) ||
+         containsStoppingCheck(Then, ThenConstant, Ctx) ||
+         containsStoppingCheck(Else, ElseConstant, Ctx);
+}
+
 /// \returns whether \p S contains a check that stops the program at run time.
 /// \p ConstantEvaluation is whether \p S only runs during constant evaluation
 /// when it is reached.
-static bool containsStoppingCheck(const Stmt *S, bool ConstantEvaluation) {
+static bool containsStoppingCheck(const Stmt *S, bool ConstantEvaluation,
+                                  const ASTContext &Ctx) {
   if (!S)
     return false;
-  const Stmt *Cond = nullptr;
-  const Stmt *Branches[2] = {nullptr, nullptr};
   if (const auto *If = dyn_cast<IfStmt>(S)) {
     if (If->isConsteval()) {
       const Stmt *AtRunTime =
           If->isNegatedConsteval() ? If->getThen() : If->getElse();
-      return containsStoppingCheck(AtRunTime, ConstantEvaluation);
+      return containsStoppingCheck(AtRunTime, ConstantEvaluation, Ctx);
     }
-    Cond = If->getCond();
-    Branches[0] = If->getThen();
-    Branches[1] = If->getElse();
-  } else if (const auto *CO = dyn_cast<ConditionalOperator>(S)) {
-    Cond = CO->getCond();
-    Branches[0] = CO->getTrueExpr();
-    Branches[1] = CO->getFalseExpr();
-  }
-  if (Cond) {
-    ConstantEvaluation |= mentionsConstantEvaluation(Cond);
-    if (!ConstantEvaluation && (stops(Branches[0]) || stops(Branches[1])))
+    if (containsStoppingCheck(If->getInit(), ConstantEvaluation, Ctx) ||
+        containsStoppingCheck(If->getConditionVariableDeclStmt(),
+                              ConstantEvaluation, Ctx))
       return true;
+    // Only one branch of `if constexpr` is instantiated.
+    if (std::optional<const Stmt *> Taken = If->getNondiscardedCase(Ctx))
+      return containsStoppingCheck(*Taken, ConstantEvaluation, Ctx);
+    return branchContainsStoppingCheck(If->getCond(), If->getThen(),
+                                       If->getElse(), ConstantEvaluation, Ctx);
   }
+  if (const auto *CO = dyn_cast<ConditionalOperator>(S))
+    return branchContainsStoppingCheck(CO->getCond(), CO->getTrueExpr(),
+                                       CO->getFalseExpr(), ConstantEvaluation,
+                                       Ctx);
   return llvm::any_of(S->children(), [&](const Stmt *Child) {
-    return containsStoppingCheck(Child, ConstantEvaluation);
+    return containsStoppingCheck(Child, ConstantEvaluation, Ctx);
   });
 }
 
 bool LibraryChecks::stopsOnViolation(const FunctionDecl *Callee) {
+  Callee = Callee->getCanonicalDecl();
   auto [It, Inserted] = Cache.try_emplace(Callee, false);
   if (!Inserted)
     return It->second;
@@ -188,6 +341,48 @@ bool LibraryChecks::stopsOnViolation(const FunctionDecl *Callee) {
           TSK_ExplicitInstantiationDeclaration &&
       !Definition->hasAttr<ExcludeFromExplicitInstantiationAttr>())
     return false;
-  return It->second = containsStoppingCheck(Definition->getBody(),
-                                            /*ConstantEvaluation=*/false);
+  if (containsStoppingCheck(Definition->getBody(),
+                            /*ConstantEvaluation=*/false, Ctx))
+    return It->second = true;
+  // An adaptor checks what the operations of the iterator it adapts check.
+  const auto *MD = dyn_cast<CXXMethodDecl>(Definition);
+  if (!MD || !llvm::is_contained({"reverse_iterator", "move_iterator"},
+                                 getStdClassName(MD->getParent())))
+    return false;
+  unsigned Calls = 0;
+  bool Checked =
+      onlyCheckedIteratorOperations(Definition->getBody(), Calls) && Calls;
+  // The cache may have grown, invalidating It.
+  return Cache[Callee] = Checked;
+}
+
+bool LibraryChecks::onlyCheckedIteratorOperations(const Stmt *S,
+                                                  unsigned &Calls) {
+  if (!S)
+    return true;
+  if (const auto *Call = dyn_cast<CallExpr>(S)) {
+    llvm::SmallVector<LibraryPrecondition, 2> Pre =
+        getLibraryPrecondition(Call);
+    if (Pre.size() != 1 || Pre[0].Category != ObligationCategory::Bounds ||
+        !Pre[0].Checkable || !stopsOnViolation(Pre[0].Callee))
+      return false;
+    ++Calls;
+  } else if (isa<ArraySubscriptExpr>(S)) {
+    return false;
+  } else if (const auto *UO = dyn_cast<UnaryOperator>(S)) {
+    // Dereferencing, or moving, a pointer: a pointer adapted.
+    if (UO->getOpcode() == UO_Deref ||
+        (UO->isIncrementDecrementOp() &&
+         UO->getSubExpr()->getType()->isPointerType()))
+      return false;
+  } else if (const auto *BO = dyn_cast<BinaryOperator>(S)) {
+    if ((BO->isAdditiveOp() || BO->getOpcode() == BO_AddAssign ||
+         BO->getOpcode() == BO_SubAssign) &&
+        (BO->getLHS()->getType()->isPointerType() ||
+         BO->getRHS()->getType()->isPointerType()))
+      return false;
+  }
+  return llvm::all_of(S->children(), [&](const Stmt *Child) {
+    return onlyCheckedIteratorOperations(Child, Calls);
+  });
 }
