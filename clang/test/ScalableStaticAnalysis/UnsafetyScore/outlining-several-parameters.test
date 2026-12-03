@@ -1,0 +1,71 @@
+// What depends on several parameters of a helper is charged as if the helper
+// were inlined: where the parameters it depends on stop being forwarded,
+// whether the API is open or closed.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{variant} = inline
+// DEFINE: %{score} = \
+// DEFINE:   %clang_cc1 -fsyntax-only -std=c++20 \
+// DEFINE:     --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// DEFINE:     %t/%{variant}.cpp --ssaf-compilation-unit-id=%{variant} \
+// DEFINE:     --ssaf-tu-summary-file=%t/%{variant}.summary.json && \
+// DEFINE:   clang-ssaf-linker %t/%{variant}.summary.json \
+// DEFINE:     -o %t/%{variant}.lu.json && \
+// DEFINE:   clang-ssaf-analyzer %t/%{variant}.lu.json \
+// DEFINE:     -o %t/%{variant}.wpa.json -a UnsafetyScoreResult && \
+// DEFINE:   clang-ssaf-unsafety-report %t/%{variant}.wpa.json \
+// DEFINE:     --config %t/closed.yaml --text -o %t/%{variant}.closed.txt && \
+// DEFINE:   clang-ssaf-unsafety-report %t/%{variant}.wpa.json \
+// DEFINE:     --config %t/open.yaml --text -o %t/%{variant}.open.txt
+// RUN: %{score}
+// REDEFINE: %{variant} = helper
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=CLOSED --input-file=%t/inline.closed.txt
+// RUN: FileCheck %s --check-prefix=CLOSED --input-file=%t/helper.closed.txt
+// RUN: FileCheck %s --check-prefix=OPEN --input-file=%t/inline.open.txt
+// RUN: FileCheck %s --check-prefix=OPEN --input-file=%t/helper.open.txt
+
+// The dereference in w, whatever the API, and that in each of x1, x2 and x3
+// (through v), for their unknown callers if the API is open. (Whether a
+// pointer is null is checked where it is dereferenced, in h.)
+// CLOSED:      lifetime 1.000 (1 unsafe)
+// CLOSED-NEXT:   not-counted 3 credit 3.000
+// CLOSED-NEXT:   unsafe 1
+// CLOSED-NEXT: null
+// OPEN:        lifetime 4.000 (4 unsafe)
+// OPEN-NEXT:     unsafe 4
+// OPEN-NEXT:   null
+
+//--- inline.cpp
+int cond();
+// w forwards p, but not to what the dereference depends on.
+static int w(int *p) {
+  int z = 0, y = 0;
+  int *a = &z, *b = &y;
+  return *(cond() ? a : b) + (p != 0);
+}
+// v forwards both: what the dereference depends on is its callers'.
+static int v(int *p, int *q) { return *(cond() ? p : q); }
+int x1(int *q) { return w(q) + v(q, q); }
+int x2(int *q) { return w(q) + v(q, q); }
+int x3(int *q) { return w(q) + v(q, q); }
+
+//--- helper.cpp
+int cond();
+static int h(int *a, int *b, int *u) { return *(cond() ? a : b) + (u != 0); }
+static int w(int *p) {
+  int z = 0, y = 0;
+  return h(&z, &y, p);
+}
+static int v(int *p, int *q) { return h(p, q, nullptr); }
+int x1(int *q) { return w(q) + v(q, q); }
+int x2(int *q) { return w(q) + v(q, q); }
+int x3(int *q) { return w(q) + v(q, q); }
+
+//--- closed.yaml
+version: 1
+
+//--- open.yaml
+version: 1
+open_api: { all: true }

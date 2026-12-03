@@ -47,6 +47,7 @@ struct RawComponent {
 struct RawExpectations {
   std::string File;
   std::string Prefix;
+  bool Optional = false;
 };
 
 struct RawFamily {
@@ -137,6 +138,7 @@ template <> struct MappingTraits<RawExpectations> {
   static void mapping(IO &IO, RawExpectations &R) {
     IO.mapRequired("file", R.File);
     IO.mapOptional("prefix", R.Prefix);
+    IO.mapOptional("optional", R.Optional);
   }
 };
 
@@ -219,6 +221,8 @@ template <> struct MappingTraits<RawConfig> {
 
 llvm::Expected<ScorePattern> ScorePattern::create(llvm::StringRef Text,
                                                   Kind K) {
+  if (Text.empty())
+    return llvm::createStringError("invalid pattern: it is empty");
   ScorePattern P;
   P.Text = Text.str();
   P.Separator = K == Kind::Path ? '/' : ':';
@@ -348,7 +352,10 @@ static std::string absolutePath(llvm::StringRef Path, llvm::StringRef Base) {
   llvm::sys::path::remove_dots(Abs, /*remove_dot_dot=*/true);
   llvm::SmallString<256> Real;
   if (!llvm::sys::fs::real_path(Abs, Real))
-    return std::string(Real);
+    Abs = Real;
+  // Without a trailing separator, unless it is the root directory.
+  while (Abs.size() > 1 && llvm::sys::path::is_separator(Abs.back()))
+    Abs.pop_back();
   return std::string(Abs);
 }
 
@@ -452,15 +459,20 @@ UnsafetyScoreConfig::parse(llvm::StringRef Text, llvm::StringRef Path,
             llvm::toString(Contents.takeError()).c_str());
       auto &Listed = F.Expectations.emplace_back();
       Listed.first = E.File;
+      // A directory, whether or not it is written with a trailing '/'.
+      std::string Prefix = E.Prefix;
+      if (!Prefix.empty() && Prefix.back() != '/')
+        Prefix += '/';
       llvm::SmallVector<llvm::StringRef, 64> Lines;
       llvm::StringRef(*Contents).split(Lines, '\n');
       for (auto [I, Line] : llvm::enumerate(Lines)) {
         Line = Line.trim();
         if (Line.empty() || Line.starts_with("#"))
           continue;
-        std::string Expected = E.Prefix + Line.str();
+        std::string Expected = Prefix + Line.str();
         F.ExpectedPaths.insert(Expected);
-        Listed.second.push_back({Expected, E.File, unsigned(I + 1)});
+        Listed.second.push_back(
+            {Expected, E.File, unsigned(I + 1), E.Optional});
       }
       // The file as the configuration names it, so that the fingerprint is
       // the same in every checkout.
@@ -499,7 +511,14 @@ UnsafetyScoreConfig::parse(llvm::StringRef Text, llvm::StringRef Path,
   std::set<std::string> Keys;
   for (const RawEntry &RE : Raw.Allowlist) {
     llvm::StringRef Leading = llvm::StringRef(RE.Name).split("::").first;
-    if (Leading.find_first_of("*?\\") != llvm::StringRef::npos)
+    bool Literal = !Leading.empty();
+    for (size_t I = 0; Literal && I < Leading.size(); ++I) {
+      if (Leading[I] == '\\')
+        ++I;
+      else if (Leading[I] == '*' || Leading[I] == '?')
+        Literal = false;
+    }
+    if (!Literal)
       return llvm::createStringError(
           "allowlist entry '%s' needs a literal leading scope (e.g. "
           "'WTF::*Ptr', not '*Ptr')",
@@ -521,6 +540,10 @@ UnsafetyScoreConfig::parse(llvm::StringRef Text, llvm::StringRef Path,
       return llvm::createStringError("allowlist entry '%s' is listed twice",
                                      E.key().c_str());
     for (const std::string &D : RE.Discharges) {
+      if (llvm::count(RE.Discharges, D) > 1)
+        return llvm::createStringError(
+            "allowlist entry '%s' discharges '%s' twice", E.key().c_str(),
+            D.c_str());
       if (D == IndirectCallName)
         E.IndirectCalls = true;
       else
@@ -539,13 +562,15 @@ UnsafetyScoreConfig::parse(llvm::StringRef Text, llvm::StringRef Path,
 }
 
 bool UnsafetyScoreConfig::isUnderRoot(llvm::StringRef File) const {
+  if (Root == "/")
+    return File.starts_with("/");
   return !Root.empty() && File.consume_front(Root) && File.starts_with("/");
 }
 
 llvm::StringRef UnsafetyScoreConfig::relativePath(llvm::StringRef File) const {
   if (!isUnderRoot(File))
     return File;
-  return File.drop_front(Root.size() + 1);
+  return File.drop_front(Root == "/" ? 1 : Root.size() + 1);
 }
 
 std::optional<unsigned>

@@ -1,0 +1,60 @@
+// The exported API of an open link unit is charged once for each function
+// that code outside the link unit may call: an inline function of a header,
+// but not each instantiation of a template the link unit happens to make,
+// which the code including the header instantiates for itself.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{variant} = many
+// DEFINE: %{score} = \
+// DEFINE:   %clang_cc1 -fsyntax-only -std=c++20 -I %t \
+// DEFINE:     --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// DEFINE:     %t/%{variant}-a.cpp --ssaf-compilation-unit-id=%{variant}-a \
+// DEFINE:     --ssaf-tu-summary-file=%t/%{variant}-a.summary.json && \
+// DEFINE:   %clang_cc1 -fsyntax-only -std=c++20 -I %t \
+// DEFINE:     --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// DEFINE:     %t/%{variant}-b.cpp --ssaf-compilation-unit-id=%{variant}-b \
+// DEFINE:     --ssaf-tu-summary-file=%t/%{variant}-b.summary.json && \
+// DEFINE:   clang-ssaf-linker %t/%{variant}-a.summary.json \
+// DEFINE:     %t/%{variant}-b.summary.json -o %t/%{variant}.lu.json && \
+// DEFINE:   clang-ssaf-analyzer %t/%{variant}.lu.json \
+// DEFINE:     -o %t/%{variant}.wpa.json -a UnsafetyScoreResult && \
+// DEFINE:   clang-ssaf-unsafety-report %t/%{variant}.wpa.json \
+// DEFINE:     --config %t/open.yaml --text -o %t/%{variant}.txt
+// RUN: %{score}
+// REDEFINE: %{variant} = one
+// RUN: %{score}
+// RUN: FileCheck %s --input-file=%t/many.txt
+// RUN: FileCheck %s --input-file=%t/one.txt
+
+// The dereference for the unknown callers of a, b, c and peek, whichever
+// instantiations of get there are: three in one link unit, get<int> in two
+// translation units of the other.
+// CHECK:      lifetime 4.000 (4 unsafe)
+// CHECK-NEXT:   unsafe 4
+
+//--- api.h
+template <class T> T get(T *p) { return *p; }
+inline int peek(int *p) { return *p; }
+
+//--- many-a.cpp
+#include "api.h"
+int a(int *p) { return get(p); }
+char c(char *p) { return get(p); }
+
+//--- many-b.cpp
+#include "api.h"
+long b(long *p) { return get(p); }
+
+//--- one-a.cpp
+#include "api.h"
+int a(int *p) { return get(p); }
+int c(int *p) { return get(p); }
+
+//--- one-b.cpp
+#include "api.h"
+int b(int *p) { return get(p); }
+
+//--- open.yaml
+version: 1
+open_api: { all: true }

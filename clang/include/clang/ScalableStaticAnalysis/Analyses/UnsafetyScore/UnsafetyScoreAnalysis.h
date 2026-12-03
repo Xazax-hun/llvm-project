@@ -249,8 +249,14 @@ struct ChargedObligation {
   /// which Through does not list.
   bool ThroughTruncated = false;
 
-  /// What identifies a charge.
-  auto key() const { return std::make_tuple(Origin, At, Category, Param); }
+  /// What identifies a charge. A fallback is that of its function: the
+  /// specializations of a template, say, share their definition's location.
+  auto key() const {
+    bool Fallback = Origin == ChargeOrigin::BodyFallback ||
+                    Origin == ChargeOrigin::ApiFallback;
+    return std::make_tuple(Origin, At, Category, Param,
+                           Fallback ? Callee : std::nullopt);
+  }
 
   bool operator==(const ChargedObligation &O) const {
     return std::tie(Origin, At, Category, By, Conditional, Callee, Param,

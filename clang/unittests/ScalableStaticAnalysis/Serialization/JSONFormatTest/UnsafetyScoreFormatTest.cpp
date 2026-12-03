@@ -108,7 +108,13 @@ TEST_F(UnsafetyScoreFormatTest, RoundTrips) {
   EXPECT_EQ(Got->Owners[1].size(), 2u);
   ASSERT_EQ(Got->Charges.size(), R.Charges.size());
   for (size_t I = 0; I < R.Charges.size(); ++I) {
-    EXPECT_EQ(Got->Charges[I].key(), R.Charges[I].key());
+    // roundTrip gives every charge but those of the body a callee.
+    EXPECT_EQ(Got->Charges[I].Origin, R.Charges[I].Origin);
+    EXPECT_EQ(Got->Charges[I].At, R.Charges[I].At);
+    EXPECT_EQ(Got->Charges[I].Category, R.Charges[I].Category);
+    EXPECT_EQ(Got->Charges[I].Param, R.Charges[I].Param);
+    EXPECT_EQ(Got->Charges[I].Callee.has_value(),
+              R.Charges[I].Origin != ChargeOrigin::Body);
     EXPECT_EQ(Got->Charges[I].Counts, R.Charges[I].Counts);
     EXPECT_EQ(Got->Charges[I].Conditional, R.Charges[I].Conditional);
     EXPECT_EQ(Got->Charges[I].Forwards, R.Charges[I].Forwards);
@@ -141,6 +147,20 @@ TEST_F(UnsafetyScoreFormatTest, RejectsOwnersOutOfRange) {
   R.Charges[0].Owners = 3;
   auto Round = roundTrip(R);
   EXPECT_THAT_EXPECTED(Round, llvm::Failed());
+}
+
+TEST_F(UnsafetyScoreFormatTest, RejectsNonBooleanInternal) {
+  ASSERT_THAT_EXPECTED(roundTrip(sample()), llvm::Succeeded());
+  auto JSON = readJSONFromFile("wpa.json");
+  ASSERT_THAT_EXPECTED(JSON, llvm::Succeeded());
+  std::string Text;
+  llvm::raw_string_ostream(Text) << *JSON;
+  size_t At = Text.find("\"internal\":true");
+  ASSERT_NE(At, std::string::npos) << Text;
+  Text.replace(At, strlen("\"internal\":true"), "\"internal\":\"yes\"");
+  auto Bad = writeJSON(Text, "bad.json");
+  ASSERT_THAT_EXPECTED(Bad, llvm::Succeeded());
+  EXPECT_THAT_EXPECTED(JSONFormat().readWPASuite(*Bad), llvm::Failed());
 }
 
 } // namespace

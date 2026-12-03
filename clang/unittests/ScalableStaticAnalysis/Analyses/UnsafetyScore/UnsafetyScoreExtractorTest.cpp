@@ -523,6 +523,56 @@ void S::v() {}
   EXPECT_EQ(Visibility("w"), "none");
 }
 
+TEST_F(UnsafetyScoreExtractorTest, InlineFunctionsOfHeadersAreExternal) {
+  AST = tooling::buildASTFromCodeWithArgs(
+      R"cpp(
+#include "api.h"
+inline int local(int *p) { return *p; }
+int use(int *p) { return shared(p) + hidden(p) + local(p) + tmpl(p) +
+                         Box<int>().get(p) + tmpl<char>(nullptr); }
+)cpp",
+      {"-std=c++20"}, "input.cc", "clang-tool",
+      std::make_shared<PCHContainerOperations>(),
+      tooling::getClangStripDependencyFileAdjuster(),
+      {{"api.h", "inline int shared(int *p) { return *p; }\n"
+                 "__attribute__((visibility(\"hidden\"))) inline int "
+                 "hidden(int *p) { return *p; }\n"
+                 "template <class T> int tmpl(T *p) { return *p; }\n"
+                 "template <> inline int tmpl(char *p) { return *p; }\n"
+                 "template <class T> struct Box {\n"
+                 "  int get(T *p) { return *p; }\n"
+                 "};\n"}});
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  auto Visibility = [&](StringRef Name) -> std::string {
+    const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name));
+    return S && S->Definition ? toString(S->Definition->Vis).str() : "none";
+  };
+  // Code outside the link unit including the header may call it, as an
+  // external function; not one of the main file, nor a hidden one.
+  EXPECT_EQ(Visibility("shared"), "external");
+  EXPECT_EQ(Visibility("hidden"), "discardable");
+  EXPECT_EQ(Visibility("local"), "discardable");
+  // Nor an implicit instantiation: as many as the link unit has, the code
+  // that includes the header instantiates its own. An explicit
+  // specialization is an inline function.
+  std::multiset<std::string> Visibilities;
+  for (const auto &[Id, S] :
+       getData(Summary)[UnsafetyScoreEntitySummary::summaryName()]) {
+    const auto &U = static_cast<const UnsafetyScoreEntitySummary &>(*S);
+    if ((U.ReadableName == "tmpl" || U.ReadableName == "Box::get") &&
+        U.Definition)
+      Visibilities.insert(U.ReadableName + "@" +
+                          std::to_string(U.Definition->Line) + " " +
+                          toString(U.Definition->Vis).str());
+  }
+  EXPECT_EQ(Visibilities, (std::multiset<std::string>{"Box::get@6 discardable",
+                                                      "tmpl@3 discardable",
+                                                      "tmpl@4 external"}));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, ReadableNames) {
   // Names without template arguments (even nested classes) or parameters,
   // with the file of entities with internal linkage.
@@ -3594,6 +3644,89 @@ TEST(UnsafetyScoreSummaryMergeTest, ExportedCopies) {
   ASSERT_EQ(A.Obligations.size(), 1u);
   EXPECT_EQ(A.Obligations[0].Export, ExportKind::Opaque);
   EXPECT_EQ(A.Obligations[0].Param, 0u);
+}
+
+TEST(UnsafetyScoreSummaryMergeTest, ExportedIntoTrapped) {
+  // Trapped in a translation unit built with a sanitizer, exported in
+  // another: the export, with its parameter, in either order.
+  constexpr auto Lifetime = ObligationCategory::Lifetime;
+  UnsafetyScoreEntitySummary A, B;
+  A.Files = B.Files = {"a.cpp"};
+  Obligation O{Lifetime, 0, 2, 1};
+  O.By = Mechanism::Sanitizer;
+  A.Obligations.push_back(O);
+  O.By = Mechanism::Exported;
+  O.Param = 1;
+  B.Obligations.push_back(O);
+  UnsafetyScoreEntitySummary AB = A, BA = B;
+  mergeSummaries(AB, B);
+  mergeSummaries(BA, A);
+  EXPECT_EQ(AB, BA);
+  ASSERT_EQ(AB.Obligations.size(), 1u);
+  EXPECT_EQ(AB.Obligations[0].By, Mechanism::Exported);
+  EXPECT_EQ(AB.Obligations[0].Param, 1u);
+}
+
+TEST(UnsafetyScoreSummaryMergeTest, CallsMergeCommutatively) {
+  EntityIdTable Ids;
+  EntityId G = Ids.getId(EntityName("g", "", {}));
+  UnsafetyScoreEntitySummary A, B;
+  A.Files = B.Files = {"a.cpp"};
+  CallSite Call{CallKind::Direct, G, 0, 4, 2};
+  Call.ContractOrdinal = 1;
+  Call.Arguments = {known(0, Mechanism::KnownNonNull)};
+  A.Calls.push_back(Call);
+  Call.Kind = CallKind::Virtual;
+  Call.ContractOrdinal = 0;
+  Call.Arguments = {known(0, Mechanism::KnownNonNull), forwards(2, 0)};
+  B.Calls.push_back(Call);
+  UnsafetyScoreEntitySummary AB = A, BA = B;
+  mergeSummaries(AB, B);
+  mergeSummaries(BA, A);
+  EXPECT_EQ(AB, BA);
+  ASSERT_EQ(AB.Calls.size(), 1u);
+  EXPECT_EQ(AB.Calls[0].Kind, CallKind::Virtual);
+  EXPECT_EQ(AB.Calls[0].ContractOrdinal, 0u);
+  ASSERT_EQ(AB.Calls[0].Arguments.size(), 1u);
+  EXPECT_EQ(AB.Calls[0].Arguments[0].Null, Mechanism::KnownNonNull);
+}
+
+TEST(UnsafetyScoreSummaryMergeTest, VirtualKnowsLessThanOperator) {
+  // CallKind orders Operator after Virtual; the virtual copy is the worse.
+  EntityIdTable Ids;
+  EntityId G = Ids.getId(EntityName("g", "", {}));
+  UnsafetyScoreEntitySummary A, B;
+  A.Files = B.Files = {"a.cpp"};
+  A.Calls.push_back({CallKind::Operator, G, 0, 4, 2});
+  B.Calls.push_back({CallKind::Virtual, G, 0, 4, 2});
+  UnsafetyScoreEntitySummary AB = A, BA = B;
+  mergeSummaries(AB, B);
+  mergeSummaries(BA, A);
+  EXPECT_EQ(AB, BA);
+  ASSERT_EQ(AB.Calls.size(), 1u);
+  EXPECT_EQ(AB.Calls[0].Kind, CallKind::Virtual);
+}
+
+TEST(UnsafetyScoreSummaryMergeTest, OpaqueCopiesDependOnEitherParameters) {
+  constexpr auto Lifetime = ObligationCategory::Lifetime;
+  UnsafetyScoreEntitySummary A, B;
+  A.Files = B.Files = {"a.cpp"};
+  Obligation O{Lifetime, 0, 2, 1};
+  O.By = Mechanism::Exported;
+  O.Param = 2;
+  A.Obligations.push_back(O);
+  O.Export = ExportKind::Opaque;
+  O.Param = std::nullopt;
+  O.Params = {0, 1};
+  B.Obligations.push_back(O);
+  UnsafetyScoreEntitySummary AB = A, BA = B;
+  mergeSummaries(AB, B);
+  mergeSummaries(BA, A);
+  EXPECT_EQ(AB, BA);
+  ASSERT_EQ(AB.Obligations.size(), 1u);
+  EXPECT_EQ(AB.Obligations[0].Export, ExportKind::Opaque);
+  EXPECT_EQ(AB.Obligations[0].Param, std::nullopt);
+  EXPECT_EQ(AB.Obligations[0].Params, (std::vector<unsigned>{0, 1, 2}));
 }
 
 /// \returns how many of \p Obligations are of the category \p Category.

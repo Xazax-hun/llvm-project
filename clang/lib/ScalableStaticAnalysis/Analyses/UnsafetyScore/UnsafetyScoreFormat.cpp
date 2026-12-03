@@ -25,7 +25,8 @@
 // "ordinal" is omitted when it is zero, and "by" when nothing decided the
 // verdict, i.e. the obligation is unsafe. An exported obligation has
 // "by": "exported", how it is exported as "export" unless it is "argument",
-// and the parameter it depends on, if any, as "param".
+// and the parameter it depends on, if any, as "param", or else, for an
+// opaque export, the parameters it depends on as "params" (sorted).
 //
 // A call is located as an obligation is. (An array, "at": [file, line,
 // column], was measured to be larger as the summaries are pretty-printed,
@@ -108,6 +109,8 @@ static Object serialize(const EntitySummary &S,
       Obj["export"] = toString(O.Export);
     if (O.Param)
       Obj["param"] = *O.Param;
+    if (!O.Params.empty())
+      Obj["params"] = Array(O.Params);
     serializeConditional(Obj, O.Conditional);
     serializeExpansion(Obj, O.Expansion);
     Obligations.push_back(std::move(Obj));
@@ -327,6 +330,27 @@ static llvm::Expected<Obligation> readObligation(const llvm::json::Value &V,
     return makeSawButExpectedError(
         *Obj, "an argument export with a parameter, or a bounds contract "
               "export without one");
+  // An opaque export without a parameter lists the ones it depends on.
+  bool HasParams =
+      O.By == Mechanism::Exported && O.Export == ExportKind::Opaque && !O.Param;
+  if (const llvm::json::Value *Params = Obj->get("params")) {
+    const Array *List = Params->getAsArray();
+    if (!List || !HasParams || List->empty())
+      return makeSawButExpectedError(
+          *Params, "a non-empty array at key 'params', with an opaque export "
+                   "without a key 'param'");
+    for (const llvm::json::Value &P : *List) {
+      std::optional<int64_t> Int = P.getAsInteger();
+      if (!Int || *Int < 0 || *Int > std::numeric_limits<unsigned>::max() ||
+          (!O.Params.empty() && O.Params.back() >= *Int))
+        return makeSawButExpectedError(
+            P, "a parameter index greater than the previous one");
+      O.Params.push_back(static_cast<unsigned>(*Int));
+    }
+  } else if (HasParams) {
+    return makeSawButExpectedError(
+        *Obj, "an opaque export with a key 'param' or 'params'");
+  }
   // What the function can check itself is charged in its body.
   if (O.By == Mechanism::Exported && !isCallerOnly(O.Category))
     return makeSawButExpectedError(
@@ -985,7 +1009,13 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
     if (Entity.File && *Entity.File >= Result->Files.size())
       return makeSawButExpectedError(
           *E->get("file"), "a file index less than %zu", Result->Files.size());
-    Entity.Internal = E->getBoolean("internal").value_or(false);
+    if (const llvm::json::Value *Internal = E->get("internal")) {
+      std::optional<bool> B = Internal->getAsBoolean();
+      if (!B)
+        return makeSawButExpectedError(*Internal,
+                                       "a boolean at key 'internal'");
+      Entity.Internal = *B;
+    }
     if (!Result->Entities.empty() && !(Result->Entities.back().Id < Entity.Id))
       return makeSawButExpectedError(V, "entities sorted by id and unique");
     Result->Entities.push_back(std::move(Entity));

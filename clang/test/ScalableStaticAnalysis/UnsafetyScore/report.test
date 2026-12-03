@@ -42,7 +42,7 @@
 // TEXT:      Unsafety score: 9.350 points
 // TEXT-NEXT:   configuration {{[0-9a-f]+}}, conditional mechanisms in force: webkit-ref-counted, exported API: closed
 // TEXT:      Total
-// TEXT-NEXT:   penalty 9.350 points: 7 of 13 obligations cost (0 suppressed), 1 indirect calls
+// TEXT-NEXT:   penalty 9.350 points: 7 of 14 obligations cost (0 suppressed), 1 indirect calls
 // The Lifetime obligation of `n->x` in guarded is discharged by the checkers
 // of webkit-ref-counted; in Legacy.cpp, which the expectations file lists,
 // they are not in force. The dereference in RefPtr::operator* is
@@ -56,7 +56,7 @@
 // TEXT-NEXT:     lifetime                                        4.000  (2 unsafe)
 // TEXT-NEXT:       allowlisted                             1  credit 2.000
 // TEXT-NEXT:       discharged:webkit-ref-counted           1  credit 2.000
-// TEXT-NEXT:       not-counted                             2  credit 4.000
+// TEXT-NEXT:       not-counted                             3  credit 6.000
 // TEXT-NEXT:       unsafe                                  2
 // TEXT-NEXT:     null                                            4.000  (4 unsafe)
 // TEXT-NEXT:       allowlisted                             1  credit 1.000
@@ -129,6 +129,7 @@
 // JSON-NEXT: ],
 // JSON-NEXT: "fingerprint": "{{[0-9a-f]+}}",
 // JSON-NEXT: "open_api": false,
+// JSON-NEXT: "open_api_scope": "closed",
 // JSON-NEXT: "root": "src",
 // JSON:      "link_unit": "wpa",
 // JSON:      "version": 1,
@@ -139,14 +140,15 @@
 // RUN:   | FileCheck %s --check-prefix=EXISTS
 // EXISTS: error: output file '{{.*}}report.json' already exists
 
-// With the exported API open, the Lifetime obligations apiDeref and
-// WebCore::read export count.
+// With the exported API open, the Lifetime obligations apiDeref,
+// WebCore::read and the inline WTF::Reader constructor of a header export
+// count.
 // RUN: clang-ssaf-unsafety-report %t/one/wpa.json \
 // RUN:   --config %t/one/config-open.yaml --text 2> /dev/null \
 // RUN:   | FileCheck %s --check-prefix=OPEN
-// OPEN:      Unsafety score: 13.350 points
+// OPEN:      Unsafety score: 15.350 points
 // OPEN-NEXT: configuration {{.*}}, exported API: open
-// OPEN:      api-fallback                                    4.000  (2 obligations)
+// OPEN:      api-fallback                                    6.000  (3 obligations)
 
 // Against a baseline without the allowlist: the drop is the allowlist's.
 // RUN: clang-ssaf-unsafety-report %t/one/wpa.json \

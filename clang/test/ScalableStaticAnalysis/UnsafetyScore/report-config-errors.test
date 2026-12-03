@@ -63,11 +63,21 @@
 // LEADING: error: allowlist entry '*::f' needs a literal leading scope
 
 // An expectations file none of whose paths is a file of the link unit: its
-// prefix is wrong. A path that is not is reported.
+// prefix is wrong, unless it is optional (a configuration shared by link
+// units lists the expectations files of all). A path that is not is
+// reported.
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json \
+// RUN:   --config %t/none-listed.yaml 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=NONE-LISTED
+// NONE-LISTED: error: no path that the expectations file 'gone-expectations' lists (e.g. 'gone.cpp') is a file of the link unit; is its prefix right?
 // RUN: not clang-ssaf-unsafety-report %t/wpa.json \
 // RUN:   --config %t/wrong-prefix.yaml 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=WRONG-PREFIX
 // WRONG-PREFIX: error: no path that the expectations file 'expectations' lists (e.g. 'src/a.cpp') is a file of the link unit; is its prefix right?
+// RUN: clang-ssaf-unsafety-report %t/wpa.json \
+// RUN:   --config %t/optional.yaml -o %t/optional.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=OPTIONAL
+// OPTIONAL: warning: no path that the optional expectations file 'gone-expectations' lists is a file of the link unit
 // RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/right-prefix.yaml \
 // RUN:   -o %t/right.json 2>&1 | FileCheck %s --check-prefix=RIGHT-PREFIX
 // RIGHT-PREFIX: warning: expectations:2: 'gone.cpp' matches no file of the link unit
@@ -165,6 +175,23 @@ allowlist:
 //--- expectations
 a.cpp
 gone.cpp
+
+//--- gone-expectations
+gone.cpp
+
+//--- none-listed.yaml
+version: 1
+root: .
+conditional:
+  - family: webkit-checked
+    expectations: [ { file: gone-expectations } ]
+
+//--- optional.yaml
+version: 1
+root: .
+conditional:
+  - family: webkit-checked
+    expectations: [ { file: gone-expectations, optional: true } ]
 
 //--- wrong-prefix.yaml
 version: 1
