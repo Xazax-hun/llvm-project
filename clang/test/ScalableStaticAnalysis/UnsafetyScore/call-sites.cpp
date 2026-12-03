@@ -1,7 +1,10 @@
-// An obligation of a function that only depends on a parameter it only reads
-// is exported: the calls of the function, which record what they know about
-// their arguments, are charged instead. The calls name their callee by entity
-// id, which the linker rewrites to the id of the callee's own summary.
+// An obligation only the callers of a function can guarantee (here, the
+// lifetime of what a parameter points to) that only depends on a parameter it
+// only reads is exported: the calls of the function, which record what they
+// know about their arguments, are charged instead. Whether the parameter is
+// null the function checks itself, in its body. The calls name their callee
+// by entity id, which the linker rewrites to the id of the callee's own
+// summary.
 
 // RUN: rm -rf %t
 // RUN: mkdir -p %t
@@ -74,12 +77,10 @@ int use(int *q) {
 // LU-NEXT:   "name_file": 0,
 // LU-NEXT:   "obligations": [
 // LU-NEXT:     {
-// LU-NEXT:       "by": "exported",
 // LU-NEXT:       "category": "null",
 // LU-NEXT:       "column": 28,
 // LU-NEXT:       "file": 0,
-// LU-NEXT:       "line": 2,
-// LU-NEXT:       "param": 0
+// LU-NEXT:       "line": 2
 // LU-NEXT:     },
 // LU-NEXT:     {
 // LU-NEXT:       "by": "exported",

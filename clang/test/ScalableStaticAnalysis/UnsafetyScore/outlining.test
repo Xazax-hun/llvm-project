@@ -1,0 +1,119 @@
+// Moving code into helpers does not change the score: each obligation is
+// charged where it can be fixed. Only the callers know what type the object
+// they pass has, how long it lives and which member of a union they pass is
+// active, so a helper exports those to its calls: `as<Node>` called twice
+// costs two casts, as two casts written inline do. Whether a pointer is null
+// is checked where it is dereferenced, in the body.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{variant} = inline
+// DEFINE: %{score} = \
+// DEFINE:   %clang_cc1 -fsyntax-only -std=c++20 \
+// DEFINE:     --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// DEFINE:     %t/%{variant}.cpp --ssaf-compilation-unit-id=%{variant} \
+// DEFINE:     --ssaf-tu-summary-file=%t/%{variant}.summary.json && \
+// DEFINE:   clang-ssaf-linker %t/%{variant}.summary.json \
+// DEFINE:     -o %t/%{variant}.lu.json && \
+// DEFINE:   clang-ssaf-analyzer %t/%{variant}.lu.json \
+// DEFINE:     -o %t/%{variant}.wpa.json -a UnsafetyScoreResult && \
+// DEFINE:   clang-ssaf-unsafety-report %t/%{variant}.wpa.json \
+// DEFINE:     --config %t/config.yaml --text -o %t/%{variant}.txt
+// RUN: %{score}
+// REDEFINE: %{variant} = helper
+// RUN: %{score}
+// RUN: FileCheck %s --input-file=%t/inline.txt
+// RUN: FileCheck %s --input-file=%t/helper.txt
+
+// The casts, lifetimes and union reads are charged at the calls in use and
+// more; the Null and Overflow obligations in the bodies. Wrappers forward
+// what they are passed (by reference, a pointer to a function), and a
+// method forwards what it reads through `this` to the code naming the
+// object.
+// CHECK:      Total
+// CHECK-NEXT:   penalty 25.100 points: 25 of 25 obligations cost (0 suppressed), 1 indirect calls
+// CHECK-NEXT:   by category (penalty, and obligations by outcome):
+// CHECK-NEXT:     cast                                            6.000  (6 unsafe)
+// CHECK-NEXT:       unsafe                                  6
+// CHECK-NEXT:     lifetime                                        6.000  (6 unsafe)
+// CHECK-NEXT:       unsafe                                  6
+// CHECK-NEXT:     null                                            6.000  (6 unsafe)
+// CHECK-NEXT:       unsafe                                  6
+// CHECK-NEXT:     overflow                                        2.000  (2 unsafe)
+// CHECK-NEXT:       unsafe                                  2
+// CHECK-NEXT:     union                                           5.000  (5 unsafe)
+// CHECK-NEXT:       unsafe                                  5
+// CHECK-NEXT:   by origin:
+// CHECK-NEXT:     body                                           11.000  (11 obligations)
+// CHECK-NEXT:     call                                           14.000  (14 obligations)
+// CHECK-NEXT:     indirect-call                                   0.100  (1 obligations)
+
+//--- inline.cpp
+struct Node { int x; };
+union U { int i; float f; };
+void *unknown();
+U *unknownUnion();
+static int f(void *p, void *q, U *u) {
+  return static_cast<Node *>(p)->x + static_cast<Node *>(q)->x + u->i;
+}
+int use() { return f(unknown(), unknown(), unknownUnion()); }
+// Passed on by reference, or as a pointer to a function; read through
+// `this`.
+struct B { virtual ~B(); };
+struct D : B { int y; };
+struct V { int tag; union { int vi; float vf; }; };
+using F = void (*)(int);
+B *unknownB();
+V *unknownV();
+void h();
+static float wrapU(U &u) { return u.f; }
+static int wrapB(B &b) { return static_cast<D &>(b).y; }
+static void wrapF(void (*g)()) { reinterpret_cast<F>(g)(1); }
+static float wrapV(V &v) { return v.vf; }
+void more() {
+  U &u = *unknownUnion();
+  B &b = *unknownB();
+  V &v = *unknownV();
+  wrapU(u), wrapU(u), wrapB(b), wrapB(b), wrapF(h), wrapF(h), wrapV(v), wrapV(v);
+}
+
+//--- helper.cpp
+struct Node { int x; };
+union U { int i; float f; };
+void *unknown();
+U *unknownUnion();
+template <class X> X *as(void *p) { return static_cast<X *>(p); }
+static int member(U *u) { return u->i; }
+static int g(void *p, void *q, U *u) {
+  return as<Node>(p)->x + as<Node>(q)->x + member(u);
+}
+int use() { return g(unknown(), unknown(), unknownUnion()); }
+// Passed on by reference, or as a pointer to a function; read through
+// `this`.
+struct B { virtual ~B(); };
+struct D : B { int y; };
+struct V {
+  int tag;
+  union { int vi; float vf; };
+  float get() const { return vf; }
+};
+using F = void (*)(int);
+B *unknownB();
+V *unknownV();
+void h();
+static float getU(U &u) { return u.f; }
+static D &down(B &b) { return static_cast<D &>(b); }
+static F asF(void (*g)()) { return reinterpret_cast<F>(g); }
+static float wrapU(U &u) { return getU(u); }
+static int wrapB(B &b) { return down(b).y; }
+static void wrapF(void (*g)()) { asF(g)(1); }
+static float wrapV(V &v) { return v.get(); }
+void more() {
+  U &u = *unknownUnion();
+  B &b = *unknownB();
+  V &v = *unknownV();
+  wrapU(u), wrapU(u), wrapB(b), wrapB(b), wrapF(h), wrapF(h), wrapV(v), wrapV(v);
+}
+
+//--- config.yaml
+version: 1

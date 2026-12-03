@@ -11,7 +11,7 @@
             "obligations": [
               {
                 "by": "exported",
-                "category": "null",
+                "category": "cast",
                 "column": 10,
                 "file": 0,
                 "line": 2,

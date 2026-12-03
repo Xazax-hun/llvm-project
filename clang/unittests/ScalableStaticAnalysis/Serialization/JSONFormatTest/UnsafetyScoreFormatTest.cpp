@@ -52,7 +52,8 @@ protected:
     UnsafetyScoreResult R;
     R.Files = {"/a.cpp", "/b.h"};
     ExportCounts Small, Huge;
-    Small[ExportCounts::NullArgument] = 1;
+    Small[ExportCounts::CastArgument] = 1;
+    Small[ExportCounts::UnionOpaque] = 3;
     Small[ExportCounts::BoundsContract] = 2;
     // Above 2^53: written as a string.
     Huge[ExportCounts::LifetimeOpaque] = (uint64_t(1) << 60) + 1;
@@ -69,7 +70,6 @@ protected:
     Call.At = {1, 4, 1, 0, 0};
     Call.Param = 0;
     Call.Counts = 1;
-    Call.NullBy = Mechanism::KnownNonNull;
     Call.Conditional = {{Mechanism::WebKitChecked, false}};
     Call.Forwards = 2;
     Call.Owners = 2;

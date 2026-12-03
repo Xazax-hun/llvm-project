@@ -12,7 +12,9 @@
 // assigned, incremented, passed by const reference or forwarded may change
 // unseen, so its origin is at most Derived. A variable of another type (an
 // aggregate holding a pointer, say) depends on everything the expressions it
-// is used in depend on, except where it is only loaded.
+// is used in depend on, except where it is only loaded or, for a class, passed
+// by const reference. A parameter starts as Exact: it is what the caller
+// passed until it changes.
 //
 //===----------------------------------------------------------------------===//
 
@@ -145,13 +147,12 @@ public:
     if (!FD)
       return;
     NumParams = FD->getNumParams();
-    if (const auto *MD = dyn_cast<CXXMethodDecl>(FD))
+    if (const auto *MD = dyn_cast<CXXMethodDecl>(FD)) {
       IsLambda = MD->getParent()->isLambda();
+      HasThis = !IsLambda && MD->isImplicitObjectMemberFunction();
+    }
     for (auto [I, Param] : llvm::enumerate(FD->parameters()))
-      Vars[Param].Entry = isPointerLike(Param->getType())
-                              ? ParameterOrigin::exact(I, NumParams)
-                              : ParameterOrigin{ParameterOrigin::Derived,
-                                                exactParams(I).Params, false};
+      Vars[Param].Entry = exactParams(I);
     if (FD->doesThisDeclarationHaveABody())
       Scanner(*this).TraverseDecl(const_cast<FunctionDecl *>(FD));
     // A fixpoint: origins only go up, and the lattice is finite.
@@ -201,7 +202,15 @@ private:
   }
 
   ParameterOrigin exactParams(unsigned I) const {
-    return ParameterOrigin::exact(I, NumParams);
+    return ParameterOrigin::exact(I, NumParams + HasThis);
+  }
+
+  /// \returns the origin of `this`: the implicit object parameter, or the
+  /// captures of a lambda.
+  ParameterOrigin traceThis() const {
+    if (IsLambda)
+      return ParameterOrigin::closure();
+    return HasThis ? exactParams(NumParams) : ParameterOrigin::independent();
   }
 
   static ParameterOrigin orIndependent(ParameterOrigin O) {
@@ -280,7 +289,9 @@ private:
       O.join(traceValue(CO->getFalseExpr()));
       return O;
     }
-    if (isa<CXXNullPtrLiteralExpr, GNUNullExpr, IntegerLiteral, CXXThisExpr,
+    if (isa<CXXThisExpr>(E))
+      return traceThis();
+    if (isa<CXXNullPtrLiteralExpr, GNUNullExpr, IntegerLiteral,
             CXXDefaultArgExpr, StringLiteral>(E))
       return ParameterOrigin::independent();
     return mentions(E);
@@ -322,6 +333,8 @@ private:
         continue;
       if (const auto *DRE = dyn_cast<DeclRefExpr>(S))
         O.join(traceVar(DRE));
+      if (isa<CXXThisExpr>(S))
+        O.join(traceThis());
       // The body of a lambda in it is code of another function.
       if (const auto *L = dyn_cast<LambdaExpr>(S)) {
         for (const Expr *Init : L->capture_inits())
@@ -457,6 +470,8 @@ private:
       }
     }
 
+    /// Passing a pointer by const reference does not let it change, nor does
+    /// passing an object of class type (to its copy constructor, say).
     void allowConstReferenceArguments(const Expr *Call,
                                       const FunctionDecl *Callee) {
       if (!Callee)
@@ -467,7 +482,8 @@ private:
                 lifetimes::getParamForArg(*Callee, Index))
           if (const auto *Ref = Param->getType()->getAs<ReferenceType>();
               Ref && Ref->getPointeeType().isConstQualified() &&
-              Ref->getPointeeType()->isObjectPointerType())
+              (Ref->getPointeeType()->isObjectPointerType() ||
+               Ref->getPointeeType()->isRecordType()))
             allow(Arg);
     }
 
@@ -502,6 +518,9 @@ private:
   const FunctionDecl *FD;
   unsigned NumParams = 0;
   bool IsLambda = false;
+  /// Whether the function has an implicit object parameter, whose origin
+  /// is numbered NumParams.
+  bool HasThis = false;
   llvm::MapVector<const VarDecl *, VarInfo> Vars;
   llvm::DenseMap<const VarDecl *, ParameterOrigin> Origins;
 };

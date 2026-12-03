@@ -68,7 +68,10 @@
 // not as resolved on the machine, and the allowlist without justifications
 // and owners), so that a report says which configuration it applies, the
 // same in every checkout, and a delta which change of the configuration
-// explains a change of the score.
+// explains a change of the score. A report also records the version of the
+// analysis (UnsafetyScoreAnalysisVersion): a delta against a baseline of
+// another version attributes what the configuration does not explain to the
+// analysis, not to the code.
 //
 // How a charge is scored, for each part of it (one category, one verdict):
 //  1. Charges in an excluded file go to the excluded section, not the score.
@@ -134,7 +137,14 @@
 namespace clang::ssaf {
 
 constexpr unsigned NumObligationCategories =
-    static_cast<unsigned>(ObligationCategory::Precondition) + 1;
+    static_cast<unsigned>(ObligationCategory::Union) + 1;
+
+/// The version of what the analysis charges (the extraction and the
+/// whole-program step), to bump whenever it changes for the same code.
+/// Version 2: only caller-only obligations are exported (Null obligations
+/// are charged once in the body), the Union category, and the exports about
+/// `this`. Reports before it record none.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 2;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {
@@ -353,6 +363,9 @@ struct UnsafetyScoreReport {
     bool ConfigChanged = false;
     std::vector<std::string> ChangedSections;
     bool WeightsChanged = false;
+    /// The version of the analysis of the baseline, if it is not
+    /// UnsafetyScoreAnalysisVersion.
+    std::optional<unsigned> BaselineAnalysisVersion;
     /// Whether the attribution is exact: the current result was also
     /// scored under the configuration of the baseline.
     bool Exact = false;
@@ -366,7 +379,9 @@ struct UnsafetyScoreReport {
     /// Otherwise estimated: "weights" (the costing obligations rescored
     /// under the weights of the baseline), "allowlist", "open_api",
     /// "conditional", "exclude" (from the change of their credit, for the
-    /// sections that changed), and "code", the rest.
+    /// sections that changed), and "code", the rest. "code" is "analysis"
+    /// if the version of the analysis changed, which the code changes it
+    /// may also hold cannot be told apart from.
     std::map<std::string, int64_t> Attribution;
   };
 

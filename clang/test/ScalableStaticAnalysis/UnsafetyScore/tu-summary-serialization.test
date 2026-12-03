@@ -78,6 +78,11 @@
 // RUN:   | FileCheck %s --check-prefix=CHECK-PARAM-NOT-EXPORTED
 // CHECK-PARAM-NOT-EXPORTED: saw 0 but expected no key 'param' unless 'by' is 'exported'
 
+// What the function can check itself (here, null) is never exported.
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-exported-null.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-EXPORTED-NULL
+// CHECK-EXPORTED-NULL: expected an exported obligation of a category only the caller can guarantee, not 'null'
+
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-calls-not-array.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-CALLS-NOT-ARRAY
 // CHECK-CALLS-NOT-ARRAY: saw 7 but expected an array at key 'calls'

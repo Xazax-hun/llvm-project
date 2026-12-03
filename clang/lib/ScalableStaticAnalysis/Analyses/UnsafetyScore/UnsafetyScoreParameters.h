@@ -7,8 +7,10 @@
 //===----------------------------------------------------------------------===//
 //
 // Finds which parameters of a function the value of a pointer expression in
-// it depends on, so that the obligations of dereferencing it can be exported
-// to the callers.
+// it (or the object a glvalue designates) depends on, so that the caller-only
+// obligations about it (the lifetime and bounds of what it points to, the
+// type a cast assumes, the active member of a union) can be exported to the
+// callers.
 //
 // The analysis is flow-insensitive and syntactic: a variable has every value
 // it is ever initialized or assigned with. Running the lifetime safety
@@ -44,10 +46,13 @@ struct ParameterOrigin {
     Bottom,
     /// Nothing the caller provides.
     Independent,
-    /// Every value is that of one pointer parameter, as the caller passed it,
+    /// Every value is that of one parameter, as the caller passed it,
     /// possibly offset by pointer arithmetic, copied, or chosen by a
-    /// conditional: what the caller knows about the argument (whether it is
-    /// null, whether it dangles) holds for the value.
+    /// conditional: what the caller knows about the argument (whether a
+    /// pointer is null, whether it dangles) holds for the value. For a
+    /// reference parameter, which is never rebound, the object it
+    /// designates is the one the caller passed. In a method, the implicit
+    /// object parameter (`this`) is numbered after the others.
     Exact,
     /// Some value is computed from parameters (or, in a lambda, from its
     /// captures) in another way, e.g. loaded through them, or chosen among
@@ -89,7 +94,7 @@ public:
   ~ParameterOrigins();
   ParameterOrigins(ParameterOrigins &&);
 
-  /// \returns the origin of the value of the pointer expression \p E.
+  /// \returns the origin of the value of the expression \p E.
   ParameterOrigin trace(const Expr *E) const;
 
   /// \returns the origin of the object the glvalue \p E designates: of the
