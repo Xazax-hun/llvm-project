@@ -470,6 +470,20 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
     }
   }
 
+  // The copies of one entity have the same name; keep the smaller (and the
+  // first file) if they do not, so the result does not depend on the order.
+  if (Into.NameFile)
+    Into.NameFile = Files.IntoMap[*Into.NameFile];
+  std::optional<unsigned> FromNameFile;
+  if (From.NameFile)
+    FromNameFile = Files.FromMap[*From.NameFile];
+  if (Into.ReadableName.empty() ||
+      (!From.ReadableName.empty() && From.ReadableName < Into.ReadableName))
+    Into.ReadableName = From.ReadableName;
+  if (!Into.NameFile || (FromNameFile && *FromNameFile < *Into.NameFile))
+    Into.NameFile = FromNameFile;
+  Into.Internal |= From.Internal;
+
   Into.Files = std::move(Files.Files);
   Into.Obligations.clear();
   for (auto &[Key, O] : Obligations)

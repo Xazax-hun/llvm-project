@@ -519,6 +519,54 @@ void S::v() {}
   EXPECT_EQ(Visibility("w"), "none");
 }
 
+TEST_F(UnsafetyScoreExtractorTest, ReadableNames) {
+  // Names without template arguments (even nested classes) or parameters,
+  // with the file of entities with internal linkage.
+  extract(R"cpp(
+namespace WebCore {
+struct Outer { struct Inner { int x; }; };
+template <class T> struct Box { int get(int *p) { return *p; } };
+int viaBox(int *p) { Box<Outer::Inner> b; return b.get(p); }
+void withNested(Outer::Inner *in) { in->x = 1; }
+namespace { int helper(int *p) { return *p; } }
+static int sh(int *p) { return *p; }
+int useAll(int *p) { return helper(p) + sh(p); }
+int lambdas(int *p) { return [&] { return *p; }(); }
+static int staticLambdas(int *p) { return [&] { return *p; }(); }
+int useStatic(int *p) { return staticLambdas(p); }
+inline namespace v1 { int versioned(int *p) { return *p; } }
+struct V { int operator[](int *p) { return *p; } };
+int useV(V &v, int *p) { return v[p] + versioned(p); }
+}
+extern "C" int cfun(int *p) { return *p; }
+)cpp");
+  std::map<std::string, std::string> Names;
+  for (const auto &[Id, S] :
+       getData(Summary)[UnsafetyScoreEntitySummary::summaryName()]) {
+    const auto &U = static_cast<const UnsafetyScoreEntitySummary &>(*S);
+    std::string &Info = Names[U.ReadableName];
+    Info = U.Internal ? "internal" : "external";
+    EXPECT_TRUE(U.NameFile) << U.ReadableName;
+  }
+  EXPECT_EQ(Names,
+            (std::map<std::string, std::string>{
+                {"WebCore::Box::get", "external"},
+                {"WebCore::V::operator[]", "external"},
+                {"WebCore::lambdas", "external"},
+                {"WebCore::lambdas::(lambda)::operator()", "external"},
+                {"WebCore::staticLambdas", "internal"},
+                {"WebCore::staticLambdas::(lambda)::operator()", "internal"},
+                {"WebCore::useAll", "external"},
+                {"WebCore::useStatic", "external"},
+                {"WebCore::useV", "external"},
+                {"WebCore::versioned", "external"},
+                {"WebCore::viaBox", "external"},
+                {"WebCore::withNested", "external"},
+                {"WebCore::(anonymous namespace)::helper", "internal"},
+                {"WebCore::sh", "internal"},
+                {"cfun", "external"}}));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, CalledWhereNoCallShowsIt) {
   // `main` is called by the startup of the program; an overrider of a method
   // of a system header may be called by system code. Their callers are not

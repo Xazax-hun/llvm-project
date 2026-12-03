@@ -47,21 +47,32 @@ int use() { return g(unknown(), unknown()); }
 // HELPER-NEXT:   "file": 0,
 // HELPER-NEXT:   "line": 4,
 // SAME-NEXT:     "origin": "call",
+// g exports nothing itself: what its calls are charged comes from deref,
+// which a report trusting g does not trust.
+// HELPER-NEXT:   "own": [[#]],
+// SAME-NEXT:     "owners": [[#]],
 // SAME-NEXT:     "param": 0
+// HELPER-NEXT:   "through": [[#]]
 // SAME:          "callee": {
 // SAME:          "column": 20,
 // SAME-NEXT:     "counts": [[ROW]],
 // SAME:          "origin": "call",
+// SAME:          "owners": [[#]],
 // SAME-NEXT:     "param": 1
 // The functions are external: what code outside the link unit would be
 // charged, a report may count.
 // SAME:          "origin": "api-fallback",
 // SAME:        "counts": [
+// HELPER-NEXT:   {},
 // SAME-NEXT:     {
 // SAME-NEXT:       "lifetime": 1,
 // SAME-NEXT:       "null": 1
 // SAME-NEXT:     }
 // SAME-NEXT:   ],
+// The names the summaries give.
+// SAME:        "entities": [
+// HELPER:        "name": "deref"
+// INLINE:        "name": "f"
 
 // Several translation units sharing a header.
 // RUN: %{extract} %t/tu1.cpp --ssaf-compilation-unit-id=tu1 \
@@ -119,6 +130,7 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "file": 0,
 // LU-NEXT:     "line": 7,
 // LU-NEXT:     "origin": "call",
+// LU-NEXT:     "owners": [[#]],
 // LU-NEXT:     "param": 0
 
 // The call of deref with the address of a local decides what deref exports.
@@ -129,6 +141,7 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "line": 2,
 // LU-NEXT:     "null": "known-non-null",
 // LU-NEXT:     "origin": "call",
+// LU-NEXT:     "owners": [[#]],
 // LU-NEXT:     "param": 0
 
 // The call with an unknown pointer does not.
@@ -137,6 +150,7 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "file": 2,
 // LU-NEXT:     "line": 2,
 // LU-NEXT:     "origin": "call",
+// LU-NEXT:     "owners": [[#]],
 // LU-NEXT:     "param": 0
 
 // The parameter of twice reaches the dereference in deref twice, so its call
@@ -147,7 +161,10 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "file": 2,
 // LU-NEXT:     "line": 4,
 // LU-NEXT:     "origin": "call",
-// LU-NEXT:     "param": 0
+// LU-NEXT:     "own": [[#]],
+// LU-NEXT:     "owners": [[#]],
+// LU-NEXT:     "param": 0,
+// LU-NEXT:     "through": [[#]]
 
 // The virtual call is charged what the methods of the family of Base::get
 // export.
@@ -156,13 +173,17 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "file": 3,
 // LU-NEXT:     "line": 5,
 // LU-NEXT:     "origin": "call",
-// LU-NEXT:     "param": 0
+// LU-NEXT:     "own": [[#]],
+// LU-NEXT:     "owners": [[#]],
+// LU-NEXT:     "param": 0,
+// LU-NEXT:     "through": [[#]]
 
 // The indirect call, with the pointer it passes.
 // LU:          "column": 40,
 // LU-NEXT:     "file": 3,
 // LU-NEXT:     "line": 6,
 // LU-NEXT:     "origin": "indirect-call",
+// LU-NEXT:     "owners": [[#]],
 // LU-NEXT:     "unprotected": 1
 
 // The rows of counts, and the files the charges refer to, sorted. The unused
@@ -232,3 +253,11 @@ int *unknown();
 #define FOR_EACH(M) M(a) M(b) M(c) M(d)
 #define DEFINE(n) int n() { return *unknown(); }
 FOR_EACH(DEFINE)
+
+// A result written before charges had owners and entities names is read as
+// having none.
+// RUN: clang-ssaf-format --type wpa %S/Inputs/wpa-without-owners.json \
+// RUN:   -o %t/old.roundtrip.json
+// RUN: FileCheck %s --check-prefix=OLD --input-file=%t/old.roundtrip.json
+// OLD:      "entities": [],
+// OLD:      "owners": []

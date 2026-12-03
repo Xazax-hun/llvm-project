@@ -38,6 +38,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
@@ -165,6 +166,81 @@ const FunctionDecl *getNamedFunction(const Expr *E) {
         MD && MD->isStatic())
       return MD;
   return nullptr;
+}
+
+/// \returns the name of the scope or entity \p D in a readable name (see
+/// UnsafetyScoreEntitySummary::Name), if it has a part in it.
+std::optional<std::string> getNamePart(const Decl *D) {
+  if (const auto *NS = dyn_cast<NamespaceDecl>(D)) {
+    if (NS->isAnonymousNamespace())
+      return "(anonymous namespace)";
+    // Inline namespaces (std::__1) are transparent to lookup.
+    if (NS->isInline())
+      return std::nullopt;
+    return NS->getName().str();
+  }
+  if (const auto *RD = dyn_cast<RecordDecl>(D)) {
+    if (const auto *CRD = dyn_cast<CXXRecordDecl>(RD); CRD && CRD->isLambda())
+      return "(lambda)";
+    // A specialization is named as its template, without its arguments.
+    if (const auto *Spec = dyn_cast<ClassTemplateSpecializationDecl>(RD))
+      return Spec->getSpecializedTemplate()->getName().str();
+    if (const IdentifierInfo *II = RD->getIdentifier())
+      return II->getName().str();
+    if (const TypedefNameDecl *TD = RD->getTypedefNameForAnonDecl())
+      return TD->getName().str();
+    return "(anonymous)";
+  }
+  if (isa<BlockDecl>(D))
+    return "(block)";
+  if (const auto *ND = dyn_cast<NamedDecl>(D)) {
+    // The name of a function is its identifier or operator, without its
+    // template arguments or parameters.
+    std::string Name = ND->getDeclName().getAsString();
+    if (Name.empty())
+      return "(anonymous)";
+    return Name;
+  }
+  // Linkage specifications, export declarations and the like.
+  return std::nullopt;
+}
+
+/// \returns the readable name of \p D (UnsafetyScoreEntitySummary::Name).
+/// It is printed here rather than with NamedDecl::getQualifiedNameAsString,
+/// which prints the template arguments of the enclosing classes (and so the
+/// names of the classes they are, nested or not) and, with some printing
+/// policies, parameters; a name must be the same for every specialization.
+std::string getReadableName(const NamedDecl *D) {
+  llvm::SmallVector<std::string, 8> Parts;
+  for (const Decl *X = D; X && !isa<TranslationUnitDecl>(X);
+       X = cast_or_null<Decl>(X->getDeclContext()))
+    if (std::optional<std::string> Part = getNamePart(X))
+      Parts.push_back(std::move(*Part));
+  std::reverse(Parts.begin(), Parts.end());
+  return llvm::join(Parts, "::");
+}
+
+/// \returns whether \p D or a scope enclosing it has internal linkage.
+bool hasInternalLinkage(const NamedDecl *D) {
+  for (const Decl *X = D; X && !isa<TranslationUnitDecl>(X);
+       X = cast_or_null<Decl>(X->getDeclContext())) {
+    if (const auto *NS = dyn_cast<NamespaceDecl>(X)) {
+      if (NS->isAnonymousNamespace())
+        return true;
+      continue;
+    }
+    const auto *ND = dyn_cast<NamedDecl>(X);
+    if (!ND || !(isa<FunctionDecl, VarDecl, TagDecl>(ND)))
+      continue;
+    // A lambda or a local class is unique within its enclosing function,
+    // whose linkage decides.
+    if (ND->getParentFunctionOrMethod())
+      continue;
+    Linkage L = ND->getFormalLinkage();
+    if (L == Linkage::Internal || L == Linkage::UniqueExternal)
+      return true;
+  }
+  return false;
 }
 
 /// Finds the functions named in code that is not evaluated at run time, e.g.
@@ -425,6 +501,9 @@ public:
   /// collected.
   void finish() {
     Out.AddressTaken.assign(AddressTaken.begin(), AddressTaken.end());
+    if (!Out.NameFile && NameDecl)
+      if (std::optional<FileLocation> L = locate(NameDecl->getLocation()))
+        Out.NameFile = L->File;
   }
 
   void collect(const NamedDecl *Contributor) {
@@ -440,6 +519,14 @@ public:
     if (FD && FD->isImmediateFunction())
       return;
     Root = Contributor;
+    if (Out.ReadableName.empty()) {
+      Out.ReadableName = getReadableName(Contributor);
+      Out.Internal = hasInternalLinkage(Contributor);
+    }
+    // The declaration whose file names the contributor: a definition if
+    // there is one.
+    if (!NameDecl || isDefinition(Contributor))
+      NameDecl = Contributor;
     if (FD && FD->doesThisDeclarationHaveABody())
       addDefinition(FD);
     Traps.enter(Contributor);
@@ -1138,6 +1225,16 @@ private:
       addAddressTaken(Fn);
   }
 
+  static bool isDefinition(const NamedDecl *D) {
+    if (const auto *FD = dyn_cast<FunctionDecl>(D))
+      return FD->doesThisDeclarationHaveABody();
+    if (const auto *VD = dyn_cast<VarDecl>(D))
+      return VD->isThisDeclarationADefinition() != VarDecl::DeclarationOnly;
+    if (const auto *TD = dyn_cast<TagDecl>(D))
+      return TD->isThisDeclarationADefinition();
+    return false;
+  }
+
   /// Records the definition of the function \p FD, and that its callers are
   /// not all known when it is `main`, which the program's startup calls, or
   /// overrides a method of a system header, which system code may call.
@@ -1148,6 +1245,7 @@ private:
       Def.Line = L->Line;
       Def.Column = L->Column;
       Def.Expansion = L->Expansion;
+      Out.NameFile = L->File;
     }
     switch (Ctx.GetGVALinkageForFunction(FD)) {
     case GVA_Internal:
@@ -1697,6 +1795,7 @@ private:
   llvm::DenseSet<const Expr *> LoadedOrStored;
   /// How many enclosing default arguments and blocks there are.
   unsigned EmittedElsewhere = 0;
+  const NamedDecl *NameDecl = nullptr;
   llvm::DenseMap<FileID, unsigned> FileIndices;
   llvm::DenseMap<FileID, std::string> Paths;
   llvm::DenseMap<SourceLocation::UIntTy, uint64_t> ExpansionKeys;

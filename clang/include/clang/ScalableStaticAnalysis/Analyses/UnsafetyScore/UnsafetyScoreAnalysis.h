@@ -76,6 +76,22 @@
 // charged once (the callee is then left out if the copies disagree, so the
 // result does not depend on the link order).
 //
+// What a report needs to attribute charges to functions and to apply an
+// allowlist of trusted functions and classes:
+//  - The charges made in code (body obligations, calls, indirect calls)
+//    record the contributors whose copies of the code have them (Owners),
+//    the union over the copies merged.
+//  - The charges of exported obligations (calls, fallbacks) record which of
+//    their counts the callee exports itself (Own) and the functions the rest
+//    come from or passes through (Through): those that the parameter is
+//    forwarded to, transitively, and the methods of an override family. A
+//    report may then trust what a trusted callee exports without trusting
+//    what an untrusted function it forwards its parameter to exports. The
+//    set is bounded (MaxThrough); a charge whose set is larger only has
+//    ThroughTruncated.
+//  - The readable names (and files) the summaries give for those entities
+//    (Entities), for reports to match allowlists against.
+//
 //===----------------------------------------------------------------------===//
 
 #ifndef LLVM_CLANG_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREANALYSIS_H
@@ -204,15 +220,64 @@ struct ChargedObligation {
   /// IndirectCall: the unprotected indirection levels of its arguments.
   unsigned Unprotected = 0;
 
+  /// Body, Call and IndirectCall: the index in UnsafetyScoreResult::Owners
+  /// of the contributors whose code has the obligation or the call: every
+  /// copy of it, e.g. each instantiation of a template, or each copy of a
+  /// function with internal linkage in a header. A report attributes the
+  /// charge to them (top functions, allowlists). The fallbacks have none:
+  /// their Callee is the function.
+  std::optional<unsigned> Owners;
+
+  /// Call and the fallbacks: the index in UnsafetyScoreResult::Counts of the
+  /// part of Counts that the callee exports itself, if not all of it.
+  std::optional<unsigned> Own;
+  /// Call and the fallbacks: the index in UnsafetyScoreResult::Owners of the
+  /// functions the rest of Counts comes from or passes through, if any.
+  std::optional<unsigned> Through;
+  /// Call and the fallbacks: there are more such functions than MaxThrough,
+  /// which Through does not list.
+  bool ThroughTruncated = false;
+
   /// What identifies a charge.
   auto key() const { return std::make_tuple(Origin, At, Category, Param); }
 
   bool operator==(const ChargedObligation &O) const {
     return std::tie(Origin, At, Category, By, Conditional, Callee, Param,
-                    Counts, NullBy, LifetimeBy, Forwards, Unprotected) ==
+                    Counts, NullBy, LifetimeBy, Forwards, Unprotected, Owners,
+                    Own, Through, ThroughTruncated) ==
            std::tie(O.Origin, O.At, O.Category, O.By, O.Conditional, O.Callee,
                     O.Param, O.Counts, O.NullBy, O.LifetimeBy, O.Forwards,
-                    O.Unprotected);
+                    O.Unprotected, O.Owners, O.Own, O.Through,
+                    O.ThroughTruncated);
+  }
+};
+
+/// One part of a charge: obligations of one category with one verdict.
+struct ChargePart {
+  uint64_t Count = 0;
+  /// How many of them the callee of a call or of a fallback exports itself;
+  /// all of them for a body obligation.
+  uint64_t Own = 0;
+  ObligationCategory Category = ObligationCategory::Null;
+  /// What decides them whatever the configuration and if conditional
+  /// mechanisms are in force, as Obligation::By and Obligation::Conditional.
+  Mechanism By = Mechanism::None;
+  llvm::ArrayRef<ConditionalVerdict> Conditional;
+};
+
+/// An entity the charges refer to, as its summary names it.
+struct ChargedEntity {
+  EntityId Id;
+  /// UnsafetyScoreEntitySummary::ReadableName.
+  std::string Name;
+  /// UnsafetyScoreEntitySummary::NameFile, an index into
+  /// UnsafetyScoreResult::Files.
+  std::optional<unsigned> File;
+  bool Internal = false;
+
+  bool operator==(const ChargedEntity &O) const {
+    return std::tie(Id, Name, File, Internal) ==
+           std::tie(O.Id, O.Name, O.File, O.Internal);
   }
 };
 
@@ -227,22 +292,39 @@ struct UnsafetyScoreResult final : AnalysisResult {
   /// The counts the charges share, sorted and unique.
   std::vector<ExportCounts> Counts;
 
+  /// The sets of contributors the charges share (ChargedObligation::Owners),
+  /// each sorted, sorted and unique.
+  std::vector<std::vector<EntityId>> Owners;
+
+  /// The entities that own charges, are their callees or are in their
+  /// Through sets and that have a summary, sorted by id.
+  std::vector<ChargedEntity> Entities;
+
   /// Every charge once, sorted by key.
   std::vector<ChargedObligation> Charges;
 
+  /// The most functions a Through set lists.
+  static constexpr unsigned MaxThrough = 64;
+
   /// Calls \p Fn for each part of \p C that counts in one category with one
-  /// verdict: the number of obligations, their category, and what decides
-  /// them whatever the configuration and if conditional mechanisms are in
-  /// force (as Obligation::By and Obligation::Conditional). Nothing for an
-  /// IndirectCall.
+  /// verdict. Nothing for an IndirectCall.
+  void forEachPart(const ChargedObligation &C,
+                   llvm::function_ref<void(const ChargePart &)> Fn) const;
+
+  /// Likewise, with the number of obligations, their category, and what
+  /// decides them.
   void
   forEachPart(const ChargedObligation &C,
               llvm::function_ref<void(uint64_t, ObligationCategory, Mechanism,
                                       llvm::ArrayRef<ConditionalVerdict>)>
                   Fn) const;
 
+  /// \returns the entity \p Id, if the result names it.
+  const ChargedEntity *getEntity(EntityId Id) const;
+
   bool operator==(const UnsafetyScoreResult &O) const {
-    return Files == O.Files && Counts == O.Counts && Charges == O.Charges;
+    return Files == O.Files && Counts == O.Counts && Owners == O.Owners &&
+           Entities == O.Entities && Charges == O.Charges;
   }
 };
 

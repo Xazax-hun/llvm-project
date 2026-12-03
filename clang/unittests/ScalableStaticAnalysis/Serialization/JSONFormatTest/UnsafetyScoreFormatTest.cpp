@@ -30,9 +30,16 @@ protected:
   llvm::Expected<WPASuite> roundTrip(UnsafetyScoreResult R) {
     WPASuite Suite = makeWPASuite();
     EntityId F = getIdTable(Suite).getId(EntityName("c:@F@f", "", {}));
+    EntityId G = getIdTable(Suite).getId(EntityName("c:@F@g", "", {}));
     for (ChargedObligation &C : R.Charges)
       if (C.Origin != ChargeOrigin::Body)
         C.Callee = F;
+    // Sets of owners: {f} < {f, g} < {g}, as the ids are assigned in order.
+    if (R.Owners.empty())
+      R.Owners = {{F}, {F, G}, {G}};
+    if (R.Entities.empty())
+      R.Entities = {{F, "f", 0, false},
+                    {G, "ns::(anonymous namespace)::g", 1, true}};
     getData(Suite).emplace(UnsafetyScoreResult::analysisName(),
                            std::make_unique<UnsafetyScoreResult>(std::move(R)));
     PathString Path = makePath("wpa.json");
@@ -56,6 +63,7 @@ protected:
     Body.At = {0, 3, 5, 0xabcdef0123456789, 1};
     Body.Category = ObligationCategory::Null;
     Body.Conditional = {{Mechanism::WebKitRefCounted, true}};
+    Body.Owners = 1;
     ChargedObligation Call;
     Call.Origin = ChargeOrigin::Call;
     Call.At = {1, 4, 1, 0, 0};
@@ -64,6 +72,13 @@ protected:
     Call.NullBy = Mechanism::KnownNonNull;
     Call.Conditional = {{Mechanism::WebKitChecked, false}};
     Call.Forwards = 2;
+    Call.Owners = 2;
+    Call.Own = 0;
+    Call.Through = 1;
+    ChargedObligation Truncated = Call;
+    Truncated.At.Line = 5;
+    Truncated.Through = std::nullopt;
+    Truncated.ThroughTruncated = true;
     ChargedObligation Fallback;
     Fallback.Origin = ChargeOrigin::ApiFallback;
     Fallback.At = {0, 1, 5, 0, 0};
@@ -71,7 +86,8 @@ protected:
     Indirect.Origin = ChargeOrigin::IndirectCall;
     Indirect.At = {0, 9, 2, 0, 0};
     Indirect.Unprotected = 3;
-    R.Charges = {Body, Call, Fallback, Indirect};
+    Indirect.Owners = 0;
+    R.Charges = {Body, Call, Truncated, Fallback, Indirect};
     return R;
   }
 };
@@ -84,6 +100,12 @@ TEST_F(UnsafetyScoreFormatTest, RoundTrips) {
   ASSERT_THAT_EXPECTED(Got, llvm::Succeeded());
   EXPECT_EQ(Got->Files, R.Files);
   EXPECT_EQ(Got->Counts, R.Counts);
+  ASSERT_EQ(Got->Owners.size(), 3u);
+  ASSERT_EQ(Got->Entities.size(), 2u);
+  EXPECT_EQ(Got->Entities[1].Name, "ns::(anonymous namespace)::g");
+  EXPECT_EQ(Got->Entities[1].File, 1u);
+  EXPECT_TRUE(Got->Entities[1].Internal);
+  EXPECT_EQ(Got->Owners[1].size(), 2u);
   ASSERT_EQ(Got->Charges.size(), R.Charges.size());
   for (size_t I = 0; I < R.Charges.size(); ++I) {
     EXPECT_EQ(Got->Charges[I].key(), R.Charges[I].key());
@@ -91,6 +113,10 @@ TEST_F(UnsafetyScoreFormatTest, RoundTrips) {
     EXPECT_EQ(Got->Charges[I].Conditional, R.Charges[I].Conditional);
     EXPECT_EQ(Got->Charges[I].Forwards, R.Charges[I].Forwards);
     EXPECT_EQ(Got->Charges[I].Unprotected, R.Charges[I].Unprotected);
+    EXPECT_EQ(Got->Charges[I].Owners, R.Charges[I].Owners);
+    EXPECT_EQ(Got->Charges[I].Own, R.Charges[I].Own);
+    EXPECT_EQ(Got->Charges[I].Through, R.Charges[I].Through);
+    EXPECT_EQ(Got->Charges[I].ThroughTruncated, R.Charges[I].ThroughTruncated);
     EXPECT_EQ(Got->Charges[I].Callee.has_value(),
               R.Charges[I].Origin != ChargeOrigin::Body);
   }
@@ -106,6 +132,13 @@ TEST_F(UnsafetyScoreFormatTest, RejectsUnsortedCharges) {
 TEST_F(UnsafetyScoreFormatTest, RejectsRowsOutOfRange) {
   UnsafetyScoreResult R = sample();
   R.Charges[1].Counts = 7;
+  auto Round = roundTrip(R);
+  EXPECT_THAT_EXPECTED(Round, llvm::Failed());
+}
+
+TEST_F(UnsafetyScoreFormatTest, RejectsOwnersOutOfRange) {
+  UnsafetyScoreResult R = sample();
+  R.Charges[0].Owners = 3;
   auto Round = roundTrip(R);
   EXPECT_THAT_EXPECTED(Round, llvm::Failed());
 }

@@ -116,6 +116,8 @@ protected:
     if (!S) {
       auto New = std::make_unique<UnsafetyScoreEntitySummary>();
       New->Files.push_back("f.cpp");
+      New->ReadableName = Name.str();
+      New->NameFile = 0;
       FunctionDefinition Def;
       Def.Line = 900 + Data.size();
       Def.Column = 1;
@@ -627,6 +629,130 @@ TEST_F(UnsafetyScoreAnalysisTest, DeepChainIsLinear) {
   Charges C = charges();
   ASSERT_EQ(C.size(), 1u);
   EXPECT_EQ(C[0], "call@5#0 [lifetime=" + std::to_string(N + 1) + "]");
+}
+
+//===----------------------------------------------------------------------===//
+// Owners
+//===----------------------------------------------------------------------===//
+
+TEST_F(UnsafetyScoreAnalysisTest, ChargesInCodeRecordEveryCopyOfTheCode) {
+  // Two instantiations share an obligation and a call; one has another.
+  for (llvm::StringRef Fn : {"t<int>", "t<long>"}) {
+    body(Fn, Overflow, 1);
+    call(Fn, std::nullopt, 2);
+  }
+  body("t<int>", Overflow, 3);
+  body("u", Overflow, 4);
+  exported("deref", Null, 9, 0);
+  call("u", "deref", 5);
+  define("deref", 9, FunctionVisibility::External);
+  EXPECT_EQ(charges(),
+            (Charges{"body:overflow@1", "body:overflow@3", "body:overflow@4",
+                     "call@5#0 [null=1]", "api-fallback@9#0 [null=1]",
+                     "indirect-call@2"}));
+  auto OwnersOf = [&](size_t I) {
+    std::vector<EntityId> None;
+    return R.Charges[I].Owners ? R.Owners[*R.Charges[I].Owners] : None;
+  };
+  std::vector<EntityId> Both = {entity("t<int>"), entity("t<long>")};
+  llvm::sort(Both);
+  EXPECT_EQ(OwnersOf(0), Both);
+  EXPECT_EQ(OwnersOf(5), Both);
+  EXPECT_EQ(R.Charges[0].Owners, R.Charges[5].Owners);
+  EXPECT_EQ(OwnersOf(1), std::vector<EntityId>{entity("t<int>")});
+  EXPECT_EQ(OwnersOf(2), std::vector<EntityId>{entity("u")});
+  EXPECT_EQ(OwnersOf(3), std::vector<EntityId>{entity("u")});
+  // A fallback is the function's own: its callee says which.
+  EXPECT_FALSE(R.Charges[4].Owners);
+  // The sets are shared, sorted and unique.
+  EXPECT_EQ(R.Owners.size(), 3u);
+  EXPECT_TRUE(llvm::is_sorted(R.Owners));
+}
+
+//===----------------------------------------------------------------------===//
+// Attribution
+//===----------------------------------------------------------------------===//
+
+TEST_F(UnsafetyScoreAnalysisTest, CallsSayWhatTheCalleeExportsItself) {
+  // trusted(p) { *p; adopt(p); }, adopt(p) { *p; } with a Lifetime export.
+  exported("trusted", Null, 1, 0);
+  call("trusted", "adopt", 2, {forwards(0, 0)});
+  exported("adopt", Null, 3, 0);
+  exported("adopt", Lifetime, 3, 0);
+  call("use", "trusted", 5);
+  call("use", "adopt", 6);
+  EXPECT_EQ(charges(), (Charges{"call@5#0 [null=2,lifetime=1]",
+                                "call@6#0 [null=1,lifetime=1]"}));
+  const ChargedObligation &ViaTrusted = R.Charges[0];
+  ASSERT_TRUE(ViaTrusted.Own);
+  EXPECT_EQ(R.Counts[*ViaTrusted.Own][ExportCounts::NullArgument], 1u);
+  EXPECT_EQ(R.Counts[*ViaTrusted.Own][ExportCounts::LifetimeArgument], 0u);
+  ASSERT_TRUE(ViaTrusted.Through);
+  EXPECT_EQ(R.Owners[*ViaTrusted.Through],
+            std::vector<EntityId>{entity("adopt")});
+  // adopt forwards nothing: all of it is its own.
+  EXPECT_FALSE(R.Charges[1].Own);
+  EXPECT_FALSE(R.Charges[1].Through);
+  // The parts, with what the callee exports itself.
+  std::vector<std::pair<uint64_t, uint64_t>> Parts;
+  R.forEachPart(ViaTrusted, [&](const ChargePart &P) {
+    Parts.push_back({P.Count, P.Own});
+  });
+  EXPECT_EQ(Parts,
+            (std::vector<std::pair<uint64_t, uint64_t>>{{2, 1}, {1, 0}}));
+  // The names of the entities, from the summaries.
+  ASSERT_TRUE(R.getEntity(entity("adopt")));
+  EXPECT_EQ(R.getEntity(entity("adopt"))->Name, "adopt");
+  EXPECT_TRUE(R.getEntity(entity("use")));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, FallbacksSayWhatTheFunctionExportsItself) {
+  call("api", "helper", 2, {forwards(0, 0)});
+  exported("helper", Null, 3, 0);
+  define("api", 1, FunctionVisibility::External);
+  EXPECT_EQ(charges(), (Charges{"api-fallback@1#0 [null=1]"}));
+  ASSERT_TRUE(R.Charges[0].Own);
+  EXPECT_TRUE(R.Counts[*R.Charges[0].Own].empty());
+  ASSERT_TRUE(R.Charges[0].Through);
+  EXPECT_EQ(R.Owners[*R.Charges[0].Through],
+            std::vector<EntityId>{entity("helper")});
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsComeFromTheMethods) {
+  virtualMethod("Base::f");
+  virtualMethod("Derived::f", {"Base::f"});
+  exported("Base::f", Null, 1, 0);
+  exported("Derived::f", Null, 2, 0);
+  call("use", "Base::f", 10, {}, CallKind::Virtual);
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [null=2]"}));
+  // The method the call names exports nothing itself: an overrider may not
+  // be trusted.
+  ASSERT_TRUE(R.Charges[0].Own);
+  EXPECT_TRUE(R.Counts[*R.Charges[0].Own].empty());
+  std::vector<EntityId> Methods = {entity("Base::f"), entity("Derived::f")};
+  llvm::sort(Methods);
+  ASSERT_TRUE(R.Charges[0].Through);
+  EXPECT_EQ(R.Owners[*R.Charges[0].Through], Methods);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, LongChainsAreTruncated) {
+  constexpr unsigned N = UnsafetyScoreResult::MaxThrough + 5;
+  for (unsigned I = 0; I <= N; ++I) {
+    std::string F = "f" + std::to_string(I);
+    exported(F, Lifetime, 10 + I, 0);
+    if (I < N)
+      call(F, "f" + std::to_string(I + 1), 10 + I, {forwards(0, 0)});
+  }
+  call("use", "f0", 5);
+  call("use", "f" + std::to_string(N - 2), 6);
+  Charges C = charges();
+  ASSERT_EQ(C.size(), 2u);
+  EXPECT_TRUE(R.Charges[0].ThroughTruncated);
+  EXPECT_FALSE(R.Charges[0].Through);
+  // Near the end of the chain, the functions are listed.
+  EXPECT_FALSE(R.Charges[1].ThroughTruncated);
+  ASSERT_TRUE(R.Charges[1].Through);
+  EXPECT_EQ(R.Owners[*R.Charges[1].Through].size(), 2u);
 }
 
 } // namespace
