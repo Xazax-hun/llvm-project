@@ -21,6 +21,9 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include <memory>
+#include <string>
+#include <tuple>
+#include <vector>
 
 using namespace clang::ssaf;
 using namespace llvm;
@@ -45,6 +48,18 @@ public:
   const std::map<EntityId, EntityId> &getPatchedIds() const {
     return PatchedIds;
   }
+
+  /// Records what is merged into this encoding: the summary name, the id of
+  /// the other encoding, and whether it was patched first.
+  llvm::Error merge(const SummaryName &Name,
+                    EntitySummaryEncoding &Other) override {
+    auto &Mock = static_cast<MockEntitySummaryEncoding &>(Other);
+    Merged.push_back(
+        {Name.str().str(), Mock.getId(), !Mock.PatchedIds.empty()});
+    return llvm::Error::success();
+  }
+
+  std::vector<std::tuple<std::string, size_t, bool>> Merged;
 
   static size_t Index;
 
@@ -320,6 +335,45 @@ TEST_F(EntityLinkerTest, LinksOneTranslationUnit) {
       ASSERT_THAT(S2Data, HasSummaryData(LU_D_Id, TU_D_S2_Data, Resolution));
     }
   }
+}
+
+TEST_F(EntityLinkerTest, MergesDuplicateExternalSummaries) {
+  NestedBuildNamespace LUNamespace(
+      {BuildNamespace(BuildNamespaceKind::LinkUnit, "LU")});
+  EntityLinker Linker(llvm::Triple("arm64-apple-macosx"), LUNamespace);
+
+  auto TU1 =
+      createTUSummaryEncoding(BuildNamespaceKind::CompilationUnit, "TU1");
+  const auto TU1_P_Data =
+      addSummaryData(*TU1, addEntity(*TU1, "P", ExternalLinkage), "S1");
+  addSummaryData(*TU1, addEntity(*TU1, "A", InternalLinkage), "S1");
+  ASSERT_THAT_ERROR(Linker.link(std::move(TU1)), llvm::Succeeded());
+
+  auto TU2 =
+      createTUSummaryEncoding(BuildNamespaceKind::CompilationUnit, "TU2");
+  const auto TU2_P_Data =
+      addSummaryData(*TU2, addEntity(*TU2, "P", ExternalLinkage), "S1");
+  addSummaryData(*TU2, addEntity(*TU2, "A", InternalLinkage), "S1");
+  ASSERT_THAT_ERROR(Linker.link(std::move(TU2)), llvm::Succeeded());
+
+  const auto Output = std::move(Linker).takeOutput();
+  const auto &Data = getData(Output).at(SummaryName("S1"));
+  ASSERT_EQ(Data.size(), 3u);
+  // The summary of TU2 for P is patched and merged into that of TU1; those of
+  // the entities with internal linkage are not merged.
+  size_t Merges = 0;
+  for (const auto &[Id, Encoding] : Data) {
+    auto *Mock = static_cast<const MockEntitySummaryEncoding *>(Encoding.get());
+    if (Mock->getId() != TU1_P_Data) {
+      EXPECT_TRUE(Mock->Merged.empty());
+      continue;
+    }
+    ++Merges;
+    ASSERT_EQ(Mock->Merged.size(), 1u);
+    EXPECT_EQ(Mock->Merged[0], std::make_tuple(std::string("S1"), TU2_P_Data,
+                                               /*Patched=*/true));
+  }
+  EXPECT_EQ(Merges, 1u);
 }
 
 TEST_F(EntityLinkerTest, LinksTwoTranslationUnits) {

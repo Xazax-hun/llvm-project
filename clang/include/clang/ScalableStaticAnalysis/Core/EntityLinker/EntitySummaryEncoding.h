@@ -15,6 +15,7 @@
 #define LLVM_CLANG_SCALABLESTATICANALYSIS_CORE_ENTITYLINKER_ENTITYSUMMARYENCODING_H
 
 #include "clang/ScalableStaticAnalysis/Core/Model/EntityId.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/SummaryName.h"
 #include "llvm/Support/Error.h"
 #include <map>
 
@@ -35,6 +36,15 @@ public:
   /// \param EntityResolutionTable Mapping from old EntityIds to new EntityIds.
   virtual llvm::Error
   patch(const std::map<EntityId, EntityId> &EntityResolutionTable) = 0;
+
+  /// Merges into this encoding \p Other, the encoding that another
+  /// translation unit gives for the summary \p Name of the same entity (see
+  /// EntitySummaryMerger). Both are patched already. The default keeps this
+  /// encoding.
+  virtual llvm::Error merge(const SummaryName &Name,
+                            EntitySummaryEncoding &Other) {
+    return llvm::Error::success();
+  }
 };
 
 } // namespace clang::ssaf

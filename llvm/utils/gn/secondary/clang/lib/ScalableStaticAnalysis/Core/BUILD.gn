@@ -9,6 +9,7 @@ static_library("Core") {
   sources = [
     "ASTEntityMapping.cpp",
     "EntityLinker/EntityLinker.cpp",
+    "EntityLinker/EntitySummaryMerger.cpp",
     "Model/BuildNamespace.cpp",
     "Model/EntityId.cpp",
     "Model/EntityIdTable.cpp",
