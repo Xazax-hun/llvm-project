@@ -193,8 +193,11 @@ private:
         Reports.try_emplace(S, SafeBuffersReport{Charged, Suppressed});
     // A call to a libc function with the format attribute is reported with
     // two warnings, and a lambda in a block with the block and on its own.
-    if (!Inserted)
+    // It is charged here unless every report says it is charged elsewhere.
+    if (!Inserted) {
+      It->second.Charged &= Charged;
       It->second.Suppressed |= Suppressed;
+    }
   }
 
   const DiagnosticsEngine &Diags;
@@ -244,15 +247,61 @@ bool SafeBuffersModel::semaWarnsIn(const Decl *D) const {
            Enabled(diag::warn_unsafe_buffer_format_attr_call)));
 }
 
+/// \returns whether \p FD may be a function of the C library whose calls
+/// -Wunsafe-buffer-usage reports: a function of the global or `std`
+/// namespace taking a pointer, or variadic.
+static bool mayBeUnsafeLibcFunction(const FunctionDecl *FD) {
+  const DeclContext *DC = FD->getDeclContext()->getRedeclContext();
+  if (!DC->isTranslationUnit() && !FD->isInStdNamespace())
+    return false;
+  return FD->isVariadic() ||
+         llvm::any_of(FD->parameters(), [](const ParmVarDecl *P) {
+           return P->getType()->isPointerType();
+         });
+}
+
+void SafeBuffersModel::reportConservatively(const Decl *D) {
+  // Calls and constructions in the body, not in the lambdas in it, which are
+  // analyzed on their own.
+  llvm::SmallVector<const Stmt *, 16> Worklist{D->getBody()};
+  while (!Worklist.empty()) {
+    const Stmt *S = Worklist.pop_back_val();
+    if (!S)
+      continue;
+    if (const auto *L = dyn_cast<LambdaExpr>(S)) {
+      llvm::append_range(Worklist, L->capture_inits());
+      continue;
+    }
+    const FunctionDecl *Callee = nullptr;
+    if (const auto *Call = dyn_cast<CallExpr>(S))
+      Callee = Call->getDirectCallee();
+    else if (const auto *Construct = dyn_cast<CXXConstructExpr>(S))
+      Callee = Construct->getConstructor();
+    if (Callee && (Callee->hasAttr<UnsafeBufferUsageAttr>() ||
+                   (isa<CallExpr>(S) && mayBeUnsafeLibcFunction(Callee))))
+      Reports.try_emplace(S, SafeBuffersReport{/*Charged=*/false,
+                                               /*Suppressed=*/false});
+    llvm::append_range(Worklist, S->children());
+  }
+}
+
 void SafeBuffersModel::analyze(const Decl *D) {
   // The analysis skips a lambda in a function, whose body it analyzes with
-  // the function instead.
+  // the function instead. That body is the template of a generic lambda,
+  // not its specializations, nor the lambdas in them, so the analysis never
+  // sees those: what it may report there is charged conservatively.
+  const Decl *Contributor = D;
   while (const auto *MD = dyn_cast<CXXMethodDecl>(D)) {
     if (!MD->getParent()->isLambda())
       break;
     const FunctionDecl *Enclosing = MD->getParent()->isLocalClass();
     if (!Enclosing)
       break;
+    if (MD->isFunctionTemplateSpecialization()) {
+      if (hasCode(Contributor) && Analyzed.insert(Contributor).second)
+        reportConservatively(Contributor);
+      return;
+    }
     D = Enclosing;
   }
   if (D->isTemplated() || !hasCode(D) || !Analyzed.insert(D).second)

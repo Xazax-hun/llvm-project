@@ -129,6 +129,15 @@ bool shouldSkipCallArgs(const Expr *CE, unsigned NumArgs,
   return false;
 }
 
+bool callArgsCheckerVisitsCall(const CallExpr *CE) {
+  // Keep in sync with RawPtrRefCallArgsChecker::visitCallExpr.
+  if (CE->getDirectCallee())
+    return true;
+  const Decl *D = CE->getCalleeDecl();
+  const FunctionType *FnType = D ? D->getFunctionType() : nullptr;
+  return isa_and_nonnull<FunctionProtoType>(FnType);
+}
+
 CallArgOriginKind
 classifyCallArgOrigin(const Expr *Origin, bool IsSafe,
                       bool PtrIsLifetimeBoundToOrigin, QualType SinkType,

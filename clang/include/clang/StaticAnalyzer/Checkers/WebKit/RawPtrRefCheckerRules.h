@@ -19,6 +19,7 @@
 #include "llvm/ADT/STLFunctionalExtras.h"
 
 namespace clang {
+class CallExpr;
 class CXXMethodDecl;
 class Decl;
 class EnsureFunctionAnalysis;
@@ -46,6 +47,14 @@ bool shouldSkipCallArgs(const Expr *CE, unsigned NumArgs,
                         const PtrRefSafetyModel &Model,
                         const TrivialFunctionAnalysis &TFA,
                         const SourceManager &SM);
+
+/// \returns whether RawPtrRefCallArgsChecker looks at the arguments of the
+/// call \p CE at all (shouldSkipCallArgs decides which it then skips): it
+/// does for a call with a direct callee, and for an indirect call only when
+/// the declaration the callee refers to, if any, has a prototype. A call
+/// whose callee is a call, a subscript, a conditional or a `->*` whose
+/// right-hand side is not a declaration is not checked.
+bool callArgsCheckerVisitsCall(const CallExpr *CE);
 
 /// Why RawPtrRefCallArgsChecker accepts an origin of an argument, as found by
 /// tryToFindPtrOrigin with StopAtFirstRefCountedObj.

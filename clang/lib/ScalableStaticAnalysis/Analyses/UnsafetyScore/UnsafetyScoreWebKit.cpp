@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "UnsafetyScoreWebKit.h"
+#include "UnsafetyScoreParameters.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
@@ -54,11 +55,13 @@ struct Trace {
 
 /// How a variable is used in the function declaring it.
 struct VarUses {
-  /// It is only loaded, and assigned by a plain assignment to its name.
+  /// It is only loaded, and assigned by a plain assignment to its name whose
+  /// result is only loaded or discarded.
   bool OnlyLoadedOrAssigned = true;
   /// Nothing may reach it but its name: no non-const reference is bound to
-  /// it, its address is not taken, nothing captures it by reference. Calling
-  /// a member function on it or copying it does not make it reachable.
+  /// it, its address is not taken, no lambda or block refers to it. Calling
+  /// a member function on it (unless it returns a reference or pointer to
+  /// it that is used) or copying it does not make it reachable.
   bool ReachableByNameOnly = true;
   /// The plain assignments to it.
   llvm::SmallVector<const BinaryOperator *, 2> Stores;
@@ -73,6 +76,12 @@ public:
     ShouldVisitImplicitCode = true;
   }
 
+  // Parents are visited before their children.
+  bool VisitStmt(const Stmt *S) override {
+    noteUnaliasedResults(S, Unaliased);
+    return true;
+  }
+
   bool VisitCastExpr(const CastExpr *CE) override {
     if (CE->getCastKind() == CK_LValueToRValue)
       if (const auto *DRE =
@@ -84,7 +93,9 @@ public:
   bool VisitBinaryOperator(const BinaryOperator *BO) override {
     const auto *DRE = dyn_cast<DeclRefExpr>(BO->getLHS());
     const auto *V = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
-    if (BO->getOpcode() == BO_Assign && V) {
+    // `T *&r = (p = q);` makes `p` reachable through `r`.
+    if (BO->getOpcode() == BO_Assign && V &&
+        (!BO->isGLValue() || Unaliased.contains(BO))) {
       Loaded.insert(DRE);
       Out[V].Stores.push_back(BO);
     }
@@ -92,7 +103,8 @@ public:
   }
 
   bool VisitCXXMemberCallExpr(const CXXMemberCallExpr *Call) override {
-    byName(Call->getImplicitObjectArgument());
+    if (!mayReturnObject(Call, Call->getMethodDecl()))
+      byName(Call->getImplicitObjectArgument());
     return true;
   }
 
@@ -101,10 +113,18 @@ public:
     if (!Callee)
       return true;
     llvm::ArrayRef<const Expr *> Args(Call->getArgs(), Call->getNumArgs());
-    if (isa<CXXOperatorCallExpr>(Call) && Callee->isCXXInstanceMember() &&
-        !Args.empty()) {
-      byName(Args.front());
-      Args = Args.drop_front();
+    // The object of an operator that is a member function is its first
+    // argument; a static operator does not take it, and an explicit object
+    // parameter is a parameter.
+    if (const auto *MD = dyn_cast<CXXMethodDecl>(Callee);
+        MD && isa<CXXOperatorCallExpr>(Call) && !Args.empty()) {
+      if (MD->isImplicitObjectMemberFunction()) {
+        if (!mayReturnObject(Call, MD))
+          byName(Args.front());
+        Args = Args.drop_front();
+      } else if (MD->isStatic()) {
+        Args = Args.drop_front();
+      }
     }
     arguments(Callee, Args);
     return true;
@@ -121,14 +141,37 @@ public:
     if (!V)
       return true;
     VarUses &U = Out[V];
-    if (!Loaded.contains(DRE))
+    // A lambda or a block (capturing by reference, or by copy, which is
+    // treated alike) may run whenever it is called.
+    if (!Loaded.contains(DRE) || DRE->refersToEnclosingVariableOrCapture())
       U.OnlyLoadedOrAssigned = false;
-    if (!ByName.contains(DRE))
+    if (!ByName.contains(DRE) || DRE->refersToEnclosingVariableOrCapture())
       U.ReachableByNameOnly = false;
     return true;
   }
 
 private:
+  /// \returns whether the result of \p Call, a call of the method \p MD on
+  /// an object, may designate the object afterwards: \p MD returns a
+  /// non-const reference (or pointer) to an object of its class (or of a
+  /// base), as an assignment operator does, and the result is used other
+  /// than by loading it.
+  bool mayReturnObject(const CallExpr *Call, const CXXMethodDecl *MD) const {
+    if (!MD)
+      return false;
+    QualType T = MD->getReturnType();
+    if (!T->isReferenceType() && !T->isPointerType())
+      return false;
+    QualType Pointee = T->getPointeeType();
+    const CXXRecordDecl *R = Pointee->getAsCXXRecordDecl();
+    const CXXRecordDecl *Class = MD->getParent();
+    if (Pointee.isConstQualified() || !R ||
+        !(declaresSameEntity(R, Class) ||
+          (Class->hasDefinition() && Class->isDerivedFrom(R))))
+      return false;
+    return !Unaliased.contains(Call);
+  }
+
   void byName(const Expr *E) {
     if (const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts()))
       ByName.insert(DRE);
@@ -150,13 +193,19 @@ private:
   FunctionUses &Out;
   llvm::DenseSet<const DeclRefExpr *> Loaded;
   llvm::DenseSet<const DeclRefExpr *> ByName;
+  llvm::DenseSet<const Expr *> Unaliased;
 };
+
+using SourceRangePair = std::pair<SourceLocation, SourceLocation>;
 
 /// The source ranges of `[[clang::suppress]]` as the analyzer's
 /// BugSuppression honors them (declarations and statements with the attribute
-/// without arguments), as expansion locations by file.
-using SuppressionRanges = llvm::DenseMap<
-    FileID, llvm::SmallVector<std::pair<SourceLocation, SourceLocation>, 2>>;
+/// without arguments), as expansion locations: by file, and those spanning
+/// files (an `#include` in a suppressed declaration) apart.
+struct SuppressionRanges {
+  llvm::DenseMap<FileID, llvm::SmallVector<SourceRangePair, 2>> ByFile;
+  llvm::SmallVector<SourceRangePair, 2> AcrossFiles;
+};
 
 class SuppressionScanner : public ConstDynamicRecursiveASTVisitor {
 public:
@@ -166,9 +215,16 @@ public:
     ShouldWalkTypesOfTypeLocs = false;
   }
 
+  // Nothing is scored in system headers.
+  bool TraverseDecl(const Decl *D) override {
+    if (D && !isa<TranslationUnitDecl>(D) && D->getLocation().isValid() &&
+        SM.isInSystemHeader(D->getLocation()))
+      return true;
+    return ConstDynamicRecursiveASTVisitor::TraverseDecl(D);
+  }
+
   bool VisitDecl(const Decl *D) override {
-    if (const auto *A = D->getAttr<SuppressAttr>();
-        A && isAnalyzerSuppression(A))
+    if (llvm::any_of(D->specific_attrs<SuppressAttr>(), isAnalyzerSuppression))
       add(D->getSourceRange());
     return true;
   }
@@ -191,7 +247,11 @@ private:
       return;
     SourceLocation Begin = SM.getExpansionLoc(R.getBegin());
     SourceLocation End = SM.getExpansionRange(R.getEnd()).getEnd();
-    Out[SM.getFileID(Begin)].push_back({Begin, End});
+    FileID File = SM.getFileID(Begin);
+    if (SM.getFileID(End) == File)
+      Out.ByFile[File].push_back({Begin, End});
+    else
+      Out.AcrossFiles.push_back({Begin, End});
   }
 
   const SourceManager &SM;
@@ -278,10 +338,14 @@ public:
     if (Applicable.empty() || !visitedByCheckers(FD))
       return;
     const FunctionDecl *Callee = nullptr;
-    if (const auto *CE = dyn_cast<CallExpr>(Call))
+    if (const auto *CE = dyn_cast<CallExpr>(Call)) {
+      // The checker does not look at some indirect calls at all.
+      if (!callArgsCheckerVisitsCall(CE))
+        return;
       Callee = CE->getDirectCallee();
-    else
+    } else {
       Callee = cast<CXXConstructExpr>(Call)->getConstructor();
+    }
     FileID File = fileOf(Call->getExprLoc());
     Dereference D{Arg, Arg, FullExpression, Call};
     for (const Family *F : Applicable) {
@@ -349,7 +413,8 @@ private:
   /// for \p F, setting \p ThisType to the type it checks it as.
   bool callArgsChecksThis(const CXXMemberCallExpr *Call, const Family &F,
                           QualType &ThisType) {
-    if (isRefCountingOperation(Call->getMethodDecl()) ||
+    if (!callArgsCheckerVisitsCall(Call) ||
+        isRefCountingOperation(Call->getMethodDecl()) ||
         shouldSkipCallArgs(Call, Call->getNumArgs(), Call->getDirectCallee(),
                            *F.Model, TFA, SM))
       return false;
@@ -495,14 +560,18 @@ private:
 
   /// \returns whether only trivial code (per TrivialFunctionAnalysis) may run
   /// between taking the raw pointer and the dereference: the whole
-  /// full-expression, or, for the object of a checked call, its arguments and
-  /// the other operands of the full-expression.
+  /// full-expression, or, for the object of a checked call, its callee, its
+  /// arguments and the other operands of the full-expression.
   bool nothingElseRuns(const Context &C) {
     const Expr *Full = C.D.FullExpression;
     if (!Full)
       return false;
     if (!C.ObjectOfCheckedCall)
       return TFA.isTrivial(Full);
+    // `(g.get()->*resetting(g))()`, `resetting(g)(g.get())`.
+    if (const auto *CE = dyn_cast<CallExpr>(C.D.Call);
+        CE && !TFA.isTrivial(CE->getCallee()))
+      return false;
     for (const Expr *Arg : argumentsOf(C.D.Call))
       if (!TFA.isTrivial(Arg))
         return false;
@@ -608,13 +677,15 @@ private:
           .TraverseDecl(Ctx.getTranslationUnitDecl());
     }
     Loc = SM.getExpansionLoc(Loc);
-    auto It = Suppressions->find(SM.getFileID(Loc));
-    if (It == Suppressions->end())
-      return false;
-    return llvm::any_of(It->second, [&](auto Range) {
+    auto Contains = [&](const SourceRangePair &Range) {
       return !SM.isBeforeInTranslationUnit(Loc, Range.first) &&
              !SM.isBeforeInTranslationUnit(Range.second, Loc);
-    });
+    };
+    if (llvm::any_of(Suppressions->AcrossFiles, Contains))
+      return true;
+    auto It = Suppressions->ByFile.find(SM.getFileID(Loc));
+    return It != Suppressions->ByFile.end() &&
+           llvm::any_of(It->second, Contains);
   }
 
   const SourceManager &SM;
