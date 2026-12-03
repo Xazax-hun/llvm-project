@@ -17,9 +17,9 @@
 //                     "assumes": [<entity id>]}],
 //    "calls": [{"kind": "direct", "callee": <entity id>, "file": 0,
 //               "line": 4, "column": 3, "ordinal": 1, "contract": 0,
-//               "args": [{"param": 0, "null": "known-non-null",
-//                         "lifetime": "lifetime-safety", "forwards": 1,
-//                         "unprotected": 2}]}],
+//               "args": [{"param": 0, "lifetime": "lifetime-safety",
+//                         "escape": "static-storage",
+//                         "into": "own-storage", "forwards": 1}]}],
 //    "address_taken": [<entity id>],
 //    "views": [{"decl": <entity id>, "shape": "(;*!)", "file": 0,
 //               "line": 1, "column": 5},
@@ -45,7 +45,10 @@
 // A call is located as an obligation is. (An array, "at": [file, line,
 // column], was measured to be larger as the summaries are pretty-printed,
 // one element per line.) Its "contract" is the ordinal of the Bounds
-// obligation at the same location that charges it.
+// obligation at the same location that charges it. Its "if_unresolved"
+// lists, as "obligations" does, those charged if the link unit defines no
+// function it may reach (CallSite::IfUnresolved), their ordinals from
+// UnresolvedOrdinalBase on; never in an indirect call.
 //
 // What conditional mechanisms would decide, if they are in force, is listed
 // (when "by" is omitted and there is any) as
@@ -67,8 +70,9 @@
 //
 // "calls", "address_taken", "views" and "open_non_null" are omitted when
 // empty; so are, in a call,
-// "callee" for an indirect call, "contract" and "args", and in an argument
-// every key but "param" that has its default value. A view
+// "callee" for an indirect call (which has no "args" either), "contract" and
+// "args", and in an argument every key but "param" that has its default
+// value. A view
 // (NullabilityView) has a non-empty shape, and is located (as an obligation
 // is) where it declares something non-null; so is a declaration open to code
 // outside the link unit. "owner_invariant", omitted for a contributor that
@@ -116,6 +120,35 @@ static void serializeLocation(Object &Obj, const DeclarationLocation &L) {
   serializeExpansion(Obj, L.Expansion);
 }
 
+static Object serializeObligation(const Obligation &O,
+                                  JSONFormat::EntityIdToJSONFn ToJSON) {
+  Object Obj{{"category", toString(O.Category)},
+             {"file", O.File},
+             {"line", O.Line},
+             {"column", O.Column}};
+  if (O.Ordinal)
+    Obj["ordinal"] = O.Ordinal;
+  if (O.By != Mechanism::None)
+    Obj["by"] = toString(O.By);
+  if (O.By == Mechanism::Exported && O.Export != ExportKind::Argument)
+    Obj["export"] = toString(O.Export);
+  if (O.Param)
+    Obj["param"] = *O.Param;
+  if (!O.Params.empty())
+    Obj["params"] = Array(O.Params);
+  serializeConditional(Obj, O.Conditional);
+  serializeExpansion(Obj, O.Expansion);
+  if (!O.Assumes.empty()) {
+    Array Assumes;
+    for (EntityId Id : O.Assumes)
+      Assumes.push_back(ToJSON(Id));
+    Obj["assumes"] = std::move(Assumes);
+  }
+  if (O.Trusts)
+    Obj["trusts"] = ToJSON(*O.Trusts);
+  return Obj;
+}
+
 static Object serialize(const EntitySummary &S,
                         JSONFormat::EntityIdToJSONFn ToJSON) {
   const auto &Summary = static_cast<const UnsafetyScoreEntitySummary &>(S);
@@ -123,33 +156,8 @@ static Object serialize(const EntitySummary &S,
   for (const std::string &F : Summary.Files)
     Files.push_back(F);
   Array Obligations;
-  for (const Obligation &O : Summary.Obligations) {
-    Object Obj{{"category", toString(O.Category)},
-               {"file", O.File},
-               {"line", O.Line},
-               {"column", O.Column}};
-    if (O.Ordinal)
-      Obj["ordinal"] = O.Ordinal;
-    if (O.By != Mechanism::None)
-      Obj["by"] = toString(O.By);
-    if (O.By == Mechanism::Exported && O.Export != ExportKind::Argument)
-      Obj["export"] = toString(O.Export);
-    if (O.Param)
-      Obj["param"] = *O.Param;
-    if (!O.Params.empty())
-      Obj["params"] = Array(O.Params);
-    serializeConditional(Obj, O.Conditional);
-    serializeExpansion(Obj, O.Expansion);
-    if (!O.Assumes.empty()) {
-      Array Assumes;
-      for (EntityId Id : O.Assumes)
-        Assumes.push_back(ToJSON(Id));
-      Obj["assumes"] = std::move(Assumes);
-    }
-    if (O.Trusts)
-      Obj["trusts"] = ToJSON(*O.Trusts);
-    Obligations.push_back(std::move(Obj));
-  }
+  for (const Obligation &O : Summary.Obligations)
+    Obligations.push_back(serializeObligation(O, ToJSON));
   Object Result{{"files", std::move(Files)},
                 {"obligations", std::move(Obligations)}};
 
@@ -169,19 +177,24 @@ static Object serialize(const EntitySummary &S,
     Array Args;
     for (const CallArgument &A : C.Arguments) {
       Object Arg{{"param", A.Param}};
-      if (A.Null != Mechanism::None)
-        Arg["null"] = toString(A.Null);
       if (A.Lifetime != Mechanism::None)
         Arg["lifetime"] = toString(A.Lifetime);
       serializeConditional(Arg, A.Conditional);
+      if (A.Escape != Mechanism::None)
+        Arg["escape"] = toString(A.Escape);
+      if (A.Into != Mechanism::None)
+        Arg["into"] = toString(A.Into);
       if (A.Forwards)
         Arg["forwards"] = *A.Forwards;
-      if (A.Unprotected)
-        Arg["unprotected"] = A.Unprotected;
       Args.push_back(std::move(Arg));
     }
     if (!Args.empty())
       Obj["args"] = std::move(Args);
+    Array Unresolved;
+    for (const Obligation &O : C.IfUnresolved)
+      Unresolved.push_back(serializeObligation(O, ToJSON));
+    if (!Unresolved.empty())
+      Obj["if_unresolved"] = std::move(Unresolved);
     Calls.push_back(std::move(Obj));
   }
   if (!Calls.empty())
@@ -485,14 +498,19 @@ readObligation(const llvm::json::Value &V, size_t NumFiles,
     O.Export = *K;
   }
   // An argument export is about a parameter; a contract is the callers'
-  // checking the bounds, whatever the parameters.
+  // checking the bounds, whatever the parameters; an into export is about
+  // the object.
   if (O.By == Mechanism::Exported &&
       ((O.Export == ExportKind::Argument && !O.Param) ||
        (O.Export == ExportKind::Contract &&
-        (O.Param || O.Category != ObligationCategory::Bounds))))
+        (O.Param || O.Category != ObligationCategory::Bounds)) ||
+       (O.Export == ExportKind::Into &&
+        (O.Param != ImplicitObjectParam ||
+         O.Category != ObligationCategory::Escape))))
     return makeSawButExpectedError(
-        *Obj, "an argument export with a parameter, or a bounds contract "
-              "export without one");
+        *Obj, "an argument export with a parameter, a bounds contract "
+              "export without one, or an escape into export with the "
+              "implicit object parameter");
   // An opaque export without a parameter lists the ones it depends on.
   bool HasParams =
       O.By == Mechanism::Exported && O.Export == ExportKind::Opaque && !O.Param;
@@ -557,8 +575,7 @@ readObligation(const llvm::json::Value &V, size_t NumFiles,
   return O;
 }
 
-static llvm::Expected<CallArgument> readArgument(const llvm::json::Value &V,
-                                                 CallKind Kind) {
+static llvm::Expected<CallArgument> readArgument(const llvm::json::Value &V) {
   const Object *Obj = V.getAsObject();
   if (!Obj)
     return makeSawButExpectedError(V, "an object");
@@ -567,28 +584,20 @@ static llvm::Expected<CallArgument> readArgument(const llvm::json::Value &V,
     return Param.takeError();
   CallArgument A{*Param};
   if (llvm::Error Err = readMechanism(
-          *Obj, "null", {Mechanism::KnownNonNull, Mechanism::Sanitizer},
-          A.Null))
-    return std::move(Err);
-  if (llvm::Error Err = readMechanism(*Obj, "lifetime",
-                                      {Mechanism::LifetimeSafety}, A.Lifetime))
+          *Obj, "lifetime",
+          {Mechanism::LifetimeSafety, Mechanism::StaticStorage}, A.Lifetime))
     return std::move(Err);
   if (llvm::Error Err =
           readConditional(*Obj, A.Lifetime != Mechanism::None, "lifetime", A))
     return std::move(Err);
+  if (llvm::Error Err =
+          readMechanism(*Obj, "escape", {Mechanism::StaticStorage}, A.Escape))
+    return std::move(Err);
+  if (llvm::Error Err =
+          readMechanism(*Obj, "into", {Mechanism::OwnStorage}, A.Into))
+    return std::move(Err);
   if (llvm::Error Err = readOptionalUnsigned(*Obj, "forwards", A.Forwards))
     return std::move(Err);
-  if (A.Forwards && Kind == CallKind::Indirect)
-    return makeSawButExpectedError(*Obj->get("forwards"),
-                                   "no key 'forwards' in an indirect call");
-  std::optional<unsigned> Unprotected;
-  if (llvm::Error Err = readOptionalUnsigned(*Obj, "unprotected", Unprotected))
-    return std::move(Err);
-  if (Unprotected && Kind != CallKind::Indirect)
-    return makeSawButExpectedError(*Obj->get("unprotected"),
-                                   "no key 'unprotected' in a call that is "
-                                   "not indirect");
-  A.Unprotected = Unprotected.value_or(0);
   return A;
 }
 
@@ -661,8 +670,11 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
     const Array *Args = ArgsValue->getAsArray();
     if (!Args)
       return makeSawButExpectedError(*ArgsValue, "an array at key 'args'");
+    if (*Kind == CallKind::Indirect)
+      return makeSawButExpectedError(*ArgsValue,
+                                     "no key 'args' in an indirect call");
     for (const llvm::json::Value &ArgValue : *Args) {
-      llvm::Expected<CallArgument> A = readArgument(ArgValue, *Kind);
+      llvm::Expected<CallArgument> A = readArgument(ArgValue);
       if (!A)
         return A.takeError();
       if (!C.Arguments.empty() && C.Arguments.back().Param >= A->Param)
@@ -670,6 +682,24 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
                                        "an argument for a parameter after %u",
                                        C.Arguments.back().Param);
       C.Arguments.push_back(std::move(*A));
+    }
+  }
+
+  if (const llvm::json::Value *Value = Obj->get("if_unresolved")) {
+    const Array *List = Value->getAsArray();
+    if (!List || *Kind == CallKind::Indirect)
+      return makeSawButExpectedError(
+          *Value, "an array at key 'if_unresolved', in a call with a callee");
+    for (const llvm::json::Value &V : *List) {
+      llvm::Expected<Obligation> O =
+          readObligation(V, Summary.Files.size(), FromJSON);
+      if (!O)
+        return O.takeError();
+      if (O->Ordinal < UnresolvedOrdinalBase)
+        return makeSawButExpectedError(
+            V, "an obligation with an ordinal of at least %u",
+            UnresolvedOrdinalBase);
+      C.IfUnresolved.push_back(std::move(*O));
     }
   }
   return C;
@@ -895,13 +925,14 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 //       "by": "known-non-null", "owners": 0},
 //      {"origin": "call", "file": 0, "line": 4, "column": 3, "ordinal": 1,
 //       "callee": <entity id>, "param": 0, "counts": 0,
-//       "null": "known-non-null", "lifetime": "lifetime-safety",
-//       "if": {...}, "forwards": 1, "owners": 1, "sources": 0},
+//       "lifetime": "lifetime-safety", "if": {...},
+//       "escape": "static-storage", "forwards": 1, "owners": 1,
+//       "sources": 0},
 //      {"origin": "body-fallback", "file": 0, "line": 1, "column": 5,
 //       "callee": <entity id>, "param": 0, "counts": 0, "own": 1,
 //       "through": 1},
 //      {"origin": "indirect-call", "file": 0, "line": 6, "column": 3,
-//       "unprotected": 2}]}
+//       "owners": 2}]}
 //
 // A charge is located as an obligation, with "expansion" and "ordinal" when
 // they are not 0, and "origin" omitted for "body". A body charge has its
@@ -977,6 +1008,10 @@ static Object serializeResult(const UnsafetyScoreResult &R,
       if (C.LifetimeBy != Mechanism::None)
         Obj["lifetime"] = toString(C.LifetimeBy);
       serializeConditional(Obj, C.Conditional);
+      if (C.EscapeBy != Mechanism::None)
+        Obj["escape"] = toString(C.EscapeBy);
+      if (C.IntoBy != Mechanism::None)
+        Obj["into"] = toString(C.IntoBy);
       if (C.Forwards)
         Obj["forwards"] = *C.Forwards;
       [[fallthrough]];
@@ -995,8 +1030,6 @@ static Object serializeResult(const UnsafetyScoreResult &R,
         Obj["sources"] = *C.Sources;
       break;
     case ChargeOrigin::IndirectCall:
-      if (C.Unprotected)
-        Obj["unprotected"] = C.Unprotected;
       break;
     }
     if (C.Callee)
@@ -1196,17 +1229,26 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     break;
   }
   case ChargeOrigin::Call: {
-    Allowed.append({"lifetime", "if", "forwards", "owners"});
+    Allowed.append({"lifetime", "if", "escape", "into", "forwards", "owners"});
     CallArgument A{0};
     if (llvm::Error Err = readMechanism(
-            *Obj, "lifetime", {Mechanism::LifetimeSafety}, A.Lifetime))
+            *Obj, "lifetime",
+            {Mechanism::LifetimeSafety, Mechanism::StaticStorage}, A.Lifetime))
       return std::move(Err);
     if (llvm::Error Err =
             readConditional(*Obj, A.Lifetime != Mechanism::None, "lifetime", A))
       return std::move(Err);
+    if (llvm::Error Err =
+            readMechanism(*Obj, "escape", {Mechanism::StaticStorage}, A.Escape))
+      return std::move(Err);
+    if (llvm::Error Err =
+            readMechanism(*Obj, "into", {Mechanism::OwnStorage}, A.Into))
+      return std::move(Err);
     if (llvm::Error Err = readOptionalUnsigned(*Obj, "forwards", A.Forwards))
       return std::move(Err);
     C.LifetimeBy = A.Lifetime;
+    C.EscapeBy = A.Escape;
+    C.IntoBy = A.Into;
     C.Conditional = std::move(A.Conditional);
     C.Forwards = A.Forwards;
     [[fallthrough]];
@@ -1247,15 +1289,9 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
           *Obj->get("sources"), "a set of sources less than %zu", NumSources);
     break;
   }
-  case ChargeOrigin::IndirectCall: {
-    Allowed.append({"unprotected", "owners"});
-    std::optional<unsigned> Unprotected;
-    if (llvm::Error Err =
-            readOptionalUnsigned(*Obj, "unprotected", Unprotected))
-      return std::move(Err);
-    C.Unprotected = Unprotected.value_or(0);
+  case ChargeOrigin::IndirectCall:
+    Allowed.append({"owners"});
     break;
-  }
   }
   for (const auto &[Key, Value] : *Obj)
     if (!llvm::is_contained(Allowed, llvm::StringRef(Key)))

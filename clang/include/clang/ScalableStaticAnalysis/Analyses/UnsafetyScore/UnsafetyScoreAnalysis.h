@@ -19,33 +19,37 @@
 //
 // Exported obligations are charged where the callers provide what they depend
 // on. Only caller-only obligations (isCallerOnly: Lifetime, Bounds, Cast,
-// Union) are exported; the others (Null among them) are body obligations of
-// the function that can check them. They are counted per parameter
-// (ExportCounts): the exported obligations of F that depend on its parameter
-// k, plus, for every call of G in F whose argument for j forwards k, those of
-// (G, j) that the argument does not decide. Each chain of forwarding calls
-// counts, so that
-// `int g(int *p) { return deref(p) + deref(p); }` costs its callers two
-// lifetime obligations, as `*p + *p` would: moving code into a helper must not
-// lower the score. The counts are computed over the parameter-level graph
-// once per class of obligations that a forwarding argument may decide
-// (Lifetime Argument exports, the rest), callees first, one strongly
-// connected component at a time: a component is treated as one inlined body,
-// so each of its parameters gets what every parameter of the component
-// exports plus what the edges leaving the component bring. This is linear and
-// needs no fixpoint. What a forwarding argument conditionally knows (WebKit's
-// rules) is not used: the callers of F decide what they pass.
+// Union, Escape) are exported; the others (Null among them) are body
+// obligations of the function that can check them. They are counted per
+// parameter (ExportCounts): the exported obligations of F that depend on its
+// parameter k, plus, for every call of G in F whose argument for j forwards k,
+// those of (G, j) that the argument does not decide. Each chain of forwarding
+// calls counts, so that `int g(int *p) { return deref(p) + deref(p); }` costs
+// its callers two lifetime obligations, as `*p + *p` would: moving code into a
+// helper must not lower the score. The counts are computed over the
+// parameter-level graph once per class of obligations that a forwarding
+// argument may decide (Lifetime Argument exports, Escape Argument exports,
+// Into exports, the rest), callees first, one strongly connected component at a
+// time: a component is treated as one inlined body, so each of its parameters
+// gets what every parameter of the component exports plus what the edges
+// leaving the component bring. This is linear and needs no fixpoint. What a
+// forwarding argument conditionally knows (WebKit's rules) is not used: the
+// callers of F decide what they pass.
 //
 // Each call is charged, once per parameter of the callee, the counts of that
 // parameter (one shared row of UnsafetyScoreResult::Counts) with what its
 // argument knows: Lifetime Argument exports are decided by Lifetime
-// knowledge, or conditionally by WebKit's; the other exports (Bounds, Cast,
-// Union) are not decided by the call. Contract exports are never charged at
+// knowledge, or conditionally by WebKit's; Escape Argument exports by what
+// the argument is (static storage); the other exports (Bounds, Cast, Union)
+// are not decided by the call. Contract exports are never charged at
 // calls (the Safe Buffers obligation of the call is their charge). An
 // argument that forwards a parameter of the caller is charged only what it
-// decides: the rest is the caller's. The implicit object parameter of a
-// method (ImplicitObjectParam) only takes Cast and Union exports: an argument
-// forwarding `this` (`helper(this)`) is charged the others at the call.
+// decides: the rest is the caller's. Into exports (stores into the object a
+// method is called on) are decided by whether the object is storage of the
+// caller's own (CallArgument::Into). The implicit object parameter of a
+// method (ImplicitObjectParam) only takes Cast, Union and Into exports
+// (ExportCounts::isForObject): an argument forwarding `this` (`helper(this)`)
+// is charged the others at the call.
 //
 // The callers of a function may not all be known. Then the known calls are
 // charged as usual and, for the unknown callers, a copy of what a call with
@@ -91,8 +95,17 @@
 // callee has no family, or whose family has no definition, is charged as an
 // indirect call.
 //
-// Indirect calls charge an IndirectCall record with the number of
-// unprotected indirection levels of their arguments; the report weighs it.
+// Indirect calls charge an IndirectCall record, which the report weighs as
+// one call whose callee is not known; what the callee may do with its
+// arguments is charged as obligations of the caller (see UnsafetyScore.h).
+//
+// Unresolved calls: the obligations a call records in case no function it
+// may reach is defined in the link unit (CallSite::IfUnresolved) are
+// charged when none is: a direct call whose callee has no summary with a
+// definition, or a virtual call charged as an indirect call. Those the
+// caller exports are added to its exports before they propagate, the
+// others are charged as body obligations of the caller. A call that reaches
+// a definition is charged what that function exports instead.
 //
 // Every charge is deduplicated by its key (origin, location, category,
 // parameter). The callee is not part of the key, so that a call in a header to
@@ -195,6 +208,12 @@ struct ExportCounts {
     CastOpaque,
     UnionArgument,
     UnionOpaque,
+    EscapeArgument,
+    EscapeOpaque,
+    /// Escapes into the object (ExportKind::Into), only exported for the
+    /// implicit object parameter, or for a parameter designating the object
+    /// a call forwarding it is made on.
+    EscapeInto,
     /// Not an export: the Null obligation of a parameter declared non-null
     /// that the body of a function relies on (FunctionDefinition::
     /// TrustedParams), or of a declaration open to code outside the link
@@ -213,6 +232,11 @@ struct ExportCounts {
   /// none if they cannot be exported (see isCallerOnly).
   static std::optional<Slot> getSlot(ObligationCategory C, ExportKind K);
   static llvm::StringRef getName(Slot S);
+  /// \returns whether the exports in slot \p S that a call forwarding its
+  /// caller's `this` brings are the caller's (exported for its implicit
+  /// object parameter): Cast and Union exports (isExportedForObject), and
+  /// escapes into the object. The others are charged at the call.
+  static bool isForObject(Slot S);
 
   uint64_t &operator[](Slot S) { return Counts[S]; }
   uint64_t operator[](Slot S) const { return Counts[S]; }
@@ -275,12 +299,13 @@ struct ChargedObligation {
   unsigned Counts = 0;
   /// Call: what decides the Lifetime Argument exports.
   Mechanism LifetimeBy = Mechanism::None;
+  /// Call: what decides the Escape Argument exports.
+  Mechanism EscapeBy = Mechanism::None;
+  /// Call: what decides the Escape Into exports.
+  Mechanism IntoBy = Mechanism::None;
   /// Call: the parameter of the caller the argument forwards. Only what the
   /// argument decides is charged at the call; the rest is the caller's.
   std::optional<unsigned> Forwards;
-
-  /// IndirectCall: the unprotected indirection levels of its arguments.
-  unsigned Unprotected = 0;
 
   /// Body, Call and IndirectCall: the index in UnsafetyScoreResult::Owners
   /// of the contributors whose code has the obligation or the call: every
@@ -314,11 +339,11 @@ struct ChargedObligation {
 
   bool operator==(const ChargedObligation &O) const {
     return std::tie(Origin, At, Category, By, Conditional, Trusts, Callee,
-                    Param, Counts, LifetimeBy, Forwards, Unprotected, Owners,
-                    Own, Through, ThroughTruncated, Sources) ==
+                    Param, Counts, LifetimeBy, EscapeBy, IntoBy, Forwards,
+                    Owners, Own, Through, ThroughTruncated, Sources) ==
            std::tie(O.Origin, O.At, O.Category, O.By, O.Conditional, O.Trusts,
-                    O.Callee, O.Param, O.Counts, O.LifetimeBy, O.Forwards,
-                    O.Unprotected, O.Owners, O.Own, O.Through,
+                    O.Callee, O.Param, O.Counts, O.LifetimeBy, O.EscapeBy,
+                    O.IntoBy, O.Forwards, O.Owners, O.Own, O.Through,
                     O.ThroughTruncated, O.Sources);
   }
 };

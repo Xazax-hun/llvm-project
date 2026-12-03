@@ -38,10 +38,11 @@
 //    one says so (Obligation::Assumes), and the whole-program step charges
 //    what relies on a declaration that translation units see differently
 //    (see NullabilityView).
-//  - Caller-only obligations (isCallerOnly: Lifetime, Bounds, Cast, Union)
-//    are about what only the caller knows: whether the object a parameter
-//    points to is alive, how large its buffer is, what type the object it
-//    passes really has, which member of a union it passes is active. One
+//  - Caller-only obligations (isCallerOnly: Lifetime, Bounds, Cast, Union,
+//    Escape) are about what only the caller knows: whether the object a
+//    parameter points to is alive, how large its buffer is, what type the
+//    object it passes really has, which member of a union it passes is
+//    active, whether what it points to outlives where it is stored. One
 //    whose operand depends on what the callers provide (a parameter, or a
 //    capture of a lambda), and that nothing in the function decides, is
 //    exported: it is not counted in the body, but charged at each call of
@@ -59,6 +60,160 @@
 // (AddressTaken). Whether code outside the link unit may call a function is
 // recorded in its FunctionDefinition, and virtual calls are resolved with the
 // VirtualMethod summaries.
+//
+// Indirect calls: the callee of a call through a pointer to a function or
+// to a member function, a block or a type-erased callable (`std::function`)
+// is not known, so what it exports is not either. What any callee may do
+// with a pointer it is given, and what only the caller can make safe, is
+// charged at the call as obligations of the caller, one per level of
+// indirection of each argument (and of the object of a call through a
+// member pointer): its pointers, references and views, those of the fields
+// of what it holds or points to (IndirectionCounter in the extractor: only
+// pointers and references nest, a cycle counts as one more), and what a
+// conversion to `void *` hides. For each, a Lifetime obligation (the callee
+// may dereference it), a Bounds obligation (it may index it) and an Escape
+// obligation (it may store it), but no Escape obligation for a parameter the
+// type of the callee declares `noescape` (which does not keep the callee
+// from dereferencing it during the call), and only the Escape obligation for
+// the object a reference designates (a body is charged neither a
+// dereference nor indexing of a reference parameter). A null pointer
+// constant passes nothing; a `void *`, or an owner that is not a template
+// (`std::any`), counts one level. They are obligations as any other: what
+// the call knows about its argument (CallArgument) decides those of the outer
+// level as it decides the exports of a known callee (an argument only pointing
+// to static storage is alive and outlives anything, Mechanism::StaticStorage),
+// and they are exported if the argument depends on a parameter, so that an
+// indirect call in a helper costs as much as written in its callers. A cast
+// or a union read is the callee's own: charged in its body, if it is in the
+// link unit (once, at its BodyFallback, since its address is taken), and not
+// at all otherwise.
+//
+// Unresolved calls: a call of a function that the link unit does not define
+// and that is not declared in a system header (whose functions are modeled
+// where they are called), and a virtual call none of whose overriders the
+// link unit defines, are charged the same obligations about their arguments
+// (and about the object of a member function, or the object a constructor
+// constructs, of which only the escape: the call is charged the
+// dereference, `p->f()`), decided the same way
+// (`noescape` parameters, static storage, null, what the lifetime analysis
+// or WebKit's rules prove about the outer level) and exported the same way
+// (a helper calling such a function costs as much as the call inline). Only
+// the whole-program step knows what the link unit defines, so a translation
+// unit records them with each call of a function it does not define itself
+// (CallSite::IfUnresolved), and the whole-program step charges them only if
+// no function the call may reach has a definition in the link unit; one
+// that does is charged what it exports (and, if code outside the link unit
+// may call it, its API fallback), never both. A virtual call so charged is
+// also an indirect call; a direct one is not. A cast or a union read is the
+// callee's own, as for an indirect call: not charged.
+//
+// Escapes: a pointer (or an object holding pointers: a view, a struct, a
+// closure or a block capturing them) escapes the function when it is stored
+// where it outlives the call: in a variable of static or thread storage
+// duration, through a pointer or a reference (any object the function does
+// not own), on the heap (the initializer of a `new`), in an exception, in
+// the frame of a coroutine (its parameters), or given to a system function
+// that stores it (see below). Whoever uses it later cannot know whether what
+// it points to is still alive, so each level of indirection of what is
+// stored (as for indirect calls) is an Escape obligation where it is stored:
+// exported if what is stored depends on a parameter (unless the parameter is
+// declared `noescape`, which promises the callers it does not escape: the
+// function is charged its escapes), decided for the outer level of a pointer
+// if it only points to objects of static storage duration, or is null
+// (Mechanism::StaticStorage), at the store or, for an exported one, at the
+// call by what the argument is. A null pointer constant, and a
+// value-initialization, store nothing; a braced list stores its elements;
+// what a constant initializer stores only points to static storage; what a
+// `new` allocates escapes with its pointer only (what it holds escapes
+// where it is initialized).
+//
+// A store in the object a member function is called on (a field of `this`,
+// or what it holds by value, as a member initializer or a setter stores) is
+// an escape only if that object outlives the caller, which only the caller
+// knows: it is exported as an Into export (ExportKind::Into), whatever is
+// stored, and decided at each call whose object (or the object a
+// constructor constructs) is storage of the caller's own, a local variable
+// or a temporary (Mechanism::OwnStorage). So `RefPtr<T> q = p;` into a local
+// costs nothing, as `T *raw = p.get();` does, while initializing a variable
+// of static storage duration, or what `new` allocates, is charged what the
+// constructor stores.
+//
+// A system function has no summary saying what it stores, so the extractor
+// models it where it is called (addSystemStoreEscapes):
+//  - a parameter declared `lifetime_capture_by` stores its argument in the
+//    target (as Sema declares for the standard containers storing views);
+//  - a member function that is not `const` and not a lookup (`find`,
+//    `count`, `erase`, ...) stores in its object, and a function stores in
+//    the arguments of its non-const lvalue reference parameters (`swap`,
+//    `exchange`), what the other arguments pass by value or by reference
+//    (`push_back(p)`, `store(p)`, `insert(it, p)`, `reset(p)`), if the
+//    object may hold it (the same type, a pointer to a base of it, one of the
+//    type arguments of the class template, a `T *` for a smart pointer to
+//    T, or any class that is not a template holding pointers): a stream
+//    printing a view holds none of it. What a parameter whose type is
+//    deduced from its argument forwards (`emplace_back(Args &&...)`) is
+//    stored if the object holds pointers at all (an lvalue holding none
+//    is kept by reference, as by `std::reference_wrapper`). An argument of
+//    class type passed by value (an iterator, an allocator) stores nothing
+//    but an initializer list, and the elements of a pair of iterators
+//    (`insert(pos, b, e)`, `assign(b, e)`);
+//  - a free function that is not a lookup (the non-modifying algorithms:
+//    `find`, `count`, `accumulate`, `for_each`, ...), and the call operator
+//    of a function object (`std::ranges::copy`), store in the elements of
+//    the non-const pointers, iterators and ranges they are given (not those
+//    their template names input iterators) the elements of the others (the
+//    first of each pair, not those it names output iterators), the values
+//    they are given, and what a callable they are given returns, its
+//    captures (`std::generate`); a range is not its own destination
+//    (`std::sort(a, a + n)`), and an element type must be able to hold
+//    what is stored (writing a buffer to a `FILE *` stores none of it);
+//    `memcpy` and `memmove` (which may be builtins) store the elements of
+//    their source in their destination;
+//  - a smart pointer adopts the raw pointer it is constructed from (its type
+//    does not show it); an aliasing `std::shared_ptr` (`shared_ptr(owner,
+//    p)`) does not keep what it points to alive, wherever it is: an escape;
+//  - a block given to a parameter not declared `noescape` may be called once
+//    the function returns (`dispatch_async`), and so do the threads that
+//    `std::thread` and `std::jthread` start with what they are given; a C++
+//    callable given to a system function is otherwise assumed to be called
+//    during the call, as the standard algorithms do;
+//  - a small table (getKeptArguments; the C headers have no attribute for
+//    it) names the arguments some C functions keep past the call or give
+//    another thread: the argument of `pthread_create`, the context of
+//    `dispatch_async_f` and the like, the buffer of `setvbuf`, the value of
+//    `pthread_setspecific`, and everything `std::async` is given.
+// Each is an escape where its target is not storage of the caller's own (an
+// Into export where it is the object a member function is called on). A
+// view (a `gsl::Pointer` type, `std::span`, `std::string_view`,
+// `std::reference_wrapper`) has its elements elsewhere, and an object
+// holding references (`std::tuple<int *&>`) stores through them when
+// assigned: neither is storage of the caller's own, though rebinding a local
+// view stores nothing. A free function setting what a reference to a local
+// object designates (`set(local, p)`) is charged as if the object escaped
+// (only member functions have Into exports).
+//
+// They are recognized syntactically: the escape facts of the lifetime safety
+// analysis (OriginEscapesFact) are only computed where Sema runs it (a
+// warning flag), are about the loans of local storage an origin holds when
+// the function exits rather than about what is stored where, and drop the
+// values the analysis does not model, so they cannot be relied on to charge
+// every escape. What escapes through a call of a function in the link unit
+// is that function's own escape, exported to the call; through a call of a
+// function the link unit does not define, an escape of what it is given
+// (see Unresolved calls). Returning a pointer is not an escape: the caller
+// receives it and is charged where it uses (a call result is never proven
+// alive) or stores it; but a closure that captures a local by reference
+// (or binds an init-capture by reference to one) is charged one Escape
+// obligation per such capture if the function may return it, as it dangles
+// whoever calls it (the use of a capture in its body is no dereference): the
+// lambdas in a returned value, through what may hold one (`std::function`,
+// a struct, a smart pointer; not what a call computes from a lambda, as an
+// algorithm's result), and those of the local variables it names, through
+// their initializers and what is assigned to them. A store of a pointer
+// computed from what is stored already
+// (`g += n`, `g = g + n`) is not seen as one either; an integer a pointer is
+// converted to (`(uintptr_t)p`) is stored as the pointer (converting it back
+// is a Cast obligation).
 //
 // Deduplication: an obligation seen in several translation units (an inline
 // function, a template instantiated with the same arguments) is deduplicated
@@ -151,25 +306,33 @@ enum class ObligationCategory : uint8_t {
   /// where reading another member reinterprets its bytes, only a member
   /// that may have a trap representation, e.g. a pointer).
   Union,
+  /// Storing a pointer where it outlives the function, or passing it to a
+  /// callee that may: what it points to must outlive where it is stored (see
+  /// the file comment). One per level of indirection of what escapes.
+  Escape,
 };
 
 /// \returns whether only the caller can guarantee obligations of category
 /// \p C about what it passes (the lifetime and bounds of what a pointer
-/// points to, the type of an object, the active member of a union), so that
-/// those that depend on a parameter are exported to the calls. The others
-/// can be checked by the function itself and are charged in its body.
+/// points to, the type of an object, the active member of a union, the
+/// lifetime of what it lets escape), so that those that depend on a
+/// parameter are exported to the calls. The others can be checked by the
+/// function itself and are charged in its body.
 bool isCallerOnly(ObligationCategory C);
 
 /// The parameter index (Obligation::Param, CallArgument) of the implicit
 /// object parameter of a method: the object it is called on, `this`. Only
-/// Cast and Union obligations are exported for it (isExportedForObject).
+/// Cast and Union obligations about it are exported for it
+/// (isExportedForObject), and the stores into it (ExportKind::Into).
 constexpr unsigned ImplicitObjectParam = ~0u;
 
 /// \returns whether obligations of category \p C about `this` are exported
 /// for the implicit object parameter: what type the object really has and
 /// which member of a union in it is active is up to the code naming it. The
 /// lifetime of `this` is charged where the call names the object, as the
-/// dereference in `p->f()`, and its bounds are those of its type.
+/// dereference in `p->f()`, and its bounds are those of its type. Storing
+/// `this` where it outlives the function is charged in the body, as storing
+/// the address of any object is; storing into `this` is an Into export.
 bool isExportedForObject(ObligationCategory C);
 
 /// What is known about whether an obligation holds.
@@ -242,6 +405,21 @@ enum class Mechanism : uint8_t {
   /// declares, in its own non-static member functions other than its
   /// constructors and destructor, are so decided (see the file comment).
   OwnerInvariant,
+  /// The pointer only holds addresses of objects of static storage duration
+  /// (string literals, variables that are not thread-local, functions), or
+  /// is null: what it points to outlives anything it may be stored in, and
+  /// is alive whenever it is used. Decides Escape obligations, of the outer
+  /// level of a pointer (of every level of a null pointer constant, or of
+  /// what a constant initializer stores), and the Lifetime obligation of the
+  /// outer level of a pointer passed to a call.
+  StaticStorage,
+  /// The object a call stores into (the object a member function is called
+  /// on, or a constructor constructs) is storage of the caller's own: a
+  /// local variable that is not a reference, or a temporary. What the callee
+  /// stores in it does not outlive the caller. (So is taken a variable whose
+  /// initializer is constant, which only stores what points to static
+  /// storage.) Only decides Into exports at calls (ExportKind::Into).
+  OwnStorage,
   /// The obligation is charged at the calls of the function instead, as its
   /// Obligation::Export says. It is charged in the body instead when the
   /// callers of the function cannot all be known.
@@ -253,22 +431,27 @@ enum class Mechanism : uint8_t {
 enum class ExportKind : uint8_t {
   /// A Lifetime obligation of a dereference (`*p`, `p->m`, `p[i]`, `p->*m`),
   /// a Bounds obligation of indexing or of arithmetic (`p[i]`, `p + i`), a
-  /// Cast obligation of a cast of a pointer (`static_cast<T *>(p)`), or a
+  /// Cast obligation of a cast of a pointer (`static_cast<T *>(p)`), a
   /// Union obligation of reading a member of a union it points to
-  /// (`p->m`), of a pointer whose every value is that of the parameter
+  /// (`p->m`), or an Escape obligation of storing it (`g = p`), of a
+  /// pointer whose every value is that of the parameter
   /// Obligation::Param as the caller passed it (possibly copied, offset or
   /// chosen by a conditional; see ParameterOrigin). A call is charged it
   /// unless what the call knows about the argument decides it
-  /// (CallArgument; only Lifetime obligations can be decided so far), or it
-  /// forwards it to a parameter of the caller.
+  /// (CallArgument; only Lifetime and Escape obligations can be decided so
+  /// far), or it forwards it to a parameter of the caller.
   Argument,
   /// Likewise, but what the call knows about the argument does not decide
   /// it: the operand is computed from the parameter in another way (loaded
   /// through it, converted from an integer, a union passed by value, say),
   /// or from several parameters or the captures of the lambda
   /// (Obligation::Params), or, for a Lifetime obligation, the function is a
-  /// coroutine or may end the object before the dereference. A call is
-  /// charged it unless it forwards (one of) what it depends on.
+  /// coroutine or may end the object before the dereference (other than
+  /// by the call of an unknown callee the obligation is about, whose own
+  /// business that is); an Escape
+  /// obligation of a level below the outer one of what escapes is always
+  /// one. A call is charged it unless it forwards (one of) what it depends
+  /// on.
   Opaque,
   /// A Bounds obligation, without a parameter, of a function annotated
   /// `[[clang::unsafe_buffer_usage]]`. The attribute is the contract that
@@ -276,6 +459,17 @@ enum class ExportKind : uint8_t {
   /// by the Safe Buffers model already, which stands for all of them
   /// (CallSite::ContractOrdinal), so they are not charged again at calls.
   Contract,
+  /// An Escape obligation of storing a value in the object a member function
+  /// is called on, or a constructor constructs (in a field of `this`, or in
+  /// what such a field holds by value: `this->p = q`, `m_vector.push_back(q)`,
+  /// a member initializer), whatever the value is. Its Param is always
+  /// ImplicitObjectParam. Whether it escapes depends on where the object is:
+  /// a call whose object is storage of the caller's own decides it
+  /// (CallArgument::Into, Mechanism::OwnStorage), one that forwards its own
+  /// `this` (or a parameter designating the object) exports it in turn, and
+  /// any other call is charged it, as `local.p = q` is no escape and
+  /// `global.p = q` is one.
+  Into,
 };
 
 llvm::StringRef toString(ExportKind K);
@@ -344,7 +538,8 @@ struct Obligation {
   /// The index of the parameter of the function on which an exported
   /// obligation depends: always one for Argument, never one for Contract,
   /// and for Opaque, unless it depends on several or on lambda captures.
-  /// ImplicitObjectParam for a Cast or Union obligation about `this`.
+  /// ImplicitObjectParam for a Cast or Union obligation about `this`, and for
+  /// an Into export.
   std::optional<unsigned> Param = std::nullopt;
   /// For an Opaque export without a Param, the parameters it depends on,
   /// sorted, ImplicitObjectParam standing for `this` or the captures of a
@@ -425,8 +620,8 @@ std::optional<CallKind> callKindFromString(llvm::StringRef Name);
 /// obligations the callee exports for the parameter it initializes. An
 /// exported obligation of category C for parameter k is, at a call:
 ///  - for an Argument export, decided by what the argument for k decides
-///    about C (Lifetime and Conditional; nothing decides Bounds, Cast or
-///    Union), if anything;
+///    about C (Lifetime and Conditional, Escape; nothing decides Bounds,
+///    Cast or Union), if anything; for an Into export, by Into;
 ///  - otherwise, exported by the caller for its own parameter, if the
 ///    argument forwards it (Forwards), as an Opaque export if it was one;
 ///  - otherwise, charged at the call.
@@ -435,8 +630,12 @@ std::optional<CallKind> callKindFromString(llvm::StringRef Name);
 /// obligations that say what it does with the argument.
 ///
 /// Whether the argument is null decides no exported obligation (the callee
-/// checks for null itself); it says, for an indirect call, whether the outer
-/// level of indirection of the argument is valid (Unprotected).
+/// checks for null itself), so it is not recorded.
+///
+/// The arguments of an indirect call are not recorded: its callee exports
+/// nothing known, and what any callee may do with them is charged at the
+/// call as obligations of the caller, which what the call knows about them
+/// decides likewise (see the file comment).
 ///
 /// A cast the callee exports is not decided at calls: that the argument's
 /// static type is already the target type, or that it is the address of an
@@ -449,50 +648,49 @@ std::optional<CallKind> callKindFromString(llvm::StringRef Name);
 /// `T *const &`, as forwarding functions take them), what is known is about
 /// the pointer the argument designates.
 struct CallArgument {
-  /// The index of the parameter of the callee (of the type of the callee, for
-  /// an indirect call) that the argument initializes, or ImplicitObjectParam
-  /// for the object a method is called on (or the base or member a
-  /// constructor initializer constructs), which is only recorded when it
-  /// forwards the caller's own.
+  /// The index of the parameter of the callee that the argument initializes,
+  /// or ImplicitObjectParam for the object a method is called on (or the
+  /// object a constructor constructs), which is only recorded when it
+  /// forwards the caller's own or is storage of the caller's own.
   unsigned Param;
-  /// What is known about whether the argument is null: KnownNonNull, or
-  /// Sanitizer when the parameter is declared non-null and passing null
-  /// stops the program. It decides no exported obligation.
-  Mechanism Null = Mechanism::None;
   /// What decides the Lifetime obligations: LifetimeSafety when every value
   /// the argument may have is the address of an object of the caller's own
-  /// automatic storage that has not ended.
+  /// automatic storage that has not ended; StaticStorage when it only points
+  /// to objects of static storage duration.
   Mechanism Lifetime = Mechanism::None;
   /// What conditional mechanisms would decide about the Lifetime
   /// obligations, as Obligation::Conditional. Only consulted when
   /// \c Lifetime is None. They are in force where they are in force for the
   /// file of the call, not of the obligations.
   std::vector<ConditionalVerdict> Conditional = {};
+  /// What decides the Escape obligations: StaticStorage when the argument
+  /// is a pointer to (or, for a reference to an object, designates) an
+  /// object of static storage duration, or is null. Not what decides the
+  /// Lifetime obligations: a local object may be alive during the call, yet
+  /// not outlive where the callee stores its address.
+  Mechanism Escape = Mechanism::None;
+  /// What decides the Into exports (ExportKind::Into): OwnStorage when the
+  /// object the argument designates (or, for a pointer, points to) is
+  /// storage of the caller's own, so that what the callee stores in it does
+  /// not escape the caller.
+  Mechanism Into = Mechanism::None;
   /// The index of the caller's own parameter whose value the argument has
   /// exactly (as for ExportKind::Argument): an obligation the call does not
-  /// decide is exported by the caller for it. Never set for an indirect call,
-  /// whose callee exports nothing known.
+  /// decide is exported by the caller for it.
   std::optional<unsigned> Forwards = std::nullopt;
-  /// For an indirect call, whose callee's obligations are not known: how many
-  /// levels of indirection of the argument the call does not show to be
-  /// valid. They are its pointers, references and views (gsl::Pointer
-  /// types), and those of the fields of a class it holds by value (including
-  /// bases and nested classes held by value, not what a pointer or view
-  /// points to). The outer level is valid when the call decides both its Null
-  /// (references are never null) and Lifetime obligations; the others never
-  /// are. EntityPointerLevel describes entities, not types, so it is not
-  /// used here.
-  unsigned Unprotected = 0;
 
   void addConditional(Mechanism M, bool Suppressed);
 
   bool operator==(const CallArgument &Other) const {
-    return std::tie(Param, Null, Lifetime, Conditional, Forwards,
-                    Unprotected) == std::tie(Other.Param, Other.Null,
-                                             Other.Lifetime, Other.Conditional,
-                                             Other.Forwards, Other.Unprotected);
+    return std::tie(Param, Lifetime, Conditional, Escape, Into, Forwards) ==
+           std::tie(Other.Param, Other.Lifetime, Other.Conditional,
+                    Other.Escape, Other.Into, Other.Forwards);
   }
 };
+
+/// The first ordinal of the obligations of a call whose callee may have no
+/// definition in the link unit (CallSite::IfUnresolved).
+constexpr unsigned UnresolvedOrdinalBase = 1u << 30;
 
 /// A call made by a contributor.
 struct CallSite {
@@ -515,17 +713,29 @@ struct CallSite {
   /// again. A location and an ordinal stay valid when obligations are
   /// deduplicated.
   std::optional<unsigned> ContractOrdinal = std::nullopt;
-  /// The arguments about which something is known, sorted by parameter.
+  /// The arguments about which something is known, sorted by parameter;
+  /// none for an indirect call.
   std::vector<CallArgument> Arguments = {};
   /// As Obligation::Expansion.
   uint64_t Expansion = 0;
+  /// For a call whose callee may have no definition in the link unit (see
+  /// the file comment): the obligations of the caller about what the callee
+  /// may do with its arguments (and with the object of a member function),
+  /// as an indirect call is charged them, decided and exported as any
+  /// obligation of the caller. The whole-program step charges them only if
+  /// no function the call may reach is defined in the link unit (the
+  /// callee's own exports apply otherwise). Their ordinals start at
+  /// UnresolvedOrdinalBase, so that they are never merged with obligations
+  /// of the body at the same place. Sorted by key; none for an indirect
+  /// call, whose obligations are the body's.
+  std::vector<Obligation> IfUnresolved = {};
 
   bool operator==(const CallSite &Other) const {
     return std::tie(Kind, Callee, File, Line, Column, Ordinal, ContractOrdinal,
-                    Arguments, Expansion) ==
+                    Arguments, Expansion, IfUnresolved) ==
            std::tie(Other.Kind, Other.Callee, Other.File, Other.Line,
                     Other.Column, Other.Ordinal, Other.ContractOrdinal,
-                    Other.Arguments, Other.Expansion);
+                    Other.Arguments, Other.Expansion, Other.IfUnresolved);
   }
 };
 

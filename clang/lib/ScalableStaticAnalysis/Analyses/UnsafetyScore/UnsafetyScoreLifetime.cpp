@@ -1161,7 +1161,7 @@ std::vector<ObjectEnding> ssaf::findEndings(const FunctionDecl &FD) {
     } else if (!E.EndsObject) {
       continue;
     }
-    Result.push_back({E.Object});
+    Result.push_back({E.Object, E.Call});
   }
   for (const Expr *E : Scanner.Deletions)
     Result.push_back({E});

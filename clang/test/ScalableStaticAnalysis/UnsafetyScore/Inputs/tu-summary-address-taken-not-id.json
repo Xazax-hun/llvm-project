@@ -49,14 +49,12 @@
                   {
                     "forwards": 1,
                     "lifetime": "lifetime-safety",
-                    "null": "known-non-null",
                     "param": 0
                   },
                   {
                     "if": {
                       "webkit-ref-counted": "discharged"
                     },
-                    "null": "sanitizer",
                     "param": 2
                   }
                 ],
@@ -80,12 +78,6 @@
                 "line": 7
               },
               {
-                "args": [
-                  {
-                    "param": 0,
-                    "unprotected": 2
-                  }
-                ],
                 "column": 4,
                 "file": 0,
                 "kind": "indirect",

@@ -90,6 +90,20 @@ protected:
   std::map<std::string, std::string> Files;
 };
 
+TEST_F(UnsafetyScoreConfigTest, AcceptsTheDeprecatedPerLevelWeight) {
+  // Indirect calls no longer weigh the levels of their arguments, which are
+  // charged as obligations; a configuration that still does parses, with a
+  // warning.
+  llvm::Expected<UnsafetyScoreConfig> C =
+      parse("version: 1\nweights: { indirect_call: { base: 10, per_level: 500 "
+            "} }\n");
+  ASSERT_THAT_EXPECTED(C, llvm::Succeeded());
+  EXPECT_EQ(C->Weight.IndirectBase, 10u);
+  ASSERT_EQ(C->Warnings.size(), 1u);
+  EXPECT_NE(C->Warnings[0].find("per_level' is deprecated and ignored"),
+            std::string::npos);
+}
+
 TEST_F(UnsafetyScoreConfigTest, ParsesEverySection) {
   Files["/project/Source/WebCore/Expectations"] =
       "# Files with known violations\n"
@@ -102,7 +116,7 @@ root: /project
 weights:
   default: 2000
   categories: { bounds: 1500 }
-  indirect_call: { base: 10, per_level: 20 }
+  indirect_call: { base: 10 }
 components:
   - { name: WebCore, paths: [ "Source/WebCore/**" ] }
   - { name: WebCore/dom, paths: [ "Source/WebCore/dom/**" ] }
@@ -132,7 +146,9 @@ allowlist:
   EXPECT_EQ(C->RootAsWritten, "/project");
   EXPECT_EQ(C->Weight.of(ObligationCategory::Null), 2000u);
   EXPECT_EQ(C->Weight.of(ObligationCategory::Bounds), 1500u);
-  EXPECT_EQ(C->Weight.ofIndirectCall(3), 70u);
+  EXPECT_EQ(C->Weight.IndirectBase, 10u);
+  // A category the configuration does not name has the default weight.
+  EXPECT_EQ(C->Weight.of(ObligationCategory::Escape), 2000u);
   EXPECT_EQ(C->relativePath("/project/Source/WebCore/dom/Node.cpp"),
             "Source/WebCore/dom/Node.cpp");
   EXPECT_EQ(C->relativePath("/projectX/a.cpp"), "/projectX/a.cpp");
@@ -444,22 +460,20 @@ TEST_F(UnsafetyScoreReportFixture, WeighsVerdicts) {
   ChargedObligation &Ind = R.Charges.emplace_back();
   Ind.Origin = ChargeOrigin::IndirectCall;
   Ind.At = {0, 99, 1, 0, 0};
-  Ind.Unprotected = 2;
   Ind.Owners = set({F});
   UnsafetyScoreReport Rep = report(R"(
 version: 1
 weights:
   categories: { bounds: 1500 }
-  indirect_call: { base: 100, per_level: 250 }
+  indirect_call: { base: 100 }
 )");
-  // Null 1000 + Bounds 1500 + suppressed Bounds 1500 + 100 + 2 × 250.
-  EXPECT_EQ(Rep.Total.Penalty, 4600u);
+  // Null 1000 + Bounds 1500 + suppressed Bounds 1500 + the indirect call.
+  EXPECT_EQ(Rep.Total.Penalty, 4100u);
   EXPECT_EQ(Rep.Total.Obligations, 5u);
   EXPECT_EQ(Rep.Total.Unsafe, 3u);
   EXPECT_EQ(Rep.Total.Suppressed, 1u);
-  EXPECT_EQ(Rep.Total.Indirect.Penalty, 600u);
-  EXPECT_EQ(Rep.Total.Indirect.Levels, 2u);
-  EXPECT_EQ(Rep.Total.Indirect.CostingLevels, 2u);
+  EXPECT_EQ(Rep.Total.Indirect.Calls, 1u);
+  EXPECT_EQ(Rep.Total.Indirect.Penalty, 100u);
   EXPECT_EQ(cell(Rep.Total, "null", "discharged:known-non-null").Credit, 1000u);
   EXPECT_EQ(cell(Rep.Total, "null", "trapped:sanitizer").Penalty, 0u);
   EXPECT_EQ(
@@ -468,7 +482,7 @@ weights:
   EXPECT_EQ(Rep.Total.Suppressions["safe-buffers-opt-out"].Penalty, 1500u);
   ASSERT_EQ(Rep.TopFunctions.size(), 1u);
   EXPECT_EQ(Rep.TopFunctions[0].Name, "f");
-  EXPECT_EQ(Rep.TopFunctions[0].Penalty, 4600u);
+  EXPECT_EQ(Rep.TopFunctions[0].Penalty, 4100u);
   // A weight of 0 still counts what costs.
   Rep = report("version: 1\nweights: { default: 0 }\n");
   EXPECT_EQ(Rep.Total.byCategory()["null"].Obligations, 1u);
@@ -825,14 +839,15 @@ TEST_F(UnsafetyScoreReportFixture, ComparesWithABaselineOfAnOlderAnalysis) {
       "version: 1\nweights: { categories: { union: 2000 } }\n";
   UnsafetyScoreReport BaseReport = report(Config);
   llvm::json::Value Baseline = toJSON(BaseReport);
-  // A report of the first version of the analysis, which had no Union
-  // category, nor recorded its version.
+  // A report of the first version of the analysis, which had no Union or
+  // Escape category, nor recorded its version, and weighed the unprotected
+  // levels of indirect calls.
   llvm::json::Object &Root = *Baseline.getAsObject();
   Root.erase("analysis_version");
-  Root.getObject("config")
-      ->getObject("weights")
-      ->getObject("categories")
-      ->erase("union");
+  llvm::json::Object *Weights = Root.getObject("config")->getObject("weights");
+  Weights->getObject("categories")->erase("union");
+  Weights->getObject("categories")->erase("escape");
+  (*Weights->getObject("indirect_call"))["per_level"] = 250;
 
   body("/p/a.cpp", Null, {Use});
   UnsafetyScoreReport Rep = report(Config);
@@ -846,7 +861,7 @@ TEST_F(UnsafetyScoreReportFixture, ComparesWithABaselineOfAnOlderAnalysis) {
   std::string Text;
   llvm::raw_string_ostream OS(Text);
   printText(OS, Rep);
-  EXPECT_NE(Text.find("the analysis changed (version 1 -> 4)"),
+  EXPECT_NE(Text.find("the analysis changed (version 1 -> 5)"),
             std::string::npos);
 
   // Any other missing category is an error.
@@ -1193,7 +1208,6 @@ TEST_F(UnsafetyScoreHeatMapFixture, WhatCountsWhereItIs) {
   ChargedObligation &Ind = R.Charges.emplace_back();
   Ind.Origin = ChargeOrigin::IndirectCall;
   Ind.At = {file("/p/a.cpp"), 11, 1, 0, 0};
-  Ind.Unprotected = 2;
   Ind.Owners = set({F});
 
   UnsafetyScoreHeatMap H = heatMap(Config);
@@ -1207,7 +1221,7 @@ TEST_F(UnsafetyScoreHeatMapFixture, WhatCountsWhereItIs) {
     EXPECT_FALSE(H.Views[V].Lines.count({"ThirdParty/z.h", 1}));
     HeatCell Indirect = line(H, V, "a.cpp", 11);
     EXPECT_EQ(Indirect.Counts["indirect-call"], 1u);
-    EXPECT_EQ(Indirect.Penalty, 100u + 2u * 250u);
+    EXPECT_EQ(Indirect.Penalty, 100u);
   }
   EXPECT_EQ(line(H, Paid, "a.cpp", 7).Penalty, 6000u);
   EXPECT_EQ(line(H, ComesFrom, "a.cpp", 7).Penalty, 0u);

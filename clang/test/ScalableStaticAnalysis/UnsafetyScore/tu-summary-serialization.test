@@ -149,17 +149,21 @@
 // RUN:   | FileCheck %s --check-prefix=CHECK-CALL-BAD-CONTRACT
 // CHECK-CALL-BAD-CONTRACT: saw 5 but expected the ordinal of a bounds obligation at the location of the call, in a call with a callee
 
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-bad-null.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-BAD-NULL
-// CHECK-ARG-BAD-NULL: saw "lifetime-safety" but expected a mechanism at key 'null'
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-unresolved-ordinal.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-UNRESOLVED-ORDINAL
+// CHECK-UNRESOLVED-ORDINAL: but expected an obligation with an ordinal of at least 1073741824
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-bad-into.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-BAD-INTO
+// CHECK-ARG-BAD-INTO: saw "lifetime-safety" but expected a mechanism at key 'into'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-unsorted.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARG-UNSORTED
 // CHECK-ARG-UNSORTED: but expected an argument for a parameter after 2
 
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-unprotected-direct.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-UNPROTECTED-DIRECT
-// CHECK-ARG-UNPROTECTED-DIRECT: saw 1 but expected no key 'unprotected' in a call that is not indirect
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-bad-escape.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-BAD-ESCAPE
+// CHECK-ARG-BAD-ESCAPE: saw "lifetime-safety" but expected a mechanism at key 'escape'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-if-with-lifetime.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARG-IF-WITH-LIFETIME
@@ -175,7 +179,11 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-argument-without-param.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARGUMENT-WITHOUT-PARAM
-// CHECK-ARGUMENT-WITHOUT-PARAM: but expected an argument export with a parameter, or a bounds contract export without one
+// CHECK-ARGUMENT-WITHOUT-PARAM: but expected an argument export with a parameter, a bounds contract export without one, or an escape into export with the implicit object parameter
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-into-not-this.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-INTO-NOT-THIS
+// CHECK-INTO-NOT-THIS: but expected an argument export with a parameter, a bounds contract export without one, or an escape into export with the implicit object parameter
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-opaque-without-params.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-OPAQUE-WITHOUT-PARAMS
@@ -187,8 +195,8 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-contract-with-param.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-CONTRACT-WITH-PARAM
-// CHECK-CONTRACT-WITH-PARAM: but expected an argument export with a parameter, or a bounds contract export without one
+// CHECK-CONTRACT-WITH-PARAM: but expected an argument export with a parameter, a bounds contract export without one, or an escape into export with the implicit object parameter
 
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-forwards-indirect.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-FORWARDS-INDIRECT
-// CHECK-FORWARDS-INDIRECT: saw 0 but expected no key 'forwards' in an indirect call
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-indirect-args.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-INDIRECT-ARGS
+// CHECK-INDIRECT-ARGS: but expected no key 'args' in an indirect call

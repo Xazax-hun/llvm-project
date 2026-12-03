@@ -39,6 +39,8 @@ llvm::StringRef ssaf::toString(ObligationCategory C) {
     return "precondition";
   case ObligationCategory::Union:
     return "union";
+  case ObligationCategory::Escape:
+    return "escape";
   }
   llvm_unreachable("unknown ObligationCategory");
 }
@@ -49,6 +51,7 @@ bool ssaf::isCallerOnly(ObligationCategory C) {
   case ObligationCategory::Bounds:
   case ObligationCategory::Cast:
   case ObligationCategory::Union:
+  case ObligationCategory::Escape:
     return true;
   case ObligationCategory::Null:
   case ObligationCategory::Overflow:
@@ -76,6 +79,8 @@ Verdict ssaf::getVerdict(Mechanism M) {
   case Mechanism::LifetimeSafety:
   case Mechanism::WebKitRefCounted:
   case Mechanism::OwnerInvariant:
+  case Mechanism::StaticStorage:
+  case Mechanism::OwnStorage:
     return Verdict::Discharged;
   case Mechanism::WebKitChecked:
   case Mechanism::Sanitizer:
@@ -186,6 +191,10 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "webkit-checked";
   case Mechanism::OwnerInvariant:
     return "owner-invariant";
+  case Mechanism::StaticStorage:
+    return "static-storage";
+  case Mechanism::OwnStorage:
+    return "own-storage";
   case Mechanism::Exported:
     return "exported";
   }
@@ -200,6 +209,8 @@ llvm::StringRef ssaf::toString(ExportKind K) {
     return "opaque";
   case ExportKind::Contract:
     return "contract";
+  case ExportKind::Into:
+    return "into";
   }
   llvm_unreachable("unknown ExportKind");
 }
@@ -209,6 +220,7 @@ std::optional<ExportKind> ssaf::exportKindFromString(llvm::StringRef Name) {
       .Case("argument", ExportKind::Argument)
       .Case("opaque", ExportKind::Opaque)
       .Case("contract", ExportKind::Contract)
+      .Case("into", ExportKind::Into)
       .Default(std::nullopt);
 }
 
@@ -251,6 +263,7 @@ ssaf::categoryFromString(llvm::StringRef Name) {
       .Case("conversion", ObligationCategory::Conversion)
       .Case("precondition", ObligationCategory::Precondition)
       .Case("union", ObligationCategory::Union)
+      .Case("escape", ObligationCategory::Escape)
       .Default(std::nullopt);
 }
 
@@ -269,6 +282,8 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("webkit-ref-counted", Mechanism::WebKitRefCounted)
       .Case("webkit-checked", Mechanism::WebKitChecked)
       .Case("owner-invariant", Mechanism::OwnerInvariant)
+      .Case("static-storage", Mechanism::StaticStorage)
+      .Case("own-storage", Mechanism::OwnStorage)
       .Case("exported", Mechanism::Exported)
       .Default(std::nullopt);
 }
@@ -459,17 +474,18 @@ void mergeArgument(CallArgument &Into, const CallArgument *From) {
   static const CallArgument Unknown{0};
   const CallArgument &Other = From ? *From : Unknown;
   std::vector<ConditionalVerdict> None;
-  mergeVerdict(Into.Null, None, Other.Null, {});
   mergeVerdict(Into.Lifetime, Into.Conditional, Other.Lifetime,
                Other.Conditional);
+  mergeVerdict(Into.Escape, None, Other.Escape, {});
+  mergeVerdict(Into.Into, None, Other.Into, {});
   if (Into.Forwards != Other.Forwards)
     Into.Forwards = std::nullopt;
-  Into.Unprotected = std::max(Into.Unprotected, Other.Unprotected);
 }
 
 bool knowsNothing(const CallArgument &A) {
-  return A.Null == Mechanism::None && A.Lifetime == Mechanism::None &&
-         A.Conditional.empty() && !A.Forwards && !A.Unprotected;
+  return A.Lifetime == Mechanism::None && A.Conditional.empty() &&
+         A.Escape == Mechanism::None && A.Into == Mechanism::None &&
+         !A.Forwards;
 }
 
 void mergeCall(CallSite &Into, const CallSite &From) {
@@ -516,6 +532,20 @@ void mergeCall(CallSite &Into, const CallSite &From) {
       Merged.push_back(std::move(A));
   }
   Into.Arguments = std::move(Merged);
+  // A copy that records no obligations for an unresolved callee sees its
+  // definition: the whole-program step finds it too.
+  std::map<decltype(obligationKey(std::declval<Obligation>())), Obligation>
+      Unresolved;
+  for (Obligation &O : Into.IfUnresolved)
+    Unresolved.emplace(obligationKey(O), std::move(O));
+  for (const Obligation &O : From.IfUnresolved) {
+    auto [It, Inserted] = Unresolved.try_emplace(obligationKey(O), O);
+    if (!Inserted)
+      mergeObligation(It->second, O);
+  }
+  Into.IfUnresolved.clear();
+  for (auto &[Key, O] : Unresolved)
+    Into.IfUnresolved.push_back(std::move(O));
 }
 } // namespace
 
@@ -539,10 +569,14 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
   std::map<decltype(callKey(std::declval<CallSite>())), CallSite> Calls;
   for (CallSite C : Into.Calls) {
     C.File = Files.IntoMap[C.File];
+    for (Obligation &O : C.IfUnresolved)
+      O.File = Files.IntoMap[O.File];
     Calls.emplace(callKey(C), std::move(C));
   }
   for (CallSite C : From.Calls) {
     C.File = Files.FromMap[C.File];
+    for (Obligation &O : C.IfUnresolved)
+      O.File = Files.FromMap[O.File];
     auto [It, Inserted] = Calls.try_emplace(callKey(C), C);
     if (!Inserted)
       mergeCall(It->second, C);

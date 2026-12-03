@@ -17,7 +17,7 @@
 //   weights:                       # millipoints; 1000 by default
 //     default: 1000
 //     categories: { bounds: 1500, cast: 500 }
-//     indirect_call: { base: 100, per_level: 250 }
+//     indirect_call: { base: 100 }   # per call; its arguments are obligations
 //   components:                    # the longest literal prefix wins
 //     - { name: WebCore, paths: [ "Source/WebCore/**" ] }
 //     - { name: WebCore/dom, paths: [ "Source/WebCore/dom/**" ] }
@@ -96,7 +96,8 @@
 //  5. An unsafe or suppressed part costs the weight of its category per
 //     obligation; discharged, trapped, allowlisted and not counted parts cost
 //     nothing (their weight is reported as credit). An indirect call costs
-//     base + per_level × its unprotected indirection levels.
+//     its `base` weight; what its callee may do with its arguments is
+//     charged as Lifetime, Bounds and Escape obligations.
 //
 // What costs can also be laid out by line, file and function, where it is
 // charged and where it comes from: the heat map (UnsafetyScoreHeatMap.h).
@@ -154,7 +155,7 @@ namespace clang::ssaf {
 struct UnsafetyScoreHeatMap;
 
 constexpr unsigned NumObligationCategories =
-    static_cast<unsigned>(ObligationCategory::Union) + 1;
+    static_cast<unsigned>(ObligationCategory::Escape) + 1;
 
 /// The version of what the analysis charges (the extraction and the
 /// whole-program step), to bump whenever it changes for the same code.
@@ -169,7 +170,16 @@ constexpr unsigned NumObligationCategories =
 /// Version 4: owner classes (`[[gsl::Owner]]`, `SWIFT_SELF_CONTAINED`)
 /// discharge the Null and Lifetime obligations of dereferencing their own
 /// pointer fields in their member functions (Mechanism::OwnerInvariant).
-constexpr unsigned UnsafetyScoreAnalysisVersion = 4;
+/// Version 5: indirect calls charge Lifetime, Bounds and Escape obligations
+/// per level of indirection of their arguments (instead of unprotected
+/// levels the report weighed), and so do calls of functions the link unit
+/// does not define that are not system functions (and virtual calls none of
+/// whose overriders it defines), as body obligations of the caller (or
+/// exports, through its parameters); the Escape category charges storing a
+/// pointer where it outlives the function. No configuration trusts such
+/// callees: an allowlist entry for the calling function credits them as any
+/// of its obligations.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 5;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {
@@ -201,18 +211,15 @@ private:
 struct UnsafetyScoreConfig {
   struct Weights {
     std::array<uint64_t, NumObligationCategories> Category;
+    /// The weight of an indirect call.
     uint64_t IndirectBase = 100;
-    uint64_t IndirectPerLevel = 250;
 
     Weights() { Category.fill(1000); }
     uint64_t of(ObligationCategory C) const {
       return Category[static_cast<unsigned>(C)];
     }
-    /// \returns the weight of an indirect call with \p Unprotected levels.
-    uint64_t ofIndirectCall(unsigned Unprotected) const;
     bool operator==(const Weights &O) const {
-      return Category == O.Category && IndirectBase == O.IndirectBase &&
-             IndirectPerLevel == O.IndirectPerLevel;
+      return Category == O.Category && IndirectBase == O.IndirectBase;
     }
   };
 
@@ -275,6 +282,9 @@ struct UnsafetyScoreConfig {
   std::string Fingerprint;
   /// SHA-256 of each section as it was parsed, keyed by section name.
   std::map<std::string, std::string> SectionFingerprints;
+  /// What parsing found to warn about (keys it accepts but ignores), which
+  /// reports repeat.
+  std::vector<std::string> Warnings;
 
   /// Reads a file the configuration refers to.
   using FileReader =
@@ -342,11 +352,8 @@ struct ScoreSection {
   std::map<std::string, ScoreTally> Origins;
   struct {
     uint64_t Calls = 0;
-    uint64_t Levels = 0;
     uint64_t Penalty = 0;
     uint64_t Allowlisted = 0;
-    /// The levels of the calls that cost.
-    uint64_t CostingLevels = 0;
   } Indirect;
 
   void add(const ScoreSection &O);

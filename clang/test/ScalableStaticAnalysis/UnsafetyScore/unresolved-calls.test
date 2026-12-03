@@ -1,0 +1,115 @@
+// A call of a function that the link unit does not define, and that is not
+// a system function, is charged as an indirect call is (for each level of
+// indirection of each argument, a Lifetime, a Bounds and an Escape
+// obligation), as is a virtual call none of whose overriders the link unit
+// defines; a call of a function another translation unit of the link unit
+// defines is charged what that function exports instead. Written inline or
+// moved into helpers, the calls cost the same.
+
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/sys \
+// DEFINE:   -I %t --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %{extract} %t/lib.cpp --ssaf-compilation-unit-id=lib \
+// RUN:   --ssaf-tu-summary-file=%t/lib.summary.json
+// RUN: %{extract} %t/inline.cpp --ssaf-compilation-unit-id=inline \
+// RUN:   --ssaf-tu-summary-file=%t/inline.summary.json
+// RUN: %{extract} %t/helper.cpp --ssaf-compilation-unit-id=helper \
+// RUN:   --ssaf-tu-summary-file=%t/helper.summary.json
+
+// The translation unit records what the callees it does not define may do,
+// for the whole-program step to charge if the link unit does not define
+// them either.
+// RUN: FileCheck %s --check-prefix=TU --input-file=%t/inline.summary.json
+// TU:      "if_unresolved": [
+// TU-NEXT:   {
+// TU-NEXT:     "category": "lifetime",
+
+// RUN: clang-ssaf-linker %t/lib.summary.json %t/inline.summary.json \
+// RUN:   -o %t/inline.lu.json
+// RUN: clang-ssaf-linker %t/lib.summary.json %t/helper.summary.json \
+// RUN:   -o %t/helper.lu.json
+// RUN: clang-ssaf-analyzer %t/inline.lu.json -o %t/inline.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-analyzer %t/helper.lu.json -o %t/helper.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/inline.wpa.json --config %t/config.yaml \
+// RUN:   --format=text -o %t/inline.txt
+// RUN: clang-ssaf-unsafety-report %t/helper.wpa.json --config %t/config.yaml \
+// RUN:   --format=text -o %t/helper.txt
+// RUN: FileCheck %s --check-prefix=SAME --input-file=%t/inline.txt
+// RUN: FileCheck %s --check-prefix=SAME --input-file=%t/helper.txt
+
+// Only `declared` and the virtual `B::v` are charged: a Lifetime, a Bounds
+// and an Escape obligation each. `defined` and `C::w`, which `lib` defines
+// (`D::w`), are charged what they export, nothing; the system function is
+// modeled where it is called (it stores nothing). The virtual call without
+// a definition is also an indirect call. The object `b` it is called on may
+// escape too: `use`'s parameter, exported to the callers of `use`, which
+// code outside the link unit may call (not counted: the API is closed).
+// Passing the address of a global decides the Lifetime and Escape
+// obligations of its outer level, inline or through a helper (that the
+// callee may end what it is given is its own, not what the helper's caller
+// passes); its Bounds obligation stays.
+// SAME:      penalty {{.*}} 1 indirect calls
+// SAME:      by category (penalty, and obligations by outcome):
+// SAME-NEXT:   bounds                                          3.000  (3 unsafe)
+// SAME-NEXT:     unsafe                                  3
+// SAME-NEXT:   escape                                          2.000  (2 unsafe)
+// SAME-NEXT:     discharged:static-storage               1  credit 1.000
+// SAME-NEXT:     not-counted                             1  credit 1.000
+// SAME-NEXT:     unsafe                                  2
+// SAME-NEXT:   lifetime                                        2.000  (2 unsafe)
+// SAME-NEXT:     discharged:static-storage               1  credit 1.000
+// SAME-NEXT:     unsafe                                  2
+// SAME-NEXT: by origin:
+
+//--- sys/system.h
+void sysfn(int *);
+
+//--- decls.h
+#include <system.h>
+int *unknown();
+extern int g;
+void defined(int *);
+void declared(int *);
+struct B { virtual void v(int *); };
+struct C { virtual void w(int *); };
+struct D : C { void w(int *) override; };
+
+//--- lib.cpp
+#include "decls.h"
+int g;
+void defined(int *p) { (void)p; }
+void D::w(int *p) { (void)p; }
+
+//--- inline.cpp
+#include "decls.h"
+void use(B &b, C &c) {
+  defined(unknown());
+  declared(unknown());
+  declared(&g);
+  b.v(unknown());
+  c.w(unknown());
+  sysfn(unknown());
+}
+
+//--- helper.cpp
+#include "decls.h"
+static void callDefined(int *q) { defined(q); }
+static void callDeclared(int *q) { declared(q); }
+static void callV(B &b, int *q) { b.v(q); }
+static void callW(C &c, int *q) { c.w(q); }
+static void callSystem(int *q) { sysfn(q); }
+void use(B &b, C &c) {
+  callDefined(unknown());
+  callDeclared(unknown());
+  callDeclared(&g);
+  callV(b, unknown());
+  callW(c, unknown());
+  callSystem(unknown());
+}
+
+//--- config.yaml
+version: 1

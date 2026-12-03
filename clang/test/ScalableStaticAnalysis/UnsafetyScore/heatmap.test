@@ -17,15 +17,16 @@
 // RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
 // RUN:   --format=text -o %t/report.txt --heatmap=%t/heat
 // RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/report.txt
-// TEXT: Unsafety score: 13.350 points
+// TEXT: Unsafety score: 13.100 points
 
 // The call of twice in use (use.cpp:3) is charged two Lifetime obligations
 // (2 points each): each comes from the dereference in deref (util.h:1), once
 // per call of deref in twice. The obligations of the bodies are where they
 // are in both views: the two expansions of LOAD on line 4 add up, and the
-// indirect call costs 0.350 points on line 5. Hits are points, rounded up.
+// indirect call costs 0.100 points on line 5. Hits are points, rounded up.
 // Nothing of the excluded file is shown, nor what is not counted (the
-// exported API is closed: no fallback costs).
+// exported API is closed: no fallback costs, including that of what the
+// callee of the indirect call may do with `q`, which `call` exports).
 // RUN: FileCheck %s --check-prefix=PAID --input-file=%t/heat/paid.info
 // PAID:      TN:paid
 // PAID-NEXT: SF:WebCore/use.cpp
@@ -81,9 +82,9 @@
 // SARIF-NEXT: "ruleIndex": 1
 // SARIF:      "text": "7.000 points of unsafety charged here: null x2, lifetime x2, overflow x1"
 // SARIF:      "level": "note",
-// SARIF:      "text": "0.350 points of unsafety charged here: indirect-call x1"
+// SARIF:      "text": "0.100 points of unsafety charged here: indirect-call x1"
 // SARIF:      "ruleId": "unsafety/indirect-call",
-// SARIF-NEXT: "ruleIndex": 10
+// SARIF-NEXT: "ruleIndex": 11
 // SARIF:      "name": "clang-ssaf-unsafety-report",
 // SARIF:      "id": "unsafety/null",
 // SARIF:      "id": "unsafety-heatmap/comes-from/"
@@ -128,11 +129,11 @@
 // TREE-NEXT:   "name": "util.h",
 // TREE:        "kind": "directory",
 // TREE-NEXT:   "name": "WebCore",
-// TREE:          "penalty": 13350,
-// TREE:          "penalty": 13350,
+// TREE:          "penalty": 13100,
+// TREE:          "penalty": 13100,
 // TREE:        "kind": "directory",
 // TREE-NEXT:   "name": "",
-// TREE:          "penalty": 13350,
+// TREE:          "penalty": 13100,
 // TREE:        "path": ""
 // TREE-NEXT: },
 // TREE-NEXT: "unattributed": 0,

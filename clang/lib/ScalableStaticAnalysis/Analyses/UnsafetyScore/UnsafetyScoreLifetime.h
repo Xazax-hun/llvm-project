@@ -88,6 +88,9 @@ namespace ssaf {
 struct ObjectEnding {
   /// A pointer to it, or a glvalue designating it.
   const Expr *Object;
+  /// The call or construction given it that may end it, if the operation is
+  /// one.
+  const Expr *Call = nullptr;
 };
 
 /// \returns the objects the operations in the body of \p FD (not of its
