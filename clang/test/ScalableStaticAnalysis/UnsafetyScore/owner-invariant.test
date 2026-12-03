@@ -1,0 +1,183 @@
+// A class that says it owns what its pointer fields point to
+// (`[[gsl::Owner]]`, `SWIFT_SELF_CONTAINED`) is trusted to keep them valid in
+// its member functions: dereferencing its own pointer fields there is
+// discharged by the owner invariant, and the report lists what each such
+// class is credited, so that reviewers can audit the classes making the
+// claim. Indexing is not credited, nor are classes that make no claim. The
+// specializations of a template, and the copies of inline functions in
+// several translation units, are charged once, whatever the link order.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{tu} = a
+// DEFINE: %{extract} = \
+// DEFINE:   %clang_cc1 -fsyntax-only -std=c++20 -I %t \
+// DEFINE:     --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// DEFINE:     %t/%{tu}.cpp --ssaf-compilation-unit-id=%{tu} \
+// DEFINE:     --ssaf-tu-summary-file=%t/%{tu}.summary.json
+// RUN: %{extract}
+// REDEFINE: %{tu} = b
+// RUN: %{extract}
+// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.summary.json
+
+// DEFINE: %{lu} = ab
+// DEFINE: %{score} = \
+// DEFINE:   clang-ssaf-analyzer %t/%{lu}.lu.json -o %t/%{lu}.wpa.json \
+// DEFINE:     -a UnsafetyScoreResult && \
+// DEFINE:   clang-ssaf-unsafety-report %t/%{lu}.wpa.json \
+// DEFINE:     --config %t/config.yaml --text -o %t/%{lu}.txt && \
+// DEFINE:   clang-ssaf-unsafety-report %t/%{lu}.wpa.json \
+// DEFINE:     --config %t/config.yaml -o %t/%{lu}.json
+// RUN: clang-ssaf-linker %t/a.summary.json %t/b.summary.json -o %t/ab.lu.json
+// RUN: %{score}
+// REDEFINE: %{lu} = ba
+// RUN: clang-ssaf-linker %t/b.summary.json %t/a.summary.json -o %t/ba.lu.json
+// RUN: %{score}
+// RUN: diff %t/ab.txt %t/ba.txt
+// RUN: grep -v link_unit %t/ab.json > %t/ab.cmp
+// RUN: grep -v link_unit %t/ba.json > %t/ba.cmp
+// RUN: diff %t/ab.cmp %t/ba.cmp
+// RUN: FileCheck %s --check-prefix=WPA --input-file=%t/ab.wpa.json
+// RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/ab.txt
+// RUN: FileCheck %s --check-prefix=JSON --input-file=%t/ab.json
+
+// The dereference names the class it trusts; the class says where it is.
+// SUMMARY:      "name": "Buf",
+// SUMMARY:      "owner_invariant": {
+// SUMMARY-NEXT:   "column": 29,
+// SUMMARY-NEXT:   "file": {{[0-9]+}},
+// SUMMARY-NEXT:   "line": 3
+// SUMMARY:      "name": "Buf::first",
+// SUMMARY:      "by": "owner-invariant",
+// SUMMARY-NEXT: "category": "null",
+// SUMMARY:      "trusts": {
+// SUMMARY:      "by": "owner-invariant",
+// SUMMARY-NEXT: "category": "lifetime",
+// SUMMARY:      "trusts": {
+// SUMMARY:      "name": "Vec",
+// SUMMARY:      "owner_invariant": {
+// SUMMARY-NEXT:   "column": 45,
+// SUMMARY-NEXT:   "file": {{[0-9]+}},
+// SUMMARY-NEXT:   "line": 1
+// SUMMARY:      "name": "Vec::front",
+// SUMMARY:      "by": "owner-invariant",
+// SUMMARY:      "name": "Vec::at",
+// SUMMARY-NOT:  "by"
+// SUMMARY:      "name": "Plain::get",
+// SUMMARY-NOT:  "by"
+// SUMMARY:      "name": "a",
+
+// WPA:      "by": "owner-invariant"
+// WPA:      "trusts": {
+// WPA:      "owner_invariant": {
+
+// Indexing (3) and the class making no claim (2) cost.
+// TEXT:      Total
+// TEXT-NEXT:   penalty 5.000 points: 5 of 9 obligations cost (0 suppressed), 0 indirect calls
+// TEXT:          lifetime                                        2.000  (2 unsafe)
+// TEXT-NEXT:       discharged:owner-invariant              2  credit 2.000
+// TEXT-NEXT:       unsafe                                  2
+// TEXT:      Owner invariants (trusted)
+// TEXT-NEXT:   Buf                                             2.000  (2 discharged)
+// TEXT-NEXT:     defined at buf.h:3:29
+// TEXT-NEXT:   Vec                                             2.000  (2 discharged)
+// TEXT-NEXT:     defined at vec.h:1:45
+// TEXT-NOT:    Plain
+
+// JSON:      "analysis_version": 4,
+// JSON:      "owner_invariant": "4000"
+// JSON:      "owner_invariants": [
+// JSON-NEXT:   {
+// JSON-NEXT:     "column": 29,
+// JSON-NEXT:     "credit": "2000",
+// JSON-NEXT:     "file": "buf.h",
+// JSON-NEXT:     "line": 3,
+// JSON-NEXT:     "name": "Buf",
+// JSON-NEXT:     "obligations": "2"
+
+// A class of a system header is not trusted for the member functions scored
+// code defines for it out of line: nothing would locate it in the report.
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/sys \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod %t/c.cpp \
+// RUN:   --ssaf-compilation-unit-id=c --ssaf-tu-summary-file=%t/c.summary.json
+// RUN: grep -q '"SysOwner::get"' %t/c.summary.json
+// RUN: not grep -e '"owner-invariant"' -e '"owner_invariant"' %t/c.summary.json
+// REDEFINE: %{lu} = c
+// RUN: clang-ssaf-linker %t/c.summary.json -o %t/c.lu.json
+// RUN: %{score}
+// RUN: not grep "Owner invariants" %t/c.txt
+
+// Nor is a class no summary locates (it would be credited as unnamed, at an
+// unknown place), whatever the summaries of its member functions say.
+// RUN: clang-ssaf-linker %S/Inputs/tu-summary-owner-invariant-unlocated.json \
+// RUN:   -o %t/unlocated.lu.json
+// RUN: clang-ssaf-analyzer %t/unlocated.lu.json -o %t/unlocated.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: not grep -e '"owner-invariant"' -e '"trusts"' %t/unlocated.wpa.json
+// RUN: clang-ssaf-linker %S/Inputs/tu-summary-owner-invariant.json \
+// RUN:   -o %t/located.lu.json
+// RUN: clang-ssaf-analyzer %t/located.lu.json -o %t/located.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: grep -q '"owner-invariant"' %t/located.wpa.json
+
+// The reader of results checks body charges as that of summaries does, and
+// that the class they trust is located.
+// RUN: not clang-ssaf-format --type wpa %S/Inputs/wpa-trusts-unlocated.json \
+// RUN:   2>&1 | FileCheck %s --check-prefix=TRUSTS-UNLOCATED
+// TRUSTS-UNLOCATED: but expected a charge trusting one of 'entities' with a key 'owner_invariant'
+// RUN: not clang-ssaf-format --type wpa \
+// RUN:   %S/Inputs/wpa-owner-invariant-without-trusts.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=WITHOUT-TRUSTS
+// WITHOUT-TRUSTS: but expected a null or lifetime obligation with a key 'trusts', with 'by' being 'owner-invariant'
+
+//--- sys/sysown.h
+struct [[gsl::Owner]] SysOwner {
+  int *p;
+  int get();
+};
+
+//--- c.cpp
+#include <sysown.h>
+int SysOwner::get() { return *p; }
+
+//--- config.yaml
+version: 1
+root: .
+
+//--- vec.h
+template <typename T> struct [[gsl::Owner]] Vec {
+  T *data;
+  T &front() { return *data; }
+  T &at(int i) { return data[i]; }
+};
+
+//--- buf.h
+#define SWIFT_SELF_CONTAINED __attribute__((swift_attr("import_owned")))
+
+struct SWIFT_SELF_CONTAINED Buf {
+  int *p;
+  int first() { return *p; }
+};
+
+//--- a.cpp
+#include "buf.h"
+#include "vec.h"
+struct Plain {
+  int *p;
+  int get() { return *p; }
+};
+void a(Vec<int> &v, Buf &b, Plain &q) {
+  v.front();
+  v.at(1);
+  b.first();
+  q.get();
+}
+
+//--- b.cpp
+#include "buf.h"
+#include "vec.h"
+void b(Vec<long> &v, Buf &b) {
+  v.front();
+  v.at(2);
+  b.first();
+}

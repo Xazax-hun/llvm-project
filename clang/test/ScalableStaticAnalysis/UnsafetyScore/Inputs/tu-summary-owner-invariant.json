@@ -1,0 +1,99 @@
+{
+  "data": [
+    {
+      "summary_data": [
+        {
+          "entity_id": 0,
+          "entity_summary": {
+            "files": [
+              "/src/box.h"
+            ],
+            "name": "Box",
+            "name_file": 0,
+            "obligations": [],
+            "owner_invariant": {
+              "column": 23,
+              "file": 0,
+              "line": 1
+            }
+          }
+        },
+        {
+          "entity_id": 1,
+          "entity_summary": {
+            "definition": {
+              "column": 7,
+              "file": 0,
+              "line": 3,
+              "visibility": "discardable"
+            },
+            "files": [
+              "/src/box.h"
+            ],
+            "name": "Box::get",
+            "name_file": 0,
+            "obligations": [
+              {
+                "by": "owner-invariant",
+                "category": "null",
+                "column": 22,
+                "file": 0,
+                "line": 3,
+                "trusts": {
+                  "@": 0
+                }
+              },
+              {
+                "by": "owner-invariant",
+                "category": "lifetime",
+                "column": 22,
+                "file": 0,
+                "line": 3,
+                "trusts": {
+                  "@": 0
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "summary_name": "UnsafetyScore"
+    }
+  ],
+  "id_table": [
+    {
+      "id": 0,
+      "name": {
+        "suffix": "",
+        "usr": "c:@S@Box"
+      }
+    },
+    {
+      "id": 1,
+      "name": {
+        "suffix": "",
+        "usr": "c:@S@Box@F@get#"
+      }
+    }
+  ],
+  "linkage_table": [
+    {
+      "id": 0,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 1,
+      "linkage": {
+        "type": "External"
+      }
+    }
+  ],
+  "target_triple": "arm64-apple-macosx",
+  "tu_namespace": {
+    "kind": "CompilationUnit",
+    "name": "tu"
+  },
+  "type": "TUSummary"
+}

@@ -1,0 +1,65 @@
+{
+  "data": [
+    {
+      "summary_data": [
+        {
+          "entity_id": 1,
+          "entity_summary": {
+            "files": [
+              "/src/box.h"
+            ],
+            "obligations": [
+              {
+                "by": "known-non-null",
+                "category": "null",
+                "column": 22,
+                "file": 0,
+                "line": 3,
+                "trusts": {
+                  "@": 0
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "summary_name": "UnsafetyScore"
+    }
+  ],
+  "id_table": [
+    {
+      "id": 0,
+      "name": {
+        "suffix": "",
+        "usr": "c:@S@Box"
+      }
+    },
+    {
+      "id": 1,
+      "name": {
+        "suffix": "",
+        "usr": "c:@S@Box@F@get#"
+      }
+    }
+  ],
+  "linkage_table": [
+    {
+      "id": 0,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 1,
+      "linkage": {
+        "type": "External"
+      }
+    }
+  ],
+  "target_triple": "arm64-apple-macosx",
+  "tu_namespace": {
+    "kind": "CompilationUnit",
+    "name": "tu"
+  },
+  "type": "TUSummary"
+}

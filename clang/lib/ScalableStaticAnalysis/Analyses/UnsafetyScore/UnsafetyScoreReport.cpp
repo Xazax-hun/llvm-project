@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <limits>
 #include <set>
+#include <tuple>
 
 using namespace clang;
 using namespace ssaf;
@@ -281,6 +282,25 @@ private:
     addTo(Credits[Entry].Obligations, N);
     addTo(Credits[Entry].Penalty, W);
   }
+  /// Credits the owner class \p Id with \p N obligations weighing \p W,
+  /// together with the classes of the same name and definition. (The
+  /// analysis, and the reader of its result, trust only classes it locates.)
+  void creditOwner(EntityId Id, uint64_t N, uint64_t W) {
+    UnsafetyScoreReport::OwnerInvariantCredit Key;
+    Key.Name = displayName(Id);
+    const ChargedEntity *E = R.getEntity(Id);
+    if (E && E->OwnerInvariant) {
+      Key.File = Files[E->OwnerInvariant->File].Rel;
+      Key.Line = E->OwnerInvariant->Line;
+      Key.Column = E->OwnerInvariant->Column;
+    }
+    auto [It, Inserted] = OwnerCredits.try_emplace(
+        std::tie(Key.Name, Key.File, Key.Line, Key.Column));
+    if (Inserted)
+      It->second = std::move(Key);
+    addTo(It->second.Obligations, N);
+    addTo(It->second.Penalty, W);
+  }
   void warn(llvm::StringRef Kind, std::string Message) {
     size_t &Count = WarningCounts[Kind.str()];
     if (++Count <= MaxWarnings)
@@ -299,6 +319,10 @@ private:
   std::map<std::string, UnsafetyScoreReport::Ranked> FileCosts;
   std::map<std::string, UnsafetyScoreReport::Ranked> FunctionCosts;
   std::vector<UnsafetyScoreReport::AllowlistCredit> Credits;
+  /// By name and place of definition.
+  std::map<std::tuple<std::string, std::string, unsigned, unsigned>,
+           UnsafetyScoreReport::OwnerInvariantCredit>
+      OwnerCredits;
   std::vector<std::string> Warnings;
   std::map<std::string, size_t> WarningCounts;
 };
@@ -445,6 +469,8 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
     if (rank(V) == 2) {
       Row[(toString(V) + ":" + toString(M)).str()].add(
           {P.Count, 0, WeightOf(P.Count)});
+      if (M == Mechanism::OwnerInvariant && Ch.Trusts && !F.Excluded)
+        creditOwner(*Ch.Trusts, P.Count, WeightOf(P.Count));
       return;
     }
 
@@ -645,6 +671,13 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
   for (const ChargedObligation &Ch : R.Charges)
     charge(Ch);
   Out.Allowlist = std::move(Credits);
+  for (auto &[Key, Credit] : OwnerCredits)
+    Out.OwnerInvariants.push_back(std::move(Credit));
+  llvm::stable_sort(Out.OwnerInvariants,
+                    [](const UnsafetyScoreReport::OwnerInvariantCredit &L,
+                       const UnsafetyScoreReport::OwnerInvariantCredit &R) {
+                      return L.Penalty > R.Penalty;
+                    });
 
   // Components, with the parents of nested ones.
   std::map<std::string, ScoreSection> Components;
@@ -692,6 +725,10 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
       llvm::any_of(Out.Allowlist,
                    [](const UnsafetyScoreReport::AllowlistCredit &A) {
                      return A.Penalty == Max;
+                   }) ||
+      llvm::any_of(Out.OwnerInvariants,
+                   [](const UnsafetyScoreReport::OwnerInvariantCredit &O) {
+                     return O.Penalty == Max;
                    }))
     Out.Warnings.push_back("amounts saturated at 2^64-1 millipoints; the "
                            "weights are too large");
@@ -841,6 +878,18 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
                                {"obligations", amount(A.Obligations)},
                                {"penalty", amount(A.Penalty)}});
 
+  Array Owners;
+  uint64_t OwnerCredit = 0;
+  for (const UnsafetyScoreReport::OwnerInvariantCredit &O : R.OwnerInvariants) {
+    addTo(OwnerCredit, O.Penalty);
+    Owners.push_back(Object{{"name", O.Name},
+                            {"file", O.File},
+                            {"line", O.Line},
+                            {"column", O.Column},
+                            {"obligations", amount(O.Obligations)},
+                            {"credit", amount(O.Penalty)}});
+  }
+
   Object Root{
       {"version", ReportVersion},
       {"analysis_version", UnsafetyScoreAnalysisVersion},
@@ -850,11 +899,13 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
       {"excluded", sectionToJSON(R.Excluded)},
       {"credits", Object{{"allowlist", amount(allowlistCredit(R))},
                          {"not_counted", amount(R.Total.credit("not-counted"))},
-                         {"conditional", amount(conditionalCredit(R.Total))}}},
+                         {"conditional", amount(conditionalCredit(R.Total))},
+                         {"owner_invariant", amount(OwnerCredit)}}},
       {"components", std::move(Components)},
       {"top_files", rankedToJSON(R.TopFiles, "file")},
       {"top_functions", rankedToJSON(R.TopFunctions, "function")},
       {"allowlist", std::move(Allowlist)},
+      {"owner_invariants", std::move(Owners)},
       {"warnings", strings(R.Warnings)}};
 
   if (const std::optional<UnsafetyScoreReport::Delta> &D = R.Compared) {
@@ -1283,6 +1334,19 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
         OS << ": " << llvm::join(A.Examples, ", ")
            << (A.Entities > A.Examples.size() ? ", ..." : "");
       OS << "\n";
+    }
+  }
+
+  if (!R.OwnerInvariants.empty()) {
+    OS << "\nOwner invariants (trusted)\n";
+    for (const UnsafetyScoreReport::OwnerInvariantCredit &O :
+         R.OwnerInvariants) {
+      printTally(OS, "  ", O.Name, O.Obligations, O.Penalty, "discharged");
+      OS << "    defined at "
+         << (O.File.empty() ? std::string("(unknown)")
+                            : O.File + ":" + std::to_string(O.Line) + ":" +
+                                  std::to_string(O.Column))
+         << "\n";
     }
   }
 

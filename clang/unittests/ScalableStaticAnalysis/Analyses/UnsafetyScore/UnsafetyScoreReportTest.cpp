@@ -846,7 +846,7 @@ TEST_F(UnsafetyScoreReportFixture, ComparesWithABaselineOfAnOlderAnalysis) {
   std::string Text;
   llvm::raw_string_ostream OS(Text);
   printText(OS, Rep);
-  EXPECT_NE(Text.find("the analysis changed (version 1 -> 3)"),
+  EXPECT_NE(Text.find("the analysis changed (version 1 -> 4)"),
             std::string::npos);
 
   // Any other missing category is an error.
@@ -908,6 +908,71 @@ allowlist:
 )");
   EXPECT_EQ(Rep.Total.Penalty, 0u);
   EXPECT_EQ(Rep.Allowlist[0].Obligations, 2u);
+}
+
+TEST_F(UnsafetyScoreReportFixture, ListsOwnerInvariantsPerClass) {
+  // Two specializations of one class template, and another class.
+  auto Class = [&](llvm::StringRef Name, llvm::StringRef USR, unsigned Line) {
+    EntityId Id = Table.getId(EntityName(("c:" + USR).str(), "", {}));
+    unsigned F = file("/p/Vector.h");
+    R.Entities.push_back(
+        {Id, Name.str(), F, false, DeclarationLocation{F, Line, 8, 0}});
+    llvm::sort(R.Entities, [](const ChargedEntity &L, const ChargedEntity &R) {
+      return L.Id < R.Id;
+    });
+    return Id;
+  };
+  EntityId IntVector = Class("WTF::Vector", "Vector<int>", 3);
+  EntityId LongVector = Class("WTF::Vector", "Vector<long>", 3);
+  EntityId Buffer = Class("WTF::Buffer", "Buffer", 9);
+  EntityId At = entity("WTF::Vector::at", "/p/Vector.h");
+  EntityId Data = entity("WTF::Buffer::data", "/p/Vector.h");
+  auto Trusting = [&](llvm::StringRef File, ObligationCategory Cat,
+                      EntityId Owner, EntityId Class) {
+    body(File, Cat, {Owner}, Mechanism::OwnerInvariant).Trusts = Class;
+  };
+  Trusting("/p/Vector.h", Null, At, IntVector);
+  Trusting("/p/Vector.h", Lifetime, At, IntVector);
+  Trusting("/p/Vector.h", Lifetime, At, LongVector);
+  Trusting("/p/Vector.h", Null, Data, Buffer);
+  // What excluded files have is not listed.
+  Trusting("/p/third_party/x.cpp", Null, Data, Buffer);
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+root: /p
+exclude: [ "third_party/**" ]
+weights: { categories: { lifetime: 2000 } }
+)");
+  EXPECT_EQ(Rep.Total.Penalty, 0u);
+  EXPECT_EQ(cell(Rep.Total, "lifetime", "discharged:owner-invariant").Credit,
+            4000u);
+  ASSERT_EQ(Rep.OwnerInvariants.size(), 2u);
+  const UnsafetyScoreReport::OwnerInvariantCredit &V = Rep.OwnerInvariants[0];
+  EXPECT_EQ(V.Name, "WTF::Vector");
+  EXPECT_EQ(V.File, "Vector.h");
+  EXPECT_EQ(V.Line, 3u);
+  EXPECT_EQ(V.Column, 8u);
+  EXPECT_EQ(V.Obligations, 3u);
+  EXPECT_EQ(V.Penalty, 5000u);
+  EXPECT_EQ(Rep.OwnerInvariants[1].Name, "WTF::Buffer");
+  EXPECT_EQ(Rep.OwnerInvariants[1].Obligations, 1u);
+  EXPECT_EQ(Rep.OwnerInvariants[1].Penalty, 1000u);
+
+  llvm::json::Value J = toJSON(Rep);
+  const llvm::json::Object *Credits = J.getAsObject()->getObject("credits");
+  ASSERT_TRUE(Credits);
+  EXPECT_EQ(Credits->getString("owner_invariant"), "6000");
+  const llvm::json::Array *Owners =
+      J.getAsObject()->getArray("owner_invariants");
+  ASSERT_TRUE(Owners && Owners->size() == 2);
+  EXPECT_EQ((*Owners)[0].getAsObject()->getString("name"), "WTF::Vector");
+  EXPECT_EQ((*Owners)[0].getAsObject()->getString("credit"), "5000");
+
+  std::string Text;
+  llvm::raw_string_ostream OS(Text);
+  printText(OS, Rep);
+  EXPECT_THAT(Text, HasSubstr("Owner invariants (trusted)\n"));
+  EXPECT_THAT(Text, HasSubstr("defined at Vector.h:3:8\n"));
 }
 
 TEST_F(UnsafetyScoreReportFixture, PartiallyOpenApi) {

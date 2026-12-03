@@ -73,6 +73,41 @@
 // Objective-C message sends are not recorded as calls; methods are not
 // contributors whose obligations are exported.
 //
+// Owner invariants: a class annotated `[[gsl::Owner]]` or
+// `SWIFT_SELF_CONTAINED` (`__attribute__((swift_attr("import_owned")))`,
+// which API notes may add too) says that it owns what its pointer fields
+// point to. Only the class itself is asked, as the instantiations of a
+// template so annotated are: an explicit or partial specialization says
+// nothing unless annotated itself. Its member functions are trusted to keep
+// them valid between calls: the Null and Lifetime obligations of
+// dereferencing `this->p` (or `p`, `(*this).p`), for a pointer field p the
+// class itself declares (`*p`, `p->m`, `p->*m`, `p->f()`), are discharged
+// (Mechanism::OwnerInvariant) in its non-static member functions, and the
+// obligation names the class (Obligation::Trusts) so that reports list what
+// each class is credited. Deliberately narrow, as anyone may annotate a
+// class:
+//  - not in constructors and destructors, where the fields may not be
+//    initialized yet or already released, nor in coroutines, lambdas or
+//    blocks, which may run after the object is gone, nor in the member
+//    functions of derived classes, nor for fields of other objects
+//    (`other.p`), parameters, locals or globals;
+//  - not for a class of a system header (whose member functions the scored
+//    code may define out of line), nor for one no summary locates (the
+//    whole-program analysis then decides nothing), so that each class
+//    credited is listed by name and place;
+//  - nor for what indexing (`p[i]`) or arithmetic (`*(p + 1)`) computes
+//    from the field, which may leave what the class owns: neither their
+//    Bounds obligations nor the Null and Lifetime obligations of
+//    dereferencing the result are discharged; Cast and Union obligations
+//    never are.
+// What a class does with its pointers (a moved-from object holding null, a
+// pointer assigned from anything) is part of what it is trusted for; what
+// proves an obligation otherwise (a null check, the lifetime analysis) is
+// preferred. A Null obligation decided by what declarations say
+// (DeclaredNonNull, relying on Obligation::Assumes) keeps no owner invariant
+// to fall back on: if translation units see those declarations differently,
+// it is unsafe rather than trusting the class.
+//
 //===----------------------------------------------------------------------===//
 
 #ifndef LLVM_CLANG_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORE_H
@@ -198,6 +233,15 @@ enum class Mechanism : uint8_t {
   /// reused) when an object is destroyed while CheckedPtrs to it exist, so
   /// the violation is trapped rather than proven impossible.
   WebKitChecked,
+  /// The pointer is a pointer field of the object a member function of a
+  /// class annotated as owning what its pointer fields point to
+  /// (`[[gsl::Owner]]`, or Swift's `SWIFT_SELF_CONTAINED`) is called on: the
+  /// class is trusted to keep them valid, as an annotation is (the obligation
+  /// names it, Obligation::Trusts). Only the Null and Lifetime obligations of
+  /// dereferencing `this->p` itself, for a field p the class itself
+  /// declares, in its own non-static member functions other than its
+  /// constructors and destructor, are so decided (see the file comment).
+  OwnerInvariant,
   /// The obligation is charged at the calls of the function instead, as its
   /// Obligation::Export says. It is charged in the body instead when the
   /// callers of the function cannot all be known.
@@ -321,6 +365,11 @@ struct Obligation {
   /// holds only if every translation unit sees each of them the same way
   /// (see NullabilityView); otherwise the obligation is unsafe.
   std::vector<EntityId> Assumes = {};
+  /// For an obligation decided by trusting what an annotation says (\c By is
+  /// OwnerInvariant), the entity annotated: the owner class. Reports list
+  /// what each such entity is credited, for reviewers to audit, and may
+  /// later withdraw the credit of those whose annotation nothing checks.
+  std::optional<EntityId> Trusts = std::nullopt;
 
   /// \returns the verdict when no conditional mechanism is in force.
   Verdict getVerdict() const { return ssaf::getVerdict(By); }
@@ -336,10 +385,11 @@ struct Obligation {
 
   bool operator==(const Obligation &Other) const {
     return std::tie(Category, File, Line, Column, Ordinal, By, Conditional,
-                    Export, Param, Params, Expansion, Assumes) ==
+                    Export, Param, Params, Expansion, Assumes, Trusts) ==
            std::tie(Other.Category, Other.File, Other.Line, Other.Column,
                     Other.Ordinal, Other.By, Other.Conditional, Other.Export,
-                    Other.Param, Other.Params, Other.Expansion, Other.Assumes);
+                    Other.Param, Other.Params, Other.Expansion, Other.Assumes,
+                    Other.Trusts);
   }
 };
 
@@ -659,6 +709,11 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// unique.
   std::vector<DeclarationLocation> OpenNonNull;
 
+  /// For a contributor that is a class whose member functions trust it to
+  /// keep its pointer fields valid (Mechanism::OwnerInvariant): where it is
+  /// defined, for reports to locate what they credit it.
+  std::optional<DeclarationLocation> OwnerInvariant;
+
   /// For a contributor that is a function with a body.
   std::optional<FunctionDefinition> Definition;
 
@@ -680,17 +735,18 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
 
   bool empty() const {
     return Obligations.empty() && Calls.empty() && AddressTaken.empty() &&
-           Views.empty() && OpenNonNull.empty() &&
+           Views.empty() && OpenNonNull.empty() && !OwnerInvariant &&
            !(Definition && Definition->Virtual);
   }
 
   bool operator==(const UnsafetyScoreEntitySummary &Other) const {
     return std::tie(Files, Obligations, Calls, AddressTaken, Views, OpenNonNull,
-                    Definition, ReadableName, NameFile, Internal) ==
+                    OwnerInvariant, Definition, ReadableName, NameFile,
+                    Internal) ==
            std::tie(Other.Files, Other.Obligations, Other.Calls,
                     Other.AddressTaken, Other.Views, Other.OpenNonNull,
-                    Other.Definition, Other.ReadableName, Other.NameFile,
-                    Other.Internal);
+                    Other.OwnerInvariant, Other.Definition, Other.ReadableName,
+                    Other.NameFile, Other.Internal);
   }
 };
 
@@ -715,6 +771,16 @@ unsigned getMergeRank(Mechanism By,
 void mergeVerdict(Mechanism &By, std::vector<ConditionalVerdict> &Conditional,
                   Mechanism OtherBy,
                   const std::vector<ConditionalVerdict> &OtherConditional);
+
+/// \returns what the merged verdict \p By of two copies of an obligation
+/// trusts (Obligation::Trusts), given those of the copies, \p Into decided
+/// by \p IntoBy and \p From by \p FromBy: nothing unless \p By is
+/// OwnerInvariant, otherwise what a copy so decided trusts, the smaller if
+/// both are (the copies of a template's code trust its specializations).
+std::optional<EntityId> mergeTrusts(Mechanism By, Mechanism IntoBy,
+                                    std::optional<EntityId> Into,
+                                    Mechanism FromBy,
+                                    std::optional<EntityId> From);
 
 /// Merges \p From into \p Into, two summaries of one entity from different
 /// translation units: the union of their obligations and calls, keyed as

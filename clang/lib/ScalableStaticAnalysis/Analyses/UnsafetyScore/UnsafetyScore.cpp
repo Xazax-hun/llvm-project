@@ -75,6 +75,7 @@ Verdict ssaf::getVerdict(Mechanism M) {
   case Mechanism::ConstantIndex:
   case Mechanism::LifetimeSafety:
   case Mechanism::WebKitRefCounted:
+  case Mechanism::OwnerInvariant:
     return Verdict::Discharged;
   case Mechanism::WebKitChecked:
   case Mechanism::Sanitizer:
@@ -183,6 +184,8 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "webkit-ref-counted";
   case Mechanism::WebKitChecked:
     return "webkit-checked";
+  case Mechanism::OwnerInvariant:
+    return "owner-invariant";
   case Mechanism::Exported:
     return "exported";
   }
@@ -265,6 +268,7 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("lifetime-safety", Mechanism::LifetimeSafety)
       .Case("webkit-ref-counted", Mechanism::WebKitRefCounted)
       .Case("webkit-checked", Mechanism::WebKitChecked)
+      .Case("owner-invariant", Mechanism::OwnerInvariant)
       .Case("exported", Mechanism::Exported)
       .Default(std::nullopt);
 }
@@ -350,6 +354,19 @@ void ssaf::mergeVerdict(
   Conditional = std::move(Both);
 }
 
+std::optional<EntityId> ssaf::mergeTrusts(Mechanism By, Mechanism IntoBy,
+                                          std::optional<EntityId> Into,
+                                          Mechanism FromBy,
+                                          std::optional<EntityId> From) {
+  if (By != Mechanism::OwnerInvariant)
+    return std::nullopt;
+  if (IntoBy != Mechanism::OwnerInvariant || !Into)
+    return FromBy == Mechanism::OwnerInvariant ? From : std::nullopt;
+  if (FromBy != Mechanism::OwnerInvariant || !From)
+    return Into;
+  return std::min(*Into, *From);
+}
+
 namespace {
 /// Rewrites the file indices of summaries into those of a merged file list.
 struct FileMerger {
@@ -392,7 +409,9 @@ void mergeObligation(Obligation &Into, const Obligation &From) {
   bool FromExported = From.By == Mechanism::Exported;
   unsigned IntoRank = getMergeRank(Into.By, Into.Conditional);
   unsigned FromRank = getMergeRank(From.By, From.Conditional);
+  Mechanism IntoBy = Into.By;
   mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
+  Into.Trusts = mergeTrusts(Into.By, IntoBy, Into.Trusts, From.By, From.Trusts);
   // The merged verdict relies on what the copy it comes from relies on;
   // conservatively, on what either relies on if they decide alike.
   if (getVerdict(Into.By) == Verdict::Unsafe) {
@@ -599,4 +618,14 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
   llvm::sort(Into.OpenNonNull);
   Into.OpenNonNull.erase(llvm::unique(Into.OpenNonNull),
                          Into.OpenNonNull.end());
+  // Where the class is defined, the same in every copy (deterministically
+  // the first if not).
+  if (Into.OwnerInvariant)
+    Into.OwnerInvariant->File = Files.IntoMap[Into.OwnerInvariant->File];
+  if (From.OwnerInvariant) {
+    DeclarationLocation D = *From.OwnerInvariant;
+    D.File = Files.FromMap[D.File];
+    if (!Into.OwnerInvariant || D < *Into.OwnerInvariant)
+      Into.OwnerInvariant = D;
+  }
 }

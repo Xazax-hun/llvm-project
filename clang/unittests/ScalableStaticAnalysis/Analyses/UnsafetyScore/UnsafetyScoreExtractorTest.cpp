@@ -304,6 +304,48 @@ struct UnsafetyScoreExtractorTest : TestFixture {
       return {};
     return S->Definition->TrustedParams;
   }
+
+  /// \returns the name, with its template arguments, of the class \p Id
+  /// stands for.
+  std::string classNameOf(EntityId Id) {
+    using namespace ast_matchers;
+    auto &Entities = getEntities(getIdTable(Summary));
+    for (const auto &M :
+         match(cxxRecordDecl().bind("r"), AST->getASTContext())) {
+      const auto *RD = M.getNodeAs<CXXRecordDecl>("r");
+      std::optional<EntityName> EN = getEntityName(RD);
+      if (!EN)
+        continue;
+      auto It = Entities.find(*EN);
+      if (It == Entities.end() || It->second != Id)
+        continue;
+      std::string Name;
+      llvm::raw_string_ostream OS(Name);
+      RD->getNameForDiagnostic(OS, AST->getASTContext().getPrintingPolicy(),
+                               /*Qualified=*/true);
+      return Name;
+    }
+    return "?";
+  }
+
+  /// \returns the obligations of every contributor decided by trusting an
+  /// owner class, as "category@line:column class", with the class they
+  /// trust (Obligation::Trusts).
+  std::vector<std::string> ownerInvariantObligations() {
+    std::vector<std::string> Result;
+    for (const auto &[Id, S] :
+         getData(Summary)[UnsafetyScoreEntitySummary::summaryName()])
+      for (const Obligation &O :
+           static_cast<const UnsafetyScoreEntitySummary &>(*S).Obligations) {
+        EXPECT_EQ(O.By == Mechanism::OwnerInvariant, O.Trusts.has_value());
+        if (O.By == Mechanism::OwnerInvariant)
+          Result.push_back(
+              llvm::formatv("{0}@{1}:{2} {3}", toString(O.Category), O.Line,
+                            O.Column, O.Trusts ? classNameOf(*O.Trusts) : "?")
+                  .str());
+      }
+    return Result;
+  }
 };
 
 TEST_F(UnsafetyScoreExtractorTest, Dereference) {
@@ -5168,6 +5210,229 @@ TEST_F(UnsafetyScoreExtractorTest, WebKitSuppressionsWithSeveralAttributes) {
 )cpp");
   EXPECT_THAT(withoutLocations(obligationsOf("both")),
               ElementsAre("null", "lifetime?suppressed-if:webkit-ref-counted"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantOfOwnPointerFields) {
+  extract(R"cpp(
+struct Node { int v; void f(); };
+struct [[gsl::Owner]] Box {
+  int *p;
+  Node *n;
+  Box *other;
+  int get() const { return *p; }
+  int viaThis() { return *this->p; }
+  int member() { return n->v; }
+  void call() { n->f(); }
+  int paren() { return (*n).v; }
+  int index(int i) { return p[i]; }
+  int offset() { return *(p + 1); }
+  int ofOther(const Box &b) { return *b.p; }
+  int ofOtherField() { return *other->p; }
+  static int ofStatic(Box *b) { return *b->p; }
+  int local() { int *q = p; return *q; }
+  int lambda() { return [this] { return *p; }(); }
+  Box(int *q) : p(q) { *p = 0; }
+  ~Box() { *p = 0; }
+};
+int outside(Box &b) { return *b.p; }
+)cpp");
+  EXPECT_THAT(ownerInvariantObligations(),
+              UnorderedElementsAre(
+                  // get, viaThis, member, call, paren.
+                  "null@7:28 Box", "lifetime@7:28 Box", "null@8:26 Box",
+                  "lifetime@8:26 Box", "null@9:26 Box", "lifetime@9:26 Box",
+                  "null@10:18 Box", "lifetime@10:18 Box", "null@11:25 Box",
+                  "lifetime@11:25 Box",
+                  // `other->`, not what `other` points to.
+                  "null@15:37 Box", "lifetime@15:37 Box"));
+  // Indexing and arithmetic compute what may leave what the class owns.
+  EXPECT_THAT(
+      obligationsOf("Box::index"),
+      UnorderedElementsAre("bounds@12:32", "null@12:32", "lifetime@12:32"));
+  EXPECT_THAT(
+      obligationsOf("Box::offset"),
+      UnorderedElementsAre("bounds@13:29", "null@13:25", "lifetime@13:25"));
+  // The class says nothing about other objects, locals, lambdas,
+  // constructors and destructors.
+  EXPECT_THAT(obligationsOf("Box::ofOther"),
+              UnorderedElementsAre("null@14:38", "lifetime@14:38=opaque:0"));
+  EXPECT_THAT(obligationsOf("Box::ofOtherField"),
+              UnorderedElementsAre("null@15:31", "lifetime@15:31",
+                                   "null@15:37=owner-invariant",
+                                   "lifetime@15:37=owner-invariant"));
+  EXPECT_THAT(withoutLocations(obligationsOf("Box::local")),
+              UnorderedElementsAre("null", "lifetime"));
+  EXPECT_THAT(withoutLocations(obligationsOf("Box::Box")),
+              UnorderedElementsAre("null", "lifetime"));
+  EXPECT_THAT(withoutLocations(obligationsOf("Box::~Box")),
+              UnorderedElementsAre("null", "lifetime"));
+  // The class is located for reports.
+  const UnsafetyScoreEntitySummary *Class = summaryOf(declNamed("Box"));
+  ASSERT_TRUE(Class && Class->OwnerInvariant);
+  EXPECT_EQ(Class->OwnerInvariant->Line, 3u);
+  EXPECT_EQ(Class->OwnerInvariant->Column, 23u);
+  EXPECT_FALSE(summaryOf(declNamed("Node")) &&
+               summaryOf(declNamed("Node"))->OwnerInvariant);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantOfWhichClasses) {
+  extract(R"cpp(
+struct [[gsl::Owner]] Base { int *p; };
+struct [[gsl::Owner]] Derived : Base {
+  int get() { return *p; }
+};
+struct Plain {
+  int *p;
+  int get() { return *p; }
+};
+struct __attribute__((swift_attr("import_owned"))) SelfContained {
+  int *p;
+  int get() { return *p; }
+};
+struct __attribute__((swift_attr("import_reference"))) Shared {
+  int *p;
+  int get() { return *p; }
+};
+template <typename T> struct [[gsl::Owner]] Holder {
+  T *p;
+  T get() { return *p; }
+};
+template <typename T>
+struct __attribute__((swift_attr("import_owned"))) SwiftHolder {
+  T *p;
+  T get() { return *p; }
+};
+int use(Holder<int> &a, Holder<long> &b, SwiftHolder<int> &c) {
+  return a.get() + b.get() + c.get();
+}
+)cpp");
+  // Not the fields of a base, nor classes that do not say they own them.
+  EXPECT_THAT(ownerInvariantObligations(),
+              UnorderedElementsAre(
+                  "null@12:22 SelfContained", "lifetime@12:22 SelfContained",
+                  "null@20:20 Holder<int>", "lifetime@20:20 Holder<int>",
+                  "null@20:20 Holder<long>", "lifetime@20:20 Holder<long>",
+                  "null@25:20 SwiftHolder<int>",
+                  "lifetime@25:20 SwiftHolder<int>"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantOnlyWhereNothingElseDecides) {
+  compiled();
+  extract(R"cpp(
+struct [[gsl::Owner]] Box {
+  int *p;
+  int get() { return *p; }
+  int byBlock() { return ^{ return *p; }(); }
+};
+)cpp",
+          {"-std=c++20", "-fsanitize=null", "-fblocks"});
+  // The sanitizer checks for null; a block may run once the object is gone.
+  EXPECT_THAT(obligationsOf("Box::get"),
+              UnorderedElementsAre("null@4:22=sanitizer",
+                                   "lifetime@4:22=owner-invariant"));
+  EXPECT_THAT(obligationsOf("Box::byBlock"),
+              UnorderedElementsAre("null@5:36", "lifetime@5:36"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantOfSpecializationsSayingIt) {
+  extract(R"cpp(
+template <typename T> struct [[gsl::Owner]] Holder {
+  T *p;
+  T get() { return *p; }
+};
+template <> struct Holder<char> {
+  char *p;
+  char get() { return *p; }
+};
+template <typename T> struct Holder<T *> {
+  T **p;
+  T *get() { return *p; }
+};
+template <> struct [[gsl::Owner]] Holder<short> {
+  short *p;
+  short get() { return *p; }
+};
+template <typename T>
+struct __attribute__((swift_attr("import_owned"))) SwiftHolder {
+  T *p;
+  T get() { return *p; }
+};
+template <> struct SwiftHolder<char> { char *p; char get() { return *p; } };
+int use(Holder<int> &a, Holder<char> &b, Holder<int *> &c, Holder<short> &d,
+        SwiftHolder<char> &e) {
+  return a.get() + b.get() + *c.get() + d.get() + e.get();
+}
+)cpp");
+  // An instantiation of an annotated template is annotated; an explicit or
+  // partial specialization is a class of its own, which says nothing unless
+  // annotated itself.
+  EXPECT_THAT(ownerInvariantObligations(),
+              UnorderedElementsAre(
+                  "null@4:20 Holder<int>", "lifetime@4:20 Holder<int>",
+                  "null@16:24 Holder<short>", "lifetime@16:24 Holder<short>"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantNotInCoroutines) {
+  extract(R"cpp(
+namespace std {
+template <typename R, typename...> struct coroutine_traits {
+  using promise_type = typename R::promise_type;
+};
+template <typename P = void> struct coroutine_handle {
+  static coroutine_handle from_address(void *) noexcept;
+};
+template <> struct coroutine_handle<void> {
+  template <typename P> coroutine_handle(coroutine_handle<P>) noexcept;
+  static coroutine_handle from_address(void *) noexcept;
+};
+} // namespace std
+struct Awaiter {
+  bool await_ready() noexcept;
+  void await_suspend(std::coroutine_handle<>) noexcept;
+  void await_resume() noexcept;
+};
+struct Task {
+  struct promise_type {
+    Task get_return_object();
+    Awaiter initial_suspend() noexcept;
+    Awaiter final_suspend() noexcept;
+    void return_value(int);
+    void unhandled_exception();
+  };
+};
+struct [[gsl::Owner]] Box {
+  int *p;
+  Task co() { co_await Awaiter(); co_return *p; }
+  int deref() { return *(*this).p; }
+};
+)cpp");
+  // A coroutine may resume once the object is gone; `(*this).p` is
+  // `this->p`.
+  EXPECT_THAT(ownerInvariantObligations(),
+              UnorderedElementsAre("null@31:24 Box", "lifetime@31:24 Box"));
+  EXPECT_THAT(obligationsOf("Box::co"),
+              testing::Contains(testing::StartsWith("null@30:")));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantNotOfSystemClasses) {
+  // A class of a system header is not trusted for the member functions the
+  // scored code defines for it: no summary would locate it for reports.
+  AST = tooling::buildASTFromCodeWithArgs(
+      R"cpp(
+#include <own.h>
+int Sys::get() { return *p; }
+)cpp",
+      {"-std=c++20", "-isystem/sys"}, "input.cc", "clang-tool",
+      std::make_shared<PCHContainerOperations>(),
+      tooling::getClangStripDependencyFileAdjuster(),
+      {{"/sys/own.h", "struct [[gsl::Owner]] Sys { int *p; int get(); };"}});
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  EXPECT_THAT(ownerInvariantObligations(), testing::IsEmpty());
+  EXPECT_THAT(withoutLocations(obligationsOf("Sys::get")),
+              UnorderedElementsAre("null", "lifetime"));
 }
 
 } // namespace

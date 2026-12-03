@@ -25,6 +25,7 @@
 //               "line": 1, "column": 5},
 //              {"decl": <entity id>, "shape": "*"}],
 //    "open_non_null": [{"file": 0, "line": 2, "column": 15}],
+//    "owner_invariant": {"file": 0, "line": 1, "column": 21},
 //    "definition": {"file": 0, "line": 1, "column": 5,
 //                   "visibility": "external", "virtual": true,
 //                   "trusted_params": [0]},
@@ -37,7 +38,9 @@
 // opaque export, the parameters it depends on as "params" (sorted). A Null
 // obligation decided by what declarations say lists them as "assumes"
 // (Obligation::Assumes): required with "declared-non-null", allowed with
-// "known-non-null", "flow-nullability" and "sanitizer".
+// "known-non-null", "flow-nullability" and "sanitizer". A Null or Lifetime
+// obligation decided by "owner-invariant" names the owner class it trusts
+// as "trusts" (Obligation::Trusts), which nothing else has.
 //
 // A call is located as an obligation is. (An array, "at": [file, line,
 // column], was measured to be larger as the summaries are pretty-printed,
@@ -68,7 +71,9 @@
 // every key but "param" that has its default value. A view
 // (NullabilityView) has a non-empty shape, and is located (as an obligation
 // is) where it declares something non-null; so is a declaration open to code
-// outside the link unit. Entity ids are written as the JSON format writes
+// outside the link unit. "owner_invariant", omitted for a contributor that
+// is not an owner class (UnsafetyScoreEntitySummary::OwnerInvariant), is
+// where the class is defined. Entity ids are written as the JSON format writes
 // them, so the linker can rewrite them.
 //
 //===----------------------------------------------------------------------===//
@@ -141,6 +146,8 @@ static Object serialize(const EntitySummary &S,
         Assumes.push_back(ToJSON(Id));
       Obj["assumes"] = std::move(Assumes);
     }
+    if (O.Trusts)
+      Obj["trusts"] = ToJSON(*O.Trusts);
     Obligations.push_back(std::move(Obj));
   }
   Object Result{{"files", std::move(Files)},
@@ -204,6 +211,12 @@ static Object serialize(const EntitySummary &S,
   }
   if (!Open.empty())
     Result["open_non_null"] = std::move(Open);
+
+  if (const std::optional<DeclarationLocation> &D = Summary.OwnerInvariant) {
+    Object Obj;
+    serializeLocation(Obj, *D);
+    Result["owner_invariant"] = std::move(Obj);
+  }
 
   if (const std::optional<FunctionDefinition> &D = Summary.Definition) {
     Object Def{{"file", D->File},
@@ -386,6 +399,36 @@ static llvm::Error readIncreasing(const Object &Obj, llvm::StringRef Key,
   return llvm::Error::success();
 }
 
+/// Reads the owner class an obligation (or body charge) of \p Category
+/// decided by \p By trusts, at key "trusts" of \p Obj, into \p Out: what
+/// trusting an owner class decides (only Null and Lifetime obligations)
+/// names the class, and only that.
+static llvm::Error readTrusts(const Object &Obj, ObligationCategory Category,
+                              Mechanism By,
+                              JSONFormat::EntityIdFromJSONFn FromJSON,
+                              std::optional<EntityId> &Out) {
+  if (const llvm::json::Value *Trusts = Obj.get("trusts")) {
+    const Object *IdObj = Trusts->getAsObject();
+    if (!IdObj || By != Mechanism::OwnerInvariant)
+      return makeSawButExpectedError(
+          *Trusts, "an entity id at key 'trusts', with 'by' being '%s'",
+          toString(Mechanism::OwnerInvariant).str().c_str());
+    llvm::Expected<EntityId> Id = FromJSON(*IdObj);
+    if (!Id)
+      return Id.takeError();
+    Out = *Id;
+  }
+  bool OwnerCategory = Category == ObligationCategory::Null ||
+                       Category == ObligationCategory::Lifetime;
+  if (By == Mechanism::OwnerInvariant && (!Out || !OwnerCategory))
+    return makeSawButExpectedError(
+        Obj,
+        "a null or lifetime obligation with a key 'trusts', with 'by' "
+        "being '%s'",
+        toString(By).str().c_str());
+  return llvm::Error::success();
+}
+
 static llvm::Expected<Obligation>
 readObligation(const llvm::json::Value &V, size_t NumFiles,
                JSONFormat::EntityIdFromJSONFn FromJSON) {
@@ -506,6 +549,8 @@ readObligation(const llvm::json::Value &V, size_t NumFiles,
                                    "an obligation with a key 'assumes', "
                                    "with 'by' being '%s'",
                                    toString(O.By).str().c_str());
+  if (llvm::Error Err = readTrusts(*Obj, O.Category, O.By, FromJSON, O.Trusts))
+    return std::move(Err);
   if (O.File >= NumFiles)
     return makeSawButExpectedError(*Obj->get("file"),
                                    "a file index less than %zu", NumFiles);
@@ -735,6 +780,18 @@ deserialize(const Object &Data, EntityIdTable &,
                                Summary->OpenNonNull.end());
   }
 
+  if (const llvm::json::Value *OwnerValue = Data.get("owner_invariant")) {
+    const Object *Obj = OwnerValue->getAsObject();
+    if (!Obj)
+      return makeSawButExpectedError(*OwnerValue,
+                                     "an object at key 'owner_invariant'");
+    llvm::Expected<DeclarationLocation> D =
+        readLocation(*Obj, Summary->Files.size());
+    if (!D)
+      return D.takeError();
+    Summary->OwnerInvariant = *D;
+  }
+
   if (const llvm::json::Value *DefValue = Data.get("definition")) {
     const Object *Def = DefValue->getAsObject();
     if (!Def)
@@ -848,7 +905,8 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 //
 // A charge is located as an obligation, with "expansion" and "ordinal" when
 // they are not 0, and "origin" omitted for "body". A body charge has its
-// "category", and "by" and "if" as an obligation. The other charges but
+// "category", and "by", "if" and "trusts" as an obligation (the class it
+// trusts one of "entities" with "owner_invariant"). The other charges but
 // indirect calls have the index of their row of "counts", which maps the
 // name of each slot of ExportCounts to its count, omitted when 0: a number,
 // or a string of decimal digits above 2^53, which JSON numbers do not
@@ -862,7 +920,9 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // name of its slot, the function exporting it (one of "entities") and its
 // count (as in "counts"). "entities" names the entities with a summary
 // that the charges refer to, sorted by id ("file" and "internal" omitted when
-// unknown and false). Old results without "owners", "entities" or "sources"
+// unknown and false; an owner class that charges trust has where it is
+// defined as "owner_invariant", located as a declaration). Old results
+// without "owners", "entities" or "sources"
 // are read as having none. Keys with their default value are omitted.
 // The rows, the sets of owners and the sets of sources are sorted and
 // unique, and the charges sorted by key and unique.
@@ -910,6 +970,8 @@ static Object serializeResult(const UnsafetyScoreResult &R,
       if (C.By != Mechanism::None)
         Obj["by"] = toString(C.By);
       serializeConditional(Obj, C.Conditional);
+      if (C.Trusts)
+        Obj["trusts"] = ToJSON(*C.Trusts);
       break;
     case ChargeOrigin::Call:
       if (C.LifetimeBy != Mechanism::None)
@@ -957,6 +1019,11 @@ static Object serializeResult(const UnsafetyScoreResult &R,
       Obj["file"] = *E.File;
     if (E.Internal)
       Obj["internal"] = true;
+    if (E.OwnerInvariant) {
+      Object At;
+      serializeLocation(At, *E.OwnerInvariant);
+      Obj["owner_invariant"] = std::move(At);
+    }
     Entities.push_back(std::move(Obj));
   }
   Array Sources;
@@ -1097,7 +1164,7 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
       "origin", "file", "line", "column", "expansion", "ordinal", "callee"};
   switch (C.Origin) {
   case ChargeOrigin::Body: {
-    Allowed.append({"category", "by", "if", "owners"});
+    Allowed.append({"category", "by", "if", "trusts", "owners"});
     const llvm::json::Value *Category = Obj->get("category");
     std::optional<llvm::StringRef> Name =
         Category ? Category->getAsString() : std::nullopt;
@@ -1122,6 +1189,9 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     } R{C.Conditional};
     if (llvm::Error Err =
             readConditional(*Obj, C.By != Mechanism::None, "by", R))
+      return std::move(Err);
+    if (llvm::Error Err =
+            readTrusts(*Obj, C.Category, C.By, FromJSON, C.Trusts))
       return std::move(Err);
     break;
   }
@@ -1285,6 +1355,17 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
                                        "a boolean at key 'internal'");
       Entity.Internal = *B;
     }
+    if (const llvm::json::Value *At = E->get("owner_invariant")) {
+      const Object *AtObj = At->getAsObject();
+      if (!AtObj)
+        return makeSawButExpectedError(*At,
+                                       "an object at key 'owner_invariant'");
+      llvm::Expected<DeclarationLocation> D =
+          readLocation(*AtObj, Result->Files.size());
+      if (!D)
+        return D.takeError();
+      Entity.OwnerInvariant = *D;
+    }
     if (!Result->Entities.empty() && !(Result->Entities.back().Id < Entity.Id))
       return makeSawButExpectedError(V, "entities sorted by id and unique");
     Result->Entities.push_back(std::move(Entity));
@@ -1322,6 +1403,13 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
                    Result->Owners.size(), Result->Sources.size(), FromJSON);
     if (!C)
       return C.takeError();
+    if (C->Trusts) {
+      const ChargedEntity *E = Result->getEntity(*C->Trusts);
+      if (!E || !E->OwnerInvariant)
+        return makeSawButExpectedError(
+            V, "a charge trusting one of 'entities' with a key "
+               "'owner_invariant'");
+    }
     if (!Result->Charges.empty() && !(Result->Charges.back().key() < C->key()))
       return makeSawButExpectedError(V, "charges sorted by key and unique");
     Result->Charges.push_back(std::move(*C));

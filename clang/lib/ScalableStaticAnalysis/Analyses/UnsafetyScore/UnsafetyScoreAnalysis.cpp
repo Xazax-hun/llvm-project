@@ -336,6 +336,8 @@ struct Function {
   std::string Name;
   std::optional<unsigned> NameFile;
   bool Internal = false;
+  /// UnsafetyScoreEntitySummary::OwnerInvariant, located in the link unit.
+  std::optional<DeclarationLocation> OwnerInvariant;
 };
 
 /// Sets of entities, each sorted, by index: those of a base table, which is
@@ -404,7 +406,9 @@ struct UnsafetyScoreGraphResult final : AnalysisResult {
 };
 
 void mergeBody(ChargedObligation &Into, const ChargedObligation &From) {
+  Mechanism IntoBy = Into.By;
   mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
+  Into.Trusts = mergeTrusts(Into.By, IntoBy, Into.Trusts, From.By, From.Trusts);
 }
 
 /// Sorts \p Charges by key and merges those with the same key with \p Merge.
@@ -482,6 +486,12 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
           llvm::StringRef(V.Shape).contains('|'))
         Inconsistent.insert(V.Decl);
     }
+  // The owner classes defined where a report can locate them: trusting any
+  // other class (one no translation unit scores) decides nothing.
+  llvm::DenseSet<EntityId> OwnerClasses;
+  for (const auto &[Id, S] : Summaries)
+    if (S->OwnerInvariant)
+      OwnerClasses.insert(Id);
   for (const auto &[Id, S] : Summaries) {
     FileMap.clear();
     for (const std::string &Path : S->Files)
@@ -498,6 +508,8 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
     if (S->NameFile)
       F.NameFile = FileMap[*S->NameFile];
     F.Internal = S->Internal;
+    if (const std::optional<DeclarationLocation> &D = S->OwnerInvariant)
+      F.OwnerInvariant = {FileMap[D->File], D->Line, D->Column, D->Expansion};
     if (S->Definition) {
       F.Definition = *S->Definition;
       F.Definition->File = FileMap[F.Definition->File];
@@ -526,10 +538,13 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
              "the format rejects an export of what the callee checks");
       C.By = O.By;
       C.Conditional = O.Conditional;
+      C.Trusts = O.Trusts;
       if (llvm::any_of(O.Assumes,
-                       [&](EntityId D) { return Inconsistent.contains(D); })) {
+                       [&](EntityId D) { return Inconsistent.contains(D); }) ||
+          (O.Trusts && !OwnerClasses.contains(*O.Trusts))) {
         C.By = Mechanism::None;
         C.Conditional.clear();
+        C.Trusts.reset();
       }
       C.Owners = Owner;
       R.Body.push_back(std::move(C));
@@ -1137,14 +1152,16 @@ void Charger::run(UnsafetyScoreResult &Out) {
     for (const ChargeSource &S : Set)
       Referred.insert(S.Function);
   for (const ChargedObligation &C : Charges)
-    if (C.Callee)
-      Referred.insert(*C.Callee);
+    for (std::optional<EntityId> Id : {C.Callee, C.Trusts})
+      if (Id)
+        Referred.insert(*Id);
   for (EntityId Id : Referred) {
     auto It = FunctionIndex.find(Id);
     if (It == FunctionIndex.end())
       continue;
     const Function &F = Graph.Functions[It->second];
-    Out.Entities.push_back({Id, F.Name, F.NameFile, F.Internal});
+    Out.Entities.push_back(
+        {Id, F.Name, F.NameFile, F.Internal, F.OwnerInvariant});
   }
   llvm::sort(Out.Entities, [](const ChargedEntity &L, const ChargedEntity &R) {
     return L.Id < R.Id;
