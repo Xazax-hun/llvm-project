@@ -242,6 +242,20 @@ protected:
     return std::nullopt;
   }
 
+  /// \returns the sources of \p C, as "function@line slot=count".
+  std::vector<std::string> sources(const ChargedObligation &C) const {
+    std::vector<std::string> Out;
+    if (!C.Sources)
+      return Out;
+    for (const ChargeSource &S : R.Sources[*C.Sources]) {
+      const ChargedEntity *E = R.getEntity(S.Function);
+      Out.push_back((E ? E->Name : "?") + "@" + std::to_string(S.At.Line) +
+                    " " + ExportCounts::getName(S.Slot).str() + "=" +
+                    std::to_string(S.Count));
+    }
+    return Out;
+  }
+
   std::unique_ptr<LUSummary> LU;
   std::map<std::string, EntityId> Entities;
   UnsafetyScoreResult R;
@@ -796,6 +810,17 @@ TEST_F(UnsafetyScoreAnalysisTest, LongChainsAreTruncated) {
   EXPECT_FALSE(R.Charges[1].ThroughTruncated);
   ASSERT_TRUE(R.Charges[1].Through);
   EXPECT_EQ(R.Owners[*R.Charges[1].Through].size(), 2u);
+  // So are the sources. At the start, those far down the chain are not
+  // known: the sources stand for MaxThrough of the obligations of the charge,
+  // the rest has no known origin.
+  EXPECT_EQ(sources(R.Charges[1]).size(), 3u);
+  ASSERT_TRUE(R.Charges[0].Sources);
+  uint64_t Known = 0;
+  for (const ChargeSource &S : R.Sources[*R.Charges[0].Sources])
+    Known += S.Count;
+  EXPECT_EQ(Known, UnsafetyScoreResult::MaxThrough);
+  EXPECT_LT(Known,
+            R.Counts[R.Charges[0].Counts][ExportCounts::LifetimeArgument]);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, NoParamExportsAreTheForwardingCallers) {
@@ -950,6 +975,183 @@ TEST_F(UnsafetyScoreAnalysisTest, LargeFamiliesTruncateThrough) {
       EXPECT_FALSE(C.Through);
     }
   EXPECT_TRUE(Found);
+}
+
+//===----------------------------------------------------------------------===//
+// Sources
+//===----------------------------------------------------------------------===//
+
+TEST_F(UnsafetyScoreAnalysisTest, SourcesFollowEveryChain) {
+  // deref(p) { *p; *p; }  twice(p) { (T *)p; deref(p) + deref(p); }
+  exported("deref", Lifetime, 1, 0);
+  exported("deref", Lifetime, 2, 0);
+  call("twice", "deref", 3, {forwards(0, 0)});
+  call("twice", "deref", 3, {forwards(0, 0)}).Ordinal = 1;
+  exported("twice", Cast, 4, 0);
+  call("use", "twice", 10);
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=4,cast=1]"}));
+  // Each obligation of deref, once per call of deref in twice.
+  EXPECT_EQ(sources(R.Charges[0]),
+            (std::vector<std::string>{"deref@1 lifetime=2",
+                                      "deref@2 lifetime=2", "twice@4 cast=1"}));
+  // The function the sources are in is named.
+  EXPECT_TRUE(R.getEntity(entity("deref")));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, SourcesOfWhatACallDecides) {
+  // mid(p) { int x; deref(&x); deref(p); }: the call that decides the
+  // lifetime of what it passes is charged its Lifetime obligation, from
+  // deref; the other's are mid's callers'.
+  exported("deref", Lifetime, 1, 0);
+  CallArgument Checked = forwards(0, 0);
+  Checked.Lifetime = Mechanism::LifetimeSafety;
+  call("mid", "deref", 2, {Checked});
+  call("mid", "deref", 3, {forwards(0, 0)});
+  call("use", "mid", 10);
+  EXPECT_EQ(charges(),
+            (Charges{"call@2#0 [lifetime=1] lifetime=lifetime-safety fwd=0",
+                     "call@10#0 [lifetime=1]"}));
+  EXPECT_EQ(sources(R.Charges[0]),
+            (std::vector<std::string>{"deref@1 lifetime=1"}));
+  EXPECT_EQ(sources(R.Charges[1]),
+            (std::vector<std::string>{"deref@1 lifetime=1"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, SourcesOfNoParamExports) {
+  // As NoParamExportsTakeTheForwardedParameters: what h exports comes to u
+  // through w and v, at the call and in the fallback.
+  exported("h", Lifetime, 1, std::nullopt, ExportKind::Opaque, {0, 1});
+  call("w", "h", 2, {forwards(0, 0), forwards(2, 1)});
+  call("v", "w", 3, {forwards(0, 1), forwards(1, 0)});
+  call("u", "v", 10, {forwards(0, 0)});
+  call("u", "v", 11, {forwards(1, 0)});
+  define("u", 50, FunctionVisibility::External);
+  EXPECT_EQ(charges(), (Charges{"call@10 [lifetime-opaque=1]",
+                                "api-fallback@50 [lifetime-opaque=1]"}));
+  for (const ChargedObligation &C : R.Charges)
+    EXPECT_EQ(sources(C), (std::vector<std::string>{"h@1 lifetime-opaque=1"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, SourcesOfVirtualCallsAreTheMethods) {
+  virtualMethod("Base::f");
+  virtualMethod("Derived::f", {"Base::f"});
+  exported("Base::f", Cast, 1, 0);
+  exported("Derived::f", Cast, 2, 0);
+  call("use", "Base::f", 10, {}, CallKind::Virtual);
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [cast=2]"}));
+  EXPECT_EQ(
+      sources(R.Charges[0]),
+      (std::vector<std::string>{"Base::f@1 cast=1", "Derived::f@2 cast=1"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, CopiesTakeTheSourcesOfTheCountTheyTake) {
+  // template <class T> void t() { T::f(unknown()); }, instantiated for A,
+  // whose f dereferences its parameter once and casts it twice, and for B,
+  // whose f dereferences it twice and casts it once: the merged call is
+  // charged B's two Lifetime obligations and A's two Cast ones, which come
+  // from B::f and from A::f only.
+  exported("A::f", Lifetime, 1, 0);
+  exported("A::f", Cast, 2, 0);
+  exported("A::f", Cast, 3, 0);
+  exported("B::f", Lifetime, 4, 0);
+  exported("B::f", Lifetime, 5, 0);
+  exported("B::f", Cast, 6, 0);
+  call("t<A>", "A::f", 10);
+  call("t<B>", "B::f", 10);
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=2,cast=2]"}));
+  EXPECT_EQ(
+      sources(R.Charges[0]),
+      (std::vector<std::string>{"A::f@2 cast=1", "A::f@3 cast=1",
+                                "B::f@4 lifetime=1", "B::f@5 lifetime=1"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, CopiesTakeTheSourcesOfTheWorseCount) {
+  // As above, but B's copy decides the lifetime of what it passes: the
+  // Lifetime count is that of A's copy, which is decided worse, and so are
+  // its sources.
+  exported("A::f", Lifetime, 1, 0);
+  exported("A::f", Cast, 2, 0);
+  exported("A::f", Cast, 3, 0);
+  exported("B::f", Lifetime, 4, 0);
+  exported("B::f", Lifetime, 5, 0);
+  exported("B::f", Cast, 6, 0);
+  call("t<A>", "A::f", 10);
+  call("t<B>", "B::f", 10,
+       {known(0, Mechanism::None, Mechanism::LifetimeSafety)});
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=1,cast=2]"}));
+  EXPECT_EQ(sources(R.Charges[0]),
+            (std::vector<std::string>{"A::f@1 lifetime=1", "A::f@2 cast=1",
+                                      "A::f@3 cast=1"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, SourcesAreOnlyOfWhatIsPaid) {
+  // mid(p) { deref(p); } decides the lifetime of what it passes: the call
+  // pays only for deref's Lifetime obligation, and only has its source; the
+  // Cast one is mid's callers'.
+  exported("deref", Lifetime, 1, 0);
+  exported("deref", Cast, 2, 0);
+  CallArgument Checked = forwards(0, 0);
+  Checked.Lifetime = Mechanism::LifetimeSafety;
+  call("mid", "deref", 3, {Checked});
+  call("use", "mid", 10);
+  charges();
+  bool Found = false;
+  for (const ChargedObligation &C : R.Charges)
+    if (C.At.Line == 3) {
+      Found = true;
+      EXPECT_EQ(sources(C), (std::vector<std::string>{"deref@1 lifetime=1"}));
+    }
+  EXPECT_TRUE(Found);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, KnownSourcesDoNotShrinkAsChainsGrow) {
+  // f0(p) { *p; f1(p); } ... fD(p) { *p; }: past MaxThrough functions, the
+  // sources of the call of f0 stand for MaxThrough of its obligations, not
+  // for fewer as the chain grows.
+  constexpr unsigned Max = UnsafetyScoreResult::MaxThrough;
+  for (unsigned Depth :
+       {Max - 1, Max, Max + 1, 2 * Max, 2 * Max + 1, 3 * Max + 7}) {
+    NestedBuildNamespace NS(
+        {BuildNamespace(BuildNamespaceKind::LinkUnit, "TestLU")});
+    LU = std::make_unique<LUSummary>(llvm::Triple("arm64-apple-macosx"), NS);
+    Entities.clear();
+    for (unsigned I = 0; I <= Depth; ++I) {
+      std::string F = "f" + std::to_string(I);
+      exported(F, Lifetime, 10 + I, 0);
+      if (I < Depth)
+        call(F, "f" + std::to_string(I + 1), 10 + I, {forwards(0, 0)});
+    }
+    call("use", "f0", 5);
+    charges();
+    ASSERT_EQ(R.Charges.size(), 1u);
+    ASSERT_TRUE(R.Charges[0].Sources);
+    uint64_t Known = 0;
+    for (const ChargeSource &S : R.Sources[*R.Charges[0].Sources])
+      Known += S.Count;
+    EXPECT_EQ(Known, std::min(Depth + 1, Max)) << "depth " << Depth;
+  }
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, LargeSetsOfSourcesKeepTheLargest) {
+  // mid(p) { big(p); hot(p); hot(p); hot(p); }: big dereferences p more
+  // than MaxSources times, hot once (on a later line). The sources kept are
+  // those that stand for the most obligations, then the first in order.
+  constexpr unsigned Max = UnsafetyScoreResult::MaxSources;
+  for (unsigned I = 0; I < Max + 10; ++I)
+    exported("big", Lifetime, 1000 + I, 0);
+  exported("hot", Lifetime, 5000, 0);
+  call("mid", "big", 2, {forwards(0, 0)});
+  for (unsigned I = 0; I < 3; ++I)
+    call("mid", "hot", 3, {forwards(0, 0)}).Ordinal = I;
+  call("use", "mid", 10);
+  EXPECT_EQ(charges(),
+            (Charges{"call@10#0 [lifetime=" + std::to_string(Max + 13) + "]"}));
+  std::vector<std::string> Got = sources(R.Charges[0]);
+  ASSERT_EQ(Got.size(), Max);
+  EXPECT_EQ(Got.front(), "big@1000 lifetime=1");
+  EXPECT_EQ(Got[Max - 2],
+            "big@" + std::to_string(1000 + Max - 2) + " lifetime=1");
+  EXPECT_EQ(Got.back(), "hot@5000 lifetime=3");
 }
 
 } // namespace

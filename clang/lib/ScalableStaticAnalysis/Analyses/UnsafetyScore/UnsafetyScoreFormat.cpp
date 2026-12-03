@@ -635,13 +635,15 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 //    "owners": [[<entity id>], [<entity id>, <entity id>]],
 //    "entities": [{"id": <entity id>, "name": "WTF::RefPtr::get",
 //                  "file": 0, "internal": true}],
+//    "sources": [[{"file": 0, "line": 9, "column": 3, "slot": "lifetime",
+//                  "function": <entity id>, "count": 2}]],
 //    "charges": [
 //      {"category": "null", "file": 0, "line": 3, "column": 5,
 //       "by": "known-non-null", "owners": 0},
 //      {"origin": "call", "file": 0, "line": 4, "column": 3, "ordinal": 1,
 //       "callee": <entity id>, "param": 0, "counts": 0,
 //       "null": "known-non-null", "lifetime": "lifetime-safety",
-//       "if": {...}, "forwards": 1, "owners": 1},
+//       "if": {...}, "forwards": 1, "owners": 1, "sources": 0},
 //      {"origin": "body-fallback", "file": 0, "line": 1, "column": 5,
 //       "callee": <entity id>, "param": 0, "counts": 0, "own": 1,
 //       "through": 1},
@@ -659,12 +661,15 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // of their owners in "owners"; the calls and fallbacks the row of what their
 // callee exports itself as "own" (when not all of "counts"), and the set of
 // the functions the rest comes from as "through" in "owners", or
-// "through_truncated": true. "entities" names the entities with a summary
+// "through_truncated": true, and the index of the set of their sources in
+// "sources", if known: each source is located as an obligation, with the
+// name of its slot, the function exporting it (one of "entities") and its
+// count (as in "counts"). "entities" names the entities with a summary
 // that the charges refer to, sorted by id ("file" and "internal" omitted when
-// unknown and false). Old results without "owners" or "entities" are read as
-// having none. Keys with their default value are omitted.
-// The rows and the sets of owners are sorted and unique, and the charges
-// sorted by key and unique.
+// unknown and false). Old results without "owners", "entities" or "sources"
+// are read as having none. Keys with their default value are omitted.
+// The rows, the sets of owners and the sets of sources are sorted and
+// unique, and the charges sorted by key and unique.
 
 static void serializeLocation(Object &Obj, const ChargeLocation &L) {
   Obj["file"] = L.File;
@@ -728,6 +733,8 @@ static Object serializeResult(const UnsafetyScoreResult &R,
         Obj["through"] = *C.Through;
       if (C.ThroughTruncated)
         Obj["through_truncated"] = true;
+      if (C.Sources)
+        Obj["sources"] = *C.Sources;
       break;
     case ChargeOrigin::IndirectCall:
       if (C.Unprotected)
@@ -756,11 +763,23 @@ static Object serializeResult(const UnsafetyScoreResult &R,
       Obj["internal"] = true;
     Entities.push_back(std::move(Obj));
   }
-  return Object{{"files", std::move(Files)},
-                {"counts", std::move(Counts)},
-                {"owners", std::move(Owners)},
-                {"entities", std::move(Entities)},
-                {"charges", std::move(Charges)}};
+  Array Sources;
+  for (const std::vector<ChargeSource> &Set : R.Sources) {
+    Array Items;
+    for (const ChargeSource &S : Set) {
+      Object Obj;
+      serializeLocation(Obj, S.At);
+      Obj["slot"] = ExportCounts::getName(S.Slot);
+      Obj["function"] = ToJSON(S.Function);
+      Obj["count"] = serializeCount(S.Count);
+      Items.push_back(std::move(Obj));
+    }
+    Sources.push_back(std::move(Items));
+  }
+  return Object{
+      {"files", std::move(Files)},     {"counts", std::move(Counts)},
+      {"owners", std::move(Owners)},   {"entities", std::move(Entities)},
+      {"sources", std::move(Sources)}, {"charges", std::move(Charges)}};
 }
 
 static llvm::Expected<uint64_t> readCount(const llvm::json::Value &V) {
@@ -774,17 +793,20 @@ static llvm::Expected<uint64_t> readCount(const llvm::json::Value &V) {
       V, "a positive count, as a string of digits above 2^53");
 }
 
+static std::optional<ExportCounts::Slot> slotFromName(llvm::StringRef Name) {
+  for (unsigned I = 0; I < ExportCounts::NumSlots; ++I)
+    if (ExportCounts::getName(static_cast<ExportCounts::Slot>(I)) == Name)
+      return static_cast<ExportCounts::Slot>(I);
+  return std::nullopt;
+}
+
 static llvm::Expected<ExportCounts> readCounts(const llvm::json::Value &V) {
   const Object *Obj = V.getAsObject();
   if (!Obj)
     return makeSawButExpectedError(V, "an object");
   ExportCounts Row;
   for (const auto &[Key, Value] : *Obj) {
-    std::optional<ExportCounts::Slot> Slot;
-    for (unsigned I = 0; I < ExportCounts::NumSlots; ++I)
-      if (ExportCounts::getName(static_cast<ExportCounts::Slot>(I)) ==
-          llvm::StringRef(Key))
-        Slot = static_cast<ExportCounts::Slot>(I);
+    std::optional<ExportCounts::Slot> Slot = slotFromName(Key);
     if (!Slot)
       return makeSawButExpectedError(
           *Obj, "a count of an export slot, not '%s'", Key.str().c_str());
@@ -796,9 +818,69 @@ static llvm::Expected<ExportCounts> readCounts(const llvm::json::Value &V) {
   return Row;
 }
 
+/// Reads the location of a charge or of a source, written by
+/// serializeLocation.
+static llvm::Error readLocation(const Object &Obj, size_t NumFiles,
+                                ChargeLocation &At) {
+  for (auto [Field, Key] :
+       {std::pair{&At.File, "file"}, std::pair{&At.Line, "line"},
+        std::pair{&At.Column, "column"}}) {
+    llvm::Expected<unsigned> Value = readUnsigned(Obj, Key);
+    if (!Value)
+      return Value.takeError();
+    *Field = *Value;
+  }
+  if (At.File >= NumFiles)
+    return makeSawButExpectedError(*Obj.get("file"),
+                                   "a file index less than %zu", NumFiles);
+  if (llvm::Error Err = readExpansion(Obj, At.Expansion))
+    return Err;
+  std::optional<unsigned> Ordinal;
+  if (llvm::Error Err = readOptionalUnsigned(Obj, "ordinal", Ordinal))
+    return Err;
+  At.Ordinal = Ordinal.value_or(0);
+  return llvm::Error::success();
+}
+
+static llvm::Expected<ChargeSource>
+readSource(const llvm::json::Value &V, size_t NumFiles,
+           JSONFormat::EntityIdFromJSONFn FromJSON) {
+  const Object *Obj = V.getAsObject();
+  if (!Obj)
+    return makeSawButExpectedError(V, "an object");
+  for (const auto &[Key, Value] : *Obj)
+    if (!llvm::is_contained({"file", "line", "column", "expansion", "ordinal",
+                             "slot", "function", "count"},
+                            llvm::StringRef(Key)))
+      return makeSawButExpectedError(*Obj, "no key '%s' in a source",
+                                     Key.str().c_str());
+  ChargeLocation At;
+  if (llvm::Error Err = readLocation(*Obj, NumFiles, At))
+    return std::move(Err);
+  std::optional<llvm::StringRef> SlotName = Obj->getString("slot");
+  std::optional<ExportCounts::Slot> Slot =
+      SlotName ? slotFromName(*SlotName) : std::nullopt;
+  if (!Slot)
+    return makeSawButExpectedError(*Obj, "an export slot at key 'slot'");
+  const Object *Function = Obj->getObject("function");
+  if (!Function)
+    return makeSawButExpectedError(*Obj, "an entity id at key 'function'");
+  llvm::Expected<EntityId> Id = FromJSON(*Function);
+  if (!Id)
+    return Id.takeError();
+  const llvm::json::Value *Count = Obj->get("count");
+  if (!Count)
+    return makeSawButExpectedError(*Obj, "a count at key 'count'");
+  llvm::Expected<uint64_t> N = readCount(*Count);
+  if (!N)
+    return N.takeError();
+  return ChargeSource{At, *Slot, *Id, *N};
+}
+
 static llvm::Expected<ChargedObligation>
 readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
-           size_t NumOwners, JSONFormat::EntityIdFromJSONFn FromJSON) {
+           size_t NumOwners, size_t NumSources,
+           JSONFormat::EntityIdFromJSONFn FromJSON) {
   const Object *Obj = V.getAsObject();
   if (!Obj)
     return makeSawButExpectedError(V, "an object");
@@ -811,23 +893,8 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
       return makeSawButExpectedError(*Origin, "a charge origin, not 'body'");
     C.Origin = *O;
   }
-  for (auto [Field, Key] :
-       {std::pair{&C.At.File, "file"}, std::pair{&C.At.Line, "line"},
-        std::pair{&C.At.Column, "column"}}) {
-    llvm::Expected<unsigned> Value = readUnsigned(*Obj, Key);
-    if (!Value)
-      return Value.takeError();
-    *Field = *Value;
-  }
-  if (C.At.File >= NumFiles)
-    return makeSawButExpectedError(*Obj->get("file"),
-                                   "a file index less than %zu", NumFiles);
-  if (llvm::Error Err = readExpansion(*Obj, C.At.Expansion))
+  if (llvm::Error Err = readLocation(*Obj, NumFiles, C.At))
     return std::move(Err);
-  std::optional<unsigned> Ordinal;
-  if (llvm::Error Err = readOptionalUnsigned(*Obj, "ordinal", Ordinal))
-    return std::move(Err);
-  C.At.Ordinal = Ordinal.value_or(0);
 
   // The keys each origin may have.
   llvm::SmallVector<llvm::StringRef, 12> Allowed = {
@@ -880,7 +947,8 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
   }
   case ChargeOrigin::BodyFallback:
   case ChargeOrigin::ApiFallback: {
-    Allowed.append({"param", "counts", "own", "through", "through_truncated"});
+    Allowed.append(
+        {"param", "counts", "own", "through", "through_truncated", "sources"});
     if (llvm::Error Err = readOptionalUnsigned(*Obj, "param", C.Param))
       return std::move(Err);
     llvm::Expected<unsigned> Row = readUnsigned(*Obj, "counts");
@@ -906,6 +974,11 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
             *T, "'through_truncated': true, without 'through'");
       C.ThroughTruncated = true;
     }
+    if (llvm::Error Err = readOptionalUnsigned(*Obj, "sources", C.Sources))
+      return std::move(Err);
+    if (C.Sources && *C.Sources >= NumSources)
+      return makeSawButExpectedError(
+          *Obj->get("sources"), "a set of sources less than %zu", NumSources);
     break;
   }
   case ChargeOrigin::IndirectCall: {
@@ -1020,13 +1093,37 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
       return makeSawButExpectedError(V, "entities sorted by id and unique");
     Result->Entities.push_back(std::move(Entity));
   }
+  const Array *Sources = Obj.getArray("sources");
+  if (!Sources && Obj.get("sources"))
+    return makeSawButExpectedError(Obj, "an array at key 'sources'");
+  for (const llvm::json::Value &V : Sources ? *Sources : NoOwners) {
+    const Array *Items = V.getAsArray();
+    if (!Items || Items->empty())
+      return makeSawButExpectedError(V, "a non-empty array of sources");
+    std::vector<ChargeSource> Set;
+    for (const llvm::json::Value &Item : *Items) {
+      llvm::Expected<ChargeSource> S =
+          readSource(Item, Result->Files.size(), FromJSON);
+      if (!S)
+        return S.takeError();
+      if (!Result->getEntity(S->Function))
+        return makeSawButExpectedError(
+            Item, "a source whose 'function' is one of 'entities'");
+      if (!Set.empty() && !(Set.back() < *S))
+        return makeSawButExpectedError(Item, "sources sorted and unique");
+      Set.push_back(*S);
+    }
+    if (!Result->Sources.empty() && !(Result->Sources.back() < Set))
+      return makeSawButExpectedError(V, "sets of sources sorted and unique");
+    Result->Sources.push_back(std::move(Set));
+  }
   const Array *Charges = Obj.getArray("charges");
   if (!Charges)
     return makeSawButExpectedError(Obj, "an array at key 'charges'");
   for (const llvm::json::Value &V : *Charges) {
     llvm::Expected<ChargedObligation> C =
         readCharge(V, Result->Files.size(), Result->Counts.size(),
-                   Result->Owners.size(), FromJSON);
+                   Result->Owners.size(), Result->Sources.size(), FromJSON);
     if (!C)
       return C.takeError();
     if (!Result->Charges.empty() && !(Result->Charges.back().key() < C->key()))

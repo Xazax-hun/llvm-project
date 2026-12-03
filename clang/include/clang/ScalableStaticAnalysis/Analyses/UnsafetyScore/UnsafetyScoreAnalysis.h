@@ -94,6 +94,19 @@
 //    what an untrusted function it forwards its parameter to exports. The
 //    set is bounded (MaxThrough); a charge whose set is larger only has
 //    ThroughTruncated.
+//  - The same charges record the exported obligations their counts come
+//    from (Sources): where each obligation that the callee exports, or that
+//    a function its parameter is forwarded to exports, is, and how many of
+//    the charged obligations it stands for (each chain of forwarding calls
+//    counts). A report can then show where what a call pays for comes from
+//    (a heat map). This is bounded too: the counts of a parameter are
+//    decomposed by at most MaxThrough origins (parameters of functions), and
+//    a charge lists at most MaxSources sources; past that, those with the
+//    largest counts are kept (the first in order on a tie), and the rest has
+//    no known origin, so the sources stand for fewer than the counts. Only
+//    the slots a charge pays for (see forEachPart) have sources; merged
+//    copies of a charge take, for each slot, the sources of the copy whose
+//    count they take.
 //  - The readable names (and files) the summaries give for those entities
 //    (Entities), for reports to match allowlists against.
 //
@@ -248,6 +261,9 @@ struct ChargedObligation {
   /// Call and the fallbacks: there are more such functions than MaxThrough,
   /// which Through does not list.
   bool ThroughTruncated = false;
+  /// Call and the fallbacks: the index in UnsafetyScoreResult::Sources of
+  /// the exported obligations its counts come from, if known.
+  std::optional<unsigned> Sources;
 
   /// What identifies a charge. A fallback is that of its function: the
   /// specializations of a template, say, share their definition's location.
@@ -261,10 +277,32 @@ struct ChargedObligation {
   bool operator==(const ChargedObligation &O) const {
     return std::tie(Origin, At, Category, By, Conditional, Callee, Param,
                     Counts, LifetimeBy, Forwards, Unprotected, Owners, Own,
-                    Through, ThroughTruncated) ==
+                    Through, ThroughTruncated, Sources) ==
            std::tie(O.Origin, O.At, O.Category, O.By, O.Conditional, O.Callee,
                     O.Param, O.Counts, O.LifetimeBy, O.Forwards, O.Unprotected,
-                    O.Owners, O.Own, O.Through, O.ThroughTruncated);
+                    O.Owners, O.Own, O.Through, O.ThroughTruncated, O.Sources);
+  }
+};
+
+/// Where some of the obligations a call or a fallback charges come from: an
+/// obligation that a function exports.
+struct ChargeSource {
+  /// Where the exported obligation is, as in the summary of the function.
+  ChargeLocation At;
+  ExportCounts::Slot Slot = ExportCounts::LifetimeArgument;
+  /// The function that exports it.
+  EntityId Function;
+  /// How many of the obligations of the slot that the charge counts it
+  /// stands for: one per chain of forwarding calls from the charge to it.
+  /// Saturating, as the counts.
+  uint64_t Count = 0;
+
+  auto asTuple() const { return std::tie(At, Slot, Function, Count); }
+  bool operator==(const ChargeSource &O) const {
+    return asTuple() == O.asTuple();
+  }
+  bool operator<(const ChargeSource &O) const {
+    return asTuple() < O.asTuple();
   }
 };
 
@@ -279,6 +317,8 @@ struct ChargePart {
   /// mechanisms are in force, as Obligation::By and Obligation::Conditional.
   Mechanism By = Mechanism::None;
   llvm::ArrayRef<ConditionalVerdict> Conditional;
+  /// The slot of the counts they are, for a call or a fallback.
+  std::optional<ExportCounts::Slot> Slot;
 };
 
 /// An entity the charges refer to, as its summary names it.
@@ -312,15 +352,22 @@ struct UnsafetyScoreResult final : AnalysisResult {
   /// each sorted, sorted and unique.
   std::vector<std::vector<EntityId>> Owners;
 
-  /// The entities that own charges, are their callees or are in their
-  /// Through sets and that have a summary, sorted by id.
+  /// The entities that own charges, are their callees, are in their Through
+  /// sets or export their Sources, and that have a summary, sorted by id.
   std::vector<ChargedEntity> Entities;
+
+  /// The sets of sources the charges share (ChargedObligation::Sources),
+  /// each sorted, sorted and unique.
+  std::vector<std::vector<ChargeSource>> Sources;
 
   /// Every charge once, sorted by key.
   std::vector<ChargedObligation> Charges;
 
-  /// The most functions a Through set lists.
+  /// The most functions a Through set lists, and the most origins the
+  /// counts of a parameter are decomposed by.
   static constexpr unsigned MaxThrough = 64;
+  /// The most sources a charge lists.
+  static constexpr unsigned MaxSources = 256;
 
   /// Calls \p Fn for each part of \p C that counts in one category with one
   /// verdict. Nothing for an IndirectCall.
@@ -340,7 +387,8 @@ struct UnsafetyScoreResult final : AnalysisResult {
 
   bool operator==(const UnsafetyScoreResult &O) const {
     return Files == O.Files && Counts == O.Counts && Owners == O.Owners &&
-           Entities == O.Entities && Charges == O.Charges;
+           Entities == O.Entities && Sources == O.Sources &&
+           Charges == O.Charges;
   }
 };
 

@@ -1,0 +1,211 @@
+// The heat map of the report (--heatmap): where the penalty is charged
+// ("paid"), and where the obligations it stands for are ("comes-from"), as
+// LCOV tracefiles, SARIF and a treemap.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -I %t/src \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   %t/src/WebCore/use.cpp --ssaf-compilation-unit-id=use \
+// RUN:   --ssaf-tu-summary-file=%t/use.summary.json
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -I %t/src \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   %t/src/ThirdParty/z.cpp --ssaf-compilation-unit-id=z \
+// RUN:   --ssaf-tu-summary-file=%t/z.summary.json
+// RUN: clang-ssaf-linker %t/use.summary.json %t/z.summary.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   --format=text -o %t/report.txt --heatmap=%t/heat
+// RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/report.txt
+// TEXT: Unsafety score: 13.350 points
+
+// The call of twice in use (use.cpp:3) is charged two Lifetime obligations
+// (2 points each): each comes from the dereference in deref (util.h:1), once
+// per call of deref in twice. The obligations of the bodies are where they
+// are in both views: the two expansions of LOAD on line 4 add up, and the
+// indirect call costs 0.350 points on line 5. Hits are points, rounded up.
+// Nothing of the excluded file is shown, nor what is not counted (the
+// exported API is closed: no fallback costs).
+// RUN: FileCheck %s --check-prefix=PAID --input-file=%t/heat/paid.info
+// PAID:      TN:paid
+// PAID-NEXT: SF:WebCore/use.cpp
+// PAID-NEXT: DA:3,4
+// PAID-NEXT: DA:4,7
+// PAID-NEXT: DA:5,1
+// PAID-NEXT: LF:3
+// PAID-NEXT: LH:3
+// PAID-NEXT: end_of_record
+// PAID-NEXT: SF:WebCore/util.h
+// PAID-NEXT: DA:1,1
+// PAID-NEXT: DA:2,1
+// PAID-NEXT: LF:2
+// PAID-NEXT: LH:2
+// PAID-NEXT: end_of_record
+// PAID-NOT:  ThirdParty
+// RUN: FileCheck %s --check-prefix=FROM --input-file=%t/heat/comes-from.info
+// FROM:      TN:comes_from
+// FROM-NEXT: SF:WebCore/use.cpp
+// FROM-NEXT: DA:4,7
+// FROM-NEXT: DA:5,1
+// FROM-NEXT: LF:2
+// FROM-NEXT: LH:2
+// FROM-NEXT: end_of_record
+// FROM-NEXT: SF:WebCore/util.h
+// FROM-NEXT: DA:1,5
+// FROM-NEXT: DA:2,1
+// FROM-NEXT: LF:2
+// FROM-NEXT: LH:2
+// FROM-NEXT: end_of_record
+// FROM-NOT:  ThirdParty
+
+// In SARIF, a run per view, a result per line, its rule the category that
+// costs the most there, its level by penalty.
+// RUN: FileCheck %s --check-prefix=SARIF --input-file=%t/heat/heatmap.sarif
+// SARIF:      "$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/cos02/schemas/sarif-schema-2.1.0.json",
+// SARIF:      "id": "unsafety-heatmap/paid/"
+// %SRCROOT% is the root.
+// SARIF:      "originalUriBaseIds": {
+// SARIF-NEXT:   "%SRCROOT%": {
+// SARIF-NEXT:     "uri": "file:///{{.*}}/src/"
+// SARIF:      "level": "warning",
+// SARIF:        "uri": "WebCore/use.cpp",
+// SARIF-NEXT:   "uriBaseId": "%SRCROOT%"
+// SARIF:        "startLine": 3
+// SARIF:      "text": "4.000 points of unsafety charged here: lifetime x2"
+// SARIF:      "counts": {
+// SARIF-NEXT:   "lifetime": 2
+// SARIF-NEXT: },
+// SARIF-NEXT: "penalty": "4000",
+// SARIF-NEXT: "view": "paid"
+// SARIF:      "ruleId": "unsafety/lifetime",
+// SARIF-NEXT: "ruleIndex": 1
+// SARIF:      "text": "7.000 points of unsafety charged here: null x2, lifetime x2, overflow x1"
+// SARIF:      "level": "note",
+// SARIF:      "text": "0.350 points of unsafety charged here: indirect-call x1"
+// SARIF:      "ruleId": "unsafety/indirect-call",
+// SARIF-NEXT: "ruleIndex": 10
+// SARIF:      "name": "clang-ssaf-unsafety-report",
+// SARIF:      "id": "unsafety/null",
+// SARIF:      "id": "unsafety-heatmap/comes-from/"
+// SARIF:        "uri": "WebCore/util.h",
+// SARIF:        "startLine": 1
+// SARIF:      "text": "5.000 points of unsafety coming from here: null x1, lifetime x2"
+// SARIF:      "version": "2.1.0"
+
+// The treemap: directories, files and functions (children first, as keys are
+// sorted), both views, which add up to the score. In the comes-from view,
+// what use pays is deref's.
+// RUN: FileCheck %s --check-prefix=TREE --input-file=%t/heat/treemap.json
+// TREE:      "excluded_sources": 0,
+// TREE:      "root": {
+// TREE:          "counts": {},
+// TREE-NEXT:     "penalty": 0,
+// TREE-NEXT:     "unsafe": 0
+// TREE-NEXT:   },
+// TREE-NEXT:   "kind": "function",
+// TREE-NEXT:   "name": "use",
+// TREE-NEXT:   "paid": {
+// TREE-NEXT:     "counts": {
+// TREE-NEXT:       "lifetime": 2
+// TREE-NEXT:     },
+// TREE-NEXT:     "penalty": 4000,
+// TREE-NEXT:     "unsafe": 2
+// TREE-NEXT:   },
+// TREE-NEXT:   "path": "WebCore/use.cpp"
+// TREE:        "kind": "file",
+// TREE-NEXT:   "name": "use.cpp",
+// TREE:        "comes-from": {
+// TREE-NEXT:     "counts": {
+// TREE-NEXT:       "lifetime": 2,
+// TREE-NEXT:       "null": 1
+// TREE-NEXT:     },
+// TREE-NEXT:     "penalty": 5000,
+// TREE-NEXT:     "unsafe": 3
+// TREE-NEXT:   },
+// TREE-NEXT:   "kind": "function",
+// TREE-NEXT:   "name": "deref",
+// TREE:        "kind": "file",
+// TREE-NEXT:   "name": "util.h",
+// TREE:        "kind": "directory",
+// TREE-NEXT:   "name": "WebCore",
+// TREE:          "penalty": 13350,
+// TREE:          "penalty": 13350,
+// TREE:        "kind": "directory",
+// TREE-NEXT:   "name": "",
+// TREE:          "penalty": 13350,
+// TREE:        "path": ""
+// TREE-NEXT: },
+// TREE-NEXT: "unattributed": 0,
+// TREE-NEXT: "unit": "millipoints",
+// TREE-NEXT: "version": 1
+
+// With the exported API open, the fallbacks of deref (util.h:1) and of
+// twice (util.h:2) cost, for unknown callers: in the comes-from view, both
+// come from the dereference in deref.
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config-open.yaml \
+// RUN:   -o %t/open.json --heatmap=%t/open
+// RUN: FileCheck %s --check-prefix=OPEN-PAID --input-file=%t/open/paid.info
+// OPEN-PAID:      SF:WebCore/util.h
+// OPEN-PAID-NEXT: DA:1,3
+// OPEN-PAID-NEXT: DA:2,5
+// RUN: FileCheck %s --check-prefix=OPEN-FROM \
+// RUN:   --input-file=%t/open/comes-from.info
+// OPEN-FROM:      SF:WebCore/util.h
+// OPEN-FROM-NEXT: DA:1,11
+// OPEN-FROM-NEXT: DA:2,1
+
+// The output is the same twice.
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   -o %t/report.again.txt --heatmap=%t/again
+// RUN: diff -r %t/heat %t/again
+
+// A heat map is not overwritten.
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   -o %t/report.third.txt --heatmap=%t/heat 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=EXISTS
+// EXISTS: error: heat map file '{{.*}}paid.info' already exists
+// Nothing is written then, nor when the report exists.
+// RUN: not ls %t/report.third.txt
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   -o %t/report.txt --heatmap=%t/fresh 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=REPORT-EXISTS
+// REPORT-EXISTS: error: output file '{{.*}}report.txt' already exists
+// RUN: not ls %t/fresh
+// A heat map that cannot be written removes the report written before it.
+// RUN: touch %t/a-file
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   -o %t/report.fourth.txt --heatmap=%t/a-file/heat 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CANNOT
+// CANNOT: error: cannot create '{{.*}}a-file{{/|\\}}heat'
+// RUN: not ls %t/report.fourth.txt
+
+//--- src/WebCore/util.h
+inline int deref(int *p) { return *p; }
+inline int twice(int *p) { return deref(p) + deref(p); }
+#define LOAD(p) (*(p))
+
+//--- src/WebCore/use.cpp
+#include "util.h"
+int *unknown();
+int use() { return twice(unknown()); }
+int mac() { return LOAD(unknown()) + LOAD(unknown()); }
+void call(void (*fp)(int *), int *q) { fp(q); }
+
+//--- src/ThirdParty/z.cpp
+int *unknown();
+int z() { return *unknown() + *unknown(); }
+
+//--- config.yaml
+version: 1
+root: src
+weights:
+  categories: { lifetime: 2000 }
+exclude: [ "ThirdParty/**" ]
+
+//--- config-open.yaml
+version: 1
+root: src
+weights:
+  categories: { lifetime: 2000 }
+exclude: [ "ThirdParty/**" ]
+open_api: { all: true }

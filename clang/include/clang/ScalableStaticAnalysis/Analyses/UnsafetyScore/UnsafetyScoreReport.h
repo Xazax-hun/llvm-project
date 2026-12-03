@@ -98,6 +98,9 @@
 //     nothing (their weight is reported as credit). An indirect call costs
 //     base + per_level × its unprotected indirection levels.
 //
+// What costs can also be laid out by line, file and function, where it is
+// charged and where it comes from: the heat map (UnsafetyScoreHeatMap.h).
+//
 // Allowlist entries match the readable names the summaries record for
 // entities (UnsafetyScoreEntitySummary::ReadableName): qualified names
 // without template arguments or parameters, so an entry covers every
@@ -137,6 +140,8 @@
 #include <vector>
 
 namespace clang::ssaf {
+
+struct UnsafetyScoreHeatMap;
 
 constexpr unsigned NumObligationCategories =
     static_cast<unsigned>(ObligationCategory::Union) + 1;
@@ -415,10 +420,12 @@ struct UnsafetyScoreReport {
 
 /// Computes the report of \p Result under \p Config. Only the \p Top files
 /// and functions that cost the most are kept, all if 0. Fails if no line of
-/// an expectations file matches a file of the result.
+/// an expectations file matches a file of the result. Also fills \p HeatMap,
+/// if given (see UnsafetyScoreHeatMap.h).
 llvm::Expected<UnsafetyScoreReport>
 computeUnsafetyScoreReport(const UnsafetyScoreResult &Result,
-                           const UnsafetyScoreConfig &Config, unsigned Top);
+                           const UnsafetyScoreConfig &Config, unsigned Top,
+                           UnsafetyScoreHeatMap *HeatMap = nullptr);
 
 /// Compares \p Report with the report \p Baseline (in JSON, as toJSON writes
 /// it) and records the changes in Report.Compared. \p Rescored, if given, is
