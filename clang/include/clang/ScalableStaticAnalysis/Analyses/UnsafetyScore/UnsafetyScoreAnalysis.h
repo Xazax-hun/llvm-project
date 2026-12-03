@@ -404,6 +404,17 @@ struct ChargedEntity {
   }
 };
 
+/// System roots that translation units of the link unit trusted
+/// (TranslationUnitFacts::SystemRoots), and how many did.
+struct SystemRootSet {
+  std::vector<SystemRoot> Roots;
+  unsigned TranslationUnits = 0;
+
+  bool operator==(const SystemRootSet &O) const {
+    return Roots == O.Roots && TranslationUnits == O.TranslationUnits;
+  }
+};
+
 struct UnsafetyScoreResult final : AnalysisResult {
   static AnalysisName analysisName() {
     return AnalysisName("UnsafetyScoreResult");
@@ -431,6 +442,12 @@ struct UnsafetyScoreResult final : AnalysisResult {
   /// Every charge once, sorted by key.
   std::vector<ChargedObligation> Charges;
 
+  /// The distinct sets of system roots the translation units of the link
+  /// unit used, each with how many used it, sorted by roots: more than one
+  /// if they did not all trust the same code. The translation units are
+  /// counted by their marker entities (TranslationUnitMarkerUSR).
+  std::vector<SystemRootSet> SystemRoots;
+
   /// The most functions a Through set lists, and the most origins the
   /// counts of a parameter are decomposed by.
   static constexpr unsigned MaxThrough = 64;
@@ -456,7 +473,7 @@ struct UnsafetyScoreResult final : AnalysisResult {
   bool operator==(const UnsafetyScoreResult &O) const {
     return Files == O.Files && Counts == O.Counts && Owners == O.Owners &&
            Entities == O.Entities && Sources == O.Sources &&
-           Charges == O.Charges;
+           Charges == O.Charges && SystemRoots == O.SystemRoots;
   }
 };
 

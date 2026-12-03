@@ -8,6 +8,7 @@
 
 #include "UnsafetyScoreNullability.h"
 #include "UnsafetyScoreNonNull.h"
+#include "UnsafetyScoreSystem.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
@@ -104,8 +105,8 @@ const Expr *ssaf::ignoreParensAndFullExprs(const Expr *E) {
   }
 }
 
-NullabilityModel::NullabilityModel(ASTContext &Ctx)
-    : Ctx(Ctx), SM(Ctx.getSourceManager()) {}
+NullabilityModel::NullabilityModel(ASTContext &Ctx, const SystemRoots &Roots)
+    : Ctx(Ctx), Roots(Roots) {}
 
 bool NullabilityModel::isNonNullPointer(QualType T) {
   return !T.isNull() && T->isObjectPointerType() &&
@@ -115,7 +116,7 @@ bool NullabilityModel::isNonNullPointer(QualType T) {
 bool NullabilityModel::nonNullByInstantiation(const Expr *E) const {
   if (const auto *ME = dyn_cast<MemberExpr>(E)) {
     const auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl());
-    if (!F || !SM.isInSystemHeader(F->getLocation()))
+    if (!F || !Roots.isSystem(F))
       return false;
     const auto *RD = dyn_cast<CXXRecordDecl>(F->getParent());
     const CXXRecordDecl *Pattern =
@@ -129,7 +130,7 @@ bool NullabilityModel::nonNullByInstantiation(const Expr *E) const {
   }
   const auto *Call = dyn_cast<CallExpr>(E);
   const FunctionDecl *FD = Call ? Call->getDirectCallee() : nullptr;
-  if (!FD || !SM.isInSystemHeader(FD->getLocation()))
+  if (!FD || !Roots.isSystem(FD))
     return false;
   const FunctionDecl *Pattern = FD->getTemplateInstantiationPattern();
   if (!Pattern)
@@ -324,7 +325,7 @@ bool NullabilityModel::assumeRoots(const Expr *E, Assumptions &Assumes) const {
 }
 
 NullabilityModel::Reach NullabilityModel::reachOf(const NamedDecl *D) const {
-  if (SM.isInSystemHeader(D->getLocation()))
+  if (Roots.isSystem(D))
     return Reach::Local;
   const NamedDecl *Owner = D;
   if (const auto *P = dyn_cast<ParmVarDecl>(D))

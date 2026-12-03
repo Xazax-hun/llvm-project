@@ -7,12 +7,14 @@
 // RUN: split-file %s %t
 
 // RUN: %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/include %t/use.cpp \
+// RUN:   --ssaf-unsafety-system-root=%t/include \
 // RUN:   -DCHECKED \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=cu \
 // RUN:   --ssaf-tu-summary-file=%t/hardened.json
 // RUN: FileCheck %s --check-prefix=HARDENED --input-file=%t/hardened.json
 
 // RUN: %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/include %t/use.cpp \
+// RUN:   --ssaf-unsafety-system-root=%t/include \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=cu \
 // RUN:   --ssaf-tu-summary-file=%t/plain.json
 // RUN: FileCheck %s --check-prefix=PLAIN --input-file=%t/plain.json

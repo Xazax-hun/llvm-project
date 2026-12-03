@@ -87,11 +87,16 @@ inline void logWarningFromError(llvm::Error Err) {
 /// \c Options.IncludeLocalEntities to \c true also collects local variables
 /// (excluding function parameters, which are addressed via their parent
 /// function's USR).
+///
+/// Unless \p ExtractFromSystemHeaders, the declarations of system headers are
+/// skipped: those for which \p IsSystem returns true if given, otherwise
+/// those clang considers in a system header.
 void findContributors(
     ASTContext &Ctx, const SSAFOptions &Options,
     llvm::MapVector<const NamedDecl *, std::vector<const NamedDecl *>>
         &Contributors,
-    bool ExtractFromSystemHeaders = true);
+    bool ExtractFromSystemHeaders = true,
+    llvm::function_ref<bool(const Decl *)> IsSystem = nullptr);
 
 /// Perform "MatchAction" on each Stmt and Decl belonging to the `Contributor`.
 /// \param Contributor
@@ -115,16 +120,20 @@ void findMatchesIn(
 /// message when duplicate contributor names (EntityNames) are seen.
 /// \param ExtractFromSystemHeaders Whether contributors in system headers are
 /// extracted, if not as the SSAFOptions say.
+/// \param IsSystem What a system header is, if not what clang considers one
+/// (see findContributors).
 template <typename ExtractorFnT>
 void extractAndAddSummaries(
     TUSummaryExtractor &Extractor, TUSummaryBuilder &Builder, ASTContext &Ctx,
     ExtractorFnT ExtractFn, llvm::StringRef ExtractorName = "",
-    std::optional<bool> ExtractFromSystemHeaders = std::nullopt) {
+    std::optional<bool> ExtractFromSystemHeaders = std::nullopt,
+    llvm::function_ref<bool(const Decl *)> IsSystem = nullptr) {
   llvm::MapVector<const NamedDecl *, std::vector<const NamedDecl *>>
       Contributors;
   findContributors(Ctx, Extractor.getOptions(), Contributors,
                    ExtractFromSystemHeaders.value_or(
-                       Extractor.getOptions().ExtractFromSystemHeaders));
+                       Extractor.getOptions().ExtractFromSystemHeaders),
+                   IsSystem);
   for (const auto &[Cano, Decls] : Contributors) {
     assert(!Decls.empty() &&
            "'findContributors' guarantees that 'Decls' are non-empty");

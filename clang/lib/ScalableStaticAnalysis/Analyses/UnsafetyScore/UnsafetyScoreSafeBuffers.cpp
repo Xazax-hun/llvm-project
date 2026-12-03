@@ -232,6 +232,8 @@ bool SafeBuffersModel::semaWarnsIn(const Decl *D) const {
   if (D->hasAttr<UnsafeBufferUsageAttr>())
     return false;
   const DiagnosticsEngine &Diags = Ctx.getDiagnostics();
+  // Sema's notion of a system header, not the score's (UnsafetyScoreSystem.h):
+  // where Sema does not warn, nothing is suppressed.
   if (Diags.hasUncompilableErrorOccurred() || Diags.getIgnoreAllWarnings() ||
       (Diags.getSuppressSystemWarnings() &&
        Ctx.getSourceManager().isInSystemHeader(D->getLocation())))

@@ -14,6 +14,7 @@
 
 #include "UnsafetyScoreWebKit.h"
 #include "UnsafetyScoreParameters.h"
+#include "UnsafetyScoreSystem.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
@@ -209,16 +210,16 @@ struct SuppressionRanges {
 
 class SuppressionScanner : public ConstDynamicRecursiveASTVisitor {
 public:
-  SuppressionScanner(const SourceManager &SM, SuppressionRanges &Out)
-      : SM(SM), Out(Out) {
+  SuppressionScanner(const SourceManager &SM, const SystemRoots &Roots,
+                     SuppressionRanges &Out)
+      : SM(SM), Roots(Roots), Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldWalkTypesOfTypeLocs = false;
   }
 
-  // Nothing is scored in system headers.
+  // Nothing is scored in system code.
   bool TraverseDecl(const Decl *D) override {
-    if (D && !isa<TranslationUnitDecl>(D) && D->getLocation().isValid() &&
-        SM.isInSystemHeader(D->getLocation()))
+    if (D && !isa<TranslationUnitDecl>(D) && Roots.isSystem(D))
       return true;
     return ConstDynamicRecursiveASTVisitor::TraverseDecl(D);
   }
@@ -255,6 +256,7 @@ private:
   }
 
   const SourceManager &SM;
+  const SystemRoots &Roots;
   SuppressionRanges &Out;
 };
 
@@ -275,7 +277,8 @@ bool findPath(const Stmt *Root, const Stmt *Target,
 
 class SaferCppModel::Impl {
 public:
-  explicit Impl(ASTContext &Ctx) : SM(Ctx.getSourceManager()), Ctx(Ctx) {
+  Impl(ASTContext &Ctx, const SystemRoots &Roots)
+      : SM(Ctx.getSourceManager()), Ctx(Ctx), Roots(Roots) {
     Families.push_back({Mechanism::WebKitRefCounted, makeRefPtrSafetyModel()});
     Families.push_back({Mechanism::WebKitChecked, makeCheckedPtrSafetyModel()});
   }
@@ -673,7 +676,7 @@ private:
   bool isSuppressed(SourceLocation Loc) {
     if (!Suppressions) {
       Suppressions.emplace();
-      SuppressionScanner(SM, *Suppressions)
+      SuppressionScanner(SM, Roots, *Suppressions)
           .TraverseDecl(Ctx.getTranslationUnitDecl());
     }
     Loc = SM.getExpansionLoc(Loc);
@@ -690,6 +693,7 @@ private:
 
   const SourceManager &SM;
   ASTContext &Ctx;
+  const SystemRoots &Roots;
   llvm::SmallVector<Family, 2> Families;
   TrivialFunctionAnalysis TFA;
   EnsureFunctionAnalysis EFA;
@@ -697,8 +701,8 @@ private:
   llvm::DenseMap<const FunctionDecl *, FunctionUses> Uses;
 };
 
-SaferCppModel::SaferCppModel(ASTContext &Ctx)
-    : I(std::make_unique<Impl>(Ctx)) {}
+SaferCppModel::SaferCppModel(ASTContext &Ctx, const SystemRoots &Roots)
+    : I(std::make_unique<Impl>(Ctx, Roots)) {}
 
 SaferCppModel::~SaferCppModel() = default;
 

@@ -39,9 +39,10 @@ public:
   const SSAFOptions &Opts;
 
   ContributorFinder(ASTContext &Ctx, const SSAFOptions &Opts,
-                    bool ExtractFromSystemHeaders)
+                    bool ExtractFromSystemHeaders,
+                    llvm::function_ref<bool(const Decl *)> IsSystem)
       : Opts(Opts), Ctx(Ctx),
-        ExtractFromSystemHeaders(ExtractFromSystemHeaders) {
+        ExtractFromSystemHeaders(ExtractFromSystemHeaders), IsSystem(IsSystem) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
   }
@@ -104,12 +105,15 @@ private:
   bool skipForSystemHeader(const Decl *D) const {
     if (ExtractFromSystemHeaders)
       return false;
+    if (IsSystem)
+      return IsSystem(D);
     SourceLocation Loc = D->getLocation();
     return Loc.isValid() && Ctx.getSourceManager().isInSystemHeader(Loc);
   }
 
   ASTContext &Ctx;
   bool ExtractFromSystemHeaders;
+  llvm::function_ref<bool(const Decl *)> IsSystem;
 };
 
 /// An AST visitor that skips the root node's strict-descendants that are
@@ -174,8 +178,9 @@ void ssaf::findContributors(
     ASTContext &Ctx, const SSAFOptions &Options,
     llvm::MapVector<const NamedDecl *, std::vector<const NamedDecl *>>
         &Contributors,
-    bool ExtractFromSystemHeaders) {
-  ContributorFinder Finder{Ctx, Options, ExtractFromSystemHeaders};
+    bool ExtractFromSystemHeaders,
+    llvm::function_ref<bool(const Decl *)> IsSystem) {
+  ContributorFinder Finder{Ctx, Options, ExtractFromSystemHeaders, IsSystem};
   Finder.TraverseAST(Ctx);
   for (const NamedDecl *C : Finder.Contributors)
     Contributors[cast<NamedDecl>(C->getCanonicalDecl())].push_back(C);

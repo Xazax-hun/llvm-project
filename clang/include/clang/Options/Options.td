@@ -1004,6 +1004,16 @@ def _ssaf_no_extract_from_system_headers :
   HelpText<
     "Skip declarations in system headers during SSAF summary extraction">,
   MarshallingInfoNegativeFlag<SSAFOpts<"ExtractFromSystemHeaders">>;
+def _ssaf_unsafety_system_root :
+  Joined<["--"], "ssaf-unsafety-system-root=">,
+  MetaVarName<"<dir>">,
+  Group<SSAF_Group>,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<
+    "Trust the files under <dir> as system code in the UnsafetyScore "
+    "summaries, in addition to the sysroot and the compiler's own headers. "
+    "May be repeated.">,
+  MarshallingInfoStringVector<SSAFOpts<"UnsafetySystemRoots">>;
 def _ssaf_source_transformation :
   Joined<["--"], "ssaf-source-transformation=">,
   MetaVarName<"<name>">,

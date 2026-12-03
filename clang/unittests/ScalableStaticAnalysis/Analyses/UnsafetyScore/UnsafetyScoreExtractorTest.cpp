@@ -41,6 +41,10 @@ AST_MATCHER(FunctionDecl, isPrimaryTemplate) {
 }
 
 struct UnsafetyScoreExtractorTest : TestFixture {
+  /// The mock standard library the tests map is under `/sys`, which is a
+  /// system root: system code is code under a root, whatever clang says.
+  UnsafetyScoreExtractorTest() { Opts.UnsafetySystemRoots = {"/sys"}; }
+
   SSAFOptions Opts;
   TUSummary Summary{
       llvm::Triple("arm64-apple-macosx"),
@@ -57,8 +61,47 @@ struct UnsafetyScoreExtractorTest : TestFixture {
   /// the AST is being compiled.
   bool WithPreprocessor = false;
 
+  /// Extracts \p Code, the main file "input.cc". The code a line marker
+  /// enters as a system header (`# 1 "system.h" 3`), up to the marker
+  /// returning to "input.cc", is moved to a file of that name under the
+  /// system root `/sys` (and still a system header for clang), included
+  /// where it was: a line marker does not make system code. The main file keeps
+  /// its lines (the obligations are located by them, not by what line markers
+  /// say).
   void extract(StringRef Code, std::vector<std::string> Args = {"-std=c++20"}) {
-    AST = tooling::buildASTFromCodeWithArgs(Code, Args);
+    std::string Main;
+    tooling::FileContentMappings Files;
+    bool InSystem = false;
+    llvm::SmallVector<StringRef> Lines;
+    Code.split(Lines, '\n');
+    for (StringRef Line : Lines) {
+      auto [Name, Flags] = Line.split('"').second.split('"');
+      if (Line.starts_with("# ") && !Name.empty()) {
+        if (!InSystem && llvm::is_contained(llvm::split(Flags, ' '), "3")) {
+          InSystem = true;
+          Files.push_back(
+              {("/sys/" + Name).str(), "#pragma clang system_header\n"});
+          Main += "#include \"/sys/" + Name.str() + "\"\n";
+          continue;
+        }
+        if (InSystem) {
+          // The only line marker a system block may have is the one
+          // returning to the main file.
+          EXPECT_EQ(Name, "input.cc")
+              << "line marker in a system block: " << Line.str();
+          InSystem = false;
+          Main += "\n";
+          continue;
+        }
+      }
+      if (InSystem)
+        Files.back().second += Line.str() + "\n";
+      Main += InSystem ? "\n" : Line.str() + "\n";
+    }
+    AST = tooling::buildASTFromCodeWithArgs(
+        Main, Args, "input.cc", "clang-tool",
+        std::make_shared<PCHContainerOperations>(),
+        tooling::getClangStripDependencyFileAdjuster(), Files);
     ASSERT_TRUE(AST);
     if (WithPreprocessor)
       Builder.setPreprocessor(&AST->getPreprocessor());
@@ -85,6 +128,22 @@ struct UnsafetyScoreExtractorTest : TestFixture {
   }
 
   /// \returns the summary of \p D, if it has one.
+  /// \returns what the translation unit records once (in the summary of its
+  /// marker entity), if it did.
+  const TranslationUnitFacts *translationUnitFacts() {
+    auto &Entities = getEntities(getIdTable(Summary));
+    auto IdIt = Entities.find(EntityName(TranslationUnitMarkerUSR, "", {}));
+    if (IdIt == Entities.end())
+      return nullptr;
+    auto &Data = getData(Summary)[UnsafetyScoreEntitySummary::summaryName()];
+    auto It = Data.find(IdIt->second);
+    if (It == Data.end())
+      return nullptr;
+    const auto &S =
+        static_cast<const UnsafetyScoreEntitySummary &>(*It->second);
+    return S.TranslationUnit ? &*S.TranslationUnit : nullptr;
+  }
+
   const UnsafetyScoreEntitySummary *summaryOf(const NamedDecl *D) {
     if (!D)
       return nullptr;
@@ -733,6 +792,8 @@ extern "C" int cfun(int *p) { return *p; }
   for (const auto &[Id, S] :
        getData(Summary)[UnsafetyScoreEntitySummary::summaryName()]) {
     const auto &U = static_cast<const UnsafetyScoreEntitySummary &>(*S);
+    if (U.TranslationUnit)
+      continue;
     std::string &Info = Names[U.ReadableName];
     Info = U.Internal ? "internal" : "external";
     EXPECT_TRUE(U.NameFile) << U.ReadableName;
@@ -5112,9 +5173,11 @@ void blocks() { int x = 0; int *p = &x; dispatch(^{ (void)*p; }); dispatchNow(^{
   // A stream holds nothing it prints.
   EXPECT_THAT(ofCategory(obligationsOf("print"), "escape"), IsEmpty());
   // A block a system function may call once it returns escapes, with what
-  // it captures; one it declares `noescape` does not.
-  EXPECT_THAT(ofCategory(obligationsOf("blocks"), "escape"),
-              ElementsAre("escape@36:50"));
+  // it captures; one it declares `noescape` does not. (`dispatch` has no
+  // definition here, so that the link unit may have one: the escape is
+  // charged if it does not.)
+  EXPECT_THAT(ofCategory(obligationsOf("blocks"), "escape"), IsEmpty());
+  EXPECT_THAT(unresolvedOf("blocks"), ElementsAre("dispatch:escape@36:50"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ConstantInitializersStoreStaticStorage) {
@@ -5586,15 +5649,18 @@ void specific(pthread_key_t k) { int x; pthread_setspecific(k, &x); }
 void thread() { int x; pthread_t t; pthread_create(&t, nullptr, run, &x); }
 )cpp");
   // Only what the function keeps, or gives another thread, escapes: not the
-  // thread handle it writes, nor the function it runs.
-  EXPECT_THAT(ofCategory(obligationsOf("async"), "escape"),
-              ElementsAre("escape@17:61"));
-  EXPECT_THAT(ofCategory(obligationsOf("buffer"), "escape"),
-              ElementsAre("escape@18:47"));
-  EXPECT_THAT(ofCategory(obligationsOf("specific"), "escape"),
-              ElementsAre("escape@19:64"));
-  EXPECT_THAT(ofCategory(obligationsOf("thread"), "escape"),
-              ElementsAre("escape@20:70"));
+  // thread handle it writes, nor the function it runs. The functions have
+  // no definition here, so that the link unit may have one: what escapes is
+  // charged if it does not.
+  for (StringRef Caller : {"async", "buffer", "specific", "thread"})
+    EXPECT_THAT(ofCategory(obligationsOf(Caller), "escape"), IsEmpty());
+  EXPECT_THAT(unresolvedOf("async"),
+              ElementsAre("dispatch_async_f:escape@17:61"));
+  EXPECT_THAT(unresolvedOf("buffer"), ElementsAre("setvbuf:escape@18:47"));
+  EXPECT_THAT(unresolvedOf("specific"),
+              ElementsAre("pthread_setspecific:escape@19:64"));
+  EXPECT_THAT(unresolvedOf("thread"),
+              ElementsAre("pthread_create:escape@20:70"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ObjectsOfUnresolvedConstructorsAndNew) {
@@ -5674,7 +5740,8 @@ int *use(WTF::RefPtr<int> r) { return r; }
   for (const auto &[Id, S] :
        getData(Summary)[UnsafetyScoreEntitySummary::summaryName()]) {
     const auto &U = static_cast<const UnsafetyScoreEntitySummary &>(*S);
-    Names[U.ReadableName] = U.Internal ? "internal" : "external";
+    if (!U.TranslationUnit)
+      Names[U.ReadableName] = U.Internal ? "internal" : "external";
   }
   // A function of a type of the translation unit is local to it; the type
   // a conversion function converts to is not part of its name.
@@ -6280,6 +6347,107 @@ int Sys::get() { return *p; }
   EXPECT_THAT(ownerInvariantObligations(), testing::IsEmpty());
   EXPECT_THAT(withoutLocations(obligationsOf("Sys::get")),
               UnorderedElementsAre("null", "lifetime"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SystemCodeIsCodeUnderTheRoots) {
+  // Only `/sys` is a root. What clang calls a system header elsewhere (by
+  // the pragma, -isystem, or a line marker) is scored; a file under the
+  // root is system code however it is included, and so is an instantiation
+  // of its templates, while one of the scored code's templates is scored.
+  AST = tooling::buildASTFromCodeWithArgs(
+      R"cpp(
+#include "pragma.h"
+#include <isys.h>
+#include <near.h>
+#include "plain.h"
+struct Mine { int v; };
+int useSys(Mine *m) { return sysGet(m).v; }
+template <class T> T userGet(T *p) { return *p; }
+int useUser(int *p) { return userGet(p); }
+# 1 "/sys/marked.h" 3
+inline int viaLineMarker(int *p) { return *p; }
+)cpp",
+      {"-std=c++20", "-I/proj", "-isystem/proj/isys", "-isystem/sysfake",
+       "-I/sys"},
+      "input.cc", "clang-tool", std::make_shared<PCHContainerOperations>(),
+      tooling::getClangStripDependencyFileAdjuster(),
+      {{"/proj/pragma.h", "#pragma clang system_header\n"
+                          "inline int viaPragma(int *p) { return *p; }"},
+       {"/proj/isys/isys.h", "inline int viaIsystem(int *p) { return *p; }"},
+       {"/sysfake/near.h", "inline int nearRoot(int *p) { return *p; }"},
+       {"/sys/plain.h", "inline int underRoot(int *p) { return *p; }\n"
+                        "template <class T> T sysGet(T *p) { return *p; }"}});
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  for (StringRef Scored :
+       {"viaPragma", "viaIsystem", "nearRoot", "viaLineMarker", "userGet"})
+    EXPECT_THAT(withoutLocations(obligationsOf(Scored)),
+                UnorderedElementsAre("null", "lifetime=exported:0"))
+        << Scored.str();
+  EXPECT_THAT(obligationsOf("underRoot"), IsEmpty());
+  EXPECT_THAT(obligationsOf("sysGet"), IsEmpty());
+  // The translation unit records the roots once, resolved, in its marker;
+  // the other summaries do not.
+  const TranslationUnitFacts *TU = translationUnitFacts();
+  ASSERT_TRUE(TU);
+  ASSERT_EQ(TU->SystemRoots.size(), 1u);
+  EXPECT_TRUE(StringRef(TU->SystemRoots[0].Path).ends_with("sys"));
+  EXPECT_EQ(TU->SystemRoots[0].Kind, SystemRootKind::Given);
+  const UnsafetyScoreEntitySummary *S = summaryOf(declNamed("viaPragma"));
+  ASSERT_TRUE(S);
+  EXPECT_FALSE(S->TranslationUnit);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, TranslationUnitsWithOnlySystemCode) {
+  // A translation unit whose code is all system code still records its
+  // roots.
+  extract(R"cpp(
+# 1 "only.h" 3
+inline int sys(int *p) { return *p; }
+# 2 "input.cc" 2
+)cpp");
+  EXPECT_THAT(obligationsOf("sys"), IsEmpty());
+  const TranslationUnitFacts *TU = translationUnitFacts();
+  ASSERT_TRUE(TU);
+  EXPECT_EQ(TU->SystemRoots.size(), 1u);
+}
+
+TEST_F(UnsafetyScoreExtractorTest,
+       FunctionsSystemCodeDeclaresAndTheProjectDefines) {
+  // `/sys/lib.h` declares `libfn`, which the project defines: it is the
+  // project's at every call, before its definition as after. `Holder::set`
+  // it declares and this translation unit does not define may be defined by
+  // the link unit: its call is recorded as any, and what the model of the
+  // library charges at it (storing `p` in a global) only if the link unit
+  // does not define it.
+  AST = tooling::buildASTFromCodeWithArgs(
+      R"cpp(
+#include "lib.h"
+int before(int *q) { return libfn(q); }
+int libfn(int *p) { return p[3]; }
+int after(int *q) { return libfn(q); }
+Holder g;
+void keep(int *p) { g.set(p); }
+)cpp",
+      {"-std=c++20", "-I/sys"}, "input.cc", "clang-tool",
+      std::make_shared<PCHContainerOperations>(),
+      tooling::getClangStripDependencyFileAdjuster(),
+      {{"/sys/lib.h", "int libfn(int *p);\n"
+                      "struct Holder { int *P; void set(int *p); };"}});
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  EXPECT_THAT(
+      withoutLocations(obligationsOf("libfn")),
+      UnorderedElementsAre("null", "bounds=exported:0", "lifetime=exported:0"));
+  EXPECT_THAT(callsOf("before"), ElementsAre("direct:libfn@3:29 0:forwards=0"));
+  EXPECT_THAT(callsOf("after"), ElementsAre("direct:libfn@5:28 0:forwards=0"));
+  EXPECT_THAT(obligationsOf("keep"), IsEmpty());
+  EXPECT_THAT(unresolvedOf("keep"),
+              ElementsAre("Holder::set:escape@7:27=exported:0"));
 }
 
 } // namespace

@@ -25,8 +25,9 @@
 //    parameter it trusts or declares `_Nonnull` below the top level (`main`
 //    escapes to the runtime); what is read through a parameter of an
 //    Objective-C method is not trusted;
-//  - a value read through a member or returned by a function of a system
-//    header whose type only became `_Nonnull` by instantiating a template
+//  - a value read through a member or returned by a function of system code
+//    (UnsafetyScoreSystem.h) whose type only became `_Nonnull` by
+//    instantiating a template
 //    (`std::vector<int *_Nonnull>::operator[]`) is not: the library may store
 //    null without a conversion the score sees;
 //  - an object holding a `_Nonnull` pointer that is zero- or
@@ -88,9 +89,12 @@ class SourceManager;
 
 namespace ssaf {
 
+class SystemRoots;
+
 class NullabilityModel {
 public:
-  explicit NullabilityModel(ASTContext &Ctx);
+  /// What is in a system header is what \p Roots says is system code.
+  NullabilityModel(ASTContext &Ctx, const SystemRoots &Roots);
 
   /// The declarations with external linkage whose `_Nonnull` a value being
   /// non-null relies on, which another translation unit may see otherwise:
@@ -222,7 +226,7 @@ private:
   bool assumeRoots(const Expr *E, Assumptions &Assumes) const;
 
   ASTContext &Ctx;
-  const SourceManager &SM;
+  const SystemRoots &Roots;
   llvm::DenseMap<const ParmVarDecl *, bool> TrustedParams;
   llvm::DenseMap<const RecordDecl *, bool> HoldsNonNull;
   llvm::DenseMap<const CXXRecordDecl *, bool> LeavesNull;

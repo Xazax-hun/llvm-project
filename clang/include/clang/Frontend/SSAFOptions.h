@@ -56,6 +56,12 @@ public:
   /// Controlled by: --ssaf-transformation-report-file
   std::string TransformationReportFile;
 
+  /// Directories whose files the UnsafetyScore extractor trusts as system
+  /// code, in addition to those it derives from the compilation (the
+  /// sysroot, the compiler's builtin headers and its toolchain's libc++).
+  /// Controlled by: --ssaf-unsafety-system-root
+  std::vector<std::string> UnsafetySystemRoots;
+
   /// Show the list of available SSAF summary extractors and exit.
   /// Controlled by: --ssaf-list-extractors
   LLVM_PREFERRED_TYPE(bool)

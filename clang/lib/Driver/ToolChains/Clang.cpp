@@ -8218,6 +8218,7 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   Args.AddLastArg(CmdArgs, options::OPT__ssaf_compilation_unit_id);
   Args.AddLastArg(CmdArgs, options::OPT__ssaf_include_local_entities);
   Args.AddLastArg(CmdArgs, options::OPT__ssaf_no_extract_from_system_headers);
+  Args.AddAllArgs(CmdArgs, options::OPT__ssaf_unsafety_system_root);
   Args.AddLastArg(CmdArgs, options::OPT__ssaf_source_transformation);
   Args.AddLastArg(CmdArgs, options::OPT__ssaf_global_scope_analysis_result);
   Args.AddLastArg(CmdArgs, options::OPT__ssaf_link_unit_id);

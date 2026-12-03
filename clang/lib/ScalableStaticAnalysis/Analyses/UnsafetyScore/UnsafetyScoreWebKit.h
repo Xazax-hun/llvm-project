@@ -27,6 +27,7 @@ class FunctionDecl;
 namespace ssaf {
 struct CallArgument;
 struct Obligation;
+class SystemRoots;
 
 /// A dereference with a Lifetime obligation.
 struct Dereference {
@@ -99,10 +100,10 @@ struct Dereference {
 ///
 /// The obligation is recorded as suppressed instead if `[[clang::suppress]]`
 /// (WebKit's SUPPRESS_* macros) covers the dereference or another location
-/// the verdict relies on.
+/// the verdict relies on, outside system code (\p Roots).
 class SaferCppModel {
 public:
-  explicit SaferCppModel(ASTContext &Ctx);
+  SaferCppModel(ASTContext &Ctx, const SystemRoots &Roots);
   ~SaferCppModel();
 
   /// Records in \p O, the Lifetime obligation of \p D in the body of \p FD,

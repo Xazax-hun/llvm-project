@@ -309,6 +309,33 @@ ssaf::visibilityFromString(llvm::StringRef Name) {
       .Default(std::nullopt);
 }
 
+llvm::StringRef ssaf::toString(SystemRootKind K) {
+  switch (K) {
+  case SystemRootKind::Sysroot:
+    return "sysroot";
+  case SystemRootKind::Builtin:
+    return "builtin";
+  case SystemRootKind::ToolchainLibcxx:
+    return "toolchain-libcxx";
+  case SystemRootKind::Driver:
+    return "driver";
+  case SystemRootKind::Given:
+    return "given";
+  }
+  llvm_unreachable("unknown SystemRootKind");
+}
+
+std::optional<SystemRootKind>
+ssaf::systemRootKindFromString(llvm::StringRef Name) {
+  return llvm::StringSwitch<std::optional<SystemRootKind>>(Name)
+      .Case("sysroot", SystemRootKind::Sysroot)
+      .Case("builtin", SystemRootKind::Builtin)
+      .Case("toolchain-libcxx", SystemRootKind::ToolchainLibcxx)
+      .Case("driver", SystemRootKind::Driver)
+      .Case("given", SystemRootKind::Given)
+      .Default(std::nullopt);
+}
+
 //===----------------------------------------------------------------------===//
 // Merging copies
 //===----------------------------------------------------------------------===//
@@ -620,6 +647,8 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
   if (!Into.NameFile || (FromNameFile && *FromNameFile < *Into.NameFile))
     Into.NameFile = FromNameFile;
   Into.Internal |= From.Internal;
+  // TranslationUnit is that of a marker entity, which has internal linkage:
+  // each translation unit's is its own, never merged.
 
   Into.Files = std::move(Files.Files);
   Into.Obligations.clear();

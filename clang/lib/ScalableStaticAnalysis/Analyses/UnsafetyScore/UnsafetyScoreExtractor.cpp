@@ -18,6 +18,7 @@
 #include "UnsafetyScoreNullability.h"
 #include "UnsafetyScoreParameters.h"
 #include "UnsafetyScoreSafeBuffers.h"
+#include "UnsafetyScoreSystem.h"
 #include "UnsafetyScoreToolchain.h"
 #include "UnsafetyScoreWebKit.h"
 #include "clang/AST/ASTContext.h"
@@ -34,8 +35,11 @@
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Basic/TargetInfo.h"
+#include "clang/Lex/HeaderSearch.h"
 #include "clang/Lex/Lexer.h"
+#include "clang/Lex/Preprocessor.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityName.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/ExtractorRegistry.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/TUSummaryExtractor.h"
 #include "llvm/ADT/DenseMap.h"
@@ -45,6 +49,7 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/xxhash.h"
 #include <algorithm>
 #include <memory>
@@ -462,10 +467,10 @@ const Expr *getArgumentValue(const Expr *Arg) {
   return Arg;
 }
 
-/// Finds what code in system headers may call outside system headers.
+/// Finds what system code (see UnsafetyScoreSystem.h) may call outside it.
 class SystemCodeScanner {
 public:
-  explicit SystemCodeScanner(const SourceManager &SM) : SM(SM) {}
+  explicit SystemCodeScanner(const SystemRoots &Roots) : Roots(Roots) {}
 
   /// \returns the functions outside system headers that may export
   /// obligations (see mayExport) and that the function \p FD of a system
@@ -491,8 +496,18 @@ public:
     return Reached[FD] = std::move(Result);
   }
 
-  bool isSystem(const Decl *D) const {
-    return SM.isInSystemHeader(D->getLocation());
+  /// \returns whether \p D is system code, which is not scored but modeled
+  /// where it is used. Every "system header" and "system function" of the
+  /// extractor means this.
+  bool isSystem(const Decl *D) const { return Roots.isSystem(D); }
+
+  /// \returns whether \p FD, a function of system code, may be a function
+  /// of the project nonetheless: the translation unit has no definition of
+  /// it (SystemRoots::isDeclaredOnly), and it is not a builtin, implicit or
+  /// internal, which only the library or this translation unit may define.
+  bool mayBeDefinedElsewhere(const FunctionDecl &FD) const {
+    return !FD.isImplicit() && !FD.getBuiltinID() && FD.isExternallyVisible() &&
+           Roots.isDeclaredOnly(&FD);
   }
 
 private:
@@ -553,7 +568,7 @@ private:
     return Scanned[FD];
   }
 
-  const SourceManager &SM;
+  const SystemRoots &Roots;
   llvm::DenseMap<const FunctionDecl *, Edges> Scanned;
   llvm::DenseMap<const FunctionDecl *,
                  llvm::SmallVector<const FunctionDecl *, 4>>
@@ -852,9 +867,9 @@ public:
   }
 
   void collect(const NamedDecl *Contributor) {
-    // The standard library and other system headers are not the code being
+    // The standard library and other system code are not the code being
     // scored; their preconditions are charged where they are used.
-    if (SM.isInSystemHeader(Contributor->getLocation()))
+    if (System.isSystem(Contributor))
       return;
     // A local variable is charged in its enclosing function.
     if (const auto *VD = dyn_cast<VarDecl>(Contributor);
@@ -1527,6 +1542,15 @@ public:
     const auto *Op = dyn_cast<CXXOperatorCallExpr>(Call);
     SourceLocation Loc = Op ? Op->getOperatorLoc() : Call->getExprLoc();
     addArgumentConversions(Call);
+    // What the model of the library charges at the call of a system function
+    // the link unit may define is only charged if it does not (addCall).
+    const FunctionDecl *Direct = Call->getDirectCallee();
+    bool Library = Direct && !Call->getBuiltinCallee() &&
+                   System.isSystem(Direct) &&
+                   System.mayBeDefinedElsewhere(*Direct);
+    size_t LibraryBegin = Out.Obligations.size();
+    bool SavedInUnresolved = InUnresolved;
+    InUnresolved |= Library;
     addCallEscapes(Call);
     // A trivial assignment of a union member of class type makes it the
     // active member, as a built-in assignment does; so does constructing an
@@ -1540,9 +1564,12 @@ public:
         FD && Call->getNumArgs() && FD->isInStdNamespace() &&
         FD->getIdentifier() && FD->getName() == "construct_at")
       noteUnionConstruction(Call->getArg(0));
+    bool AddedBounds = addLibraryPrecondition(Call, Loc);
+    InUnresolved = SavedInUnresolved;
+    std::pair<size_t, size_t> LibraryCharges{
+        LibraryBegin, Library ? Out.Obligations.size() : LibraryBegin};
     std::optional<unsigned> Contract;
-    if (!addLibraryPrecondition(Call, Loc) &&
-        addSafeBuffersObligation(Call, Loc))
+    if (!AddedBounds && addSafeBuffersObligation(Call, Loc))
       Contract = contractOf(Call->getDirectCallee());
     // The callee is named to be called, not to take its address.
     CalleeReferences.insert(getCalleeReference(Call->getCallee()));
@@ -1555,7 +1582,7 @@ public:
                                                    ->IgnoreParens()
                                                    ->IgnoreImplicit()))
         CalledAtOnce.insert(L);
-    addCall(Call, Loc, Contract);
+    addCall(Call, Loc, Contract, LibraryCharges);
     return true;
   }
 
@@ -1579,11 +1606,23 @@ public:
       for (const Expr *Arg : Construct->arguments())
         addEscapes(Arg, QualType(), Arg->getExprLoc());
     addDefaultConstruction(Construct);
+    // As for a call (VisitCallExpr).
+    const CXXConstructorDecl *Ctor = getConstructorCalled(Construct);
+    bool Library =
+        Ctor && System.isSystem(Ctor) && System.mayBeDefinedElsewhere(*Ctor);
+    size_t LibraryBegin = Out.Obligations.size();
+    bool SavedInUnresolved = InUnresolved;
+    InUnresolved |= Library;
+    bool AddedBounds =
+        addLibraryPrecondition(Construct, Construct->getExprLoc());
+    InUnresolved = SavedInUnresolved;
+    std::pair<size_t, size_t> LibraryCharges{
+        LibraryBegin, Library ? Out.Obligations.size() : LibraryBegin};
     std::optional<unsigned> Contract;
-    if (!addLibraryPrecondition(Construct, Construct->getExprLoc()) &&
+    if (!AddedBounds &&
         addSafeBuffersObligation(Construct, Construct->getExprLoc()))
       Contract = contractOf(Construct->getConstructor());
-    addConstruction(Construct, Contract);
+    addConstruction(Construct, Contract, LibraryCharges);
     return true;
   }
 
@@ -3142,10 +3181,12 @@ private:
         Construct && Construct->getNumArgs() == 1 &&
         Construct->getConstructor()->isCopyOrMoveConstructor())
       return classifyPointee(Construct->getArg(0));
-    // An iterator a system function obtains from an object.
+    // An iterator a system function obtains from an object (not one the
+    // link unit may define, which may return anything).
     if (const auto *Call = dyn_cast<CallExpr>(E)) {
       const FunctionDecl *Callee = Call->getDirectCallee();
-      if (!Callee || !System.isSystem(Callee))
+      if (!Callee || !System.isSystem(Callee) ||
+          System.mayBeDefinedElsewhere(*Callee))
         return StoreTarget::Other;
       if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(Call)) {
         const Expr *Object = MCE->getImplicitObjectArgument();
@@ -4331,12 +4372,15 @@ private:
 
   /// Notes that \p Callee is called where no call is recorded: by implicit
   /// code, or as an implicit function (a defaulted assignment, say), which
-  /// has no summary, in which case it is what it calls.
+  /// has no summary, in which case it is what it calls. A system function
+  /// the link unit may define is both.
   void addImplicitCall(const FunctionDecl *Callee) {
-    if (System.isSystem(Callee) || Callee->isImplicit())
+    if (System.isSystem(Callee) || Callee->isImplicit()) {
       addSystemCall(Callee, {});
-    else
-      addAddressTaken(Callee);
+      if (!System.mayBeDefinedElsewhere(*Callee))
+        return;
+    }
+    addAddressTaken(Callee);
   }
 
   /// Notes the calls in \p S, implicit code that is not traversed (the calls
@@ -4400,8 +4444,14 @@ private:
 
   /// Records the call \p Call at \p Loc, whose contract obligation has the
   /// ordinal \p Contract. Objective-C message sends are not calls recorded.
+  /// The call of a system function the link unit may define is recorded as
+  /// that of any function (and modeled as a system function): the
+  /// obligations \p Library, [first, second) in Out.Obligations, which the
+  /// model of the library charges at the call, only apply if the link unit
+  /// does not define it (CallSite::IfUnresolved).
   void addCall(const CallExpr *Call, SourceLocation Loc,
-               std::optional<unsigned> Contract) {
+               std::optional<unsigned> Contract,
+               std::pair<size_t, size_t> Library) {
     if (Call->getBuiltinCallee() ||
         isa<CXXPseudoDestructorExpr>(Call->getCallee()->IgnoreParens()))
       return;
@@ -4411,16 +4461,19 @@ private:
     // The function whose parameters the arguments initialize.
     const FunctionDecl *Signature = Callee;
     CallKind Kind;
+    bool IsSystem = false;
     if (!Callee) {
       Kind = CallKind::Indirect;
     } else if (isTypeErasedCall(Callee)) {
       Kind = CallKind::Indirect;
       Callee = nullptr;
     } else {
-      if (System.isSystem(Callee)) {
+      IsSystem = System.isSystem(Callee);
+      if (IsSystem) {
         addSystemCall(Callee,
                       llvm::ArrayRef(Call->getArgs(), Call->getNumArgs()), Loc);
-        return;
+        if (!System.mayBeDefinedElsewhere(*Callee))
+          return;
       }
       // Functions without code of their own are not summarized: what they
       // call is called where no call shows it.
@@ -4430,8 +4483,10 @@ private:
       }
       Kind = isa<CXXOperatorCallExpr>(Call) ? CallKind::Operator
                                             : CallKind::Direct;
+      // The overrides of a system method are called where no call shows it
+      // (overridesSystemMethod).
       if (const auto *MD = dyn_cast<CXXMethodDecl>(Callee);
-          MD && MD->isVirtual())
+          MD && MD->isVirtual() && !IsSystem)
         Callee = resolveVirtual(Call, MD, Kind);
     }
 
@@ -4442,13 +4497,13 @@ private:
         Charged = getIndirectArguments(
             Call, Signature ? getArguments(Call, *Signature)
                             : getPendingIndirectArguments(Call));
-    } else if (mayBeUnresolved(*Callee)) {
+    } else if (!IsSystem && mayBeUnresolved(*Callee)) {
       Charged = getUnresolvedArguments(Call, *Signature);
     }
     // A call of a function that exports nothing, and may do nothing with its
     // arguments that is charged, does not matter.
     if (Kind != CallKind::Indirect && Kind != CallKind::Virtual && !Contract &&
-        !mayExport(Callee) &&
+        !mayExport(Callee) && Library.first == Library.second &&
         llvm::none_of(Charged, [&](const ChargedArgument &A) {
           return argumentLevels(A) != 0;
         }))
@@ -4466,7 +4521,7 @@ private:
       Pending.Args = getPendingIndirectArguments(Call);
     }
     addCallSiteWithArguments(Kind, Callee, Loc, Contract, std::move(Pending),
-                             Charged);
+                             Charged, Library);
   }
 
   /// \returns the arguments of the indirect call \p Call, matched with the
@@ -4489,12 +4544,18 @@ private:
   /// (addArgumentObligations): those of the caller for an indirect call,
   /// which no summary can say anything about; otherwise, the callee may have
   /// no definition in the link unit, those of the call, charged only if the
-  /// whole-program step finds none (CallSite::IfUnresolved).
+  /// whole-program step finds none (CallSite::IfUnresolved), as are those
+  /// \p Library the model of the library charged at the call of a system
+  /// function the link unit may define (see addCall). Unless the call is
+  /// recorded, those stay the contributor's.
   void addCallSiteWithArguments(CallKind Kind, const FunctionDecl *Callee,
                                 SourceLocation Loc,
                                 std::optional<unsigned> Contract,
                                 PendingCall Pending,
-                                llvm::ArrayRef<ChargedArgument> Charged) {
+                                llvm::ArrayRef<ChargedArgument> Charged,
+                                std::pair<size_t, size_t> Library = {0, 0}) {
+    assert((Charged.empty() || Library.first == Library.second) &&
+           "a system function is charged what the library model says");
     const Expr *Call = Pending.Call;
     size_t Before = PendingCalls.size();
     addCallSite(Kind, Callee, Loc, Contract, std::move(Pending));
@@ -4502,10 +4563,13 @@ private:
       addArgumentObligations(Call, Charged);
       return;
     }
-    // Obligations of an unresolved call only exist with the call.
-    if (PendingCalls.size() == Before || Charged.empty())
+    if (PendingCalls.size() == Before)
       return;
     PendingCall &Recorded = PendingCalls.back();
+    std::tie(Recorded.UnresolvedBegin, Recorded.UnresolvedEnd) = Library;
+    // Obligations of an unresolved call only exist with the call.
+    if (Charged.empty())
+      return;
     Recorded.UnresolvedBegin = Out.Obligations.size();
     bool Saved = InUnresolved;
     InUnresolved = true;
@@ -4537,22 +4601,32 @@ private:
     return MD;
   }
 
-  /// Records the construction \p Construct, whose contract obligation has the
-  /// ordinal \p Contract.
-  void addConstruction(const CXXConstructExpr *Construct,
-                       std::optional<unsigned> Contract) {
+  /// \returns the constructor \p Construct calls with its arguments: an
+  /// inheriting constructor passes them on to the one it inherits, which may
+  /// be of a system header, or implicit.
+  static const CXXConstructorDecl *
+  getConstructorCalled(const CXXConstructExpr *Construct) {
     const CXXConstructorDecl *Ctor = Construct->getConstructor();
-    // An inheriting constructor passes its arguments on to the one it
-    // inherits, which may be of a system header, or implicit.
     while (Ctor && Ctor->isInheritingConstructor())
       Ctor = Ctor->getInheritedConstructor().getConstructor();
+    return Ctor;
+  }
+
+  /// Records the construction \p Construct, whose contract obligation has the
+  /// ordinal \p Contract, as addCall records a call (with \p Library).
+  void addConstruction(const CXXConstructExpr *Construct,
+                       std::optional<unsigned> Contract,
+                       std::pair<size_t, size_t> Library) {
+    const CXXConstructorDecl *Ctor = getConstructorCalled(Construct);
     if (!Ctor)
       return;
-    if (System.isSystem(Ctor)) {
+    bool IsSystem = System.isSystem(Ctor);
+    if (IsSystem) {
       addSystemCall(
           Ctor, llvm::ArrayRef(Construct->getArgs(), Construct->getNumArgs()),
           Construct->getExprLoc());
-      return;
+      if (!System.mayBeDefinedElsewhere(*Ctor))
+        return;
     }
     if (Ctor->isImplicit()) {
       // An implicit constructor has no summary: its calls are made here.
@@ -4563,9 +4637,9 @@ private:
     if (Ctor->isTrivial())
       return;
     llvm::SmallVector<ChargedArgument, 4> Charged;
-    if (mayBeUnresolved(*Ctor))
+    if (!IsSystem && mayBeUnresolved(*Ctor))
       Charged = getUnresolvedArguments(Construct, *Ctor);
-    if (!Contract && !mayExport(Ctor) &&
+    if (!Contract && !mayExport(Ctor) && Library.first == Library.second &&
         llvm::none_of(Charged, [&](const ChargedArgument &A) {
           return argumentLevels(A) != 0;
         }))
@@ -4577,7 +4651,7 @@ private:
     Pending.Constructs = Construct;
     addCallSiteWithArguments(CallKind::Constructor, Ctor,
                              Construct->getExprLoc(), Contract,
-                             std::move(Pending), Charged);
+                             std::move(Pending), Charged, Library);
   }
 
   /// Records at the construction \p Outer the constructions the initializers
@@ -4599,8 +4673,11 @@ private:
           continue;
         if (const auto *Construct = dyn_cast<CXXConstructExpr>(S)) {
           const CXXConstructorDecl *Inner = Construct->getConstructor();
-          if (Inner && System.isSystem(Inner)) {
+          bool IsSystem = Inner && System.isSystem(Inner);
+          if (IsSystem)
             addSystemCall(Inner, {}, Loc);
+          if (IsSystem && !System.mayBeDefinedElsewhere(*Inner)) {
+            // Modeled as a system function only.
           } else if (Inner && Inner->isImplicit()) {
             if (!Inner->isTrivial())
               addImplicitConstructorCalls(Inner, Outer, Depth + 1);
@@ -5004,14 +5081,19 @@ private:
     return It->second = PathIt->second;
   }
 
-  /// \returns the path of the file \p FID, by real path when it is known.
+  /// \returns the path of the file \p FID, by real path when it is known:
+  /// that the file system resolves its name to (the file a virtual file
+  /// system overlay maps a made-up name to, say), or that the file manager
+  /// knows.
   llvm::StringRef getPath(FileID FID) {
     auto [It, Inserted] = Paths.try_emplace(FID);
     if (!Inserted)
       return It->second;
     SmallString<256> Path;
     if (OptionalFileEntryRef FE = SM.getFileEntryRefForID(FID)) {
-      Path = FE->getFileEntry().tryGetRealPathName();
+      if (SM.getFileManager().getVirtualFileSystem().getRealPath(FE->getName(),
+                                                                 Path))
+        Path = FE->getFileEntry().tryGetRealPathName();
       if (Path.empty()) {
         Path = FE->getName();
         llvm::sys::fs::make_absolute(Path);
@@ -5153,13 +5235,20 @@ public:
 
 private:
   void HandleTranslationUnit(ASTContext &Ctx) override {
+    const SourceManager &SM = Ctx.getSourceManager();
+    // The roots the compilation implies, and those the project trusts.
+    std::vector<SystemRoot> Derived;
+    if (const Preprocessor *PP = SummaryBuilder.getPreprocessor())
+      Derived = getDefaultSystemRoots(
+          PP->getHeaderSearchInfo().getHeaderSearchOpts(), SM.getFileManager());
+    SystemRoots Roots(SM, std::move(Derived), getOptions().UnsafetySystemRoots);
     TrapOracle Traps(Ctx, SummaryBuilder.getCodeGenOptions());
-    LibraryChecks Library(Ctx);
+    LibraryChecks Library(Ctx, Roots);
     SafeBuffersModel SafeBuffers(Ctx, SummaryBuilder.getPreprocessor());
     LifetimeSafetyModel Lifetimes(Ctx);
-    SaferCppModel SaferCpp(Ctx);
-    SystemCodeScanner System(Ctx.getSourceManager());
-    NullabilityModel Nullability(Ctx);
+    SaferCppModel SaferCpp(Ctx, Roots);
+    SystemCodeScanner System(Roots);
+    NullabilityModel Nullability(Ctx, Roots);
     IndirectionCounter Indirection(Ctx);
     extractAndAddSummaries(
         *this, SummaryBuilder, Ctx,
@@ -5175,8 +5264,18 @@ private:
           return Summary;
         },
         UnsafetyScoreEntitySummary::Name,
-        // System headers are not the code being scored.
-        /*ExtractFromSystemHeaders=*/false);
+        // System code is not the code being scored.
+        /*ExtractFromSystemHeaders=*/false,
+        [&](const Decl *D) { return Roots.isSystem(D); });
+    // What the translation unit records once, even if it has no contributor
+    // (all its code may be system code).
+    auto Marker = std::make_unique<UnsafetyScoreEntitySummary>();
+    Marker->TranslationUnit.emplace();
+    llvm::append_range(Marker->TranslationUnit->SystemRoots, Roots.roots());
+    SummaryBuilder.addSummary(
+        SummaryBuilder.addEntity(EntityName(TranslationUnitMarkerUSR, "", {}),
+                                 EntityLinkageType::Internal),
+        std::move(Marker));
   }
 };
 
