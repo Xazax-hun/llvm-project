@@ -52,6 +52,10 @@ NonNullResults analyzeNonNull(const FunctionDecl *FD,
                               llvm::ArrayRef<const Expr *> Values,
                               ASTContext &Ctx);
 
+/// \returns whether \p E designates (part of) a weak declaration, whose
+/// address may be null: `w`, `w.m`, `w.a[i]`.
+bool refersToWeak(const Expr *E);
+
 } // namespace ssaf
 } // namespace clang
 

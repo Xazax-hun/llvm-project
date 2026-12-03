@@ -754,9 +754,11 @@ int arrow(Ptr p, T *t) {
   return p->m + t->s;
 }
 )cpp");
-  // The overloaded `->` is accounted for by `Ptr`, and naming a static member
-  // through a pointer does not access the object.
-  EXPECT_THAT(obligationsOf("arrow"), ElementsAre("overflow@5:15"));
+  // The overloaded `->` only returns a pointer, which `p->m` dereferences;
+  // naming a static member through a pointer does not access the object.
+  EXPECT_THAT(obligationsOf("arrow"),
+              UnorderedElementsAre("overflow@5:15", "null@5:11",
+                                   "lifetime@5:11=opaque"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, GenericLambda) {
@@ -3579,6 +3581,281 @@ TEST(UnsafetyScoreSummaryMergeTest, ExportedCopies) {
   ASSERT_EQ(A.Obligations.size(), 1u);
   EXPECT_EQ(A.Obligations[0].Export, ExportKind::Opaque);
   EXPECT_EQ(A.Obligations[0].Param, 0u);
+}
+
+/// \returns how many of \p Obligations are of the category \p Category.
+size_t countOf(const std::vector<std::string> &Obligations,
+               StringRef Category) {
+  return llvm::count_if(Obligations, [&](const std::string &O) {
+    return StringRef(O).starts_with((Category + "@").str());
+  });
+}
+
+TEST_F(UnsafetyScoreExtractorTest, CastsAwayQualifiersOfArrays) {
+  extract(R"cpp(
+int arrays(const int (*cp)[4], const int (&ca)[4]) {
+  int (*a)[4] = const_cast<int (*)[4]>(cp);
+  int (&b)[4] = const_cast<int (&)[4]>(ca);
+  return (*a)[0] + b[0];
+}
+)cpp");
+  EXPECT_EQ(countOf(obligationsOf("arrays"), "cast"), 2u);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, AliasingRules) {
+  extract(R"cpp(
+namespace std { enum class byte : unsigned char {}; }
+long long *distinctTypes(long *p) { return reinterpret_cast<long long *>(p); }
+unsigned *signedness(int *p) { return reinterpret_cast<unsigned *>(p); }
+signed char *signedChar(float *p) {
+  return reinterpret_cast<signed char *>(p);
+}
+unsigned char *unsignedChar(float *p) {
+  return reinterpret_cast<unsigned char *>(p);
+}
+std::byte *bytes(float *p) { return reinterpret_cast<std::byte *>(p); }
+char32_t *characters(unsigned *p) { return reinterpret_cast<char32_t *>(p); }
+int *bitCastPointer(unsigned long v) { return __builtin_bit_cast(int *, v); }
+float bitCastFloat(int v) { return __builtin_bit_cast(float, v); }
+)cpp");
+  // Only `char`, `unsigned char` and `std::byte` may access any object, and
+  // the signed and unsigned variants of a type each other.
+  EXPECT_EQ(countOf(obligationsOf("distinctTypes"), "cast"), 1u);
+  EXPECT_EQ(countOf(obligationsOf("signedness"), "cast"), 0u);
+  EXPECT_EQ(countOf(obligationsOf("signedChar"), "cast"), 1u);
+  EXPECT_EQ(countOf(obligationsOf("unsignedChar"), "cast"), 0u);
+  EXPECT_EQ(countOf(obligationsOf("bytes"), "cast"), 0u);
+  EXPECT_EQ(countOf(obligationsOf("characters"), "cast"), 1u);
+  // A bit cast may make a pointer, but any bits are a float.
+  EXPECT_EQ(countOf(obligationsOf("bitCastPointer"), "cast"), 1u);
+  EXPECT_EQ(countOf(obligationsOf("bitCastFloat"), "cast"), 0u);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ImplicitCastsFromVoidPointerInC) {
+  AST = tooling::buildASTFromCodeWithArgs(R"c(
+int *fromVoid(void *p) { return p; }
+void *toVoid(int *p) { return p; }
+)c",
+                                          {"-std=c11"}, "input.c");
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  EXPECT_EQ(countOf(obligationsOf("fromVoid"), "cast"), 1u);
+  EXPECT_EQ(countOf(obligationsOf("toVoid"), "cast"), 0u);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, DivisionBySignedEnumeration) {
+  extract(R"cpp(
+enum E : int { Neg = -1 };
+int divide(int a, E e) { return a / e; }
+)cpp");
+  // INT_MIN / Neg overflows.
+  EXPECT_EQ(countOf(obligationsOf("divide"), "overflow"), 1u);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, WeakObjectsMayBeNull) {
+  extract(R"cpp(
+extern int wa[4] __attribute__((weak));
+struct S { int x; int a[4]; };
+extern S ws __attribute__((weak));
+int weakArray() { return wa[1]; }
+int weakMembers() {
+  int *p = &ws.x;
+  int *q = ws.a;
+  return *p + *q;
+}
+)cpp");
+  EXPECT_EQ(countOf(obligationsOf("weakArray"), "null"), 1u);
+  for (const std::string &O : obligationsOf("weakMembers"))
+    EXPECT_THAT(O, testing::Not(testing::HasSubstr("known-non-null")));
+  EXPECT_EQ(countOf(obligationsOf("weakMembers"), "null"), 2u);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullChecksAfterCatch) {
+  extract(R"cpp(
+void mayThrow();
+int caught(int *p) {
+  try {
+    mayThrow();
+    if (!p)
+      return 0;
+  } catch (...) {
+  }
+  return *p;
+}
+)cpp",
+          {"-std=c++20", "-fexceptions", "-fcxx-exceptions"});
+  // An exception may be caught before the check.
+  for (const std::string &O : obligationsOf("caught"))
+    EXPECT_THAT(O, testing::Not(testing::HasSubstr("known-non-null")));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyResultsOfAssignmentsAlias) {
+  extract(R"cpp(
+int assigned() {
+  int x = 1;
+  int *p = &x;
+  int **pp = &(p = &x);
+  { int y = 2; *pp = &y; }
+  return *p;
+}
+int incremented() {
+  int a[2] = {};
+  int *p = a;
+  int *&r = ++p;
+  { int y = 2; r = &y; }
+  return *p;
+}
+int assembly() {
+  int x = 0;
+  int *p = &x;
+  asm("" : : "r"(&x));
+  return *p;
+}
+)cpp",
+          LifetimeSafetyArgs);
+  // `*p` after the assignment through the alias.
+  EXPECT_THAT(lifetimes(obligationsOf("assigned")),
+              testing::Contains("lifetime@7:10"));
+  EXPECT_THAT(lifetimes(obligationsOf("incremented")),
+              testing::Contains("lifetime@14:10"));
+  EXPECT_NOT_PROVEN("assembly");
+}
+
+TEST_F(UnsafetyScoreExtractorTest, EndingsThroughMemberPointerCalls) {
+  extract(R"cpp(
+struct T { int m; };
+struct S { void kill(T &); };
+int boundMember(T *p, S s, void (S::*k)(T &)) { (s.*k)(*p); return p->m; }
+)cpp");
+  // `k` may end `*p`, through the reference it is given.
+  std::vector<std::string> Lifetimes = lifetimes(obligationsOf("boundMember"));
+  EXPECT_THAT(Lifetimes, testing::Not(IsEmpty()));
+  for (const std::string &O : Lifetimes)
+    EXPECT_THAT(O, testing::HasSubstr("opaque"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, EndingsThroughCopies) {
+  extract(R"cpp(
+struct [[gsl::Pointer(int)]] View { View(const int *p); const int *p; };
+void kill(View);
+int view(int *p) { View v(p); kill(v); return *p; }
+int byLambda(int *p) { [p]() { delete p; }(); return *p; }
+struct Plain { int v; };
+void observe(Plain);
+int plain(int *p) { observe(Plain{*p}); return *p; }
+)cpp");
+  // A copy of a view of the pointer, or a lambda capturing it, may end what
+  // it points to.
+  for (const char *Name : {"view", "byLambda"}) {
+    std::vector<std::string> Lifetimes = lifetimes(obligationsOf(Name));
+    EXPECT_THAT(Lifetimes, testing::Not(IsEmpty())) << Name;
+    for (const std::string &O : Lifetimes)
+      EXPECT_THAT(O, testing::HasSubstr("opaque")) << Name;
+  }
+  // A copy holding no pointer cannot.
+  for (const std::string &O : lifetimes(obligationsOf("plain")))
+    EXPECT_THAT(O, testing::HasSubstr("exported:0"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, WritesToParametersThroughOtherExpressions) {
+  extract(R"cpp(
+int conditional(int *p, int *q, bool c) { (c ? p : q) = nullptr; return *p; }
+int comma(int *p) { (0, p) = nullptr; return *p; }
+int reference(int *p) { int *&r = (p = p); r = nullptr; return *p; }
+int address(int *p) { int **pp = &(++p); *pp = nullptr; return *p; }
+)cpp");
+  // `p` may not be what the caller passed.
+  for (const char *Name : {"conditional", "comma", "reference", "address"})
+    for (const std::string &O : lifetimes(obligationsOf(Name)))
+      EXPECT_THAT(O, testing::Not(testing::HasSubstr("exported"))) << Name;
+}
+
+TEST_F(UnsafetyScoreExtractorTest, IndirectCallsSeePointersInPointees) {
+  extract(R"cpp(
+struct Box { int *p; };
+struct Deep { int *a[4]; };
+void viaPointer(void (*fp)(Box *), int *d) { Box b{d}; fp(&b); }
+void viaArray(void (*fp)(Deep), Deep d) { fp(d); }
+)cpp");
+  // The pointer passed, and the one in what it points to; the pointers in an
+  // array held by value.
+  EXPECT_THAT(callsOf("viaPointer"),
+              ElementsAre(testing::HasSubstr("unprotected=2")));
+  EXPECT_THAT(callsOf("viaArray"),
+              ElementsAre(testing::HasSubstr("unprotected=1")));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, InheritedSystemConstructors) {
+  extract(R"cpp(
+# 1 "system.h" 3
+namespace std {
+template <class F> struct holder {
+  template <class G> holder(G g) { g(nullptr); }
+};
+} // namespace std
+# 7 "input.cc"
+struct Fn { void operator()(int *) const; };
+struct Mine : std::holder<Fn> { using std::holder<Fn>::holder; };
+void inherit() { Mine m(Fn{}); }
+)cpp");
+  EXPECT_THAT(addressTakenOf("inherit"), ElementsAre("Fn::operator()"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LambdasInConstantInitializers) {
+  extract(R"cpp(
+constexpr auto fn = [](int *p) { return *p; };
+int (*fp)(int *) = fn;
+)cpp");
+  EXPECT_THAT(addressTakenOf("fn"),
+              ElementsAre(testing::HasSubstr("operator()")));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, RuntimeEntryPoints) {
+  extract(R"cpp(
+__attribute__((constructor)) static void init(int *p) { *p = 1; }
+__attribute__((destructor)) static void fini(int *p) { *p = 1; }
+)cpp");
+  EXPECT_THAT(addressTakenOf("init"), ElementsAre("init"));
+  EXPECT_THAT(addressTakenOf("fini"), ElementsAre("fini"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, PastedNamesHaveDistinctKeys) {
+  extract(R"cpp(
+#define PAIR(x) int a_##x(int *p) { return *p; } int b_##x(int *p) { return *p; }
+PAIR(1)
+)cpp");
+  const UnsafetyScoreEntitySummary *A = summaryOf(declNamed("a_1"));
+  const UnsafetyScoreEntitySummary *B = summaryOf(declNamed("b_1"));
+  ASSERT_TRUE(A && B && A->Definition && B->Definition);
+  EXPECT_NE(A->Definition->Expansion, B->Definition->Expansion);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ReadableNamesOfLocalTypes) {
+  extract(R"cpp(
+namespace { struct Tag {}; }
+namespace WTF {
+void f(Tag, int *p) { *p = 1; }
+template <class T> struct RefPtr {
+  T *p;
+  operator T *() { return &*p; }
+};
+} // namespace WTF
+int *use(WTF::RefPtr<int> r) { return r; }
+)cpp");
+  std::map<std::string, std::string> Names;
+  for (const auto &[Id, S] :
+       getData(Summary)[UnsafetyScoreEntitySummary::summaryName()]) {
+    const auto &U = static_cast<const UnsafetyScoreEntitySummary &>(*S);
+    Names[U.ReadableName] = U.Internal ? "internal" : "external";
+  }
+  // A function of a type of the translation unit is local to it; the type
+  // a conversion function converts to is not part of its name.
+  EXPECT_EQ(Names, (std::map<std::string, std::string>{
+                       {"WTF::f", "internal"},
+                       {"WTF::RefPtr::operator (conversion)", "external"},
+                       {"use", "external"}}));
 }
 
 } // namespace

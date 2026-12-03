@@ -24,6 +24,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "UnsafetyScoreLifetime.h"
+#include "UnsafetyScoreParameters.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
@@ -34,6 +35,7 @@
 #include "clang/AST/StmtCXX.h"
 #include "clang/AST/TypeLoc.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/Facts.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeSafety.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LoanPropagation.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/Loans.h"
@@ -115,6 +117,33 @@ bool mayEndThrough(QualType T) {
   }
 }
 
+/// \returns whether an object of type \p T may hold pointers (or references,
+/// or views): what a callee given it may end through them.
+bool mayHoldPointers(QualType T, const ASTContext &Ctx,
+                     llvm::SmallPtrSetImpl<const RecordDecl *> &Visited) {
+  T = Ctx.getBaseElementType(T);
+  if (T->isAnyPointerType() || T->isReferenceType() ||
+      T->isBlockPointerType() || T->isMemberPointerType() ||
+      lifetimes::isGslPointerType(T))
+    return true;
+  const RecordDecl *RD = T->getAsRecordDecl();
+  if (!RD)
+    return false;
+  RD = RD->getDefinition();
+  if (!RD)
+    return true;
+  if (!Visited.insert(RD).second)
+    return false;
+  if (llvm::any_of(RD->fields(), [&](const FieldDecl *F) {
+        return mayHoldPointers(F->getType(), Ctx, Visited);
+      }))
+    return true;
+  const auto *CRD = dyn_cast<CXXRecordDecl>(RD);
+  return CRD && llvm::any_of(CRD->bases(), [&](const CXXBaseSpecifier &B) {
+           return mayHoldPointers(B.getType(), Ctx, Visited);
+         });
+}
+
 /// \returns whether \p E computes a pointer from another by arithmetic.
 bool isPointerArithmetic(const Expr *E) {
   if (!E)
@@ -134,13 +163,16 @@ bool isPointerArithmetic(const Expr *E) {
 /// Looks at the code of a function (not of the lambdas and blocks in it,
 /// which are analyzed on their own, nor of default arguments, which cannot
 /// name its variables) for:
-///  - control flow the CFG does not model: exceptions, indirect gotos, `asm
-///    goto`, functions that return twice, coroutines;
+///  - control flow the CFG does not model: exceptions, indirect gotos,
+///    inline assembly (which may also do anything with its operands),
+///    functions that return twice, coroutines;
 ///  - the local pointer variables whose value only changes by an assignment
 ///    to them, which the analysis sees: every reference to them reads them,
-///    assigns them, or increments or decrements them. Taking their address,
-///    binding a reference to them, or capturing them by reference
-///    disqualifies them, as their value could then change through the alias;
+///    assigns them, or increments or decrements them, and the result of the
+///    assignment or increment is only read. Taking their address, binding a
+///    reference to them (or to the result of assigning them), or capturing
+///    them by reference disqualifies them, as their value could then change
+///    through the alias;
 ///  - the expressions designating objects whose lifetime an operation may
 ///    end, or whose storage it may reuse: arguments of calls through which a
 ///    non-const object is reachable, objects of non-const member calls,
@@ -165,7 +197,11 @@ public:
     bool EndsObject;
     /// The call or construction given the object, if the operation is one.
     const Expr *Call = nullptr;
-    /// Whether the callee is given a copy of the object, not the object.
+    /// Whether it is the object of a member call, which may end what it
+    /// holds pointers to even when the method is const.
+    bool IsObject = false;
+    /// Whether the callee is given a copy of it, through which it may only
+    /// end what the copy holds pointers to.
     bool ByValue = false;
   };
   llvm::SmallVector<Ending> Endings;
@@ -190,6 +226,10 @@ public:
   }
 
   // Parents are visited before their children.
+  bool VisitStmt(const Stmt *S) override {
+    noteUnaliasedResults(S, Unaliased);
+    return true;
+  }
   bool VisitImplicitCastExpr(const ImplicitCastExpr *ICE) override {
     if (ICE->getCastKind() == CK_LValueToRValue)
       allow(ICE->getSubExpr());
@@ -200,7 +240,8 @@ public:
     case BO_Assign:
     case BO_AddAssign:
     case BO_SubAssign:
-      allow(BO->getLHS());
+      if (resultIsUnaliased(BO))
+        allow(BO->getLHS());
       break;
     default:
       break;
@@ -208,7 +249,7 @@ public:
     return true;
   }
   bool VisitUnaryOperator(const UnaryOperator *UO) override {
-    if (UO->isIncrementDecrementOp())
+    if (UO->isIncrementDecrementOp() && resultIsUnaliased(UO))
       allow(UO->getSubExpr());
     return true;
   }
@@ -260,9 +301,7 @@ public:
   bool VisitIndirectGotoStmt(const IndirectGotoStmt *) override {
     return refuse();
   }
-  bool VisitGCCAsmStmt(const GCCAsmStmt *S) override {
-    return S->isAsmGoto() ? refuse() : true;
-  }
+  bool VisitAsmStmt(const AsmStmt *) override { return refuse(); }
   bool VisitCoroutineBodyStmt(const CoroutineBodyStmt *) override {
     return refuse();
   }
@@ -285,18 +324,20 @@ public:
     const auto *Method = dyn_cast_or_null<CXXMethodDecl>(Callee);
     if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(CE)) {
       if (const Expr *Object = MCE->getImplicitObjectArgument())
-        Endings.push_back({Object, !Method || !Method->isConst(), CE});
+        Endings.push_back({Object, !Method || !Method->isConst(), CE,
+                           /*IsObject=*/true});
     } else if (isa<CXXOperatorCallExpr>(CE) && Method && !Args.empty()) {
       // The object of an operator that is a member function is its first
       // argument; a static operator does not take it.
       if (Method->isImplicitObjectMemberFunction()) {
-        Endings.push_back({Args.front(), !Method->isConst(), CE});
+        Endings.push_back(
+            {Args.front(), !Method->isConst(), CE, /*IsObject=*/true});
         Args = Args.drop_front();
       } else if (Method->isStatic()) {
         Args = Args.drop_front();
       }
     }
-    addArguments(getPrototype(CE), Args, CE);
+    addArguments(getCalleePrototype(CE), Args, CE);
     return true;
   }
 
@@ -344,17 +385,10 @@ private:
     return true;
   }
 
-  static const FunctionProtoType *getPrototype(const CallExpr *CE) {
-    if (const FunctionDecl *Callee = CE->getDirectCallee())
-      return Callee->getType()->getAs<FunctionProtoType>();
-    QualType T = CE->getCallee()->getType();
-    if (const auto *P = T->getAs<PointerType>())
-      T = P->getPointeeType();
-    else if (const auto *B = T->getAs<BlockPointerType>())
-      T = B->getPointeeType();
-    else if (const auto *M = T->getAs<MemberPointerType>())
-      T = M->getPointeeType();
-    return T->getAs<FunctionProtoType>();
+  /// \returns whether the result of the assignment or increment \p E does
+  /// not designate what it changes afterwards.
+  bool resultIsUnaliased(const Expr *E) const {
+    return !E->isGLValue() || Unaliased.contains(E);
   }
 
   /// Records the arguments \p Args of \p Call, passed to the parameters of
@@ -367,11 +401,12 @@ private:
       // A variadic argument is passed by value.
       QualType T = Proto && I < Proto->getNumParams() ? Proto->getParamType(I)
                                                       : Arg->getType();
-      // What is passed by value, or through a non-const pointer or
-      // reference, may be ended; through a const one, only what it points
-      // to may be.
+      // What is passed by value (a view, an object holding pointers), or
+      // through a non-const pointer or reference, may be ended; through a
+      // const one, only what it points to may be.
       bool ByValue = !T->isReferenceType() && !T->isAnyPointerType();
-      Endings.push_back({Arg, ByValue || mayEndThrough(T), Call, ByValue});
+      Endings.push_back({Arg, ByValue || mayEndThrough(T), Call,
+                         /*IsObject=*/false, ByValue});
     }
   }
 
@@ -395,6 +430,7 @@ private:
   /// are.
   unsigned Nested = 0;
   llvm::DenseSet<const DeclRefExpr *> Allowed;
+  llvm::DenseSet<const Expr *> Unaliased;
 };
 
 /// Records what the analysis reports: the borrows it reports as dangling or
@@ -553,7 +589,7 @@ public:
     for (const ValueDecl *D : Scanner.CapturedByReference)
       Escaped.insert(D);
     for (const FunctionScanner::Ending &E : Scanner.Endings)
-      if (!addEnding(E.Object, E.EndsObject, E.Call, E.ByValue))
+      if (!addEnding(E.Object, E.EndsObject, E.Call))
         return false;
     // An argument is passed where it is used by the call.
     for (auto [I, Q] : llvm::enumerate(ArgumentQueries)) {
@@ -590,7 +626,7 @@ public:
         if (!SuccIn) {
           SuccIn = State;
           Worklist.enqueueBlock(Succ);
-        } else if (SuccIn->test(State)) {
+        } else if (!SuccIn->subsetOf(State)) {
           *SuccIn &= State;
           Worklist.enqueueBlock(Succ);
         }
@@ -729,7 +765,9 @@ private:
         FD.getASTContext().getBaseElementType(T)->getAsRecordDecl();
     if (!RD)
       return false;
-    if (RD->isUnion())
+    // What an incomplete class holds is not known.
+    RD = RD->getDefinition();
+    if (!RD || RD->isUnion())
       return true;
     auto [It, Inserted] = HasUnion.try_emplace(RD, false);
     if (!Inserted)
@@ -738,10 +776,9 @@ private:
       return containsUnion(F->getType());
     });
     if (const auto *CRD = dyn_cast<CXXRecordDecl>(RD); CRD && !Result)
-      if (const CXXRecordDecl *Def = CRD->getDefinition())
-        Result = llvm::any_of(Def->bases(), [&](const CXXBaseSpecifier &B) {
-          return containsUnion(B.getType());
-        });
+      Result = llvm::any_of(CRD->bases(), [&](const CXXBaseSpecifier &B) {
+        return containsUnion(B.getType());
+      });
     return HasUnion[RD] = Result;
   }
 
@@ -801,8 +838,7 @@ private:
   /// Makes the bases \p E may designate (or, unless \p EndsObject, the bases
   /// reachable through it) end where \p E is evaluated or used, by \p Call
   /// if it is given to one. \returns false if that point cannot be found.
-  bool addEnding(const Expr *E, bool EndsObject, const Expr *Call,
-                 bool ByValue) {
+  bool addEnding(const Expr *E, bool EndsObject, const Expr *Call) {
     bool Missing;
     OriginList *List = getExistingList(E, Missing);
     if (Missing)
@@ -817,10 +853,11 @@ private:
       auto It = HeldBases.find(L->getOuterOriginID());
       if (It == HeldBases.end())
         continue;
+      // The origins of a value given by value (a view) are those of what it
+      // points to, which the callee may end as well.
       for (Base B : It->second) {
         Ended.push_back({*getBaseIndex(B), Call});
-        // What the callee is given a copy of, it cannot end.
-        if (Call && !ByValue)
+        if (Call)
           EndedByArgument[Call].push_back({E, *getBaseIndex(B)});
       }
     }
@@ -1056,7 +1093,7 @@ private:
   /// The use facts of each expression.
   llvm::DenseMap<const Expr *, llvm::SmallVector<const Fact *, 1>> UseFacts;
   /// The bases each call may end through each of its arguments (or its
-  /// object), other than those it is given by value.
+  /// object).
   llvm::DenseMap<const Expr *,
                  llvm::SmallVector<std::pair<const Expr *, unsigned>, 2>>
       EndedByArgument;
@@ -1090,6 +1127,10 @@ bool mayBorrowLocal(const Expr *Arg, const FunctionDecl &FD) {
   if (const auto *DRE = dyn_cast<DeclRefExpr>(Arg))
     return isOwnAutomaticVariable(DRE->getDecl(), FD) &&
            !isa<ParmVarDecl>(DRE->getDecl());
+  if (const auto *ME = dyn_cast<MemberExpr>(Arg); ME && !ME->isArrow())
+    return mayBorrowLocal(ME->getBase(), FD);
+  if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(Arg))
+    return mayBorrowLocal(ASE->getBase(), FD);
   if (const auto *CO = dyn_cast<AbstractConditionalOperator>(Arg))
     return mayBorrowLocal(CO->getTrueExpr(), FD) ||
            mayBorrowLocal(CO->getFalseExpr(), FD);
@@ -1107,9 +1148,21 @@ std::vector<ObjectEnding> ssaf::findEndings(const FunctionDecl &FD) {
     return Result;
   FunctionScanner Scanner(FD);
   Scanner.TraverseDecl(&FD);
-  for (const FunctionScanner::Ending &E : Scanner.Endings)
-    if (E.EndsObject && !E.ByValue)
-      Result.push_back({E.Object});
+  for (const FunctionScanner::Ending &E : Scanner.Endings) {
+    // A copy, or an object a const method is called on, may still hold
+    // pointers to what it was made from.
+    if (E.ByValue || (E.IsObject && !E.EndsObject)) {
+      QualType T = E.Object->getType();
+      if (E.IsObject && T->isPointerType())
+        T = T->getPointeeType();
+      llvm::SmallPtrSet<const RecordDecl *, 4> Visited;
+      if (!mayHoldPointers(T, FD.getASTContext(), Visited))
+        continue;
+    } else if (!E.EndsObject) {
+      continue;
+    }
+    Result.push_back({E.Object});
+  }
   for (const Expr *E : Scanner.Deletions)
     Result.push_back({E});
   return Result;
