@@ -132,9 +132,18 @@ private:
   /// \param Summary The TU summary whose data is being merged.
   /// \param EntityResolutionTable Map from TU EntityIds to LU EntityIds.
   /// \returns Pointers to each EntitySummaryEncoding successfully merged.
+  /// The summary of an entity with External linkage that an earlier
+  /// translation unit has a summary for too.
+  struct Duplicate {
+    SummaryName Name;
+    EntitySummaryEncoding *Into;
+    std::unique_ptr<EntitySummaryEncoding> From;
+  };
+
   std::vector<EntitySummaryEncoding *>
   merge(TUSummaryEncoding &Summary,
-        const std::map<EntityId, EntityId> &EntityResolutionTable);
+        const std::map<EntityId, EntityId> &EntityResolutionTable,
+        std::vector<Duplicate> &Duplicates);
 
   /// Patches EntityId references in merged summary data.
   ///
@@ -143,6 +152,12 @@ private:
   /// \returns Error if patching any encoding fails, success otherwise.
   llvm::Error patch(const std::vector<EntitySummaryEncoding *> &PatchTargets,
                     const std::map<EntityId, EntityId> &EntityResolutionTable);
+
+  /// Merges the \p Duplicates into the summaries kept for their entities,
+  /// once patched (see EntitySummaryMerger).
+  llvm::Error
+  mergeDuplicates(std::vector<Duplicate> &Duplicates,
+                  const std::map<EntityId, EntityId> &EntityResolutionTable);
 };
 
 } // namespace clang::ssaf

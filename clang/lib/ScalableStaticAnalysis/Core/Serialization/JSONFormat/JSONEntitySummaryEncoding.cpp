@@ -8,6 +8,8 @@
 
 #include "JSONEntitySummaryEncoding.h"
 #include "JSONFormatImpl.h"
+#include "clang/ScalableStaticAnalysis/Core/EntityLinker/EntitySummaryMerger.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityIdTable.h"
 
 namespace clang::ssaf {
 
@@ -81,6 +83,41 @@ llvm::Error JSONEntitySummaryEncoding::patchValue(
 llvm::Error JSONEntitySummaryEncoding::patch(
     const std::map<EntityId, EntityId> &EntityResolutionTable) {
   return patchValue(Data, EntityResolutionTable);
+}
+
+llvm::Error JSONEntitySummaryEncoding::merge(const SummaryName &Name,
+                                             EntitySummaryEncoding &Other) {
+  std::unique_ptr<EntitySummaryMerger> Merger =
+      makeEntitySummaryMerger(Name.str());
+  if (!Merger)
+    return llvm::Error::success();
+
+  // Every encoding a JSONFormat reads is a JSONEntitySummaryEncoding.
+  auto &OtherJSON = static_cast<JSONEntitySummaryEncoding &>(Other);
+  const llvm::json::Object *IntoObj = Data.getAsObject();
+  const llvm::json::Object *FromObj = OtherJSON.Data.getAsObject();
+  if (!IntoObj || !FromObj)
+    return ErrorBuilder::create(std::errc::invalid_argument,
+                                "cannot merge '{0}' summaries that are not "
+                                "JSON objects",
+                                Name)
+        .build();
+
+  // The summaries refer to entities by id only, so no table is needed.
+  static const JSONFormat Format;
+  EntityIdTable Unused;
+  auto Into = Format.entitySummaryFromJSON(Name, *IntoObj, Unused);
+  if (!Into)
+    return Into.takeError();
+  auto From = Format.entitySummaryFromJSON(Name, *FromObj, Unused);
+  if (!From)
+    return From.takeError();
+  Merger->merge(**Into, **From);
+  auto Merged = Format.entitySummaryToJSON(Name, **Into);
+  if (!Merged)
+    return Merged.takeError();
+  Data = std::move(*Merged);
+  return llvm::Error::success();
 }
 
 } // namespace clang::ssaf

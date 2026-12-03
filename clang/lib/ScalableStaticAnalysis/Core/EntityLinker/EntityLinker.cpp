@@ -137,7 +137,8 @@ EntityLinker::resolve(const TUSummaryEncoding &Summary) {
 
 std::vector<EntitySummaryEncoding *>
 EntityLinker::merge(TUSummaryEncoding &Summary,
-                    const std::map<EntityId, EntityId> &EntityResolutionTable) {
+                    const std::map<EntityId, EntityId> &EntityResolutionTable,
+                    std::vector<Duplicate> &Duplicates) {
   std::vector<EntitySummaryEncoding *> PatchTargets;
 
   for (auto &[SN, DataMap] : Summary.Data) {
@@ -174,6 +175,7 @@ EntityLinker::merge(TUSummaryEncoding &Summary,
         // TODO: Insertion is expected to fail for duplicate occurrences of
         // `External` linkage entities. Report these cases in a "debug" mode to
         // help debug potential ODR violations.
+        Duplicates.push_back({SN, It->second.get(), std::move(ES)});
       }
     }
   }
@@ -190,6 +192,18 @@ EntityLinker::patch(const std::vector<EntitySummaryEncoding *> &PatchTargets,
     if (auto Err = PatchTarget->patch(EntityResolutionTable)) {
       return Err;
     }
+  }
+  return llvm::Error::success();
+}
+
+llvm::Error EntityLinker::mergeDuplicates(
+    std::vector<Duplicate> &Duplicates,
+    const std::map<EntityId, EntityId> &EntityResolutionTable) {
+  for (Duplicate &D : Duplicates) {
+    if (auto Err = D.From->patch(EntityResolutionTable))
+      return Err;
+    if (auto Err = D.Into->merge(D.Name, *D.From))
+      return Err;
   }
   return llvm::Error::success();
 }
@@ -224,8 +238,11 @@ llvm::Error EntityLinker::link(std::unique_ptr<TUSummaryEncoding> Summary) {
   TUSummaryEncoding &SummaryRef = *Summary;
 
   auto EntityResolutionTable = resolve(SummaryRef);
-  auto PatchTargets = merge(SummaryRef, EntityResolutionTable);
-  return patch(PatchTargets, EntityResolutionTable);
+  std::vector<Duplicate> Duplicates;
+  auto PatchTargets = merge(SummaryRef, EntityResolutionTable, Duplicates);
+  if (auto Err = patch(PatchTargets, EntityResolutionTable))
+    return Err;
+  return mergeDuplicates(Duplicates, EntityResolutionTable);
 }
 
 llvm::Error EntityLinker::link(std::unique_ptr<StaticLibrary> Library) {
