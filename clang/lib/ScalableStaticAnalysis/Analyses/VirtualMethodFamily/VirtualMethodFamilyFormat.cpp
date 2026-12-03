@@ -32,6 +32,8 @@ constexpr llvm::StringLiteral KeyOverriddenMethods = "overridden_methods";
 constexpr llvm::StringLiteral KeyRetAndParamFamilyIds = "families";
 constexpr llvm::StringLiteral KeyParamId = "pid";
 constexpr llvm::StringLiteral KeyFamilyId = "fid";
+constexpr llvm::StringLiteral KeyMethodFamilies = "method_families";
+constexpr llvm::StringLiteral KeyMethodId = "mid";
 } // namespace
 
 static Array entityIdVectorToJSON(const std::vector<EntityId> &Ids,
@@ -126,6 +128,17 @@ static Object serializeVirtualMethodFamilyAnalysisResult(
 
   Object Out;
   Out[KeyRetAndParamFamilyIds] = std::move(FamilyDataArr);
+
+  // Sorted, so that the output does not depend on the hash order.
+  std::vector<std::pair<EntityId, EntityId>> Methods(R.MethodFamilies.begin(),
+                                                     R.MethodFamilies.end());
+  llvm::sort(Methods, llvm::less_first());
+  Array MethodArr;
+  for (const auto &[MethodId, FamilyId] : Methods)
+    MethodArr.push_back(Object{{KeyMethodId, IdToJSON(MethodId)},
+                               {KeyFamilyId, IdToJSON(FamilyId)}});
+  if (!MethodArr.empty())
+    Out[KeyMethodFamilies] = std::move(MethodArr);
   return Out;
 }
 
@@ -156,6 +169,25 @@ deserializeVirtualMethodFamilyAnalysisResult(
     if (!FamilyId)
       return FamilyId.takeError();
     Result->RetAndParamData.insert({*ParamId, *FamilyId});
+  }
+
+  // Tolerant: absent key means no method families.
+  if (const Array *MethodArr = Obj.getArray(KeyMethodFamilies)) {
+    for (const auto &V : *MethodArr) {
+      const Object *Item = V.getAsObject();
+      const Object *MethodObj = Item ? Item->getObject(KeyMethodId) : nullptr;
+      const Object *FamilyObj = Item ? Item->getObject(KeyFamilyId) : nullptr;
+      if (!MethodObj || !FamilyObj)
+        return makeSawButExpectedError(V, "an object with fields {'%s', '%s'}",
+                                       KeyMethodId.data(), KeyFamilyId.data());
+      auto MethodId = IdFromJSON(*MethodObj);
+      if (!MethodId)
+        return MethodId.takeError();
+      auto FamilyId = IdFromJSON(*FamilyObj);
+      if (!FamilyId)
+        return FamilyId.takeError();
+      Result->MethodFamilies.insert({*MethodId, *FamilyId});
+    }
   }
   return std::move(Result);
 }

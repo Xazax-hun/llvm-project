@@ -55,6 +55,8 @@ private:
                                                const VirtualMethodSummary &RHS);
 
   MethodFamilyUnionFind Family;
+  /// The override families of the methods themselves.
+  MethodFamilyUnionFind Methods;
   std::map<EntityId, const VirtualMethodSummary *> Data;
 };
 } // namespace
@@ -99,8 +101,10 @@ void VirtualMethodFamilyAnalysis::unionParamsAndReturnEntitiesInSummaries(
 }
 
 void VirtualMethodFamilyAnalysis::groupParamsAndReturnEntities() {
-  for (const VirtualMethodSummary *CurrSum : llvm::make_second_range(Data)) {
+  for (const auto &[Method, CurrSum] : Data) {
+    Methods.find(Method);
     for (EntityId OverriddenMethodId : CurrSum->OverriddenMethods) {
+      Methods.unionSets(Method, OverriddenMethodId);
       auto BaseSumIt = Data.find(OverriddenMethodId);
       assert(BaseSumIt != Data.end());
       const VirtualMethodSummary &BaseSum = *BaseSumIt->second;
@@ -115,6 +119,8 @@ llvm::Error VirtualMethodFamilyAnalysis::finalize() {
   auto &R = getResult();
   for (EntityId E : Family.keys())
     R.RetAndParamData.insert({E, Family.find(E)});
+  for (EntityId M : Methods.keys())
+    R.MethodFamilies.insert({M, Methods.find(M)});
   return llvm::Error::success();
 }
 
@@ -163,6 +169,15 @@ llvm::raw_ostream &operator<<(llvm::raw_ostream &OS,
              [](const Entry &L, const Entry &R) { return L.first < R.first; });
 
   OS << "{\n";
+  for (const auto &[Id, FamilyId] : Entries)
+    OS << "  " << Id << " -> " << FamilyId << "\n";
+  OS << "}";
+  if (R.MethodFamilies.empty())
+    return OS;
+  Entries.assign(R.MethodFamilies.begin(), R.MethodFamilies.end());
+  llvm::sort(Entries,
+             [](const Entry &L, const Entry &R) { return L.first < R.first; });
+  OS << " methods {\n";
   for (const auto &[Id, FamilyId] : Entries)
     OS << "  " << Id << " -> " << FamilyId << "\n";
   return OS << "}";
