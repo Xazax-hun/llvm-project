@@ -1293,16 +1293,28 @@ struct WithInit {
 
 TEST_F(UnsafetyScoreExtractorTest, SafeBuffersInGenericLambdas) {
   extract((LibcDecls + R"cpp(
+[[clang::unsafe_buffer_usage]] void legacy(char *);
 void generic(char *d, const char *s) {
-  auto g = [](char *x, auto y) { memcpy(x, y, 1); };
+  auto g = [](char *x, auto y) {
+    memcpy(x, y, 1);
+    legacy(x);
+    [&] { strcpy(x, y); }();
+  };
   g(d, s);
 }
 )cpp")
               .str());
-  // FIXME: The analysis analyzes a lambda in a function only with the
-  // function, which has the body of a generic lambda's template rather than
-  // of its specializations, so the call to `memcpy` is not charged.
-  EXPECT_THAT(obligationsOf("operator()"), IsEmpty());
+  // The analysis analyzes a lambda in a function only with the function,
+  // which has the body of a generic lambda's template rather than of its
+  // specializations, so what it may report there is charged anyway.
+  using namespace ast_matchers;
+  std::vector<std::string> All;
+  for (const auto &M : match(cxxMethodDecl(hasName("operator()")).bind("m"),
+                             AST->getASTContext()))
+    for (std::string &O : obligationsOf(M.getNodeAs<CXXMethodDecl>("m")))
+      All.push_back(std::move(O));
+  EXPECT_THAT(
+      All, UnorderedElementsAre("bounds@12:5", "bounds@13:5", "bounds@14:11"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NoLibcCallsInC) {
@@ -4163,6 +4175,73 @@ int rev(std::reverse_iterator<std::__bounded_iter<int>> r,
   // An adaptor checks what the iterator it adapts checks.
   EXPECT_THAT(Bounds("rev"),
               UnorderedElementsAre("bounds@14:66=hardening", "bounds@14:71"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, WebKitGuardiansReachedOtherwise) {
+  extract(std::string(WebKitMocks) + R"cpp(
+int capturedByReference() {
+  RefPtr<Node> g = getNode();
+  auto kill = [&g] { g = RefPtr<Node>(nullptr); };
+  {
+    Node *p = g.get();
+    kill();
+    return p->x;
+  }
+}
+int aliasedByAssignment() {
+  RefPtr<Node> g = getNode();
+  RefPtr<Node> *gp = &(g = g);
+  {
+    Node *p = g.get();
+    *gp = RefPtr<Node>(nullptr);
+    return p->x;
+  }
+}
+int rawAliasedByAssignment() {
+  RefPtr<Node> g = getNode();
+  {
+    Node *p = g.get();
+    Node *&r = (p = g.get());
+    r = getNode();
+    return p->x;
+  }
+}
+)cpp");
+  // A lambda, or what the result of an assignment is bound to, may change
+  // the variables behind the checker's back.
+  for (const char *Name :
+       {"capturedByReference", "aliasedByAssignment", "rawAliasedByAssignment"})
+    for (const std::string &O : obligationsOf(Name))
+      EXPECT_THAT(O, testing::Not(testing::HasSubstr("webkit"))) << Name;
+}
+
+TEST_F(UnsafetyScoreExtractorTest, WebKitIndirectCallsTheCheckerSkips) {
+  extract(std::string(WebKitMocks) + R"cpp(
+using Fn = void (*)(Node *);
+Fn getFn();
+extern Fn table[2];
+void viaVariable(Fn fp) { fp(getNode()); }
+void viaCall() { getFn()(getNode()); }
+void viaElement() { table[0](getNode()); }
+void viaConditional(Fn a, Fn b, bool c) { (c ? a : b)(getNode()); }
+)cpp");
+  // The checker reports the argument of a call through a variable, but
+  // does not look at the others.
+  EXPECT_THAT(callsOf("viaVariable"),
+              ElementsAre(testing::HasSubstr("if:webkit-ref-counted")));
+  for (const char *Name : {"viaCall", "viaElement", "viaConditional"})
+    for (const std::string &C : callsOf(Name))
+      EXPECT_THAT(C, testing::Not(testing::HasSubstr("webkit"))) << Name;
+}
+
+TEST_F(UnsafetyScoreExtractorTest, WebKitSuppressionsWithSeveralAttributes) {
+  extract(std::string(WebKitMocks) + R"cpp(
+[[clang::suppress("type")]] [[clang::suppress]] void both() {
+  getNode()->update();
+}
+)cpp");
+  EXPECT_THAT(withoutLocations(obligationsOf("both")),
+              ElementsAre("null", "lifetime?suppressed-if:webkit-ref-counted"));
 }
 
 } // namespace

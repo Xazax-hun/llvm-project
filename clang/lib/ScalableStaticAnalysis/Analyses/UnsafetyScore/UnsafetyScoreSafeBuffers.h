@@ -52,7 +52,8 @@ public:
 
   /// Makes sure the operations of \p D, a function, block, variable or field,
   /// are reported. The analysis runs at most once per declaration, and a
-  /// lambda in a function is analyzed with the function.
+  /// lambda in a function is analyzed with the function, except in the
+  /// specialization of a generic lambda, which it does not analyze.
   void analyze(const Decl *D);
 
   /// \returns the report about \p S, or null if the model does not consider
@@ -67,6 +68,12 @@ private:
   /// \returns whether Sema runs the analysis on \p D to warn, so that an
   /// opt-out region in it may suppress a warning.
   bool semaWarnsIn(const Decl *D) const;
+
+  /// Reports, in the body of \p D that the analysis does not see, the calls
+  /// and constructions it may report: of functions annotated
+  /// `[[clang::unsafe_buffer_usage]]`, and of functions that may be of the C
+  /// library.
+  void reportConservatively(const Decl *D);
 
   ASTContext &Ctx;
   const Preprocessor *PP;

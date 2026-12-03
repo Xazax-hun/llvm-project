@@ -129,6 +129,8 @@ void runLifetimeSafetyAnalysis(AnalysisDeclContext &AC,
                                LifetimeSafetyStats &Stats, bool CollectStats) {
   internal::LifetimeSafetyAnalysis Analysis(AC, SemaHelper, LSOpts);
   Analysis.run();
+  // FIXME: run() skips functions with large CFGs, which have no fact manager
+  // (getFactManager() asserts hasRun(), and dereferences null otherwise).
   if (CollectStats)
     collectLifetimeStats(AC, Analysis.getFactManager().getOriginMgr(), Stats);
 }
