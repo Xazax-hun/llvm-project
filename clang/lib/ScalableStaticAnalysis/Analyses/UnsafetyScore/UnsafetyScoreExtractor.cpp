@@ -73,7 +73,7 @@ bool isThis(const Expr *E) {
 bool isChargedOverloadedArrow(const Expr *E) {
   const auto *Call = dyn_cast<CXXOperatorCallExpr>(E->IgnoreParenImpCasts());
   return Call && Call->getOperator() == OO_Arrow &&
-         getLibraryPrecondition(Call);
+         !getLibraryPrecondition(Call).empty();
 }
 
 /// \returns whether evaluating \p VD's initializer is guaranteed to happen at
@@ -962,7 +962,7 @@ public:
     // arithmetic conversions.
     QualType Computation = BO->getType();
     if (BO->isAssignmentOp())
-      LoadedOrStored.insert(LHS->IgnoreParens());
+      noteAccess(LHS);
     if (BO->getOpcode() == BO_Assign)
       noteUnionWrite(LHS);
     if (const auto *CAO = dyn_cast<CompoundAssignOperator>(BO)) {
@@ -1022,15 +1022,22 @@ public:
     case BO_Shr:
     case BO_ShlAssign:
     case BO_ShrAssign:
-      if (Computation->isIntegerType() && mayShiftBadly(BO, Computation))
-        // -fwrapv drops the check of the shifted value.
+      if (Computation->isIntegerType() && mayShiftBadly(BO, Computation)) {
+        // Only a signed left shift before C++20 checks the shifted value,
+        // which -fwrapv drops.
+        bool ChecksBase =
+            (BO->getOpcode() == BO_Shl || BO->getOpcode() == BO_ShlAssign) &&
+            Computation->isSignedIntegerType() &&
+            !Ctx.getLangOpts().CPlusPlus20;
+        SanitizerMask Kinds = SanitizerKind::ShiftExponent;
+        if (ChecksBase)
+          Kinds |= SanitizerKind::ShiftBase;
         add(ObligationCategory::Shift, Loc,
-            !Ctx.getLangOpts().isSignedOverflowDefined() &&
-                    trappedBy(SanitizerKind::ShiftBase |
-                                  SanitizerKind::ShiftExponent,
-                              Loc)
+            !(ChecksBase && Ctx.getLangOpts().isSignedOverflowDefined()) &&
+                    trappedBy(Kinds, Loc)
                 ? Mechanism::Sanitizer
                 : Mechanism::None);
+      }
       break;
     case BO_PtrMemI:
       if (!isThis(LHS))
@@ -1061,9 +1068,11 @@ public:
     Mechanism Bounds = indexesWithinArray(Base, E->getIdx(), /*Negate=*/false);
     // The bounds sanitizer checks indexing into an array of known size where
     // the element is loaded or stored (elsewhere it allows one past the
-    // end), but not into one that may be a flexible array member.
+    // end), but not into one that may be a flexible array member. Code
+    // generation only sees that the element is accessed when the subscript
+    // is not parenthesized; nor does it for the operand of `++` and `--`.
     if (Bounds == Mechanism::None && arrayTypeOf(Base) &&
-        LoadedOrStored.contains(E) &&
+        AccessedDirectly.contains(E) &&
         !Base->IgnoreParenImpCasts()->isFlexibleArrayMemberLike(
             Ctx, Ctx.getLangOpts().getStrictFlexArraysLevel()) &&
         trappedBy(SanitizerKind::ArrayBounds, Loc))
@@ -1085,7 +1094,10 @@ public:
     noteFunctionReference(E);
     addUnionRead(E);
     if (!E->isArrow()) {
-      LoadedOrStored.insert(Base->IgnoreParens());
+      // Code generation checks the base of a field access, but not that of
+      // a static member, nor the object of a method call.
+      if (IsField)
+        noteAccess(Base);
       return true;
     }
     if ((IsField || (Method && Method->isInstance())) &&
@@ -1170,7 +1182,7 @@ public:
 
   bool VisitCastExpr(const CastExpr *CE) override {
     if (CE->getCastKind() == CK_LValueToRValue)
-      LoadedOrStored.insert(CE->getSubExpr()->IgnoreParens());
+      noteAccess(CE->getSubExpr());
     if (CE->getCastKind() == CK_FloatingToIntegral)
       addConversion(CE->getExprLoc());
     // In C, a `void *` converts to any object pointer implicitly, as
@@ -1208,6 +1220,13 @@ public:
   }
 
 private:
+  /// Notes that the glvalue \p E is loaded or stored, which code generation
+  /// checks.
+  void noteAccess(const Expr *E) {
+    LoadedOrStored.insert(E->IgnoreParens());
+    AccessedDirectly.insert(E);
+  }
+
   void addCast(const CastExpr *CE) {
     if (add(ObligationCategory::Cast, CE->getExprLoc()))
       CastObligations.push_back({CE, Out.Obligations.size() - 1});
@@ -1299,26 +1318,26 @@ private:
                                   BO->getOpcode() == BO_SubAssign);
   }
 
-  /// Adds the obligation of \p E if it uses a standard library operation
-  /// with a precondition.
+  /// Adds the obligations of \p E if it uses a standard library operation
+  /// with preconditions.
   /// \returns whether it added a Bounds obligation.
   bool addLibraryPrecondition(const Expr *E, SourceLocation Loc) {
-    std::optional<LibraryPrecondition> Pre = getLibraryPrecondition(E);
-    if (!Pre)
-      return false;
-    if (Pre->Category != ObligationCategory::Bounds) {
-      add(Pre->Category, Loc,
-          Pre->Checkable && Library.stopsOnViolation(Pre->Callee)
-              ? Mechanism::Hardening
-              : Mechanism::None);
-      return false;
+    bool AddedBounds = false;
+    for (const LibraryPrecondition &Pre : getLibraryPrecondition(E)) {
+      Mechanism By = Mechanism::None;
+      if (Pre.Category == ObligationCategory::Bounds)
+        By = stdArrayIndexWithinBounds(E);
+      if (By == Mechanism::None && Pre.Checkable &&
+          Library.stopsOnViolation(Pre.Callee))
+        By = Mechanism::Hardening;
+      if (Pre.Category != ObligationCategory::Bounds) {
+        add(Pre.Category, Loc, By);
+        continue;
+      }
+      addBounds(E, Loc, By);
+      AddedBounds = true;
     }
-    Mechanism By = stdArrayIndexWithinBounds(E);
-    if (By == Mechanism::None && Pre->Checkable &&
-        Library.stopsOnViolation(Pre->Callee))
-      By = Mechanism::Hardening;
-    addBounds(E, Loc, By);
-    return true;
+    return AddedBounds;
   }
 
   /// Adds the Bounds obligation of \p E at \p Loc if the Safe Buffers model
@@ -2038,10 +2057,6 @@ private:
                : Mechanism::None;
   }
 
-  static StringRef getStdClassName(const CXXRecordDecl *RD) {
-    return RD->isInStdNamespace() && RD->getIdentifier() ? RD->getName() : "";
-  }
-
   /// Adds the obligations of \p Site dereferencing \p Pointer. \p Trapped
   /// is whether the null sanitizer stops the program if it is null.
   void addDereference(const Expr *Site, const Expr *Pointer, SourceLocation Loc,
@@ -2062,7 +2077,8 @@ private:
 
   /// Adds the Overflow obligation of signed addition, subtraction,
   /// multiplication, negation or increment computed in \p T, unless -fwrapv
-  /// defines them. \p BO is the operation, if it is binary.
+  /// defines them. \p BO is the operation, if it is binary. (The overflow
+  /// patterns that may be excluded for unary operations are unsigned.)
   void addOverflow(SourceLocation Loc, QualType T,
                    const BinaryOperator *BO = nullptr) {
     if (Ctx.getLangOpts().isSignedOverflowDefined())
@@ -2070,8 +2086,9 @@ private:
     Mechanism By = Mechanism::None;
     if (trappedBySignedOverflowCheck(T, Loc, BO))
       By = Mechanism::Sanitizer;
-    // An excluded overflow pattern is not checked by -ftrapv either.
-    else if (Traps.trappedByTrapv() &&
+    // An excluded overflow pattern is not checked by -ftrapv either, nor is
+    // code emitted in other functions, which may be compiled without it.
+    else if (!EmittedElsewhere && Traps.trappedByTrapv() &&
              !(BO && BO->hasExcludedOverflowPattern()))
       By = Mechanism::Trapv;
     add(ObligationCategory::Overflow, Loc, By);
@@ -2267,8 +2284,11 @@ private:
   const Expr *FullExpression = nullptr;
   /// Dereferences that do not access the object, as `*p` in C's `&*p`.
   llvm::DenseSet<const Expr *> NotAccessed;
-  /// Expressions whose value is loaded, or that are stored to.
+  /// Expressions whose value is loaded, or that are stored to, without their
+  /// parentheses.
   llvm::DenseSet<const Expr *> LoadedOrStored;
+  /// Expressions whose value is loaded, or that are stored to, as written.
+  llvm::DenseSet<const Expr *> AccessedDirectly;
   /// How many enclosing default arguments and blocks there are.
   unsigned EmittedElsewhere = 0;
   const NamedDecl *NameDecl = nullptr;
@@ -2309,7 +2329,9 @@ private:
           Collector.finish();
           return Summary;
         },
-        UnsafetyScoreEntitySummary::Name);
+        UnsafetyScoreEntitySummary::Name,
+        // System headers are not the code being scored.
+        /*ExtractFromSystemHeaders=*/false);
   }
 };
 

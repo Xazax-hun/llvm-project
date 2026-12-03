@@ -19,12 +19,15 @@
 
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
 #include "llvm/ADT/DenseMap.h"
-#include <optional>
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
 
 namespace clang {
 class ASTContext;
+class CXXRecordDecl;
 class Expr;
 class FunctionDecl;
+class Stmt;
 
 namespace ssaf {
 
@@ -35,13 +38,20 @@ struct LibraryPrecondition {
   /// The function implementing the operation.
   const FunctionDecl *Callee;
   /// Whether the library may check the precondition itself. Constructing a
-  /// view from a pointer, for one, cannot be checked.
+  /// view from a pointer, for one, cannot be checked; nor can indexing a
+  /// `std::unique_ptr<T[]>`, which only knows the extent of arrays with a
+  /// cookie (libc++ checks nothing for trivially destructible elements).
   bool Checkable;
 };
 
-/// \returns the precondition of \p E if it calls or constructs with a
-/// standard library operation that has one, e.g. `std::vector::operator[]`.
-std::optional<LibraryPrecondition> getLibraryPrecondition(const Expr *E);
+/// \returns the preconditions of \p E if it calls or constructs with a
+/// standard library operation that has some, e.g. `std::vector::operator[]`,
+/// or an iterator's `operator*`.
+llvm::SmallVector<LibraryPrecondition, 2> getLibraryPrecondition(const Expr *E);
+
+/// \returns the name of the standard library class \p RD, or an empty string
+/// if it is not one.
+llvm::StringRef getStdClassName(const CXXRecordDecl *RD);
 
 /// Tells whether standard library functions check their preconditions and
 /// stop the program when they fail, by looking at their bodies, which reflect
@@ -53,11 +63,19 @@ public:
 
   /// \returns whether the body of \p Callee, a function of the standard
   /// library in a system header, calls a function that does not return when
-  /// a condition that is not limited to constant evaluation fails. The
-  /// library is trusted to check the right condition.
+  /// a condition that is not limited to constant evaluation fails, outside
+  /// discarded `if constexpr` branches. The library is trusted to check the
+  /// right condition. An operation of an iterator adaptor
+  /// (`std::reverse_iterator`, `std::move_iterator`) does if it only uses
+  /// operations of the iterator it adapts that do.
   bool stopsOnViolation(const FunctionDecl *Callee);
 
 private:
+  /// \returns whether \p S uses iterators only through calls of the
+  /// operations of library iterators that stop on violation, which it counts
+  /// in \p Calls: no other call, nor pointer arithmetic or dereference.
+  bool onlyCheckedIteratorOperations(const Stmt *S, unsigned &Calls);
+
   const ASTContext &Ctx;
   llvm::DenseMap<const FunctionDecl *, bool> Cache;
 };

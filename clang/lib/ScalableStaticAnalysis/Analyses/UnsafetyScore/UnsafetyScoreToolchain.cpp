@@ -11,6 +11,7 @@
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/GlobalDecl.h"
+#include "clang/AST/StmtCXX.h"
 #include "clang/Basic/CodeGenOptions.h"
 #include "clang/Basic/NoSanitizeList.h"
 #include "clang/Basic/SourceManager.h"
@@ -54,6 +55,18 @@ void TrapOracle::enter(const Decl *D) {
   const auto *FD = dyn_cast<FunctionDecl>(D);
   if (!FD || isa<CXXDeductionGuideDecl>(FD))
     return;
+  Function = FD;
+  EnabledInDecl = Ctx.getLangOpts().Sanitize.Mask;
+  for (const auto *Attr : FD->specific_attrs<NoSanitizeAttr>())
+    EnabledInDecl &= ~Attr->getMask();
+  // Code generation drops the null checks of coroutines (see
+  // CodeGenFunction::StartFunction): the coroutine passes cannot split them.
+  if (isa_and_nonnull<CoroutineBodyStmt>(FD->getBody()))
+    EnabledInDecl &= ~SanitizerKind::Null;
+  StoppingInDecl = Stopping & EnabledInDecl;
+  // The ignorelist only matters for the checks that would stop.
+  if (!StoppingInDecl)
+    return;
 
   // The names of the functions code generation emits for FD.
   llvm::SmallVector<GlobalDecl, 3> Emitted;
@@ -74,17 +87,13 @@ void TrapOracle::enter(const Decl *D) {
     }
     // Names of entities without linkage, such as some lambdas, are numbered
     // in the order code generation emits them, so the ignorelist cannot be
-    // matched against them.
-    if (llvm::StringRef(Name).contains("$_"))
+    // matched against them. -ftrapv does not consult it.
+    if (llvm::StringRef(Name).contains("$_")) {
+      StoppingInDecl = {};
       return;
+    }
     FunctionNames.push_back(std::move(Name));
   }
-
-  EnabledInDecl = Ctx.getLangOpts().Sanitize.Mask;
-  for (const auto *Attr : FD->specific_attrs<NoSanitizeAttr>())
-    EnabledInDecl &= ~Attr->getMask();
-  StoppingInDecl = Stopping & EnabledInDecl;
-  Function = FD;
 }
 
 bool TrapOracle::trappedBySanitizer(SanitizerMask Kinds,

@@ -26,6 +26,7 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 #include <memory>
+#include <optional>
 
 namespace clang::ssaf {
 class SSAFOptions;
@@ -112,15 +113,18 @@ void findMatchesIn(
 /// its decls.
 /// \param ExtractorName The optional information inserted into the warning
 /// message when duplicate contributor names (EntityNames) are seen.
+/// \param ExtractFromSystemHeaders Whether contributors in system headers are
+/// extracted, if not as the SSAFOptions say.
 template <typename ExtractorFnT>
-void extractAndAddSummaries(TUSummaryExtractor &Extractor,
-                            TUSummaryBuilder &Builder, ASTContext &Ctx,
-                            ExtractorFnT ExtractFn,
-                            llvm::StringRef ExtractorName = "") {
+void extractAndAddSummaries(
+    TUSummaryExtractor &Extractor, TUSummaryBuilder &Builder, ASTContext &Ctx,
+    ExtractorFnT ExtractFn, llvm::StringRef ExtractorName = "",
+    std::optional<bool> ExtractFromSystemHeaders = std::nullopt) {
   llvm::MapVector<const NamedDecl *, std::vector<const NamedDecl *>>
       Contributors;
   findContributors(Ctx, Extractor.getOptions(), Contributors,
-                   Extractor.getOptions().ExtractFromSystemHeaders);
+                   ExtractFromSystemHeaders.value_or(
+                       Extractor.getOptions().ExtractFromSystemHeaders));
   for (const auto &[Cano, Decls] : Contributors) {
     assert(!Decls.empty() &&
            "'findContributors' guarantees that 'Decls' are non-empty");
