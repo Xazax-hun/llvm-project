@@ -1,0 +1,878 @@
+//===- UnsafetyScoreAnalysis.cpp ------------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// The whole-program step of the unsafety score; see UnsafetyScoreAnalysis.h.
+//
+//===----------------------------------------------------------------------===//
+
+#include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreAnalysis.h"
+#include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
+#include "clang/ScalableStaticAnalysis/Analyses/VirtualMethodFamily/VirtualMethodFamily.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityId.h"
+#include "clang/ScalableStaticAnalysis/Core/WholeProgramAnalysis/AnalysisRegistry.h"
+#include "clang/ScalableStaticAnalysis/Core/WholeProgramAnalysis/DerivedAnalysis.h"
+#include "clang/ScalableStaticAnalysis/Core/WholeProgramAnalysis/SummaryAnalysis.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/GraphTraits.h"
+#include "llvm/ADT/SCCIterator.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
+#include <algorithm>
+#include <map>
+#include <utility>
+
+using namespace clang;
+using namespace ssaf;
+
+//===----------------------------------------------------------------------===//
+// Result
+//===----------------------------------------------------------------------===//
+
+llvm::StringRef ssaf::toString(ChargeOrigin O) {
+  switch (O) {
+  case ChargeOrigin::Body:
+    return "body";
+  case ChargeOrigin::Call:
+    return "call";
+  case ChargeOrigin::BodyFallback:
+    return "body-fallback";
+  case ChargeOrigin::ApiFallback:
+    return "api-fallback";
+  case ChargeOrigin::IndirectCall:
+    return "indirect-call";
+  }
+  llvm_unreachable("unknown ChargeOrigin");
+}
+
+std::optional<ChargeOrigin> ssaf::chargeOriginFromString(llvm::StringRef Name) {
+  for (ChargeOrigin O :
+       {ChargeOrigin::Body, ChargeOrigin::Call, ChargeOrigin::BodyFallback,
+        ChargeOrigin::ApiFallback, ChargeOrigin::IndirectCall})
+    if (toString(O) == Name)
+      return O;
+  return std::nullopt;
+}
+
+ObligationCategory ExportCounts::getCategory(Slot S) {
+  switch (S) {
+  case NullArgument:
+  case NullOpaque:
+    return ObligationCategory::Null;
+  case LifetimeArgument:
+  case LifetimeOpaque:
+    return ObligationCategory::Lifetime;
+  case BoundsArgument:
+  case BoundsOpaque:
+  case BoundsContract:
+  case NumSlots:
+    return ObligationCategory::Bounds;
+  }
+  llvm_unreachable("unknown Slot");
+}
+
+ExportKind ExportCounts::getKind(Slot S) {
+  switch (S) {
+  case NullArgument:
+  case LifetimeArgument:
+  case BoundsArgument:
+    return ExportKind::Argument;
+  case NullOpaque:
+  case LifetimeOpaque:
+  case BoundsOpaque:
+    return ExportKind::Opaque;
+  case BoundsContract:
+  case NumSlots:
+    return ExportKind::Contract;
+  }
+  llvm_unreachable("unknown Slot");
+}
+
+ExportCounts::Slot ExportCounts::getSlot(ObligationCategory C, ExportKind K) {
+  if (K == ExportKind::Contract)
+    return BoundsContract;
+  bool Argument = K == ExportKind::Argument;
+  switch (C) {
+  case ObligationCategory::Null:
+    return Argument ? NullArgument : NullOpaque;
+  case ObligationCategory::Lifetime:
+    return Argument ? LifetimeArgument : LifetimeOpaque;
+  default:
+    return Argument ? BoundsArgument : BoundsOpaque;
+  }
+}
+
+llvm::StringRef ExportCounts::getName(Slot S) {
+  switch (S) {
+  case NullArgument:
+    return "null";
+  case NullOpaque:
+    return "null-opaque";
+  case LifetimeArgument:
+    return "lifetime";
+  case LifetimeOpaque:
+    return "lifetime-opaque";
+  case BoundsArgument:
+    return "bounds";
+  case BoundsOpaque:
+    return "bounds-opaque";
+  case BoundsContract:
+    return "bounds-contract";
+  case NumSlots:
+    break;
+  }
+  llvm_unreachable("unknown Slot");
+}
+
+bool ExportCounts::empty() const {
+  return llvm::all_of(Counts, [](uint64_t N) { return N == 0; });
+}
+
+void ExportCounts::add(const ExportCounts &Other) {
+  for (unsigned S = 0; S < NumSlots; ++S)
+    Counts[S] = llvm::SaturatingAdd(Counts[S], Other.Counts[S]);
+}
+
+void UnsafetyScoreResult::forEachPart(
+    const ChargedObligation &C,
+    llvm::function_ref<void(uint64_t, ObligationCategory, Mechanism,
+                            llvm::ArrayRef<ConditionalVerdict>)>
+        Fn) const {
+  switch (C.Origin) {
+  case ChargeOrigin::Body:
+    Fn(1, C.Category, C.By, C.Conditional);
+    return;
+  case ChargeOrigin::IndirectCall:
+    return;
+  case ChargeOrigin::BodyFallback:
+  case ChargeOrigin::ApiFallback:
+  case ChargeOrigin::Call:
+    break;
+  }
+  const ExportCounts &Row = Counts[C.Counts];
+  bool AtCall = C.Origin == ChargeOrigin::Call;
+  for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
+    auto S = static_cast<ExportCounts::Slot>(I);
+    if (!Row[S] || (AtCall && S == ExportCounts::BoundsContract))
+      continue;
+    Mechanism By = Mechanism::None;
+    llvm::ArrayRef<ConditionalVerdict> Conditional;
+    if (AtCall && S == ExportCounts::NullArgument) {
+      By = C.NullBy;
+    } else if (AtCall && S == ExportCounts::LifetimeArgument) {
+      By = C.LifetimeBy;
+      if (By == Mechanism::None && !C.Forwards)
+        Conditional = C.Conditional;
+    }
+    // A forwarding argument charges only what it decides.
+    if (AtCall && C.Forwards && By == Mechanism::None)
+      continue;
+    Fn(Row[S], ExportCounts::getCategory(S), By, Conditional);
+  }
+}
+
+namespace {
+
+//===----------------------------------------------------------------------===//
+// Strongly connected components
+//===----------------------------------------------------------------------===//
+
+/// A graph on nodes 0..N-1, with a root reaching every node, for
+/// llvm::scc_iterator.
+struct SCCGraph {
+  struct Node {
+    unsigned Index = 0;
+    llvm::SmallVector<Node *, 2> Succ;
+  };
+  std::vector<Node> Nodes;
+  Node Root;
+};
+
+} // namespace
+
+template <> struct llvm::GraphTraits<SCCGraph *> {
+  using NodeRef = SCCGraph::Node *;
+  using ChildIteratorType = llvm::SmallVector<NodeRef, 2>::iterator;
+  static NodeRef getEntryNode(SCCGraph *G) { return &G->Root; }
+  static ChildIteratorType child_begin(NodeRef N) { return N->Succ.begin(); }
+  static ChildIteratorType child_end(NodeRef N) { return N->Succ.end(); }
+};
+
+namespace {
+
+/// \returns the strongly connected components of the graph whose successors
+/// are \p Successors, callees first: a component comes after every component
+/// it has an edge to. \p Of receives the component of each node.
+std::vector<std::vector<unsigned>>
+findSCCs(const std::vector<std::vector<unsigned>> &Successors,
+         std::vector<unsigned> &Of) {
+  SCCGraph G;
+  G.Nodes.resize(Successors.size());
+  G.Root.Index = Successors.size();
+  for (auto [I, Succ] : llvm::enumerate(Successors)) {
+    G.Nodes[I].Index = I;
+    for (unsigned S : Succ)
+      G.Nodes[I].Succ.push_back(&G.Nodes[S]);
+    G.Root.Succ.push_back(&G.Nodes[I]);
+  }
+  std::vector<std::vector<unsigned>> Components;
+  Of.assign(Successors.size(), 0);
+  for (auto It = llvm::scc_begin(&G); !It.isAtEnd(); ++It) {
+    if ((*It).front() == &G.Root)
+      continue;
+    auto &Members = Components.emplace_back();
+    for (SCCGraph::Node *N : *It) {
+      Of[N->Index] = Components.size() - 1;
+      Members.push_back(N->Index);
+    }
+  }
+  return Components;
+}
+
+//===----------------------------------------------------------------------===//
+// The graph of the link unit
+//===----------------------------------------------------------------------===//
+
+struct Call {
+  CallKind Kind;
+  std::optional<EntityId> Callee;
+  ChargeLocation At;
+  std::vector<CallArgument> Arguments;
+};
+
+struct Function {
+  explicit Function(EntityId Id) : Id(Id) {}
+
+  EntityId Id;
+  /// With File an index into the files of the link unit.
+  std::optional<FunctionDefinition> Definition;
+  /// The exported obligations that depend on each parameter.
+  std::map<unsigned, ExportCounts> Own;
+  /// Those that depend on no single parameter, and Contract exports.
+  ExportCounts NoParam;
+  std::vector<Call> Calls;
+};
+
+/// What the whole-program step needs of the UnsafetyScore summaries: the
+/// body obligations, deduplicated; for each contributor, the counts of what
+/// it exports and its calls. It is not serialized.
+struct UnsafetyScoreGraphResult final : AnalysisResult {
+  static AnalysisName analysisName() {
+    return AnalysisName("UnsafetyScoreGraphResult");
+  }
+  static constexpr bool InternalResult = true;
+
+  std::vector<std::string> Files;
+  /// Sorted by key and unique.
+  std::vector<ChargedObligation> Body;
+  /// Sorted by entity.
+  std::vector<Function> Functions;
+  /// Sorted and unique.
+  std::vector<EntityId> AddressTaken;
+};
+
+void mergeBody(ChargedObligation &Into, const ChargedObligation &From) {
+  mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
+}
+
+/// Sorts \p Charges by key and merges those with the same key with \p Merge.
+template <typename MergeFn>
+void sortAndMerge(std::vector<ChargedObligation> &Charges, MergeFn Merge) {
+  llvm::stable_sort(Charges,
+                    [](const ChargedObligation &L, const ChargedObligation &R) {
+                      return L.key() < R.key();
+                    });
+  size_t Out = 0;
+  for (size_t I = 0; I < Charges.size(); ++I) {
+    if (Out && Charges[Out - 1].key() == Charges[I].key()) {
+      Merge(Charges[Out - 1], Charges[I]);
+      continue;
+    }
+    if (Out != I)
+      Charges[Out] = std::move(Charges[I]);
+    ++Out;
+  }
+  Charges.resize(Out);
+}
+
+class UnsafetyScoreGraphAnalysis final
+    : public SummaryAnalysis<UnsafetyScoreGraphResult,
+                             UnsafetyScoreEntitySummary> {
+public:
+  llvm::Error add(EntityId Id,
+                  const UnsafetyScoreEntitySummary &Summary) override {
+    Summaries.emplace_back(Id, &Summary);
+    return llvm::Error::success();
+  }
+
+  llvm::Error finalize() override;
+
+private:
+  /// The summaries stay owned by the driver until the analysis finishes.
+  std::vector<std::pair<EntityId, const UnsafetyScoreEntitySummary *>>
+      Summaries;
+};
+
+llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
+  UnsafetyScoreGraphResult &R = getResult();
+  llvm::sort(Summaries, llvm::less_first());
+
+  std::map<llvm::StringRef, unsigned> Paths;
+  for (const auto &[Id, S] : Summaries)
+    for (const std::string &Path : S->Files)
+      Paths.try_emplace(Path, 0);
+  for (auto &[Path, Index] : Paths) {
+    Index = R.Files.size();
+    R.Files.push_back(Path.str());
+  }
+
+  std::vector<unsigned> FileMap;
+  for (const auto &[Id, S] : Summaries) {
+    FileMap.clear();
+    for (const std::string &Path : S->Files)
+      FileMap.push_back(Paths.at(Path));
+    auto Locate = [&](unsigned File, unsigned Line, unsigned Column,
+                      uint64_t Expansion, unsigned Ordinal) {
+      return ChargeLocation{FileMap[File], Line, Column, Expansion, Ordinal};
+    };
+
+    Function &F = R.Functions.emplace_back(Id);
+    if (S->Definition) {
+      F.Definition = *S->Definition;
+      F.Definition->File = FileMap[F.Definition->File];
+    }
+    for (const Obligation &O : S->Obligations) {
+      if (O.By == Mechanism::Exported) {
+        ExportCounts &Counts = O.Param && O.Export != ExportKind::Contract
+                                   ? F.Own[*O.Param]
+                                   : F.NoParam;
+        ++Counts[ExportCounts::getSlot(O.Category, O.Export)];
+        continue;
+      }
+      ChargedObligation C;
+      C.At = Locate(O.File, O.Line, O.Column, O.Expansion, O.Ordinal);
+      C.Category = O.Category;
+      C.By = O.By;
+      C.Conditional = O.Conditional;
+      R.Body.push_back(std::move(C));
+    }
+    for (const CallSite &C : S->Calls)
+      F.Calls.push_back(
+          {C.Kind, C.Callee,
+           Locate(C.File, C.Line, C.Column, C.Expansion, C.Ordinal),
+           C.Arguments});
+    llvm::append_range(R.AddressTaken, S->AddressTaken);
+  }
+  sortAndMerge(R.Body, mergeBody);
+  llvm::sort(R.AddressTaken);
+  R.AddressTaken.erase(llvm::unique(R.AddressTaken), R.AddressTaken.end());
+  Summaries.clear();
+  return llvm::Error::success();
+}
+
+//===----------------------------------------------------------------------===//
+// The charges
+//===----------------------------------------------------------------------===//
+
+class Charger {
+public:
+  Charger(const UnsafetyScoreGraphResult &Graph,
+          const VirtualMethodFamilyAnalysisResult &Families)
+      : Graph(Graph), Families(Families) {}
+
+  void run(UnsafetyScoreResult &Out);
+
+private:
+  /// What a call reaches.
+  struct Target {
+    /// The callee is not known: the call is indirect, or virtual without a
+    /// known override family that has a definition.
+    bool Indirect = false;
+    /// The functions with a summary it may call.
+    llvm::SmallVector<unsigned, 1> Functions;
+    /// For a virtual call, the override family.
+    std::optional<EntityId> Family;
+  };
+
+  /// An edge of the parameter graph: the argument of a call forwards the
+  /// parameter of the source node to that of \c To, deciding its Null and
+  /// Lifetime Argument exports or not. The edges from the node of an override
+  /// family to its methods decide nothing.
+  struct Edge {
+    unsigned To;
+    bool NullDecided = false;
+    bool LifetimeDecided = false;
+  };
+
+  enum class Fallback { None, Dead, Body, Api };
+
+  void resolveCalls();
+  void findFallbacks();
+  void buildParameterGraph();
+  void propagate();
+  void chargeCalls();
+  void chargeFallbacks();
+
+  unsigned newNode() {
+    Own.emplace_back();
+    Edges.emplace_back();
+    return Own.size() - 1;
+  }
+
+  unsigned paramNode(unsigned Fn, unsigned Param) {
+    auto [It, Inserted] = ParamNodes.try_emplace({Fn, Param}, 0);
+    if (Inserted)
+      It->second = newNode();
+    return It->second;
+  }
+
+  /// \returns the node of the parameter \p Param of the methods of
+  /// \p Family, which sums theirs.
+  unsigned familyNode(EntityId Family, unsigned Param);
+
+  /// \returns the node of the parameter \p Param of what \p T calls, if any.
+  std::optional<unsigned> calleeNode(const Target &T, unsigned Param);
+
+  /// \returns the parameters with a node of what \p T calls.
+  llvm::SmallVector<unsigned, 4> calleeParams(const Target &T) const;
+
+  unsigned addRow(const ExportCounts &Row) {
+    Rows.push_back(Row);
+    return Rows.size() - 1;
+  }
+
+  void mergeCharge(ChargedObligation &Into, const ChargedObligation &From);
+
+  const UnsafetyScoreGraphResult &Graph;
+  const VirtualMethodFamilyAnalysisResult &Families;
+
+  llvm::DenseMap<EntityId, unsigned> FunctionIndex;
+  /// Indexed like Graph.Functions, then like their calls.
+  std::vector<std::vector<Target>> Targets;
+  std::vector<Fallback> Fallbacks;
+  /// The methods of each override family that have a summary.
+  std::map<EntityId, llvm::SmallVector<unsigned, 2>> Members;
+
+  std::map<std::pair<unsigned, unsigned>, unsigned> ParamNodes;
+  std::map<std::pair<EntityId, unsigned>, unsigned> FamilyNodes;
+  /// What each node of the parameter graph exports itself, and its edges.
+  std::vector<ExportCounts> Own;
+  std::vector<std::vector<Edge>> Edges;
+  /// The counts of the charges: first those of the nodes, once propagated.
+  std::vector<ExportCounts> Rows;
+  std::vector<ChargedObligation> Charges;
+};
+
+unsigned Charger::familyNode(EntityId Family, unsigned Param) {
+  auto [It, Inserted] = FamilyNodes.try_emplace({Family, Param}, 0);
+  if (!Inserted)
+    return It->second;
+  unsigned Node = newNode();
+  It->second = Node;
+  for (unsigned Method : Members.at(Family)) {
+    unsigned To = paramNode(Method, Param);
+    Edges[Node].push_back({To});
+  }
+  return Node;
+}
+
+std::optional<unsigned> Charger::calleeNode(const Target &T, unsigned Param) {
+  if (T.Family) {
+    if (auto It = FamilyNodes.find({*T.Family, Param}); It != FamilyNodes.end())
+      return It->second;
+    return std::nullopt;
+  }
+  if (auto It = ParamNodes.find({T.Functions.front(), Param});
+      It != ParamNodes.end())
+    return It->second;
+  return std::nullopt;
+}
+
+llvm::SmallVector<unsigned, 4> Charger::calleeParams(const Target &T) const {
+  llvm::SmallVector<unsigned, 4> Params;
+  for (unsigned Fn : T.Functions)
+    for (auto It = ParamNodes.lower_bound({Fn, 0});
+         It != ParamNodes.end() && It->first.first == Fn; ++It)
+      Params.push_back(It->first.second);
+  llvm::sort(Params);
+  Params.erase(llvm::unique(Params), Params.end());
+  return Params;
+}
+
+void Charger::mergeCharge(ChargedObligation &Into,
+                          const ChargedObligation &From) {
+  // The callee of an internal function differs between copies of the call:
+  // which copy is first depends on the link order.
+  if (Into.Callee != From.Callee)
+    Into.Callee = std::nullopt;
+  switch (Into.Origin) {
+  case ChargeOrigin::Body:
+    mergeBody(Into, From);
+    return;
+  case ChargeOrigin::IndirectCall:
+    Into.Unprotected = std::max(Into.Unprotected, From.Unprotected);
+    return;
+  case ChargeOrigin::BodyFallback:
+  case ChargeOrigin::ApiFallback:
+  case ChargeOrigin::Call:
+    break;
+  }
+  if (Into.Forwards != From.Forwards) {
+    // The copy that charges what it does not decide is the worse.
+    if (Into.Forwards) {
+      std::optional<EntityId> Callee = Into.Callee;
+      Into = From;
+      Into.Callee = Callee;
+    }
+    return;
+  }
+  // Each count is that of the copy that decides it worse, so that a
+  // discharged ×5 and an unsafe ×1 do not make an unsafe ×5; the larger at
+  // the same verdict.
+  ExportCounts Mine = Rows[Into.Counts];
+  ExportCounts Theirs = Rows[From.Counts];
+  ExportCounts Row;
+  for (unsigned S = 0; S < ExportCounts::NumSlots; ++S)
+    Row.Counts[S] = std::max(Mine.Counts[S], Theirs.Counts[S]);
+  if (Into.Origin == ChargeOrigin::Call) {
+    auto Pick = [&](ExportCounts::Slot S, unsigned MineRank,
+                    unsigned TheirRank) {
+      if (MineRank != TheirRank)
+        Row[S] = MineRank < TheirRank ? Mine[S] : Theirs[S];
+    };
+    Pick(ExportCounts::NullArgument, getMergeRank(Into.NullBy, {}),
+         getMergeRank(From.NullBy, {}));
+    Pick(ExportCounts::LifetimeArgument,
+         getMergeRank(Into.LifetimeBy, Into.Conditional),
+         getMergeRank(From.LifetimeBy, From.Conditional));
+    std::vector<ConditionalVerdict> NoConditional;
+    mergeVerdict(Into.NullBy, NoConditional, From.NullBy, {});
+    mergeVerdict(Into.LifetimeBy, Into.Conditional, From.LifetimeBy,
+                 From.Conditional);
+  }
+  Into.Counts = addRow(Row);
+}
+
+void Charger::run(UnsafetyScoreResult &Out) {
+  for (auto [I, F] : llvm::enumerate(Graph.Functions))
+    FunctionIndex[F.Id] = I;
+  resolveCalls();
+  findFallbacks();
+  buildParameterGraph();
+  propagate();
+
+  Charges = Graph.Body;
+  chargeCalls();
+  chargeFallbacks();
+  sortAndMerge(Charges,
+               [&](ChargedObligation &Into, const ChargedObligation &From) {
+                 mergeCharge(Into, From);
+               });
+
+  // The rows the charges use, sorted and unique.
+  auto HasCounts = [](const ChargedObligation &C) {
+    return C.Origin != ChargeOrigin::Body &&
+           C.Origin != ChargeOrigin::IndirectCall;
+  };
+  std::vector<ExportCounts> Table;
+  for (const ChargedObligation &C : Charges)
+    if (HasCounts(C))
+      Table.push_back(Rows[C.Counts]);
+  llvm::sort(Table);
+  Table.erase(llvm::unique(Table), Table.end());
+  for (ChargedObligation &C : Charges)
+    if (HasCounts(C))
+      C.Counts = llvm::lower_bound(Table, Rows[C.Counts]) - Table.begin();
+
+  Out.Files = Graph.Files;
+  Out.Counts = std::move(Table);
+  Out.Charges = std::move(Charges);
+}
+
+void Charger::resolveCalls() {
+  for (const auto &[Method, Family] : Families.MethodFamilies)
+    if (auto It = FunctionIndex.find(Method); It != FunctionIndex.end())
+      Members[Family].push_back(It->second);
+  for (auto &[Family, Methods] : Members)
+    llvm::sort(Methods);
+
+  Targets.resize(Graph.Functions.size());
+  for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
+    for (const Call &C : F.Calls) {
+      Target &T = Targets[Fn].emplace_back();
+      if (C.Kind == CallKind::Indirect) {
+        T.Indirect = true;
+        continue;
+      }
+      if (C.Kind == CallKind::Virtual) {
+        auto Family = Families.MethodFamilies.find(*C.Callee);
+        auto It = Family == Families.MethodFamilies.end()
+                      ? Members.end()
+                      : Members.find(Family->second);
+        // No family, or none of its methods has a definition.
+        if (It == Members.end()) {
+          T.Indirect = true;
+          continue;
+        }
+        T.Family = Family->second;
+        T.Functions.append(It->second);
+        continue;
+      }
+      if (auto It = FunctionIndex.find(*C.Callee); It != FunctionIndex.end())
+        T.Functions.push_back(It->second);
+    }
+  }
+}
+
+void Charger::findFallbacks() {
+  size_t N = Graph.Functions.size();
+  std::vector<std::vector<unsigned>> Callees(N);
+  for (size_t Caller = 0; Caller < N; ++Caller) {
+    for (const Target &T : Targets[Caller])
+      llvm::append_range(Callees[Caller], T.Functions);
+    llvm::sort(Callees[Caller]);
+    Callees[Caller].erase(llvm::unique(Callees[Caller]), Callees[Caller].end());
+  }
+  std::vector<unsigned> Of;
+  std::vector<std::vector<unsigned>> Components = findSCCs(Callees, Of);
+  std::vector<bool> Entered(Components.size());
+  for (size_t Caller = 0; Caller < N; ++Caller)
+    for (unsigned Callee : Callees[Caller])
+      if (Of[Caller] != Of[Callee])
+        Entered[Of[Callee]] = true;
+
+  // A member pointer to a virtual method may call any method of its family.
+  llvm::DenseSet<EntityId> AddressTaken(Graph.AddressTaken.begin(),
+                                        Graph.AddressTaken.end());
+  for (EntityId Id : Graph.AddressTaken) {
+    auto Family = Families.MethodFamilies.find(Id);
+    if (Family == Families.MethodFamilies.end())
+      continue;
+    if (auto It = Members.find(Family->second); It != Members.end())
+      for (unsigned Method : It->second)
+        AddressTaken.insert(Graph.Functions[Method].Id);
+  }
+
+  Fallbacks.assign(N, Fallback::None);
+  for (size_t Fn = 0; Fn < N; ++Fn) {
+    const Function &F = Graph.Functions[Fn];
+    FunctionVisibility Vis =
+        F.Definition ? F.Definition->Vis : FunctionVisibility::External;
+    if (AddressTaken.contains(F.Id))
+      Fallbacks[Fn] = Fallback::Body;
+    else if (Vis == FunctionVisibility::External)
+      Fallbacks[Fn] = Fallback::Api;
+    else if (!Entered[Of[Fn]])
+      Fallbacks[Fn] = Fallback::Dead;
+  }
+}
+
+void Charger::buildParameterGraph() {
+  for (auto [Fn, F] : llvm::enumerate(Graph.Functions))
+    for (const auto &[Param, Counts] : F.Own) {
+      unsigned Node = paramNode(Fn, Param);
+      Own[Node] = Counts;
+    }
+  // A parameter may export nothing itself yet forward to another call.
+  for (auto [Fn, F] : llvm::enumerate(Graph.Functions))
+    for (auto [C, T] : llvm::zip_equal(F.Calls, Targets[Fn]))
+      for (const CallArgument &A : C.Arguments)
+        if (A.Forwards && !T.Indirect && !T.Functions.empty()) {
+          paramNode(Fn, *A.Forwards);
+          for (unsigned Callee : T.Functions)
+            paramNode(Callee, A.Param);
+        }
+  // Every parameter node exists, so the family nodes sum all of them.
+  for (auto [Fn, F] : llvm::enumerate(Graph.Functions))
+    for (const Target &T : Targets[Fn])
+      if (T.Family)
+        for (unsigned Param : calleeParams(T))
+          familyNode(*T.Family, Param);
+  for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
+    for (auto [C, T] : llvm::zip_equal(F.Calls, Targets[Fn])) {
+      if (T.Indirect || T.Functions.empty())
+        continue;
+      for (const CallArgument &A : C.Arguments) {
+        if (!A.Forwards)
+          continue;
+        unsigned To = *calleeNode(T, A.Param);
+        unsigned From = paramNode(Fn, *A.Forwards);
+        Edges[From].push_back(
+            {To, A.Null != Mechanism::None, A.Lifetime != Mechanism::None});
+      }
+    }
+  }
+}
+
+void Charger::propagate() {
+  // The obligations of a class are decided by the same forwarding
+  // arguments, so they propagate over the same edges.
+  struct Class {
+    llvm::SmallVector<ExportCounts::Slot, 4> Slots;
+    bool Edge::*DecidedBy;
+  };
+  const Class Classes[] = {
+      {{ExportCounts::NullArgument}, &Edge::NullDecided},
+      {{ExportCounts::LifetimeArgument}, &Edge::LifetimeDecided},
+      {{ExportCounts::NullOpaque, ExportCounts::LifetimeOpaque,
+        ExportCounts::BoundsArgument, ExportCounts::BoundsOpaque},
+       nullptr},
+  };
+  Rows.assign(Own.size(), ExportCounts());
+  std::vector<std::vector<unsigned>> Successors(Own.size());
+  std::vector<unsigned> Of;
+  for (const Class &K : Classes) {
+    for (size_t N = 0; N < Own.size(); ++N) {
+      Successors[N].clear();
+      for (const Edge &E : Edges[N])
+        if (!K.DecidedBy || !(E.*K.DecidedBy))
+          Successors[N].push_back(E.To);
+    }
+    // Callees first, so every edge leaving a component reaches a component
+    // that is done. A component is one inlined body: each of its nodes gets
+    // what all of them export and what all the edges leaving it bring.
+    for (const std::vector<unsigned> &Component : findSCCs(Successors, Of)) {
+      ExportCounts Total;
+      for (unsigned N : Component) {
+        for (ExportCounts::Slot S : K.Slots)
+          Total[S] = llvm::SaturatingAdd(Total[S], Own[N][S]);
+        for (unsigned To : Successors[N])
+          if (Of[To] != Of[N])
+            for (ExportCounts::Slot S : K.Slots)
+              Total[S] = llvm::SaturatingAdd(Total[S], Rows[To][S]);
+      }
+      for (unsigned N : Component)
+        for (ExportCounts::Slot S : K.Slots)
+          Rows[N][S] = Total[S];
+    }
+  }
+}
+
+void Charger::chargeCalls() {
+  for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
+    for (auto [C, T] : llvm::zip_equal(F.Calls, Targets[Fn])) {
+      if (T.Indirect) {
+        ChargedObligation Charge;
+        Charge.Origin = ChargeOrigin::IndirectCall;
+        Charge.At = C.At;
+        Charge.Callee = C.Callee;
+        for (const CallArgument &A : C.Arguments)
+          Charge.Unprotected += A.Unprotected;
+        Charges.push_back(std::move(Charge));
+        continue;
+      }
+      if (T.Functions.empty())
+        continue;
+
+      ExportCounts NoParam;
+      for (unsigned Callee : T.Functions)
+        NoParam.add(Graph.Functions[Callee].NoParam);
+      NoParam[ExportCounts::BoundsContract] = 0;
+      if (!NoParam.empty()) {
+        ChargedObligation Charge;
+        Charge.Origin = ChargeOrigin::Call;
+        Charge.At = C.At;
+        Charge.Callee = C.Callee;
+        Charge.Counts = addRow(NoParam);
+        Charges.push_back(std::move(Charge));
+      }
+
+      for (unsigned Param : calleeParams(T)) {
+        std::optional<unsigned> Node = calleeNode(T, Param);
+        if (!Node || Rows[*Node].empty())
+          continue;
+        ChargedObligation Charge;
+        Charge.Origin = ChargeOrigin::Call;
+        Charge.At = C.At;
+        Charge.Callee = C.Callee;
+        Charge.Param = Param;
+        Charge.Counts = *Node;
+        if (auto A = llvm::find_if(C.Arguments,
+                                   [Param = Param](const CallArgument &A) {
+                                     return A.Param == Param;
+                                   });
+            A != C.Arguments.end()) {
+          Charge.NullBy = A->Null;
+          Charge.LifetimeBy = A->Lifetime;
+          Charge.Conditional = A->Conditional;
+          Charge.Forwards = A->Forwards;
+        }
+        // What a forwarding argument does not decide is its caller's.
+        if (Charge.Forwards && Charge.NullBy == Mechanism::None &&
+            Charge.LifetimeBy == Mechanism::None)
+          continue;
+        Charges.push_back(std::move(Charge));
+      }
+    }
+  }
+}
+
+void Charger::chargeFallbacks() {
+  for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
+    ChargeOrigin Origin;
+    switch (Fallbacks[Fn]) {
+    case Fallback::None:
+    case Fallback::Dead:
+      continue;
+    case Fallback::Body:
+      Origin = ChargeOrigin::BodyFallback;
+      break;
+    case Fallback::Api:
+      Origin = ChargeOrigin::ApiFallback;
+      break;
+    }
+    ChargedObligation Charge;
+    Charge.Origin = Origin;
+    Charge.Callee = F.Id;
+    if (F.Definition)
+      Charge.At = {F.Definition->File, F.Definition->Line, F.Definition->Column,
+                   F.Definition->Expansion, 0};
+    if (!F.NoParam.empty()) {
+      Charge.Counts = addRow(F.NoParam);
+      Charges.push_back(Charge);
+    }
+    for (auto It = ParamNodes.lower_bound({Fn, 0});
+         It != ParamNodes.end() && It->first.first == Fn; ++It) {
+      if (Rows[It->second].empty())
+        continue;
+      Charge.Param = It->first.second;
+      Charge.Counts = It->second;
+      Charges.push_back(Charge);
+    }
+  }
+}
+
+class UnsafetyScoreAnalysis final
+    : public DerivedAnalysis<UnsafetyScoreResult, UnsafetyScoreGraphResult,
+                             VirtualMethodFamilyAnalysisResult> {
+public:
+  llvm::Error
+  initialize(const UnsafetyScoreGraphResult &Graph,
+             const VirtualMethodFamilyAnalysisResult &Families) override {
+    Charger(Graph, Families).run(getResult());
+    return llvm::Error::success();
+  }
+
+  llvm::Expected<bool> step() override { return false; }
+};
+
+} // namespace
+
+static AnalysisRegistry::Add<UnsafetyScoreGraphAnalysis>
+    RegisterGraph("What the unsafety score needs of the UnsafetyScore "
+                  "summaries of the link unit");
+
+static AnalysisRegistry::Add<UnsafetyScoreAnalysis>
+    RegisterAnalysis("The obligations the link unit is charged, each once");
+
+namespace clang::ssaf {
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+volatile int UnsafetyScoreAnalysisAnchorSource = 0;
+} // namespace clang::ssaf

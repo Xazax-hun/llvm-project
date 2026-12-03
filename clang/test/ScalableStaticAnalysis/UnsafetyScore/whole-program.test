@@ -1,0 +1,234 @@
+// The whole-program step of the unsafety score charges each obligation of the
+// link unit once: the exported obligations of a function at its calls, unless
+// what the call knows about its argument decides them.
+
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -Wlifetime-safety -I %t \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+
+// RUN: rm -rf %t
+// RUN: mkdir -p %t
+// RUN: split-file %s %t
+
+// Moving the dereferences into a helper does not change what is charged:
+// the calls of f and of g are charged one Null and one Lifetime obligation
+// per parameter.
+// RUN: %{extract} %t/inline.cpp --ssaf-compilation-unit-id=inline \
+// RUN:   --ssaf-tu-summary-file=%t/inline.summary.json
+// RUN: %{extract} %t/helper.cpp --ssaf-compilation-unit-id=helper \
+// RUN:   --ssaf-tu-summary-file=%t/helper.summary.json
+// RUN: clang-ssaf-linker %t/inline.summary.json -o %t/inline.lu.json
+// RUN: clang-ssaf-linker %t/helper.summary.json -o %t/helper.lu.json
+// RUN: clang-ssaf-analyzer %t/inline.lu.json -o %t/inline.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-analyzer %t/helper.lu.json -o %t/helper.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: FileCheck %s --check-prefixes=SAME,INLINE --input-file=%t/inline.wpa.json
+// RUN: FileCheck %s --check-prefixes=SAME,HELPER --input-file=%t/helper.wpa.json
+// The summaries are internal to the analysis: they are not in the output.
+// RUN: not grep -q '"obligations"' %t/helper.wpa.json
+
+//--- inline.cpp
+int *unknown();
+int f(int *p, int *d) { return *p + *d; }
+int use() { return f(unknown(), unknown()); }
+
+//--- helper.cpp
+int *unknown();
+int deref(int *p) { return *p; }
+int g(int *p, int *d) { return deref(p) + deref(d); }
+int use() { return g(unknown(), unknown()); }
+
+// SAME:        "analysis_name": "UnsafetyScoreResult",
+// SAME:          "callee": {
+// SAME:          "column": 20,
+// SAME-NEXT:     "counts": [[ROW:[0-9]+]],
+// INLINE-NEXT:   "file": 0,
+// INLINE-NEXT:   "line": 3,
+// HELPER-NEXT:   "file": 0,
+// HELPER-NEXT:   "line": 4,
+// SAME-NEXT:     "origin": "call",
+// SAME-NEXT:     "param": 0
+// SAME:          "callee": {
+// SAME:          "column": 20,
+// SAME-NEXT:     "counts": [[ROW]],
+// SAME:          "origin": "call",
+// SAME-NEXT:     "param": 1
+// The functions are external: what code outside the link unit would be
+// charged, a report may count.
+// SAME:          "origin": "api-fallback",
+// SAME:        "counts": [
+// SAME-NEXT:     {
+// SAME-NEXT:       "lifetime": 1,
+// SAME-NEXT:       "null": 1
+// SAME-NEXT:     }
+// SAME-NEXT:   ],
+
+// Several translation units sharing a header.
+// RUN: %{extract} %t/tu1.cpp --ssaf-compilation-unit-id=tu1 \
+// RUN:   --ssaf-tu-summary-file=%t/tu1.summary.json
+// RUN: %{extract} %t/tu2.cpp --ssaf-compilation-unit-id=tu2 \
+// RUN:   --ssaf-tu-summary-file=%t/tu2.summary.json
+// RUN: %{extract} %t/tu3.cpp --ssaf-compilation-unit-id=tu3 \
+// RUN:   --ssaf-tu-summary-file=%t/tu3.summary.json
+// RUN: clang-ssaf-linker %t/tu1.summary.json %t/tu2.summary.json \
+// RUN:   %t/tu3.summary.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: FileCheck %s --check-prefix=LU --input-file=%t/wpa.json
+// The call of sderef in scall, whose copies in each translation unit call
+// the copy of sderef of their own, is charged once.
+// RUN: grep -c '"line": 7,' %t/wpa.json | FileCheck %s --check-prefix=SINGLE
+// SINGLE: {{^}}1{{$}}
+
+// The result can be read back.
+// RUN: clang-ssaf-format --type wpa %t/wpa.json -o %t/wpa.roundtrip.json
+// RUN: diff %t/wpa.json %t/wpa.roundtrip.json
+
+//--- shared.h
+int *unknown();
+
+inline int deref(int *p) { return *p; }
+
+static inline int sderef(int *p) { return *p; }
+
+static inline int scall() { return sderef(unknown()); }
+
+static inline int unused(int *p) { return *p; }
+
+//--- tu1.cpp
+#include "shared.h"
+int use1() { int a = 0; return deref(&a) + scall(); }
+
+//--- tu2.cpp
+#include "shared.h"
+int use2() { return deref(unknown()) + scall(); }
+int twice(int *p) { return deref(p) + deref(p); }
+int use3() { return twice(unknown()); }
+
+//--- tu3.cpp
+#include "shared.h"
+struct Base { virtual int get(int *p); };
+struct Derived : Base { int get(int *p) override { return *p; } };
+int Base::get(int *p) { return 0; }
+int callv(Base &b) { return b.get(unknown()); }
+int callind(int (*fp)(int *)) { return fp(unknown()); }
+
+// The call of sderef in scall, once, with the shared row of what a parameter
+// with one Null and one Lifetime export is charged.
+// LU:          "column": 36,
+// LU-NEXT:     "counts": [[ROW1:[0-9]+]],
+// LU-NEXT:     "file": 0,
+// LU-NEXT:     "line": 7,
+// LU-NEXT:     "origin": "call",
+// LU-NEXT:     "param": 0
+
+// The call of deref with the address of a local decides what deref exports.
+// LU:          "column": 32,
+// LU-NEXT:     "counts": [[ROW1]],
+// LU-NEXT:     "file": 1,
+// LU-NEXT:     "lifetime": "lifetime-safety",
+// LU-NEXT:     "line": 2,
+// LU-NEXT:     "null": "known-non-null",
+// LU-NEXT:     "origin": "call",
+// LU-NEXT:     "param": 0
+
+// The call with an unknown pointer does not.
+// LU:          "column": 21,
+// LU-NEXT:     "counts": [[ROW1]],
+// LU-NEXT:     "file": 2,
+// LU-NEXT:     "line": 2,
+// LU-NEXT:     "origin": "call",
+// LU-NEXT:     "param": 0
+
+// The parameter of twice reaches the dereference in deref twice, so its call
+// is charged it twice. (In `*p + *p`, the first dereference would decide the
+// Null obligation of the second.)
+// LU:          "column": 21,
+// LU-NEXT:     "counts": [[ROW2:[0-9]+]],
+// LU-NEXT:     "file": 2,
+// LU-NEXT:     "line": 4,
+// LU-NEXT:     "origin": "call",
+// LU-NEXT:     "param": 0
+
+// The virtual call is charged what the methods of the family of Base::get
+// export.
+// LU:          "column": 31,
+// LU-NEXT:     "counts": [[ROW1]],
+// LU-NEXT:     "file": 3,
+// LU-NEXT:     "line": 5,
+// LU-NEXT:     "origin": "call",
+// LU-NEXT:     "param": 0
+
+// The indirect call, with the pointer it passes.
+// LU:          "column": 40,
+// LU-NEXT:     "file": 3,
+// LU-NEXT:     "line": 6,
+// LU-NEXT:     "origin": "indirect-call",
+// LU-NEXT:     "unprotected": 1
+
+// The rows of counts, and the files the charges refer to, sorted. The unused
+// static function is dead: nothing refers to its line.
+// LU:        "counts": [
+// LU:          "lifetime": [[#]],
+// LU:        "files": [
+// LU-NEXT:     "{{.*}}shared.h",
+// LU-NEXT:     "{{.*}}tu1.cpp",
+// LU-NEXT:     "{{.*}}tu2.cpp",
+// LU-NEXT:     "{{.*}}tu3.cpp"
+// LU-NEXT:   ]
+// LU-NOT:    "line": 9,
+
+// The same inline function compiled with a check that stops the program in
+// one translation unit only: whatever the link order, the copy without the
+// check is kept.
+// RUN: %{extract} %t/trap1.cpp --ssaf-compilation-unit-id=trap1 \
+// RUN:   -fsanitize=null -fsanitize-trap=null \
+// RUN:   --ssaf-tu-summary-file=%t/trap1.summary.json
+// RUN: %{extract} %t/trap2.cpp --ssaf-compilation-unit-id=trap2 \
+// RUN:   --ssaf-tu-summary-file=%t/trap2.summary.json
+// RUN: clang-ssaf-linker %t/trap1.summary.json %t/trap2.summary.json \
+// RUN:   -o %t/trap12.lu.json
+// RUN: clang-ssaf-linker %t/trap2.summary.json %t/trap1.summary.json \
+// RUN:   -o %t/trap21.lu.json
+// RUN: clang-ssaf-analyzer %t/trap12.lu.json -o %t/trap12.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-analyzer %t/trap21.lu.json -o %t/trap21.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: FileCheck %s --check-prefix=TRAP --input-file=%t/trap12.wpa.json
+// RUN: FileCheck %s --check-prefix=TRAP --input-file=%t/trap21.wpa.json
+
+//--- trap.h
+extern int *g;
+inline int rd() { return *g; }
+
+//--- trap1.cpp
+#include "trap.h"
+int a() { return rd(); }
+
+//--- trap2.cpp
+#include "trap.h"
+int b() { return rd(); }
+
+// TRAP-NOT:  "by"
+// TRAP:      "category": "null",
+// TRAP-NEXT: "column": 26,
+// TRAP-NEXT: "file": 0,
+// TRAP-NEXT: "line": 2
+
+// Each function a macro expansion defines has obligations of its own.
+// RUN: %{extract} %t/macro.cpp --ssaf-compilation-unit-id=macro \
+// RUN:   --ssaf-tu-summary-file=%t/macro.summary.json
+// RUN: clang-ssaf-format --type tu %t/macro.summary.json \
+// RUN:   -o %t/macro.roundtrip.json
+// RUN: diff %t/macro.summary.json %t/macro.roundtrip.json
+// RUN: clang-ssaf-linker %t/macro.summary.json -o %t/macro.lu.json
+// RUN: clang-ssaf-analyzer %t/macro.lu.json -o %t/macro.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: grep -c '"category": "null"' %t/macro.wpa.json \
+// RUN:   | FileCheck %s --check-prefix=FOUR
+// FOUR: {{^}}4{{$}}
+
+//--- macro.cpp
+int *unknown();
+#define FOR_EACH(M) M(a) M(b) M(c) M(d)
+#define DEFINE(n) int n() { return *unknown(); }
+FOR_EACH(DEFINE)
