@@ -22,12 +22,14 @@ add_clang_library(clangScalableStaticAnalysisAnalyses
   UnsafeBufferUsage/UnsafeBufferUsageFormat.cpp
   UnsafetyScore/UnsafetyScore.cpp
   UnsafetyScore/UnsafetyScoreAnalysis.cpp
+  UnsafetyScore/UnsafetyScoreConfig.cpp
   UnsafetyScore/UnsafetyScoreExtractor.cpp
   UnsafetyScore/UnsafetyScoreFormat.cpp
   UnsafetyScore/UnsafetyScoreLibrary.cpp
   UnsafetyScore/UnsafetyScoreLifetime.cpp
   UnsafetyScore/UnsafetyScoreNonNull.cpp
   UnsafetyScore/UnsafetyScoreParameters.cpp
+  UnsafetyScore/UnsafetyScoreReport.cpp
   UnsafetyScore/UnsafetyScoreSafeBuffers.cpp
   UnsafetyScore/UnsafetyScoreToolchain.cpp
   UnsafetyScore/UnsafetyScoreWebKit.cpp

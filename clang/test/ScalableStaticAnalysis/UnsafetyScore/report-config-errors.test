@@ -1,0 +1,181 @@
+// Invalid configurations of unsafety score reports are rejected.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only %t/a.cpp --ssaf-extract-summaries=UnsafetyScore \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.summary.json
+// RUN: clang-ssaf-linker %t/a.summary.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/unknown-key.yaml \
+// RUN:   2>&1 | FileCheck %s --check-prefix=UNKNOWN
+// UNKNOWN: unknown-key.yaml:3:3: error: unknown key 'colour'
+
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json \
+// RUN:   --config %t/no-justification.yaml 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=JUSTIFICATION
+// JUSTIFICATION: no-justification.yaml:3:5: error: missing required key 'justification'
+
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/no-owner.yaml \
+// RUN:   2>&1 | FileCheck %s --check-prefix=OWNER
+// OWNER: no-owner.yaml:3:5: error: missing required key 'owner'
+
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json \
+// RUN:   --config %t/empty-owner.yaml 2>&1 | FileCheck %s --check-prefix=EMPTY
+// EMPTY: error: allowlist entry 'f' needs an 'owner'
+
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/version.yaml \
+// RUN:   2>&1 | FileCheck %s --check-prefix=VERSION
+// VERSION: version.yaml:1:1: error: unsupported version 2 (expected 1)
+
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/no-version.yaml \
+// RUN:   2>&1 | FileCheck %s --check-prefix=NO-VERSION
+// NO-VERSION: error: missing required key 'version'
+
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/category.yaml \
+// RUN:   2>&1 | FileCheck %s --check-prefix=CATEGORY
+// CATEGORY: error: allowlist entry 'f' discharges 'nul', which is neither an obligation category nor 'indirect-call'
+
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/family.yaml \
+// RUN:   2>&1 | FileCheck %s --check-prefix=FAMILY
+// FAMILY: error: unknown conditional mechanism family 'lifetime-safety'
+
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json \
+// RUN:   --config %t/expectations.yaml 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=EXPECTATIONS
+// EXPECTATIONS: error: cannot read the expectations file '{{.*}}missing-expectations'
+
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/usr.yaml \
+// RUN:   2>&1 | FileCheck %s --check-prefix=USR
+// USR: usr.yaml:3:5: error: allowlist entries cannot name a USR; use 'name' (and 'file' for an entity with internal linkage)
+
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/repeated-key.yaml \
+// RUN:   2>&1 | FileCheck %s --check-prefix=REPEATED-KEY
+// REPEATED-KEY: repeated-key.yaml:3:1: error: duplicated mapping key 'exclude'
+
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json \
+// RUN:   --config %t/repeated-entry.yaml 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=REPEATED-ENTRY
+// REPEATED-ENTRY: error: allowlist entry 'f' is listed twice
+
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/leading.yaml \
+// RUN:   2>&1 | FileCheck %s --check-prefix=LEADING
+// LEADING: error: allowlist entry '*::f' needs a literal leading scope
+
+// An expectations file none of whose paths is a file of the link unit: its
+// prefix is wrong. A path that is not is reported.
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json \
+// RUN:   --config %t/wrong-prefix.yaml 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=WRONG-PREFIX
+// WRONG-PREFIX: error: no path that the expectations file 'expectations' lists (e.g. 'src/a.cpp') is a file of the link unit; is its prefix right?
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/right-prefix.yaml \
+// RUN:   -o %t/right.json 2>&1 | FileCheck %s --check-prefix=RIGHT-PREFIX
+// RIGHT-PREFIX: warning: expectations:2: 'gone.cpp' matches no file of the link unit
+
+// --baseline-config needs a baseline.
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json \
+// RUN:   --baseline-config %t/right-prefix.yaml 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=BASELINE-CONFIG
+// BASELINE-CONFIG: error: --baseline-config needs --baseline
+
+// A report cannot be compared with something that is not a report.
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json --baseline %t/wpa.json \
+// RUN:   2>&1 | FileCheck %s --check-prefix=BASELINE
+// BASELINE: error: baseline report: expected a report of version 1
+
+//--- a.cpp
+int f(int *p) { return *p; }
+
+//--- unknown-key.yaml
+version: 1
+weights:
+  colour: blue
+
+//--- no-justification.yaml
+version: 1
+allowlist:
+  - name: f
+    discharges: [ null ]
+    owner: me
+
+//--- no-owner.yaml
+version: 1
+allowlist:
+  - name: f
+    discharges: [ null ]
+    justification: Reviewed.
+
+//--- empty-owner.yaml
+version: 1
+allowlist:
+  - name: f
+    discharges: [ null ]
+    justification: Reviewed.
+    owner: ""
+
+//--- version.yaml
+version: 2
+
+//--- no-version.yaml
+exclude: [ "a/*" ]
+
+//--- category.yaml
+version: 1
+allowlist:
+  - name: f
+    discharges: [ nul ]
+    justification: Reviewed.
+    owner: me
+
+//--- family.yaml
+version: 1
+conditional:
+  - family: lifetime-safety
+
+//--- expectations.yaml
+version: 1
+conditional:
+  - family: webkit-checked
+    expectations: [ { file: missing-expectations } ]
+
+//--- usr.yaml
+version: 1
+allowlist:
+  - usr: "c:@F@f#*I#"
+    discharges: [ null ]
+    justification: Reviewed.
+    owner: me
+
+//--- repeated-key.yaml
+version: 1
+exclude: [ "a/**" ]
+exclude: [ ]
+
+//--- repeated-entry.yaml
+version: 1
+allowlist:
+  - { name: f, discharges: [ null ], justification: a, owner: b }
+  - { name: f, discharges: [ bounds ], justification: c, owner: d }
+
+//--- leading.yaml
+version: 1
+allowlist:
+  - { name: "*::f", discharges: [ null ], justification: a, owner: b }
+
+//--- expectations
+a.cpp
+gone.cpp
+
+//--- wrong-prefix.yaml
+version: 1
+root: .
+conditional:
+  - family: webkit-checked
+    expectations: [ { file: expectations, prefix: src/ } ]
+
+//--- right-prefix.yaml
+version: 1
+root: .
+conditional:
+  - family: webkit-checked
+    expectations: [ { file: expectations } ]

@@ -3147,6 +3147,20 @@ cc_binary(
     ],
 )
 
+cc_binary(
+    name = "clang-ssaf-unsafety-report",
+    srcs = ["tools/clang-ssaf-unsafety-report/SSAFUnsafetyReport.cpp"],
+    deps = [
+        ":basic",
+        ":scalable_static_analysis_analyses",
+        ":scalable_static_analysis_core",
+        ":scalable_static_analysis_source_transformation",
+        ":scalable_static_analysis_tool",
+        "//llvm:Option",
+        "//llvm:Support",
+    ],
+)
+
 # CIR C++ libraries
 cc_library(
     name = "cir_headers",
