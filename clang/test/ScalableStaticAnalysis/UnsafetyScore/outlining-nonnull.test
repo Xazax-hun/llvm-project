@@ -1,0 +1,85 @@
+// Declaring a parameter non-null moves the Null obligation of dereferencing
+// it to the calls, which convert their arguments: outlining `*p` into
+// `deref(int *_Nonnull p)` costs what the dereferences written inline cost,
+// one per call that does not prove its argument non-null. Without the
+// annotation, the helper checks for null itself and is charged once in its
+// body; adding `_Nonnull` never lowers the score unless the callers prove
+// what they pass.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{variant} = inline
+// DEFINE: %{score} = \
+// DEFINE:   %clang_cc1 -fsyntax-only -std=c++20 \
+// DEFINE:     --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// DEFINE:     %t/%{variant}.cpp --ssaf-compilation-unit-id=%{variant} \
+// DEFINE:     --ssaf-tu-summary-file=%t/%{variant}.summary.json && \
+// DEFINE:   clang-ssaf-linker %t/%{variant}.summary.json \
+// DEFINE:     -o %t/%{variant}.lu.json && \
+// DEFINE:   clang-ssaf-analyzer %t/%{variant}.lu.json \
+// DEFINE:     -o %t/%{variant}.wpa.json -a UnsafetyScoreResult && \
+// DEFINE:   clang-ssaf-unsafety-report %t/%{variant}.wpa.json \
+// DEFINE:     --config %t/config.yaml --text -o %t/%{variant}.txt
+// RUN: %{score}
+// REDEFINE: %{variant} = nonnull
+// RUN: %{score}
+// REDEFINE: %{variant} = plain
+// RUN: %{score}
+// REDEFINE: %{variant} = proven
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=SAME --input-file=%t/inline.txt
+// RUN: FileCheck %s --check-prefix=SAME --input-file=%t/nonnull.txt
+// RUN: FileCheck %s --check-prefix=PLAIN --input-file=%t/plain.txt
+// RUN: FileCheck %s --check-prefix=PROVEN --input-file=%t/proven.txt
+
+// SAME:      Total
+// SAME-NEXT:   penalty 8.000 points: 8 of 8 obligations cost (0 suppressed), 0 indirect calls
+// SAME:          null                                            3.000  (3 unsafe)
+// SAME-NEXT:       unsafe                                  3
+
+// PLAIN:      Total
+// PLAIN-NEXT:   penalty 6.000 points: 6 of 6 obligations cost (0 suppressed), 0 indirect calls
+// PLAIN:          null                                            1.000  (1 unsafe)
+// PLAIN-NEXT:       unsafe                                  1
+
+// The helper is declared non-null; the callers prove what they pass.
+// PROVEN:      Total
+// PROVEN-NEXT:   penalty 5.000 points: 5 of 8 obligations cost (0 suppressed), 0 indirect calls
+// PROVEN:          null                                            0.000  (0 unsafe)
+// PROVEN-NEXT:       discharged:known-non-null               3  credit 3.000
+
+//--- inline.cpp
+int *unknown();
+int use() {
+  int *p = unknown(), *q = unknown(), *r = unknown();
+  return *p + *q + *r;
+}
+
+//--- nonnull.cpp
+int *unknown();
+static int deref(int *_Nonnull p) { return *p; }
+int use() {
+  int *p = unknown(), *q = unknown(), *r = unknown();
+  return deref(p) + deref(q) + deref(r);
+}
+
+//--- plain.cpp
+int *unknown();
+static int deref(int *p) { return *p; }
+int use() {
+  int *p = unknown(), *q = unknown(), *r = unknown();
+  return deref(p) + deref(q) + deref(r);
+}
+
+//--- proven.cpp
+int *unknown();
+static int deref(int *_Nonnull p) { return *p; }
+int use() {
+  int *p = unknown(), *q = unknown(), *r = unknown();
+  if (!p || !q || !r)
+    return 0;
+  return deref(p) + deref(q) + deref(r);
+}
+
+//--- config.yaml
+version: 1

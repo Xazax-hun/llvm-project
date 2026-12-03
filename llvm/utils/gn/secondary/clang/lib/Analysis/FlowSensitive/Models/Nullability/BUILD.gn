@@ -1,0 +1,18 @@
+static_library("Nullability") {
+  output_name = "clangAnalysisFlowSensitiveNullability"
+  configs += [ "//llvm/utils/gn/build:clang_code" ]
+  deps = [
+    "//clang/lib/AST",
+    "//clang/lib/ASTMatchers",
+    "//clang/lib/Analysis",
+    "//clang/lib/Analysis/FlowSensitive",
+    "//clang/lib/Basic",
+    "//llvm/lib/Support",
+  ]
+  sources = [
+    "PointerNullability.cpp",
+    "PointerNullabilityAnalysis.cpp",
+    "PointerNullabilityMatchers.cpp",
+    "ValueTransferer.cpp",
+  ]
+}

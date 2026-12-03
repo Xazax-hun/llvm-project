@@ -30,6 +30,7 @@ group("unittests") {
     deps += [
       "Analysis:ClangAnalysisTests",
       "Analysis/FlowSensitive:ClangAnalysisFlowSensitiveTests",
+      "Analysis/FlowSensitive/Models/Nullability:ClangAnalysisFlowSensitiveNullabilityTests",
       "ScalableStaticAnalysis:ClangScalableAnalysisTests",
       "StaticAnalyzer:StaticAnalysisTests",
     ]

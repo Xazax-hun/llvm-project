@@ -25,7 +25,19 @@
 //    Conversion, Precondition) are about values the function can check
 //    itself, whatever its callers pass: one check in `deref` fixes every
 //    call. They are charged once in the body, never exported, so
-//    `deref(p) + deref(q)` costs one Null obligation.
+//    `deref(p) + deref(q)` costs one Null obligation. A parameter declared
+//    non-null (`T *_Nonnull p`, `__attribute__((nonnull))`) moves the Null
+//    obligation of dereferencing it to the callers: each conversion of a
+//    value to a pointer declared non-null (an argument, an initialization,
+//    an assignment, a return, a cast) is a Null obligation of the code that
+//    converts it, and dereferencing a pointer declared non-null is none (see
+//    UnsafetyScoreNullability.h for what is trusted). Another translation
+//    unit may see the declaration without `_Nonnull` and convert nothing:
+//    each contributor records how it sees the declarations with external
+//    linkage it uses (UnsafetyScoreEntitySummary::Views), what relies on
+//    one says so (Obligation::Assumes), and the whole-program step charges
+//    what relies on a declaration that translation units see differently
+//    (see NullabilityView).
 //  - Caller-only obligations (isCallerOnly: Lifetime, Bounds, Cast, Union)
 //    are about what only the caller knows: whether the object a parameter
 //    points to is alive, how large its buffer is, what type the object it
@@ -147,8 +159,19 @@ enum class Verdict : uint8_t {
 enum class Mechanism : uint8_t {
   /// Nothing did: the obligation is unsafe.
   None,
-  /// The pointer is non-null on every path reaching the dereference.
+  /// The pointer is non-null on every path reaching the dereference (or the
+  /// conversion to a pointer declared non-null).
   KnownNonNull,
+  /// The pointer nullability model of the dataflow framework proves the
+  /// pointer non-null where it is converted to a pointer declared non-null.
+  /// It only analyzes functions without loops, within a budget.
+  FlowNullability,
+  /// The pointer is declared non-null, and every conversion to it is charged
+  /// (see UnsafetyScoreNullability.h), provided every translation unit sees
+  /// the declarations of Obligation::Assumes declared non-null too. Only
+  /// recorded with them: what relies on declarations no other translation
+  /// unit sees is not charged at all.
+  DeclaredNonNull,
   /// The index is a constant within the bounds of the array.
   ConstantIndex,
   /// A sanitizer that cannot recover checks the operation.
@@ -290,6 +313,14 @@ struct Obligation {
   /// translation unit that sees the same code, different for each expansion
   /// of a macro (e.g. functions defined by `FOR_EACH(DEFINE)`).
   uint64_t Expansion = 0;
+  /// For a Null obligation decided by what declarations say (\c By is
+  /// DeclaredNonNull, or what decided it relied on a value they declare
+  /// non-null), the declarations with external linkage it relies on, as
+  /// entities, sorted and unique: a function (for its return, or a
+  /// parameter, which is listed too), a variable or a field. The verdict
+  /// holds only if every translation unit sees each of them the same way
+  /// (see NullabilityView); otherwise the obligation is unsafe.
+  std::vector<EntityId> Assumes = {};
 
   /// \returns the verdict when no conditional mechanism is in force.
   Verdict getVerdict() const { return ssaf::getVerdict(By); }
@@ -305,10 +336,10 @@ struct Obligation {
 
   bool operator==(const Obligation &Other) const {
     return std::tie(Category, File, Line, Column, Ordinal, By, Conditional,
-                    Export, Param, Params, Expansion) ==
+                    Export, Param, Params, Expansion, Assumes) ==
            std::tie(Other.Category, Other.File, Other.Line, Other.Column,
                     Other.Ordinal, Other.By, Other.Conditional, Other.Export,
-                    Other.Param, Other.Params, Other.Expansion);
+                    Other.Param, Other.Params, Other.Expansion, Other.Assumes);
   }
 };
 
@@ -479,11 +510,92 @@ struct FunctionDefinition {
   /// obligation, so that a whole-program step knows that the override family
   /// has a definition.
   bool Virtual = false;
+  /// The parameters declared non-null that the body relies on where code
+  /// outside the link unit may call it, sorted: no conversion of what such a
+  /// call passes is charged, so a report that treats the exported API as
+  /// open charges a Null obligation for each of them at the definition.
+  std::vector<unsigned> TrustedParams = {};
 
   bool operator==(const FunctionDefinition &Other) const {
-    return std::tie(File, Line, Column, Expansion, Vis, Virtual) ==
+    return std::tie(File, Line, Column, Expansion, Vis, Virtual,
+                    TrustedParams) ==
            std::tie(Other.File, Other.Line, Other.Column, Other.Expansion,
-                    Other.Vis, Other.Virtual);
+                    Other.Vis, Other.Virtual, Other.TrustedParams);
+  }
+};
+
+/// Where a declaration is, as an obligation is located: an index into
+/// UnsafetyScoreEntitySummary::Files, its line, column and expansion.
+struct DeclarationLocation {
+  unsigned File = 0;
+  unsigned Line = 0;
+  unsigned Column = 0;
+  uint64_t Expansion = 0;
+
+  auto asTuple() const { return std::tie(File, Line, Column, Expansion); }
+  bool operator==(const DeclarationLocation &O) const {
+    return asTuple() == O.asTuple();
+  }
+  bool operator<(const DeclarationLocation &O) const {
+    return asTuple() < O.asTuple();
+  }
+};
+
+/// How a translation unit sees a declaration with external linkage, as far
+/// as `_Nonnull` goes: a function (its result and parameters), a variable or
+/// a field. What one translation unit trusts to be non-null because a
+/// declaration says so, another one may give null without a conversion the
+/// score sees if it sees the declaration differently: at any level, since a
+/// pointer to a `_Nonnull` pointer viewed as a pointer to a pointer may store
+/// null in it, as converting `int *_Nonnull *` to `int **` may (which is
+/// charged within a translation unit). So the whole-program step takes a
+/// declaration to be inconsistent if the summaries of the link unit have two
+/// views of it with different shapes, or one whose shape joins several (a
+/// translation unit sees declarations of it that differ), and then:
+///  - every obligation that relies on it (Obligation::Assumes) is unsafe;
+///  - one unsafe Null obligation is charged at each place it is declared
+///    as a view that declares something non-null sees it (\c At), to the
+///    contributors with that view, as the conversion making the alias is
+///    charged within a translation unit: a pointer may carry the trusted
+///    level from the declaration to where nothing relies on the declaration
+///    any more, as `int *_Nonnull *q = &g;` does from `g`. (Merged with an
+///    obligation at the same place, as the zero-initialization of a global,
+///    it is charged once.)
+/// A view that declares nothing non-null is recorded too, as that of a
+/// translation unit that only reads the declaration: its shape differs all
+/// the same, and an inconsistent declaration is a bug worth charging.
+///
+/// The shape of a type is written from its outer level in: `*` for a
+/// pointer, followed by `!` if it is an object pointer declared `_Nonnull`;
+/// `^` for a block pointer, `@` for an Objective-C object pointer, `M` for a
+/// member pointer, `&` for a reference and `[` for an array (whatever its
+/// bound), each followed by the shape of what it points to, refers to or
+/// holds. A function type is `(R;P,P,...)`, R being the shape of its result
+/// and each P that of a parameter, with `,...` if it is variadic and with
+/// `?` instead of the parameters if it has no prototype (a call converts
+/// none of its arguments). Any other type (a class, whose fields have views
+/// of their own; an integer) adds nothing. The shape of a function
+/// declaration is that of its type, with the types its parameters are
+/// declared with and `#` after a parameter (or the result) that the
+/// attribute `nonnull` (`returns_nonnull`) declares non-null. The shapes of
+/// declarations of one entity that differ within a translation unit are
+/// joined, sorted, by `|`. Only views with a pointer, a reference, or a
+/// function without prototype are recorded. For example, `int *_Nonnull
+/// *f(int *p, int n) __attribute__((nonnull(1)));` is seen as `(**!;*#,)`,
+/// `int *_Nonnull arr[4];` as `[*!`, and C's `int f();` as `(;?)`.
+struct NullabilityView {
+  EntityId Decl;
+  std::string Shape;
+  /// Where the translation unit declares it (first), if the view declares
+  /// something non-null (`!` or `#`) and the place is known.
+  std::optional<DeclarationLocation> At = std::nullopt;
+
+  auto asTuple() const { return std::tie(Decl, Shape, At); }
+  bool operator==(const NullabilityView &O) const {
+    return asTuple() == O.asTuple();
+  }
+  bool operator<(const NullabilityView &O) const {
+    return asTuple() < O.asTuple();
   }
 };
 
@@ -528,6 +640,25 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// through it is taken to escape. Sorted and unique.
   std::vector<EntityId> AddressTaken;
 
+  /// How the contributor sees the declarations with external linkage it
+  /// uses (calls, names, or relies on, Obligation::Assumes) or defines, and
+  /// the fields of the classes it has objects of or pointers to (which it
+  /// may write without naming them, as `memset` or a copy does), and of
+  /// those they hold by value (NullabilityView): those whose shape is
+  /// recorded. Unique, sorted when extracted or merged (linking rewrites the
+  /// entity ids in place); the copies of a contributor in several
+  /// translation units may have several views of one declaration.
+  std::vector<NullabilityView> Views;
+
+  /// The declarations the contributor defines, declared `_Nonnull` at some
+  /// level, that code outside the link unit may store null in without the
+  /// conversion being charged: an exported global variable, the fields of
+  /// an exported class (one defined in a header, visible). A report that
+  /// treats the exported API as open charges a Null obligation for each, as
+  /// for the parameters of FunctionDefinition::TrustedParams. Sorted and
+  /// unique.
+  std::vector<DeclarationLocation> OpenNonNull;
+
   /// For a contributor that is a function with a body.
   std::optional<FunctionDefinition> Definition;
 
@@ -549,15 +680,17 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
 
   bool empty() const {
     return Obligations.empty() && Calls.empty() && AddressTaken.empty() &&
+           Views.empty() && OpenNonNull.empty() &&
            !(Definition && Definition->Virtual);
   }
 
   bool operator==(const UnsafetyScoreEntitySummary &Other) const {
-    return std::tie(Files, Obligations, Calls, AddressTaken, Definition,
-                    ReadableName, NameFile, Internal) ==
+    return std::tie(Files, Obligations, Calls, AddressTaken, Views, OpenNonNull,
+                    Definition, ReadableName, NameFile, Internal) ==
            std::tie(Other.Files, Other.Obligations, Other.Calls,
-                    Other.AddressTaken, Other.Definition, Other.ReadableName,
-                    Other.NameFile, Other.Internal);
+                    Other.AddressTaken, Other.Views, Other.OpenNonNull,
+                    Other.Definition, Other.ReadableName, Other.NameFile,
+                    Other.Internal);
   }
 };
 
@@ -587,9 +720,13 @@ void mergeVerdict(Mechanism &By, std::vector<ConditionalVerdict> &Conditional,
 /// translation units: the union of their obligations and calls, keyed as
 /// for deduplication (calls also by callee, since the copies of a call of a
 /// function with internal linkage call different entities) and merged with
-/// mergeVerdict (calls keep what both copies know about their arguments),
-/// and of the functions whose address they take. The result is sorted, so it
-/// does not depend on the order of the merges.
+/// mergeVerdict (calls keep what both copies know about their arguments; an
+/// obligation relies on what the copy whose verdict it keeps relies on, on
+/// what either does if they have the same, Obligation::Assumes), and of the
+/// functions whose address they take, their views of declarations, the
+/// declarations open to code outside the link unit and the parameters their
+/// definitions rely on. The result is sorted, so it does not depend on the
+/// order of the merges.
 void mergeSummaries(UnsafetyScoreEntitySummary &Into,
                     const UnsafetyScoreEntitySummary &From);
 

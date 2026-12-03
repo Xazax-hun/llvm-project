@@ -151,7 +151,12 @@ constexpr unsigned NumObligationCategories =
 /// Version 2: only caller-only obligations are exported (Null obligations
 /// are charged once in the body), the Union category, and the exports about
 /// `this`. Reports before it record none.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 2;
+/// Version 3: nullability annotations move Null obligations to the
+/// conversions to pointers declared non-null (provided every translation
+/// unit sees the declarations so; API fallbacks charge the parameters an
+/// external function relies on), and the pointer nullability model of the
+/// dataflow framework discharges Null obligations.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 3;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {
