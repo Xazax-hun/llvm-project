@@ -94,7 +94,9 @@ struct ObjectEnding {
 /// lambdas, blocks and default arguments) may end, as the analysis below
 /// models them: `delete`, destructor and pseudo-destructor calls, placement
 /// `new`, and calls or constructions given the object through a non-const
-/// pointer or reference, or as the object of a non-const member function.
+/// pointer or reference, as the object of a non-const member function, or,
+/// if it may hold pointers to other objects, by value (a view) or as the
+/// object of a const member function (a lambda's `operator()`).
 std::vector<ObjectEnding> findEndings(const FunctionDecl &FD);
 
 struct LifetimeProofs {

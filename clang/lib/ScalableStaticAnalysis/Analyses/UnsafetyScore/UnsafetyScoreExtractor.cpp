@@ -33,6 +33,7 @@
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Basic/TargetInfo.h"
+#include "clang/Lex/Lexer.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/ExtractorRegistry.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/TUSummaryExtractor.h"
@@ -55,20 +56,24 @@ using namespace ssaf;
 namespace {
 
 /// \returns whether \p E is an array, i.e. a pointer that is known to point to
-/// a live object of known extent before it decays.
+/// a live object of known extent before it decays. A weak array may not
+/// exist, so its address may be null.
 bool isArray(const Expr *E) {
-  return E->IgnoreParenImpCasts()->getType()->isArrayType();
+  return E->IgnoreParenImpCasts()->getType()->isArrayType() && !refersToWeak(E);
 }
 
 bool isThis(const Expr *E) {
   return isa<CXXThisExpr>(E->IgnoreParenBaseCasts());
 }
 
-/// \returns whether \p E is `p->` where `->` is an overloaded operator, whose
-/// safety is that of the class providing it, as for an overloaded `*`.
-bool isOverloadedArrow(const Expr *E) {
+/// \returns whether \p E is `p->` where `->` is an overloaded operator of the
+/// standard library whose precondition is charged (see
+/// getLibraryPrecondition), as that of `*` is. Any other `operator->` merely
+/// returns a pointer, which the member access dereferences.
+bool isChargedOverloadedArrow(const Expr *E) {
   const auto *Call = dyn_cast<CXXOperatorCallExpr>(E->IgnoreParenImpCasts());
-  return Call && Call->getOperator() == OO_Arrow;
+  return Call && Call->getOperator() == OO_Arrow &&
+         getLibraryPrecondition(Call);
 }
 
 /// \returns whether evaluating \p VD's initializer is guaranteed to happen at
@@ -92,29 +97,83 @@ bool castsAwayQualifiers(const ExplicitCastExpr *CE, const ASTContext &Ctx) {
   }
   From = Ctx.getCanonicalType(From);
   To = Ctx.getCanonicalType(To);
-  while (Ctx.UnwrapSimilarTypes(From, To))
-    if (!To.getQualifiers().compatiblyIncludes(From.getQualifiers(), Ctx))
+  // The qualifiers of an array are those of its elements.
+  auto RemovesQualifiers = [&] {
+    Qualifiers FromQuals, ToQuals;
+    Ctx.getUnqualifiedArrayType(From, FromQuals);
+    Ctx.getUnqualifiedArrayType(To, ToQuals);
+    return !ToQuals.compatiblyIncludes(FromQuals, Ctx);
+  };
+  bool Unwrapped = false;
+  while (Ctx.UnwrapSimilarTypes(From, To)) {
+    Unwrapped = true;
+    if (RemovesQualifiers())
       return true;
-  return false;
+  }
+  // The last attempt may have unwrapped arrays, e.g. those pointers to arrays
+  // point to, before it found no pointers.
+  return Unwrapped && RemovesQualifiers();
 }
 
 /// \returns whether accessing an object of type \p From through a glvalue of
-/// type \p To is allowed by the aliasing rules, as for the signed and
-/// unsigned variants of the same integer type.
+/// type \p To is allowed by the aliasing rules: through `char`, `unsigned
+/// char` and `std::byte` (in C, any character type), or as the signed or
+/// unsigned variant of its type.
 bool mayAlias(QualType To, QualType From, const ASTContext &Ctx) {
-  if (To->isVoidType() || To->isCharType() || To->isStdByteType())
+  To = Ctx.getCanonicalType(To).getUnqualifiedType();
+  From = Ctx.getCanonicalType(From).getUnqualifiedType();
+  if (To->isVoidType() || To->isStdByteType())
     return true;
-  if (Ctx.hasSameUnqualifiedType(To, From))
+  if (To->isCharType() && (!Ctx.getLangOpts().CPlusPlus ||
+                           !To->isSpecificBuiltinType(BuiltinType::SChar)))
     return true;
-  auto IsPlainInteger = [](QualType T) {
-    return T->isIntegerType() && !T->isEnumeralType() && !T->isBooleanType();
+  if (To == From)
+    return true;
+  // The types `long` and `long long`, or `int` and `wchar_t`, are distinct
+  // even where they have the same width.
+  auto Unsigned = [&](QualType T) -> QualType {
+    if (!T->isIntegerType() || T->isEnumeralType() || T->isBooleanType() ||
+        (T->isAnyCharacterType() && !T->isCharType()))
+      return QualType();
+    return T->isSignedIntegerType() ? Ctx.getCorrespondingUnsignedType(T) : T;
   };
-  return IsPlainInteger(To) && IsPlainInteger(From) &&
-         Ctx.getIntWidth(To) == Ctx.getIntWidth(From);
+  QualType UnsignedTo = Unsigned(To);
+  return !UnsignedTo.isNull() && UnsignedTo == Unsigned(From);
 }
 
-/// \returns whether a step of an explicit cast reinterprets the bits of its
-/// operand or converts to a derived class without a check.
+/// \returns whether reading an object of type \p T may read a trap
+/// representation if its bytes are those of another type: a pointer, a
+/// `bool`, or an aggregate holding one; with \p Enums, an enumeration too,
+/// whose values may be limited to those of its enumerators.
+bool mayHaveTrapRepresentation(QualType T, const ASTContext &Ctx, bool Enums,
+                               unsigned Depth = 0) {
+  T = T.getCanonicalType();
+  if (T->isAnyPointerType() || T->isBlockPointerType() ||
+      T->isMemberPointerType() || T->isBooleanType() ||
+      (Enums && T->isEnumeralType()))
+    return true;
+  if (const ArrayType *AT = Ctx.getAsArrayType(T))
+    return mayHaveTrapRepresentation(AT->getElementType(), Ctx, Enums,
+                                     Depth + 1);
+  const RecordDecl *RD = T->getAsRecordDecl();
+  if (!RD || !(RD = RD->getDefinition()))
+    return false;
+  if (Depth > 8)
+    return true;
+  auto MayHave = [&](QualType Sub) {
+    return mayHaveTrapRepresentation(Sub, Ctx, Enums, Depth + 1);
+  };
+  if (llvm::any_of(RD->fields(),
+                   [&](const FieldDecl *F) { return MayHave(F->getType()); }))
+    return true;
+  const auto *CRD = dyn_cast<CXXRecordDecl>(RD);
+  return CRD && llvm::any_of(CRD->bases(), [&](const CXXBaseSpecifier &B) {
+           return MayHave(B.getType());
+         });
+}
+
+/// \returns whether a step of a cast reinterprets the bits of its operand or
+/// converts to a derived class without a check.
 bool isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx) {
   switch (CE->getCastKind()) {
   case CK_BitCast: {
@@ -126,6 +185,9 @@ bool isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx) {
       return false;
     return !mayAlias(To->getPointeeType(), From->getPointeeType(), Ctx);
   }
+  case CK_LValueToRValueBitCast:
+    // `__builtin_bit_cast` to a type with values that its bits may not be.
+    return mayHaveTrapRepresentation(CE->getType(), Ctx, /*Enums=*/true);
   case CK_LValueBitCast:
   case CK_IntegralToPointer:
   case CK_BaseToDerived:
@@ -195,6 +257,11 @@ std::optional<std::string> getNamePart(const Decl *D) {
   if (isa<BlockDecl>(D))
     return "(block)";
   if (const auto *ND = dyn_cast<NamedDecl>(D)) {
+    // The type a conversion function converts to may be qualified and
+    // depend on the template arguments of its class.
+    if (ND->getDeclName().getNameKind() ==
+        DeclarationName::CXXConversionFunctionName)
+      return "operator (conversion)";
     // The name of a function is its identifier or operator, without its
     // template arguments or parameters.
     std::string Name = ND->getDeclName().getAsString();
@@ -221,7 +288,9 @@ std::string getReadableName(const NamedDecl *D) {
   return llvm::join(Parts, "::");
 }
 
-/// \returns whether \p D or a scope enclosing it has internal linkage.
+/// \returns whether \p D or a scope enclosing it is not visible outside the
+/// translation unit: it has internal linkage, is in an anonymous namespace,
+/// or is a specialization for, or a function of, a type that is.
 bool hasInternalLinkage(const NamedDecl *D) {
   for (const Decl *X = D; X && !isa<TranslationUnitDecl>(X);
        X = cast_or_null<Decl>(X->getDeclContext())) {
@@ -237,8 +306,7 @@ bool hasInternalLinkage(const NamedDecl *D) {
     // whose linkage decides.
     if (ND->getParentFunctionOrMethod())
       continue;
-    Linkage L = ND->getFormalLinkage();
-    if (L == Linkage::Internal || L == Linkage::UniqueExternal)
+    if (!ND->isExternallyVisible())
       return true;
   }
   return false;
@@ -261,6 +329,20 @@ public:
   }
   bool VisitDeclRefExpr(const DeclRefExpr *E) override { return visit(E); }
   bool VisitMemberExpr(const MemberExpr *E) override { return visit(E); }
+
+  // A lambda may be converted to a function pointer, or called, where
+  // nothing shows it; its body is code of its own.
+  bool TraverseLambdaExpr(const LambdaExpr *L) override {
+    if (const FunctionTemplateDecl *Template = L->getDependentCallOperator())
+      for (const FunctionDecl *Spec : Template->specializations())
+        Found(Spec);
+    else
+      Found(L->getCallOperator());
+    for (const Expr *Init : L->capture_inits())
+      if (!TraverseStmt(Init))
+        return false;
+    return true;
+  }
 
 private:
   bool visit(const Expr *E) {
@@ -460,48 +542,43 @@ private:
       Reached;
 };
 
-/// \returns the type of the function \p Call calls through a pointer.
-const FunctionProtoType *getIndirectPrototype(const CallExpr *Call) {
-  QualType T = Call->getCallee()->getType();
-  if (const auto *P = T->getAs<PointerType>())
-    T = P->getPointeeType();
-  else if (const auto *B = T->getAs<BlockPointerType>())
-    T = B->getPointeeType();
-  else if (const auto *M = T->getAs<MemberPointerType>())
-    T = M->getPointeeType();
-  else if (T->isSpecificPlaceholderType(BuiltinType::BoundMember))
-    T = Expr::findBoundMemberType(Call->getCallee());
-  return T.isNull() ? nullptr : T->getAs<FunctionProtoType>();
-}
-
 /// \returns how many levels of indirection a value of type \p T has:
 /// pointers to objects, references, and views (gsl::Pointer types), and
-/// those of the fields and bases of a class held by value.
-unsigned getIndirectionLevels(QualType T, unsigned Depth = 0) {
+/// those of the elements of arrays and of the fields and bases of the
+/// classes it holds or points to. What a view refers to, an incomplete
+/// class holds, or a class holds that holds itself again through pointers,
+/// counts as one more.
+unsigned
+getIndirectionLevels(QualType T, const ASTContext &Ctx,
+                     llvm::SmallPtrSetImpl<const RecordDecl *> &Visiting) {
   unsigned Levels = 0;
   while (true) {
-    if (const auto *Ref = T->getAs<ReferenceType>())
+    if (const auto *Ref = T->getAs<ReferenceType>()) {
       T = Ref->getPointeeType();
-    else if (T->isObjectPointerType())
+      ++Levels;
+    } else if (T->isObjectPointerType()) {
       T = T->getPointeeType();
-    else
+      ++Levels;
+    } else if (const ArrayType *AT = Ctx.getAsArrayType(T)) {
+      T = AT->getElementType();
+    } else {
       break;
-    ++Levels;
+    }
   }
-  // What a view, or what a pointer to a class, refers to is not known from
-  // its type.
   if (lifetimes::isGslPointerType(T))
     return Levels + 1;
-  if (Levels || Depth > 4)
-    return Levels;
   const RecordDecl *RD = T->getAsRecordDecl();
-  if (!RD || !(RD = RD->getDefinition()))
-    return 0;
+  if (!RD)
+    return Levels;
+  RD = RD->getDefinition();
+  if (!RD || !Visiting.insert(RD).second)
+    return Levels + 1;
   for (const FieldDecl *F : RD->fields())
-    Levels += getIndirectionLevels(F->getType(), Depth + 1);
+    Levels += getIndirectionLevels(F->getType(), Ctx, Visiting);
   if (const auto *CRD = dyn_cast<CXXRecordDecl>(RD))
     for (const CXXBaseSpecifier &B : CRD->bases())
-      Levels += getIndirectionLevels(B.getType(), Depth + 1);
+      Levels += getIndirectionLevels(B.getType(), Ctx, Visiting);
+  Visiting.erase(RD);
   return Levels;
 }
 
@@ -933,7 +1010,7 @@ public:
             (Divisor ? Divisor->isAllOnes() && Divisor->isSigned()
                      : RHS->IgnoreParenImpCasts()
                            ->getType()
-                           ->isSignedIntegerType()))
+                           ->isSignedIntegerOrEnumerationType()))
           // -ftrapv does not check division.
           add(ObligationCategory::Overflow, Loc,
               trappedBySignedOverflowCheck(Computation, Loc, BO)
@@ -1013,7 +1090,7 @@ public:
     }
     if ((IsField || (Method && Method->isInstance())) &&
         Base->getType()->isObjectPointerType() && !isArray(Base) &&
-        !isThis(Base) && !isOverloadedArrow(Base)) {
+        !isThis(Base) && !isChargedOverloadedArrow(Base)) {
       // The null sanitizer checks the base of a field access.
       SourceLocation Loc = E->getOperatorLoc();
       addDereference(E, Base, Loc,
@@ -1096,6 +1173,11 @@ public:
       LoadedOrStored.insert(CE->getSubExpr()->IgnoreParens());
     if (CE->getCastKind() == CK_FloatingToIntegral)
       addConversion(CE->getExprLoc());
+    // In C, a `void *` converts to any object pointer implicitly, as
+    // `static_cast` converts it in C++.
+    if (isa<ImplicitCastExpr>(CE) && !ExplicitCastSteps.contains(CE) &&
+        CE->getCastKind() == CK_BitCast && isUncheckedCastKind(CE, Ctx))
+      addCast(CE);
     return true;
   }
 
@@ -1104,15 +1186,16 @@ public:
     // the one that is written, e.g. a C-style cast that also removes const.
     bool Unchecked = castsAwayQualifiers(CE, Ctx);
     const Expr *Written = CE->getSubExprAsWritten();
-    for (const Expr *E = CE; !Unchecked && E != Written;) {
+    for (const Expr *E = CE; E != Written;) {
       const auto *Step = dyn_cast<CastExpr>(E);
       if (!Step)
         break;
-      Unchecked = isUncheckedCastKind(Step, Ctx);
+      ExplicitCastSteps.insert(Step);
+      Unchecked = Unchecked || isUncheckedCastKind(Step, Ctx);
       E = Step->getSubExpr();
     }
-    if (Unchecked && add(ObligationCategory::Cast, CE->getExprLoc()))
-      CastObligations.push_back({CE, Out.Obligations.size() - 1});
+    if (Unchecked)
+      addCast(CE);
     return true;
   }
 
@@ -1125,6 +1208,11 @@ public:
   }
 
 private:
+  void addCast(const CastExpr *CE) {
+    if (add(ObligationCategory::Cast, CE->getExprLoc()))
+      CastObligations.push_back({CE, Out.Obligations.size() - 1});
+  }
+
   /// \returns the value of the integer constant expression \p E, if it is one.
   std::optional<llvm::APSInt> constantValue(const Expr *E) const {
     Expr::EvalResult Result;
@@ -1183,8 +1271,7 @@ private:
     Offset.setIsSigned(true);
     if (Negate)
       Offset = -Offset;
-    llvm::APSInt Size(llvm::APInt(64, Array->getLimitedSize()),
-                      /*isUnsigned=*/true);
+    llvm::APSInt Size(Array->getSize(), /*isUnsigned=*/true);
     return !Offset.isNegative() && llvm::APSInt::compareValues(Offset, Size) < 0
                ? Mechanism::ConstantIndex
                : Mechanism::None;
@@ -1203,11 +1290,10 @@ private:
   /// to one of its elements. The pointer one past the end is not accepted,
   /// since a dereference of it would not be charged a Bounds obligation.
   Mechanism arithmeticStaysInArray(const BinaryOperator *BO) const {
-    const Expr *Ptr = BO->getLHS(), *Offset = BO->getRHS();
-    if (!Ptr->getType()->isObjectPointerType())
-      std::swap(Ptr, Offset);
-    if (!Offset->getType()->isIntegerType())
+    const Expr *Ptr = offsetPointer(BO);
+    if (!Ptr)
       return Mechanism::None;
+    const Expr *Offset = Ptr == BO->getLHS() ? BO->getRHS() : BO->getLHS();
     return indexesWithinArray(Ptr, Offset,
                               /*Negate=*/BO->getOpcode() == BO_Sub ||
                                   BO->getOpcode() == BO_SubAssign);
@@ -1299,26 +1385,6 @@ private:
       noteUnionWrite(UO->getSubExpr());
   }
 
-  /// \returns whether reading an object of type \p T may read a trap
-  /// representation if its bytes are those of another type: a pointer, a
-  /// `bool`, or an aggregate holding one.
-  bool mayHaveTrapRepresentation(QualType T, unsigned Depth = 0) const {
-    T = T.getCanonicalType();
-    if (T->isAnyPointerType() || T->isBlockPointerType() ||
-        T->isMemberPointerType() || T->isBooleanType())
-      return true;
-    if (const ArrayType *AT = Ctx.getAsArrayType(T))
-      return mayHaveTrapRepresentation(AT->getElementType(), Depth + 1);
-    const RecordDecl *RD = T->getAsRecordDecl();
-    if (!RD || !(RD = RD->getDefinition()))
-      return false;
-    if (Depth > 8)
-      return true;
-    return llvm::any_of(RD->fields(), [&](const FieldDecl *F) {
-      return mayHaveTrapRepresentation(F->getType(), Depth + 1);
-    });
-  }
-
   /// Adds the Union obligation of \p E if it names a member of a union and
   /// is not assigned (which makes it the active member).
   void addUnionRead(const MemberExpr *E) {
@@ -1337,7 +1403,7 @@ private:
     if (UnionWrites.contains(E))
       return;
     if (!Ctx.getLangOpts().CPlusPlus &&
-        !mayHaveTrapRepresentation(E->getType()))
+        !mayHaveTrapRepresentation(E->getType(), Ctx, /*Enums=*/false))
       return;
     if (add(ObligationCategory::Union, Loc))
       UnionObligations.push_back({E, Out.Obligations.size() - 1});
@@ -1375,9 +1441,11 @@ private:
       if (!MayEnd) {
         MayEnd.emplace(FD.getNumParams());
         for (const ObjectEnding &E : findEndings(FD)) {
-          ParameterOrigin O = E.Object->getType()->isPointerType()
-                                  ? Origins.trace(E.Object)
-                                  : Origins.traceObject(E.Object);
+          // An object other than a pointer (a view, or one holding
+          // pointers) may also end what its value depends on.
+          ParameterOrigin O = Origins.trace(E.Object);
+          if (!E.Object->getType()->isPointerType())
+            O.join(Origins.traceObject(E.Object));
           if (O.dependsOnCaller())
             for (unsigned I : O.Params.set_bits())
               if (I < MayEnd->size())
@@ -1466,9 +1534,11 @@ private:
   /// Derived from it), or, for a cast to a reference type, the object it
   /// designates (reinterpreting the function's own copy of a parameter is
   /// not up to the caller).
-  static ParameterOrigin traceCastOperand(const ExplicitCastExpr *CE,
+  static ParameterOrigin traceCastOperand(const CastExpr *CE,
                                           const ParameterOrigins &Origins) {
-    const Expr *Operand = CE->getSubExprAsWritten();
+    const auto *Explicit = dyn_cast<ExplicitCastExpr>(CE);
+    const Expr *Operand =
+        Explicit ? Explicit->getSubExprAsWritten() : CE->getSubExpr();
     return CE->isGLValue() ? Origins.traceObject(Operand)
                            : Origins.trace(Operand);
   }
@@ -1537,18 +1607,27 @@ private:
     return false;
   }
 
-  /// Records the definition of the function \p FD, and that its callers are
-  /// not all known when it is `main`, which the program's startup calls, or
-  /// overrides a method of a system header, which system code may call.
+  /// Records the definition of the function \p FD, if it has a location,
+  /// and that its callers are not all known when it is `main` or a
+  /// constructor or destructor function, which the program's startup and
+  /// exit call, or overrides a method of a system header, which system code
+  /// may call.
   void addDefinition(const FunctionDecl *FD) {
+    const auto *MD = dyn_cast<CXXMethodDecl>(FD);
+    // The runtime calls `main` and the functions it runs before or after it
+    // with arguments.
+    if (FD->isMain() || FD->hasAttr<ConstructorAttr>() ||
+        FD->hasAttr<DestructorAttr>() || (MD && overridesSystemMethod(MD)))
+      addAddressTaken(FD);
+    std::optional<FileLocation> L = locate(FD->getLocation());
+    if (!L)
+      return;
     FunctionDefinition Def;
-    if (std::optional<FileLocation> L = locate(FD->getLocation())) {
-      Def.File = L->File;
-      Def.Line = L->Line;
-      Def.Column = L->Column;
-      Def.Expansion = L->Expansion;
-      Out.NameFile = L->File;
-    }
+    Def.File = L->File;
+    Def.Line = L->Line;
+    Def.Column = L->Column;
+    Def.Expansion = L->Expansion;
+    Out.NameFile = L->File;
     switch (Ctx.GetGVALinkageForFunction(FD)) {
     case GVA_Internal:
       Def.Vis = FunctionVisibility::Internal;
@@ -1562,11 +1641,8 @@ private:
       Def.Vis = FunctionVisibility::External;
       break;
     }
-    const auto *MD = dyn_cast<CXXMethodDecl>(FD);
     Def.Virtual = MD && MD->isVirtual();
     Out.Definition = Def;
-    if (FD->isMain() || (MD && overridesSystemMethod(MD)))
-      addAddressTaken(FD);
   }
 
   /// \returns whether \p MD overrides, directly or not, a method declared in
@@ -1744,7 +1820,7 @@ private:
           lifetimes::hasImplicitObjectArg(*Signature) && !Info.Args.empty())
         Pending.Object = Info.Args.front();
     } else {
-      const FunctionProtoType *Proto = getIndirectPrototype(Call);
+      const FunctionProtoType *Proto = getCalleePrototype(Call);
       for (auto [I, Arg] : llvm::enumerate(Call->arguments()))
         Pending.Args.push_back({Arg, static_cast<unsigned>(I),
                                 Proto && I < Proto->getNumParams()
@@ -1783,6 +1859,10 @@ private:
   void addConstruction(const CXXConstructExpr *Construct,
                        std::optional<unsigned> Contract) {
     const CXXConstructorDecl *Ctor = Construct->getConstructor();
+    // An inheriting constructor passes its arguments on to the one it
+    // inherits, which may be of a system header, or implicit.
+    while (Ctor && Ctor->isInheritingConstructor())
+      Ctor = Ctor->getInheritedConstructor().getConstructor();
     if (!Ctor)
       return;
     if (System.isSystem(Ctor)) {
@@ -1790,13 +1870,7 @@ private:
           Ctor, llvm::ArrayRef(Construct->getArgs(), Construct->getNumArgs()));
       return;
     }
-    // An inheriting constructor passes its arguments on to the one it
-    // inherits.
-    if (Ctor->isInheritingConstructor()) {
-      Ctor = Ctor->getInheritedConstructor().getConstructor();
-      if (!Ctor)
-        return;
-    } else if (Ctor->isImplicit()) {
+    if (Ctor->isImplicit()) {
       // An implicit constructor has no summary: its calls are made here.
       if (!Ctor->isTrivial())
         addImplicitConstructorCalls(Ctor, Construct->getExprLoc(), 0);
@@ -1899,7 +1973,8 @@ private:
         if (!Indirect && mayCarry(Arg.ParamType, Ctx))
           A.Forwards = Forwarded(traceArgument(Arg, Origins));
         if (Indirect) {
-          unsigned Levels = getIndirectionLevels(Arg.ParamType);
+          llvm::SmallPtrSet<const RecordDecl *, 4> Visiting;
+          unsigned Levels = getIndirectionLevels(Arg.ParamType, Ctx, Visiting);
           bool OuterValid = (IsReference || A.Null != Mechanism::None) &&
                             A.Lifetime != Mechanism::None;
           A.Unprotected = Levels && OuterValid ? Levels - 1 : Levels;
@@ -2062,9 +2137,10 @@ private:
   /// \returns what identifies the chain of macro expansions \p Loc comes
   /// from (Obligation::Expansion): a hash of where its token is written and
   /// of where each enclosing expansion is written, as paths, lines and
-  /// columns, so it is the same in every translation unit. Tokens written in
-  /// the scratch space (pasted with `##`) are left out: where they are in it
-  /// depends on the translation unit. 0 if \p Loc is not in a macro.
+  /// columns, so it is the same in every translation unit. A token written
+  /// in the scratch space (pasted with `##`) or on the command line (`-D`)
+  /// is hashed by its spelling instead: where it is there depends on the
+  /// translation unit. 0 if \p Loc is not in a macro.
   uint64_t getExpansionKey(SourceLocation Loc) {
     if (!Loc.isMacroID())
       return 0;
@@ -2075,8 +2151,13 @@ private:
     llvm::raw_svector_ostream OS(Chain);
     auto Add = [&](SourceLocation L) {
       L = SM.getSpellingLoc(L);
-      if (L.isInvalid() || SM.isWrittenInScratchSpace(L))
+      if (L.isInvalid())
         return;
+      if (SM.isWrittenInScratchSpace(L) || SM.isWrittenInCommandLineFile(L)) {
+        SmallString<32> Buffer;
+        OS << Lexer::getSpelling(L, Buffer, SM, Ctx.getLangOpts()) << ';';
+        return;
+      }
       auto [FID, Offset] = SM.getDecomposedLoc(L);
       OS << getPath(FID) << ':' << SM.getLineNumber(FID, Offset) << ':'
          << SM.getColumnNumber(FID, Offset) << ';';
@@ -2128,6 +2209,7 @@ private:
       if (Path.empty()) {
         Path = FE->getName();
         llvm::sys::fs::make_absolute(Path);
+        llvm::sys::path::remove_dots(Path, /*remove_dot_dot=*/true);
       }
     } else {
       Path = SM.getBufferName(SM.getLocForStartOfFile(FID));
@@ -2157,7 +2239,9 @@ private:
   std::vector<std::pair<const Expr *, size_t>> BoundsObligations;
   /// The Cast obligations of the current contributor: the cast, and the
   /// index of the obligation.
-  std::vector<std::pair<const ExplicitCastExpr *, size_t>> CastObligations;
+  std::vector<std::pair<const CastExpr *, size_t>> CastObligations;
+  /// The casts an explicit cast is made of.
+  llvm::DenseSet<const CastExpr *> ExplicitCastSteps;
   /// The Union obligations of the current contributor: the member read (a
   /// member access, or `.*` or `->*`), and the index of the obligation.
   std::vector<std::pair<const Expr *, size_t>> UnionObligations;

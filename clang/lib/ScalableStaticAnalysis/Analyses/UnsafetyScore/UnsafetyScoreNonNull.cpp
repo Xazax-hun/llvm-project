@@ -11,8 +11,9 @@
 // read, or assigned by a full expression, are tracked, so neither aliasing
 // nor the order of evaluation within an expression has to be considered.
 //
-// The CFG has no exception edges, so catch handlers are unreachable and
-// nothing is discharged in them.
+// The CFG has no exception edges: catch handlers are not reachable from the
+// entry, so they are analyzed as if reached in any state, and what follows a
+// try block is joined with them.
 //
 //===----------------------------------------------------------------------===//
 
@@ -121,12 +122,6 @@ private:
   llvm::DenseSet<const DeclRefExpr *> Allowed;
 };
 
-/// \returns whether \p E names a weak declaration, whose address may be null.
-bool refersToWeak(const Expr *E) {
-  const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
-  return DRE && DRE->getDecl()->isWeak();
-}
-
 class NonNullAnalysis {
 public:
   NonNullAnalysis(const FunctionDecl *FD, const DereferenceSites &Sites,
@@ -180,6 +175,11 @@ private:
     PostOrderCFGView PostOrder(Graph.get());
     ForwardDataflowWorklist Worklist(*Graph, &PostOrder);
     Worklist.enqueueBlock(&Graph->getEntry());
+    // Nothing is known where an exception is caught.
+    for (const CFGBlock *Try : Graph->try_blocks()) {
+      In[Try->getBlockID()] = llvm::BitVector(Index.size());
+      Worklist.enqueueBlock(Try);
+    }
     while (const CFGBlock *B = Worklist.dequeue()) {
       llvm::BitVector State = *In[B->getBlockID()];
       for (const CFGElement &Elem : *B)
@@ -194,7 +194,7 @@ private:
         if (!SuccIn) {
           SuccIn = std::move(Out);
           Worklist.enqueueBlock(Succ);
-        } else if (SuccIn->test(Out)) {
+        } else if (!SuccIn->subsetOf(Out)) {
           *SuccIn &= Out;
           Worklist.enqueueBlock(Succ);
         }
@@ -368,6 +368,24 @@ private:
 };
 
 } // namespace
+
+bool ssaf::refersToWeak(const Expr *E) {
+  while (true) {
+    E = E->IgnoreParenImpCasts();
+    if (const auto *ME = dyn_cast<MemberExpr>(E); ME && !ME->isArrow()) {
+      E = ME->getBase();
+      continue;
+    }
+    if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E);
+        ASE &&
+        ASE->getBase()->IgnoreParenImpCasts()->getType()->isArrayType()) {
+      E = ASE->getBase();
+      continue;
+    }
+    const auto *DRE = dyn_cast<DeclRefExpr>(E);
+    return DRE && DRE->getDecl()->isWeak();
+  }
+}
 
 NonNullResults ssaf::analyzeNonNull(const FunctionDecl *FD,
                                     const DereferenceSites &Sites,

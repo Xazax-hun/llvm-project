@@ -24,6 +24,7 @@
 #include "clang/AST/DynamicRecursiveASTVisitor.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/AST/StmtCXX.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/StaticAnalyzer/Checkers/WebKit/PtrTypesSemantics.h"
 #include "llvm/ADT/DenseSet.h"
@@ -34,6 +35,71 @@ using namespace ssaf;
 
 bool ssaf::isReferenceCast(const FunctionDecl *FD) {
   return FD && (lifetimes::isStdReferenceCast(FD) || isStdOrWTFMove(FD));
+}
+
+void ssaf::noteUnaliasedResults(const Stmt *S,
+                                llvm::DenseSet<const Expr *> &Unaliased) {
+  auto Add = [&](const Stmt *Child) {
+    if (const auto *E = dyn_cast_or_null<Expr>(Child))
+      Unaliased.insert(E->IgnoreParens());
+  };
+  if (const auto *E = dyn_cast<Expr>(S)) {
+    if (const auto *Cast = dyn_cast<CastExpr>(E)) {
+      if (Cast->getCastKind() == CK_LValueToRValue ||
+          Cast->getType()->isVoidType())
+        Add(Cast->getSubExpr());
+    } else if (const auto *BO = dyn_cast<BinaryOperator>(E);
+               BO && BO->getOpcode() == BO_Comma) {
+      Add(BO->getLHS());
+      if (Unaliased.contains(BO))
+        Add(BO->getRHS());
+    } else if (Unaliased.contains(E)) {
+      if (const auto *Full = dyn_cast<FullExpr>(E))
+        Add(Full->getSubExpr());
+      else if (const auto *CO = dyn_cast<ConditionalOperator>(E)) {
+        Add(CO->getTrueExpr());
+        Add(CO->getFalseExpr());
+      }
+    }
+    return;
+  }
+  if (const auto *CS = dyn_cast<CompoundStmt>(S))
+    for (const Stmt *Child : CS->body())
+      Add(Child);
+  else if (const auto *If = dyn_cast<IfStmt>(S)) {
+    Add(If->getThen());
+    Add(If->getElse());
+  } else if (const auto *For = dyn_cast<ForStmt>(S)) {
+    Add(For->getInit());
+    Add(For->getInc());
+    Add(For->getBody());
+  } else if (const auto *While = dyn_cast<WhileStmt>(S))
+    Add(While->getBody());
+  else if (const auto *Do = dyn_cast<DoStmt>(S))
+    Add(Do->getBody());
+  else if (const auto *Range = dyn_cast<CXXForRangeStmt>(S))
+    Add(Range->getBody());
+  else if (const auto *Label = dyn_cast<LabelStmt>(S))
+    Add(Label->getSubStmt());
+  else if (const auto *Case = dyn_cast<SwitchCase>(S))
+    Add(Case->getSubStmt());
+  else if (const auto *Attributed = dyn_cast<AttributedStmt>(S))
+    Add(Attributed->getSubStmt());
+}
+
+const FunctionProtoType *ssaf::getCalleePrototype(const CallExpr *Call) {
+  if (const FunctionDecl *Callee = Call->getDirectCallee())
+    return Callee->getType()->getAs<FunctionProtoType>();
+  QualType T = Call->getCallee()->getType();
+  if (const auto *P = T->getAs<PointerType>())
+    T = P->getPointeeType();
+  else if (const auto *B = T->getAs<BlockPointerType>())
+    T = B->getPointeeType();
+  else if (const auto *M = T->getAs<MemberPointerType>())
+    T = M->getPointeeType();
+  else if (T->isSpecificPlaceholderType(BuiltinType::BoundMember))
+    T = Expr::findBoundMemberType(Call->getCallee());
+  return T.isNull() ? nullptr : T->getAs<FunctionProtoType>();
 }
 
 ParameterOrigin ParameterOrigin::exact(unsigned Param, unsigned NumParams) {
@@ -368,6 +434,11 @@ private:
       return Result;
     }
 
+    bool VisitStmt(const Stmt *S) override {
+      noteUnaliasedResults(S, Unaliased);
+      return true;
+    }
+
     bool VisitVarDecl(const VarDecl *V) override {
       if (!I.isOwn(V) || isa<ParmVarDecl>(V) || !V->getInit())
         return true;
@@ -388,13 +459,17 @@ private:
     bool VisitBinaryOperator(const BinaryOperator *BO) override {
       switch (BO->getOpcode()) {
       case BO_Assign:
+        // Only an assignment to a variable (or a part of one) is seen as
+        // giving it a value: one through a conditional, a comma or a
+        // reference cast is not.
         if (const VarDecl *V = getRootVariable(BO->getLHS())) {
           bool Whole = isa<DeclRefExpr>(BO->getLHS()->IgnoreParens());
           if (I.isFollowed(V))
             I.info(V).Sources.push_back(
                 {BO->getRHS(), Whole && isPointerLike(V->getType())});
+          if (resultIsUnaliased(BO))
+            allow(BO->getLHS());
         }
-        allow(BO->getLHS());
         break;
       case BO_AddAssign:
       case BO_SubAssign:
@@ -402,7 +477,8 @@ private:
             V && I.isFollowed(V) &&
             !isa<DeclRefExpr>(BO->getLHS()->IgnoreParens()))
           I.info(V).Sources.push_back({BO->getRHS(), false});
-        allow(BO->getLHS());
+        if (resultIsUnaliased(BO))
+          allow(BO->getLHS());
         break;
       default:
         break;
@@ -411,7 +487,7 @@ private:
     }
 
     bool VisitUnaryOperator(const UnaryOperator *UO) override {
-      if (UO->isIncrementDecrementOp())
+      if (UO->isIncrementDecrementOp() && resultIsUnaliased(UO))
         allow(UO->getSubExpr());
       return true;
     }
@@ -450,6 +526,12 @@ private:
     }
 
   private:
+    /// \returns whether the result of the assignment or increment \p E
+    /// does not designate what it changes afterwards.
+    bool resultIsUnaliased(const Expr *E) const {
+      return !E->isGLValue() || Unaliased.contains(E);
+    }
+
     /// \returns the variable whose storage \p E designates part of, without
     /// going through a pointer or reference.
     static const VarDecl *getRootVariable(const Expr *E) {
@@ -513,6 +595,7 @@ private:
     Impl &I;
     const Expr *FullExpression = nullptr;
     llvm::DenseSet<const Expr *> Allowed;
+    llvm::DenseSet<const Expr *> Unaliased;
   };
 
   const FunctionDecl *FD;

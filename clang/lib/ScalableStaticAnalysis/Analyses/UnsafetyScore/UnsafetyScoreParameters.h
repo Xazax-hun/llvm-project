@@ -26,14 +26,18 @@
 #define LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREPARAMETERS_H
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include <memory>
 #include <optional>
 
 namespace clang {
+class CallExpr;
 class Expr;
 class FunctionDecl;
+class FunctionProtoType;
+class Stmt;
 class VarDecl;
 
 namespace ssaf {
@@ -109,6 +113,22 @@ private:
 /// \returns whether \p FD is `std::move`, `std::forward` or a function like
 /// them (`WTF::move`), which return a reference to their argument.
 bool isReferenceCast(const FunctionDecl *FD);
+
+/// Notes in \p Unaliased the children of \p S whose result, if it is a
+/// glvalue, is only loaded or discarded, so it is not made to designate
+/// anything else: the operand of an lvalue-to-rvalue conversion, of a cast to
+/// `void`, the expressions that are statements of their own, the left-hand
+/// side of a comma. A scan seeing every parent before its children (as a
+/// RecursiveASTVisitor does) calls it for each statement; an assignment or
+/// an increment that is in \p Unaliased then does not alias the variable it
+/// changes, as `&(p = q)` or `int *&r = ++p;` do.
+void noteUnaliasedResults(const Stmt *S,
+                          llvm::DenseSet<const Expr *> &Unaliased);
+
+/// \returns the type of the function \p Call calls, through a pointer, a
+/// block, a member pointer or a bound member function, or of its direct
+/// callee.
+const FunctionProtoType *getCalleePrototype(const CallExpr *Call);
 
 } // namespace ssaf
 } // namespace clang
