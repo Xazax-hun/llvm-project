@@ -88,8 +88,6 @@ public:
   /// Used by AnalysisRegistry::Add to derive the registry entry name.
   AnalysisName getAnalysisName() const final { return ResultT::analysisName(); }
 
-  bool hasInternalResult() const final { return IsInternalResult_v<ResultT>; }
-
   const std::vector<AnalysisName> &getDependencyNames() const final {
     static const std::vector<AnalysisName> Names = {
         DepResultTs::analysisName()...};

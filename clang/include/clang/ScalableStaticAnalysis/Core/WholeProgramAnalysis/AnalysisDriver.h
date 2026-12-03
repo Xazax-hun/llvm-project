@@ -79,8 +79,9 @@ private:
   toposort(llvm::ArrayRef<AnalysisName> Roots);
 
   /// Executes a topologically-sorted analysis list and returns a WPASuite.
-  /// \p IdTable is moved into the returned WPASuite. Internal results (see
-  /// IsInternalResult) are dropped from it unless they are in \p Requested.
+  /// \p IdTable is moved into the returned WPASuite. Internal results
+  /// (see AnalysisResult::isInternal) are dropped from it unless they are in
+  /// \p Requested.
   llvm::Expected<WPASuite>
   execute(EntityIdTable IdTable,
           llvm::ArrayRef<std::unique_ptr<AnalysisBase>> Sorted,

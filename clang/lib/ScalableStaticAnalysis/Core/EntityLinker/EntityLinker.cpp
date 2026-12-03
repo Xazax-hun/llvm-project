@@ -8,6 +8,7 @@
 
 #include "clang/ScalableStaticAnalysis/Core/EntityLinker/EntityLinker.h"
 #include "clang/ScalableStaticAnalysis/Core/EntityLinker/EntitySummaryEncoding.h"
+#include "clang/ScalableStaticAnalysis/Core/EntityLinker/EntitySummaryMerger.h"
 #include "clang/ScalableStaticAnalysis/Core/EntityLinker/MultiArchStaticLibrary.h"
 #include "clang/ScalableStaticAnalysis/Core/EntityLinker/StaticLibrary.h"
 #include "clang/ScalableStaticAnalysis/Core/EntityLinker/TUSummaryEncoding.h"
@@ -143,6 +144,8 @@ EntityLinker::merge(TUSummaryEncoding &Summary,
 
   for (auto &[SN, DataMap] : Summary.Data) {
     auto &OutputSummaryData = Output.Data[SN];
+    // Only a summary kind with a merger needs its duplicates.
+    const bool Mergeable = hasEntitySummaryMerger(SN.str());
 
     for (auto &[OldId, ES] : DataMap) {
       auto Iter = EntityResolutionTable.find(OldId);
@@ -175,7 +178,8 @@ EntityLinker::merge(TUSummaryEncoding &Summary,
         // TODO: Insertion is expected to fail for duplicate occurrences of
         // `External` linkage entities. Report these cases in a "debug" mode to
         // help debug potential ODR violations.
-        Duplicates.push_back({SN, It->second.get(), std::move(ES)});
+        if (Mergeable)
+          Duplicates.push_back({SN, It->second.get(), std::move(ES)});
       }
     }
   }
@@ -202,7 +206,7 @@ llvm::Error EntityLinker::mergeDuplicates(
   for (Duplicate &D : Duplicates) {
     if (auto Err = D.From->patch(EntityResolutionTable))
       return Err;
-    if (auto Err = D.Into->merge(D.Name, *D.From))
+    if (auto Err = D.Into->merge(D.Name, *D.From, Output.IdTable))
       return Err;
   }
   return llvm::Error::success();

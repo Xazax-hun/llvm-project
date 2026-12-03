@@ -105,10 +105,11 @@ void VirtualMethodFamilyAnalysis::groupParamsAndReturnEntities() {
     Methods.find(Method);
     for (EntityId OverriddenMethodId : CurrSum->OverriddenMethods) {
       Methods.unionSets(Method, OverriddenMethodId);
+      // The overridden method has no summary e.g. when it is implicit or one
+      // of its parameters has no entity.
       auto BaseSumIt = Data.find(OverriddenMethodId);
-      assert(BaseSumIt != Data.end());
-      const VirtualMethodSummary &BaseSum = *BaseSumIt->second;
-      unionParamsAndReturnEntitiesInSummaries(*CurrSum, BaseSum);
+      if (BaseSumIt != Data.end())
+        unionParamsAndReturnEntitiesInSummaries(*CurrSum, *BaseSumIt->second);
     }
   }
 }
@@ -158,29 +159,26 @@ llvm::raw_ostream &operator<<(llvm::raw_ostream &OS,
                               const VirtualMethodFamilyAnalysisResult &R) {
   OS << "VirtualMethodFamilyAnalysisResult with " << R.RetAndParamData.size()
      << " entries ";
-  if (R.RetAndParamData.empty())
-    return OS << "{}";
-
   // DenseMap iteration order depends on hashing, so sort for stable output.
-  using Entry = std::pair<EntityId, EntityId>;
-  llvm::SmallVector<Entry> Entries(R.RetAndParamData.begin(),
-                                   R.RetAndParamData.end());
-  llvm::sort(Entries,
-             [](const Entry &L, const Entry &R) { return L.first < R.first; });
-
-  OS << "{\n";
-  for (const auto &[Id, FamilyId] : Entries)
-    OS << "  " << Id << " -> " << FamilyId << "\n";
-  OS << "}";
+  auto PrintSorted = [&OS](const llvm::DenseMap<EntityId, EntityId> &Map) {
+    if (Map.empty()) {
+      OS << "{}";
+      return;
+    }
+    llvm::SmallVector<std::pair<EntityId, EntityId>> Entries(Map.begin(),
+                                                             Map.end());
+    llvm::sort(Entries, llvm::less_first());
+    OS << "{\n";
+    for (const auto &[Id, FamilyId] : Entries)
+      OS << "  " << Id << " -> " << FamilyId << "\n";
+    OS << "}";
+  };
+  PrintSorted(R.RetAndParamData);
   if (R.MethodFamilies.empty())
     return OS;
-  Entries.assign(R.MethodFamilies.begin(), R.MethodFamilies.end());
-  llvm::sort(Entries,
-             [](const Entry &L, const Entry &R) { return L.first < R.first; });
-  OS << " methods {\n";
-  for (const auto &[Id, FamilyId] : Entries)
-    OS << "  " << Id << " -> " << FamilyId << "\n";
-  return OS << "}";
+  OS << " methods ";
+  PrintSorted(R.MethodFamilies);
+  return OS;
 }
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)

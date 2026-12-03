@@ -45,7 +45,8 @@ protected:
   // Parses \p Code, runs the VirtualMethod extractor over it, and drives the
   // family analysis on the extracted summaries. Must be called exactly once
   // per test, before any of the lookup helpers below.
-  void analyze(llvm::StringRef Code) {
+  // \p Drop names a method whose summary is removed before the analysis.
+  void analyze(llvm::StringRef Code, llvm::StringRef Drop = {}) {
     ASSERT_TRUE(runVirtualMethodExtractor(Code))
         << "failed to build the AST or instantiate the extractor";
 
@@ -59,6 +60,8 @@ protected:
     getIdTable(*LU) = getIdTable(tuSummary());
     getLinkageTable(*LU) = getLinkageTable(tuSummary());
     getData(*LU) = std::move(getData(tuSummary()));
+    if (!Drop.empty())
+      getData(*LU)[VirtualMethodSummary::summaryName()].erase(method(Drop));
 
     AnalysisDriver Driver(std::move(LU));
     auto WPAOrErr = Driver.run<VirtualMethodFamilyAnalysisResult>();
@@ -327,6 +330,34 @@ TEST_F(VirtualMethodFamilyAnalysisTest, MethodFamilies) {
   EXPECT_EQ(result().MethodFamilies.at(BaseFoo), std::min(BaseFoo, DerFoo))
       << legend();
   EXPECT_EQ(result().MethodFamilies.at(OtherFoo), OtherFoo) << legend();
+}
+
+TEST_F(VirtualMethodFamilyAnalysisTest, PrintsMethodsWithoutSlots) {
+  analyze(R"cpp(
+    struct A {
+      virtual void f();
+    };
+  )cpp");
+  std::string Str;
+  llvm::raw_string_ostream(Str) << result();
+  EXPECT_NE(Str.find("methods {"), std::string::npos) << Str;
+}
+
+TEST_F(VirtualMethodFamilyAnalysisTest, OverriddenMethodWithoutSummary) {
+  // A method may have no summary, e.g. when one of its parameters has no
+  // entity; the methods overriding it are still in its family.
+  analyze(R"cpp(
+    struct Base {
+      virtual void f(int *p);
+    };
+    struct Der : Base {
+      void f(int *p) override;
+    };
+  )cpp",
+          /*Drop=*/"Base::f");
+  EXPECT_EQ(result().MethodFamilies.at(method("Der::f")),
+            result().MethodFamilies.at(method("Base::f")))
+      << legend();
 }
 
 } // namespace

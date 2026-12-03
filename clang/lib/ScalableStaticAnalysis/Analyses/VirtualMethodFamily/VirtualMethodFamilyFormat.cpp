@@ -115,30 +115,50 @@ deserializeVirtualMethodSummary(const Object &Obj, EntityIdTable &,
 // VirtualMethodFamilyAnalysisResult <-> JSON
 //===----------------------------------------------------------------------===//
 
+/// Serializes \p Map as an array of {\p Key, fid} objects, sorted so that the
+/// output does not depend on the hash order.
+static Array serializeIdMap(const llvm::DenseMap<EntityId, EntityId> &Map,
+                            llvm::StringRef Key,
+                            JSONFormat::EntityIdToJSONFn IdToJSON) {
+  std::vector<std::pair<EntityId, EntityId>> Entries(Map.begin(), Map.end());
+  llvm::sort(Entries, llvm::less_first());
+  Array Arr;
+  for (const auto &[Id, FamilyId] : Entries)
+    Arr.push_back(
+        Object{{Key, IdToJSON(Id)}, {KeyFamilyId, IdToJSON(FamilyId)}});
+  return Arr;
+}
+
+static llvm::Error deserializeIdMap(const Array &Arr, llvm::StringRef Key,
+                                    JSONFormat::EntityIdFromJSONFn IdFromJSON,
+                                    llvm::DenseMap<EntityId, EntityId> &Map) {
+  for (const auto &V : Arr) {
+    const Object *Item = V.getAsObject();
+    const Object *IdObj = Item ? Item->getObject(Key) : nullptr;
+    const Object *FamilyObj = Item ? Item->getObject(KeyFamilyId) : nullptr;
+    if (!IdObj || !FamilyObj)
+      return makeSawButExpectedError(V, "an object with fields {'%s', '%s'}",
+                                     Key.data(), KeyFamilyId.data());
+    auto Id = IdFromJSON(*IdObj);
+    if (!Id)
+      return Id.takeError();
+    auto FamilyId = IdFromJSON(*FamilyObj);
+    if (!FamilyId)
+      return FamilyId.takeError();
+    Map.insert({*Id, *FamilyId});
+  }
+  return llvm::Error::success();
+}
+
 static Object serializeVirtualMethodFamilyAnalysisResult(
     const VirtualMethodFamilyAnalysisResult &R,
     JSONFormat::EntityIdToJSONFn IdToJSON) {
-  Array FamilyDataArr;
-  for (const auto &[ParamId, FamilyId] : R.RetAndParamData) {
-    Object Item;
-    Item[KeyParamId] = IdToJSON(ParamId);
-    Item[KeyFamilyId] = IdToJSON(FamilyId);
-    FamilyDataArr.push_back(std::move(Item));
-  }
-
   Object Out;
-  Out[KeyRetAndParamFamilyIds] = std::move(FamilyDataArr);
-
-  // Sorted, so that the output does not depend on the hash order.
-  std::vector<std::pair<EntityId, EntityId>> Methods(R.MethodFamilies.begin(),
-                                                     R.MethodFamilies.end());
-  llvm::sort(Methods, llvm::less_first());
-  Array MethodArr;
-  for (const auto &[MethodId, FamilyId] : Methods)
-    MethodArr.push_back(Object{{KeyMethodId, IdToJSON(MethodId)},
-                               {KeyFamilyId, IdToJSON(FamilyId)}});
-  if (!MethodArr.empty())
-    Out[KeyMethodFamilies] = std::move(MethodArr);
+  Out[KeyRetAndParamFamilyIds] =
+      serializeIdMap(R.RetAndParamData, KeyParamId, IdToJSON);
+  if (!R.MethodFamilies.empty())
+    Out[KeyMethodFamilies] =
+        serializeIdMap(R.MethodFamilies, KeyMethodId, IdToJSON);
   return Out;
 }
 
@@ -151,43 +171,19 @@ deserializeVirtualMethodFamilyAnalysisResult(
                                    KeyRetAndParamFamilyIds.data());
 
   auto Result = std::make_unique<VirtualMethodFamilyAnalysisResult>();
-
-  for (const auto &V : *FamilyDataArr) {
-    const Object *Item = V.getAsObject();
-    if (!Item)
-      return makeSawButExpectedError(V, "an object {pid, fid}");
-    const Object *ParamObj = Item->getObject(KeyParamId);
-    const Object *FamilyObj = Item->getObject(KeyFamilyId);
-    if (!ParamObj || !FamilyObj)
-      return makeSawButExpectedError(*Item,
-                                     "an object with fields {'%s', '%s'}",
-                                     KeyParamId.data(), KeyFamilyId.data());
-    auto ParamId = IdFromJSON(*ParamObj);
-    if (!ParamId)
-      return ParamId.takeError();
-    auto FamilyId = IdFromJSON(*FamilyObj);
-    if (!FamilyId)
-      return FamilyId.takeError();
-    Result->RetAndParamData.insert({*ParamId, *FamilyId});
-  }
+  if (auto Err = deserializeIdMap(*FamilyDataArr, KeyParamId, IdFromJSON,
+                                  Result->RetAndParamData))
+    return std::move(Err);
 
   // Tolerant: absent key means no method families.
-  if (const Array *MethodArr = Obj.getArray(KeyMethodFamilies)) {
-    for (const auto &V : *MethodArr) {
-      const Object *Item = V.getAsObject();
-      const Object *MethodObj = Item ? Item->getObject(KeyMethodId) : nullptr;
-      const Object *FamilyObj = Item ? Item->getObject(KeyFamilyId) : nullptr;
-      if (!MethodObj || !FamilyObj)
-        return makeSawButExpectedError(V, "an object with fields {'%s', '%s'}",
-                                       KeyMethodId.data(), KeyFamilyId.data());
-      auto MethodId = IdFromJSON(*MethodObj);
-      if (!MethodId)
-        return MethodId.takeError();
-      auto FamilyId = IdFromJSON(*FamilyObj);
-      if (!FamilyId)
-        return FamilyId.takeError();
-      Result->MethodFamilies.insert({*MethodId, *FamilyId});
-    }
+  if (const llvm::json::Value *V = Obj.get(KeyMethodFamilies)) {
+    const Array *MethodArr = V->getAsArray();
+    if (!MethodArr)
+      return makeSawButExpectedError(*V, "an array field '%s'",
+                                     KeyMethodFamilies.data());
+    if (auto Err = deserializeIdMap(*MethodArr, KeyMethodId, IdFromJSON,
+                                    Result->MethodFamilies))
+      return std::move(Err);
   }
   return std::move(Result);
 }

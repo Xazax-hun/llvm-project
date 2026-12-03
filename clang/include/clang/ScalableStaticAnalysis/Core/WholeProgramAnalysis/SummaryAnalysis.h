@@ -88,8 +88,6 @@ public:
     return EntitySummaryT::summaryName();
   }
 
-  bool hasInternalResult() const final { return IsInternalResult_v<ResultT>; }
-
   const std::vector<AnalysisName> &getDependencyNames() const final {
     static const std::vector<AnalysisName> Empty;
     return Empty;

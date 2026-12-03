@@ -39,7 +39,8 @@ public:
 
   /// Merges \p From into \p Into, both summaries of the kind the merger is
   /// registered for, with their EntityIds resolved to the link unit. The
-  /// result must not depend on the order in which summaries are merged.
+  /// result must not depend on the order in which summaries are merged. The
+  /// EntityLinker only merges encodings of the same serialization format.
   virtual void merge(EntitySummary &Into, const EntitySummary &From) const = 0;
 };
 
@@ -49,6 +50,10 @@ using EntitySummaryMergerRegistry = llvm::Registry<EntitySummaryMerger>;
 /// null if there is none.
 std::unique_ptr<EntitySummaryMerger>
 makeEntitySummaryMerger(llvm::StringRef SummaryName);
+
+/// \returns whether a merger is registered for the summary named
+/// \p SummaryName.
+bool hasEntitySummaryMerger(llvm::StringRef SummaryName);
 
 } // namespace clang::ssaf
 

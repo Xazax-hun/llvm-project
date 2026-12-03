@@ -352,7 +352,7 @@ struct UnsafetyScoreGraphResult final : AnalysisResult {
   static AnalysisName analysisName() {
     return AnalysisName("UnsafetyScoreGraphResult");
   }
-  static constexpr bool InternalResult = true;
+  bool isInternal() const override { return true; }
 
   std::vector<std::string> Files;
   /// Sorted by key and unique.

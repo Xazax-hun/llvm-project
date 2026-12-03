@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/ScalableStaticAnalysis/Core/EntityLinker/EntitySummaryMerger.h"
+#include "llvm/ADT/STLExtras.h"
 
 using namespace clang;
 using namespace ssaf;
@@ -20,4 +21,10 @@ ssaf::makeEntitySummaryMerger(llvm::StringRef SummaryName) {
     if (Entry.getName() == SummaryName)
       return Entry.instantiate();
   return nullptr;
+}
+
+bool ssaf::hasEntitySummaryMerger(llvm::StringRef SummaryName) {
+  return llvm::any_of(
+      EntitySummaryMergerRegistry::entries(),
+      [&](const auto &Entry) { return Entry.getName() == SummaryName; });
 }

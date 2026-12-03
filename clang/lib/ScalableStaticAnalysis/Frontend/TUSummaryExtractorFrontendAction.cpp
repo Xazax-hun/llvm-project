@@ -102,7 +102,8 @@ public:
 private:
   TUSummaryRunner(llvm::Triple TargetTriple,
                   std::unique_ptr<SerializationFormat> Format,
-                  const SSAFOptions &Opts);
+                  const SSAFOptions &Opts, const CodeGenOptions *CodeGenOpts,
+                  const Preprocessor *PP);
 
   void HandleTranslationUnit(ASTContext &Ctx) override;
 
@@ -134,16 +135,17 @@ std::unique_ptr<TUSummaryRunner> TUSummaryRunner::create(CompilerInstance &CI) {
   if (reportUnrecognizedExtractorNames(Diags, Opts.ExtractSummaries))
     return nullptr;
 
-  std::unique_ptr<TUSummaryRunner> Runner{new TUSummaryRunner{
-      CI.getTarget().getTriple(), makeFormat(FormatName), Opts}};
-  Runner->Builder.setCodeGenOptions(&CI.getCodeGenOpts());
-  Runner->Builder.setPreprocessor(&CI.getPreprocessor());
-  return Runner;
+  return std::unique_ptr<TUSummaryRunner>{new TUSummaryRunner{
+      CI.getTarget().getTriple(), makeFormat(FormatName), Opts,
+      &CI.getCodeGenOpts(),
+      CI.hasPreprocessor() ? &CI.getPreprocessor() : nullptr}};
 }
 
 TUSummaryRunner::TUSummaryRunner(llvm::Triple TargetTriple,
                                  std::unique_ptr<SerializationFormat> Format,
-                                 const SSAFOptions &Opts)
+                                 const SSAFOptions &Opts,
+                                 const CodeGenOptions *CodeGenOpts,
+                                 const Preprocessor *PP)
     : MultiplexConsumer(std::vector<std::unique_ptr<ASTConsumer>>{}),
       Summary(std::move(TargetTriple),
               BuildNamespace(BuildNamespaceKind::CompilationUnit,
@@ -151,6 +153,10 @@ TUSummaryRunner::TUSummaryRunner(llvm::Triple TargetTriple,
       Opts(Opts), Format(std::move(Format)) {
   assert(this->Format);
   assert(!Opts.CompilationUnitId.empty());
+
+  // Extractors may look at the compilation when they are constructed.
+  Builder.setCodeGenOptions(CodeGenOpts);
+  Builder.setPreprocessor(PP);
 
   // Now the Summary and the builders are constructed, we can also construct the
   // extractors.

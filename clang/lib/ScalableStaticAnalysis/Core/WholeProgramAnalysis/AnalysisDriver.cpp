@@ -178,10 +178,12 @@ AnalysisDriver::execute(EntityIdTable IdTable,
   }
 
   // Internal results only exist for the analyses that depend on them.
-  for (auto &Analysis : Sorted)
-    if (Analysis->hasInternalResult() &&
-        !llvm::is_contained(Requested, Analysis->getAnalysisName()))
-      Suite.Data.erase(Analysis->getAnalysisName());
+  for (auto It = Suite.Data.begin(); It != Suite.Data.end();) {
+    if (It->second->isInternal() && !llvm::is_contained(Requested, It->first))
+      It = Suite.Data.erase(It);
+    else
+      ++It;
+  }
 
   return std::move(Suite);
 }

@@ -147,7 +147,7 @@ public:
 class HiddenResult final : public AnalysisResult {
 public:
   static AnalysisName analysisName() { return InternalName; }
-  static constexpr bool InternalResult = true;
+  bool isInternal() const override { return true; }
   int Count = 0;
 };
 

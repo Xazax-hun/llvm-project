@@ -380,4 +380,38 @@ TEST_F(VirtualMethodFamilyAnalysisRoundTrip,
   EXPECT_EQ(*Got, Expected);
 }
 
+TEST_F(VirtualMethodFamilyAnalysisRoundTrip, MethodFamiliesMustBeAnArray) {
+  ASSERT_TRUE(AST.parse(R"cpp(
+    struct A {
+      virtual void m();
+    };
+  )cpp"));
+  VirtualMethodFamilyAnalysisResult Result;
+  EntityId M = addEntity(IdTable, AST.fn("A::m"));
+  Result.MethodFamilies.insert({M, M});
+
+  std::vector<std::pair<AnalysisName, std::unique_ptr<AnalysisResult>>> Entries;
+  Entries.emplace_back(
+      VirtualMethodFamilyAnalysisResult::analysisName(),
+      std::make_unique<VirtualMethodFamilyAnalysisResult>(Result));
+  WPASuite Suite = makeSuite(std::move(IdTable), std::move(Entries));
+  PathString Path = makePath("vmf-suite.json");
+  ASSERT_THAT_ERROR(JSONFormat().writeWPASuite(Suite, Path), llvm::Succeeded());
+
+  // Replace the array by a number.
+  auto JSON = readJSONFromFile("vmf-suite.json");
+  ASSERT_THAT_EXPECTED(JSON, llvm::Succeeded());
+  std::string Text;
+  llvm::raw_string_ostream(Text) << *JSON;
+  size_t At = Text.find("\"method_families\":[");
+  ASSERT_NE(At, std::string::npos) << Text;
+  size_t Begin = Text.find('[', At);
+  size_t End = Text.find(']', Begin);
+  ASSERT_NE(End, std::string::npos) << Text;
+  Text.replace(Begin, End + 1 - Begin, "123");
+  auto Bad = writeJSON(Text, "vmf-bad.json");
+  ASSERT_THAT_EXPECTED(Bad, llvm::Succeeded());
+  EXPECT_THAT_EXPECTED(JSONFormat().readWPASuite(*Bad), llvm::Failed());
+}
+
 } // namespace

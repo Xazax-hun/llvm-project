@@ -88,10 +88,13 @@ public:
 
   bool VisitLambdaExpr(LambdaExpr *L) override {
     // The call operator of a generic lambda is a template; its
-    // specializations hold the code that runs.
+    // specializations hold the code that runs. Their bodies are not
+    // traversed otherwise, so traverse them for the contributors nested in
+    // them.
     if (FunctionTemplateDecl *Template = L->getDependentCallOperator()) {
       for (FunctionDecl *Spec : Template->specializations())
-        VisitFunctionDecl(Spec);
+        if (!TraverseDecl(Spec))
+          return false;
       return true;
     }
     return VisitFunctionDecl(L->getCallOperator());

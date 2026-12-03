@@ -30,8 +30,8 @@ public:
   llvm::Error
   patch(const std::map<EntityId, EntityId> &EntityResolutionTable) override;
 
-  llvm::Error merge(const SummaryName &Name,
-                    EntitySummaryEncoding &Other) override;
+  llvm::Error merge(const SummaryName &Name, EntitySummaryEncoding &Other,
+                    EntityIdTable &IdTable) override;
 
 private:
   explicit JSONEntitySummaryEncoding(llvm::json::Value Data)

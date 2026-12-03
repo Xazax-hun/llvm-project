@@ -86,7 +86,8 @@ llvm::Error JSONEntitySummaryEncoding::patch(
 }
 
 llvm::Error JSONEntitySummaryEncoding::merge(const SummaryName &Name,
-                                             EntitySummaryEncoding &Other) {
+                                             EntitySummaryEncoding &Other,
+                                             EntityIdTable &IdTable) {
   std::unique_ptr<EntitySummaryMerger> Merger =
       makeEntitySummaryMerger(Name.str());
   if (!Merger)
@@ -103,13 +104,13 @@ llvm::Error JSONEntitySummaryEncoding::merge(const SummaryName &Name,
                                 Name)
         .build();
 
-  // The summaries refer to entities by id only, so no table is needed.
-  static const JSONFormat Format;
-  EntityIdTable Unused;
-  auto Into = Format.entitySummaryFromJSON(Name, *IntoObj, Unused);
+  // Not cached: a JSONFormat only sees the formats registered when it is
+  // constructed.
+  const JSONFormat Format;
+  auto Into = Format.entitySummaryFromJSON(Name, *IntoObj, IdTable);
   if (!Into)
     return Into.takeError();
-  auto From = Format.entitySummaryFromJSON(Name, *FromObj, Unused);
+  auto From = Format.entitySummaryFromJSON(Name, *FromObj, IdTable);
   if (!From)
     return From.takeError();
   Merger->merge(**Into, **From);

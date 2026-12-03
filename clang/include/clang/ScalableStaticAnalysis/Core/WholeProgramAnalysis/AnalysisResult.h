@@ -23,6 +23,12 @@ namespace clang::ssaf {
 class AnalysisResult {
 public:
   virtual ~AnalysisResult() = default;
+
+  /// Whether the result only exists to be the dependency of other analyses.
+  /// The AnalysisDriver drops internal results from the WPASuite once every
+  /// analysis has run, unless they were requested by name, so they need no
+  /// serialization.
+  virtual bool isInternal() const { return false; }
 };
 
 } // namespace clang::ssaf
