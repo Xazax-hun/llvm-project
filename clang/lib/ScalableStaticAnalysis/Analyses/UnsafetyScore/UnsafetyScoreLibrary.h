@@ -17,6 +17,7 @@
 #ifndef LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORELIBRARY_H
 #define LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORELIBRARY_H
 
+#include "UnsafetyScoreSystem.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
@@ -59,10 +60,12 @@ llvm::StringRef getStdClassName(const CXXRecordDecl *RD);
 /// assertions) where its headers were included.
 class LibraryChecks {
 public:
-  explicit LibraryChecks(const ASTContext &Ctx) : Ctx(Ctx) {}
+  LibraryChecks(const ASTContext &Ctx, const SystemRoots &Roots)
+      : Ctx(Ctx), Roots(Roots) {}
 
   /// \returns whether the body of \p Callee, a function of the standard
-  /// library in a system header, calls a function that does not return when
+  /// library in system code (UnsafetyScoreSystem.h), calls a function that
+  /// does not return when
   /// a condition that is not limited to constant evaluation fails, outside
   /// discarded `if constexpr` branches. The library is trusted to check the
   /// right condition. An operation of an iterator adaptor
@@ -77,6 +80,7 @@ private:
   bool onlyCheckedIteratorOperations(const Stmt *S, unsigned &Calls);
 
   const ASTContext &Ctx;
+  const SystemRoots &Roots;
   llvm::DenseMap<const FunctionDecl *, bool> Cache;
 };
 

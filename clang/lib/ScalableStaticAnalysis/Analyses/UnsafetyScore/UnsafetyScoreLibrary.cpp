@@ -332,8 +332,7 @@ bool LibraryChecks::stopsOnViolation(const FunctionDecl *Callee) {
   if (!Inserted)
     return It->second;
   const FunctionDecl *Definition = nullptr;
-  if (!Callee->hasBody(Definition) ||
-      !Ctx.getSourceManager().isInSystemHeader(Definition->getLocation()))
+  if (!Callee->hasBody(Definition) || !Roots.isSystem(Definition))
     return false;
   // The program may call a copy of an explicitly instantiated function built
   // with another configuration of the library.

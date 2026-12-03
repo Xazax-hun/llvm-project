@@ -861,7 +861,7 @@ TEST_F(UnsafetyScoreReportFixture, ComparesWithABaselineOfAnOlderAnalysis) {
   std::string Text;
   llvm::raw_string_ostream OS(Text);
   printText(OS, Rep);
-  EXPECT_NE(Text.find("the analysis changed (version 1 -> 5)"),
+  EXPECT_NE(Text.find("the analysis changed (version 1 -> 6)"),
             std::string::npos);
 
   // Any other missing category is an error.
@@ -870,6 +870,93 @@ TEST_F(UnsafetyScoreReportFixture, ComparesWithABaselineOfAnOlderAnalysis) {
       ->getObject("categories")
       ->erase("null");
   EXPECT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Failed());
+}
+
+TEST_F(UnsafetyScoreReportFixture, ShowsTheSystemRoots) {
+  body("/p/a.cpp", Null, {entity("use")});
+  llvm::StringRef Config = "version: 1\nroot: /p\n";
+  SystemRoot SDK{"/sdk", SystemRootKind::Sysroot, "macosx27.0 27.0"};
+  SystemRoot LibCxx{"/tc/include/c++/v1", SystemRootKind::ToolchainLibcxx,
+                    "clang 24"};
+  SystemRoot Given{"/p/third", SystemRootKind::Given};
+  R.SystemRoots = {{{SDK, LibCxx, Given}, 2}};
+  UnsafetyScoreReport One = report(Config);
+  EXPECT_EQ(One.TranslationUnits, 2u);
+  ASSERT_EQ(One.SystemRoots.size(), 1u);
+  // A given root is identified by its path relative to the root.
+  EXPECT_EQ(One.SystemRoots[0].Roots[2].Identity, "third");
+  EXPECT_FALSE(warns(One, "system roots"));
+  std::string Text;
+  llvm::raw_string_ostream OS(Text);
+  printText(OS, One);
+  EXPECT_NE(Text.find("translation units: 2\n"), std::string::npos);
+  EXPECT_NE(Text.find("system roots (2 translation units): /sdk (sysroot), "
+                      "/tc/include/c++/v1 (toolchain-libcxx), "
+                      "/p/third (given)\n"),
+            std::string::npos);
+  llvm::json::Value Baseline = toJSON(One);
+  const llvm::json::Object *Root = Baseline.getAsObject();
+  EXPECT_EQ(Root->getInteger("translation_units"), 2);
+  const llvm::json::Array *Sets = Root->getArray("system_roots");
+  ASSERT_TRUE(Sets && Sets->size() == 1);
+  EXPECT_EQ(
+      (*Sets)[0],
+      llvm::json::Value(llvm::json::Object{
+          {"translation_units", 2},
+          {"roots", llvm::json::Array{
+                        llvm::json::Object{{"path", "/sdk"},
+                                           {"kind", "sysroot"},
+                                           {"identity", "macosx27.0 27.0"}},
+                        llvm::json::Object{{"path", "/tc/include/c++/v1"},
+                                           {"kind", "toolchain-libcxx"},
+                                           {"identity", "clang 24"}},
+                        llvm::json::Object{{"path", "/p/third"},
+                                           {"kind", "given"},
+                                           {"identity", "third"}}}}}));
+
+  // The same roots elsewhere (another checkout, another place of the same
+  // SDK) change nothing.
+  R.SystemRoots = {{{{"/other/sdk", SystemRootKind::Sysroot, "macosx27.0 27.0"},
+                     {"/other/tc/include/c++/v1",
+                      SystemRootKind::ToolchainLibcxx, "clang 24"}},
+                    1},
+                   {{{"/other/sdk", SystemRootKind::Sysroot, "macosx27.0 27.0"},
+                     {"/other/tc/include/c++/v1",
+                      SystemRootKind::ToolchainLibcxx, "clang 24"},
+                     {"/q/third", SystemRootKind::Given}},
+                    1}};
+  UnsafetyScoreReport Moved = report("version: 1\nroot: /q\n");
+  // But not the same in every translation unit.
+  EXPECT_TRUE(warns(Moved, "2 different sets of system roots"));
+  R.SystemRoots.erase(R.SystemRoots.begin());
+  Moved = report("version: 1\nroot: /q\n");
+  ASSERT_THAT_ERROR(compareWithBaseline(Moved, Baseline), llvm::Succeeded());
+  EXPECT_FALSE(Moved.Compared->SystemRootsChanged);
+
+  // Another SDK is a change of the environment, which explains the rest.
+  R.SystemRoots = {
+      {{{"/sdk", SystemRootKind::Sysroot, "macosx28.0 28.0"}, LibCxx, Given},
+       2}};
+  UnsafetyScoreReport Two = report(Config);
+  ASSERT_THAT_ERROR(compareWithBaseline(Two, Baseline), llvm::Succeeded());
+  EXPECT_TRUE(Two.Compared->SystemRootsChanged);
+  EXPECT_FALSE(Two.Compared->BaselineAnalysisVersion);
+  EXPECT_TRUE(Two.Compared->Attribution.count("environment"));
+  EXPECT_FALSE(Two.Compared->Attribution.count("code"));
+  Text.clear();
+  printText(OS, Two);
+  EXPECT_NE(Text.find("the environment changed: other system roots\n"),
+            std::string::npos);
+
+  // Roots that do not look like what their kind says are warned about.
+  R.SystemRoots = {{{{"/p", SystemRootKind::Sysroot, "", /*Unexpected=*/true},
+                     {"/p/inc", SystemRootKind::Builtin, "clang 24",
+                      /*Unexpected=*/true}},
+                    1}};
+  UnsafetyScoreReport Odd = report(Config);
+  EXPECT_TRUE(warns(Odd, "the sysroot '/p' has neither SDKSettings.json nor "
+                         "usr/include"));
+  EXPECT_TRUE(warns(Odd, "the builtin headers '/p/inc' have no stddef.h"));
 }
 
 TEST_F(UnsafetyScoreReportFixture, WritesAmountsAsStrings) {

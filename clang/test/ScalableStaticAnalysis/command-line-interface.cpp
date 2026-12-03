@@ -26,6 +26,10 @@
 // RUN: %clang -### -fsyntax-only %s --ssaf-include-local-entities --ssaf-tu-summary-file=%t.localents/c.ssaf.json --ssaf-compilation-unit-id=test-cu --ssaf-extract-summaries=CallGraph 2>&1 | FileCheck %s --check-prefix=DRIVER-FORWARDS-FLAG
 // DRIVER-FORWARDS-FLAG: "-cc1"{{.+}}"--ssaf-include-local-entities"
 
+// Verify the driver forwards every --ssaf-unsafety-system-root=.
+// RUN: %clang -### -fsyntax-only %s --ssaf-unsafety-system-root=/a --ssaf-unsafety-system-root=/b 2>&1 | FileCheck %s --check-prefix=DRIVER-FORWARDS-ROOTS
+// DRIVER-FORWARDS-ROOTS: "-cc1"{{.+}}"--ssaf-unsafety-system-root=/a" "--ssaf-unsafety-system-root=/b"
+
 void empty() {}
 
 // NOT-MATCHING-THE-PATTERN: error: failed to parse the value of '--ssaf-tu-summary-file=foobar' the value must follow the '<path>.<format>' pattern [-Wscalable-static-analysis-framework]

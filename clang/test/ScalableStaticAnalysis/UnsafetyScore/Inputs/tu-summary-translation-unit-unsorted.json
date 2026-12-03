@@ -1,0 +1,58 @@
+{
+  "data": [
+    {
+      "summary_data": [
+        {
+          "entity_id": 0,
+          "entity_summary": {
+            "files": [],
+            "obligations": [],
+            "translation_unit": {
+              "system_roots": [
+                {
+                  "identity": "clang version 24",
+                  "kind": "builtin",
+                  "path": "/tc/lib/clang/24/include",
+                  "unexpected": true
+                },
+                {
+                  "identity": "macosx27.0 27.0",
+                  "kind": "sysroot",
+                  "path": "/sdk"
+                },
+                {
+                  "kind": "driver",
+                  "path": "/usr/include"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "summary_name": "UnsafetyScore"
+    }
+  ],
+  "id_table": [
+    {
+      "id": 0,
+      "name": {
+        "suffix": "",
+        "usr": "@ssaf@unsafety-score@tu"
+      }
+    }
+  ],
+  "linkage_table": [
+    {
+      "id": 0,
+      "linkage": {
+        "type": "Internal"
+      }
+    }
+  ],
+  "target_triple": "arm64-apple-macosx",
+  "tu_namespace": {
+    "kind": "CompilationUnit",
+    "name": "tu"
+  },
+  "type": "TUSummary"
+}

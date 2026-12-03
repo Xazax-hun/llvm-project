@@ -1211,6 +1211,8 @@ bool LifetimeSafetyModel::semaAnalyzes(const FunctionDecl &FD) const {
                                    Ctx.getTranslationUnitDecl()) &&
            (!II || !II->getName().starts_with("__inline"));
   }
+  // Sema's notion of a system header, not the score's (UnsafetyScoreSystem.h):
+  // what Sema does not analyze is proven nothing.
   if (Diags.getSuppressSystemWarnings() &&
       Ctx.getSourceManager().isInSystemHeader(FD.getLocation()))
     return false;

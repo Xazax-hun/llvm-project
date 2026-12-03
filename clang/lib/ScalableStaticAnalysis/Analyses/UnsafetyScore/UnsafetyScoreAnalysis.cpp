@@ -438,6 +438,9 @@ struct UnsafetyScoreGraphResult final : AnalysisResult {
   /// The sets of owners of the charges: first that of each function alone,
   /// indexed like Functions.
   std::vector<std::vector<EntityId>> Owners;
+  /// The sets of system roots of the translation units, as
+  /// UnsafetyScoreResult::SystemRoots.
+  std::vector<SystemRootSet> SystemRoots;
 };
 
 void mergeBody(ChargedObligation &Into, const ChargedObligation &From) {
@@ -484,7 +487,12 @@ class UnsafetyScoreGraphAnalysis final
 public:
   llvm::Error add(EntityId Id,
                   const UnsafetyScoreEntitySummary &Summary) override {
-    Summaries.emplace_back(Id, &Summary);
+    // The marker of a translation unit is not a contributor: no call, charge
+    // or entity refers to it.
+    if (Summary.TranslationUnit)
+      TranslationUnits.push_back(&*Summary.TranslationUnit);
+    else
+      Summaries.emplace_back(Id, &Summary);
     return llvm::Error::success();
   }
 
@@ -494,6 +502,7 @@ private:
   /// The summaries stay owned by the driver until the analysis finishes.
   std::vector<std::pair<EntityId, const UnsafetyScoreEntitySummary *>>
       Summaries;
+  std::vector<const TranslationUnitFacts *> TranslationUnits;
 };
 
 llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
@@ -508,6 +517,11 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
     Index = R.Files.size();
     R.Files.push_back(Path.str());
   }
+  std::map<std::vector<SystemRoot>, unsigned> RootSets;
+  for (const TranslationUnitFacts *TU : TranslationUnits)
+    ++RootSets[TU->SystemRoots];
+  for (auto &[Roots, Count] : RootSets)
+    R.SystemRoots.push_back({Roots, Count});
 
   std::vector<unsigned> FileMap;
   // The declarations translation units see differently: what relies on them
@@ -629,6 +643,7 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
   llvm::sort(R.AddressTaken);
   R.AddressTaken.erase(llvm::unique(R.AddressTaken), R.AddressTaken.end());
   Summaries.clear();
+  TranslationUnits.clear();
   return llvm::Error::success();
 }
 
@@ -1249,6 +1264,7 @@ void Charger::run(UnsafetyScoreResult &Out) {
   });
 
   Out.Files = Graph.Files;
+  Out.SystemRoots = Graph.SystemRoots;
   Out.Counts = std::move(Table);
   Out.Owners = std::move(OwnerTable);
   Out.Charges = std::move(Charges);

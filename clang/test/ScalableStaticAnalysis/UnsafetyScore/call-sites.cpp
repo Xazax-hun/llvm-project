@@ -61,7 +61,9 @@ int use(int *q) {
 // TU2-NEXT:   "name": {
 // TU2:          "usr": "c:@F@helper#*I#"
 
-// The summary of `deref`, from tu1, is the first one.
+// The summary of `deref`, from tu1, is the first one after the marker of
+// tu1, which records what tu1 records once.
+// LU:      "translation_unit": {
 // LU:      "entity_id": [[DEREF:[0-9]+]],
 // LU-NEXT: "entity_summary": {
 // LU-NEXT:   "definition": {

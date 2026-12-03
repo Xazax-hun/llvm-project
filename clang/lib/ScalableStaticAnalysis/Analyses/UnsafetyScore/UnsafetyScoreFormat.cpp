@@ -31,6 +31,18 @@
 //                   "trusted_params": [0]},
 //    "name": "WebCore::Node::ref", "name_file": 0, "internal": true}
 //
+// and the summary of the marker entity of a translation unit
+// (TranslationUnitMarkerUSR) has nothing but
+//
+//   {"translation_unit": {"system_roots": [
+//      {"path": "/path/sdk", "kind": "sysroot",
+//       "identity": "macosx27.0 27.0"},
+//      {"path": "/path/sdk2", "kind": "sysroot", "unexpected": true}]}}
+//
+// its system roots (TranslationUnitFacts) sorted by path and unique, each
+// with its kind ("sysroot", "builtin", "toolchain-libcxx", "driver",
+// "given"); "identity" is omitted when empty, "unexpected" when false.
+//
 // "ordinal" is omitted when it is zero, and "by" when nothing decided the
 // verdict, i.e. the obligation is unsafe. An exported obligation has
 // "by": "exported", how it is exported as "export" unless it is "argument",
@@ -118,6 +130,59 @@ static void serializeLocation(Object &Obj, const DeclarationLocation &L) {
   Obj["line"] = L.Line;
   Obj["column"] = L.Column;
   serializeExpansion(Obj, L.Expansion);
+}
+
+static Array serializeRoots(const std::vector<SystemRoot> &Roots) {
+  Array Result;
+  for (const SystemRoot &R : Roots) {
+    Object Obj{{"path", R.Path}, {"kind", toString(R.Kind)}};
+    if (!R.Identity.empty())
+      Obj["identity"] = R.Identity;
+    if (R.Unexpected)
+      Obj["unexpected"] = true;
+    Result.push_back(std::move(Obj));
+  }
+  return Result;
+}
+
+/// Reads the system roots \p V into \p Out: sorted by path and unique.
+static llvm::Error readRoots(const llvm::json::Value &V,
+                             std::vector<SystemRoot> &Out) {
+  const Array *Roots = V.getAsArray();
+  if (!Roots)
+    return makeSawButExpectedError(V, "an array of system roots");
+  for (const llvm::json::Value &RootValue : *Roots) {
+    const Object *Obj = RootValue.getAsObject();
+    if (!Obj)
+      return makeSawButExpectedError(RootValue, "a system root object");
+    SystemRoot R;
+    std::optional<llvm::StringRef> Path = Obj->getString("path");
+    if (!Path || Path->empty() || (!Out.empty() && Out.back().Path >= *Path))
+      return makeSawButExpectedError(
+          RootValue, "a non-empty 'path', the roots sorted by it and unique");
+    R.Path = Path->str();
+    std::optional<SystemRootKind> Kind;
+    if (std::optional<llvm::StringRef> K = Obj->getString("kind"))
+      Kind = systemRootKindFromString(*K);
+    if (!Kind)
+      return makeSawButExpectedError(RootValue, "a system root 'kind'");
+    R.Kind = *Kind;
+    if (const llvm::json::Value *I = Obj->get("identity")) {
+      std::optional<llvm::StringRef> S = I->getAsString();
+      if (!S || S->empty())
+        return makeSawButExpectedError(*I, "a non-empty string at key "
+                                           "'identity'");
+      R.Identity = S->str();
+    }
+    if (const llvm::json::Value *U = Obj->get("unexpected")) {
+      std::optional<bool> B = U->getAsBoolean();
+      if (!B)
+        return makeSawButExpectedError(*U, "a boolean at key 'unexpected'");
+      R.Unexpected = *B;
+    }
+    Out.push_back(std::move(R));
+  }
+  return llvm::Error::success();
 }
 
 static Object serializeObligation(const Obligation &O,
@@ -249,6 +314,9 @@ static Object serialize(const EntitySummary &S,
     Result["name_file"] = *Summary.NameFile;
   if (Summary.Internal)
     Result["internal"] = true;
+  if (const std::optional<TranslationUnitFacts> &TU = Summary.TranslationUnit)
+    Result["translation_unit"] =
+        Object{{"system_roots", serializeRoots(TU->SystemRoots)}};
   return Result;
 }
 
@@ -879,6 +947,21 @@ deserialize(const Object &Data, EntityIdTable &,
       return makeSawButExpectedError(*Internal, "a boolean at key 'internal'");
     Summary->Internal = *B;
   }
+  if (const llvm::json::Value *TU = Data.get("translation_unit")) {
+    const Object *Obj = TU->getAsObject();
+    const llvm::json::Value *Roots = Obj ? Obj->get("system_roots") : nullptr;
+    if (!Roots)
+      return makeSawButExpectedError(
+          *TU, "an object with 'system_roots' at key 'translation_unit'");
+    if (!Summary->empty() || Summary->Definition || !Summary->Files.empty() ||
+        !Summary->ReadableName.empty())
+      return makeSawButExpectedError(
+          *TU, "a summary with nothing but 'translation_unit'");
+    Summary->TranslationUnit.emplace();
+    if (llvm::Error Err =
+            readRoots(*Roots, Summary->TranslationUnit->SystemRoots))
+      return std::move(Err);
+  }
   return std::move(Summary);
 }
 
@@ -952,8 +1035,11 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // count (as in "counts"). "entities" names the entities with a summary
 // that the charges refer to, sorted by id ("file" and "internal" omitted when
 // unknown and false; an owner class that charges trust has where it is
-// defined as "owner_invariant", located as a declaration). Old results
-// without "owners", "entities" or "sources"
+// defined as "owner_invariant", located as a declaration). "system_roots"
+// lists the distinct sets of system roots of the translation units, each as
+// {"roots": [...], "translation_units": 2} with the roots as a translation
+// unit records them, sorted by roots (omitted when none). Old results
+// without "owners", "entities", "sources" or "system_roots"
 // are read as having none. Keys with their default value are omitted.
 // The rows, the sets of owners and the sets of sources are sorted and
 // unique, and the charges sorted by key and unique.
@@ -1072,10 +1158,18 @@ static Object serializeResult(const UnsafetyScoreResult &R,
     }
     Sources.push_back(std::move(Items));
   }
-  return Object{
+  Object Result{
       {"files", std::move(Files)},     {"counts", std::move(Counts)},
       {"owners", std::move(Owners)},   {"entities", std::move(Entities)},
       {"sources", std::move(Sources)}, {"charges", std::move(Charges)}};
+  if (!R.SystemRoots.empty()) {
+    Array Sets;
+    for (const SystemRootSet &S : R.SystemRoots)
+      Sets.push_back(Object{{"roots", serializeRoots(S.Roots)},
+                            {"translation_units", S.TranslationUnits}});
+    Result["system_roots"] = std::move(Sets);
+  }
+  return Result;
 }
 
 static llvm::Expected<uint64_t> readCount(const llvm::json::Value &V) {
@@ -1449,6 +1543,30 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
     if (!Result->Charges.empty() && !(Result->Charges.back().key() < C->key()))
       return makeSawButExpectedError(V, "charges sorted by key and unique");
     Result->Charges.push_back(std::move(*C));
+  }
+  if (const llvm::json::Value *V = Obj.get("system_roots")) {
+    const Array *Sets = V->getAsArray();
+    if (!Sets)
+      return makeSawButExpectedError(*V, "an array at key 'system_roots'");
+    for (const llvm::json::Value &SetValue : *Sets) {
+      const Object *Set = SetValue.getAsObject();
+      const llvm::json::Value *Roots = Set ? Set->get("roots") : nullptr;
+      std::optional<uint64_t> Count =
+          Set ? Set->getInteger("translation_units") : std::nullopt;
+      if (!Roots || !Count || !*Count ||
+          *Count > std::numeric_limits<unsigned>::max())
+        return makeSawButExpectedError(
+            SetValue, "an object with 'roots' and 'translation_units'");
+      SystemRootSet S;
+      S.TranslationUnits = static_cast<unsigned>(*Count);
+      if (llvm::Error Err = readRoots(*Roots, S.Roots))
+        return std::move(Err);
+      if (!Result->SystemRoots.empty() &&
+          !(Result->SystemRoots.back().Roots < S.Roots))
+        return makeSawButExpectedError(
+            SetValue, "sets of system roots sorted and unique");
+      Result->SystemRoots.push_back(std::move(S));
+    }
   }
   return std::move(Result);
 }

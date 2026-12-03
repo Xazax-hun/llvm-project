@@ -73,7 +73,19 @@
 // explains a change of the score. A report also records the version of the
 // analysis (UnsafetyScoreAnalysisVersion): a delta against a baseline of
 // another version attributes what the configuration does not explain to the
-// analysis, not to the code.
+// analysis, not to the code. A report also lists the system roots the
+// translation units trusted (UnsafetyScoreResult::SystemRoots), with their
+// kinds and how many translation units trusted each set: it warns if they
+// are not the same in every translation unit (code one trusts, another
+// scores), and about roots that do not look like what their kind says (a
+// sysroot with neither SDKSettings.json nor usr/include, builtin headers
+// without stddef.h), which may trust the project's own code. Roots are
+// compared with a baseline by what they are, not where: a sysroot by the
+// canonical name and version of its SDK when it has an SDKSettings.json,
+// the compiler's own directories by its version, a given root by its path
+// relative to the root of the configuration, others by their path. A delta
+// against a baseline with other roots attributes the rest to the
+// "environment" rather than to the code.
 //
 // How a charge is scored, for each part of it (one category, one verdict):
 //  1. Charges in an excluded file go to the excluded section, not the score.
@@ -179,7 +191,17 @@ constexpr unsigned NumObligationCategories =
 /// pointer where it outlives the function. No configuration trusts such
 /// callees: an allowlist entry for the calling function credits them as any
 /// of its obligations.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 5;
+/// Version 6: system code is code under the system roots of the translation
+/// unit (the sysroot, the compiler's headers, its toolchain's libc++, the C
+/// system include directories of the driver, and
+/// `--ssaf-unsafety-system-root=`), not what clang calls a system header:
+/// `#pragma clang system_header`, `-isystem` and line markers no longer
+/// exempt code from the score, and code under a root is system code however
+/// it is included; a function a system header declares is the project's if
+/// the link unit defines it. Each translation unit records its roots;
+/// reports show them, warn if the translation units used several sets, and
+/// attribute a change of the roots to the environment.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 6;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {
@@ -416,6 +438,10 @@ struct UnsafetyScoreReport {
     /// The version of the analysis of the baseline, if it is not
     /// UnsafetyScoreAnalysisVersion.
     std::optional<unsigned> BaselineAnalysisVersion;
+    /// Whether the baseline records other system roots (by what they are,
+    /// SystemRoot::Identity): other code may have been trusted as system
+    /// code rather than scored, or another library trusted.
+    bool SystemRootsChanged = false;
     /// Whether the attribution is exact: the current result was also
     /// scored under the configuration of the baseline.
     bool Exact = false;
@@ -430,8 +456,9 @@ struct UnsafetyScoreReport {
     /// under the weights of the baseline), "allowlist", "open_api",
     /// "conditional", "exclude" (from the change of their credit, for the
     /// sections that changed), and "code", the rest. "code" is "analysis"
-    /// if the version of the analysis changed, which the code changes it
-    /// may also hold cannot be told apart from.
+    /// if the version of the analysis changed, and otherwise "environment"
+    /// if the system roots changed, which the code changes it may also hold
+    /// cannot be told apart from.
     std::map<std::string, int64_t> Attribution;
   };
 
@@ -445,6 +472,14 @@ struct UnsafetyScoreReport {
   /// How much of the exported API is open: "closed", "partial" (some paths
   /// or functions) or "open".
   std::string OpenApi = "closed";
+  /// The translation units of the link unit, as their marker entities count
+  /// them (TranslationUnitMarkerUSR).
+  unsigned TranslationUnits = 0;
+  /// UnsafetyScoreResult::SystemRoots: what the translation units trusted
+  /// as system code. More than one set is warned about. Every root has an
+  /// identity: one it has none (SystemRoot::Identity) has its path, relative
+  /// to the root of the configuration for a given root.
+  std::vector<SystemRootSet> SystemRoots;
 
   ScoreSection Total;
   ScoreSection Excluded;

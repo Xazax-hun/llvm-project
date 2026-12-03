@@ -101,6 +101,20 @@ int use() { return g(unknown(), unknown()); }
 // INLINE-NEXT:     {
 // INLINE-NEXT:       "column": 37,
 // HELPER-NEXT:   ]{{$}}
+// HELPER-NEXT: ],
+// The roots the translation units trusted as system code, and how many
+// did: the compiler's builtin headers, identified by its version.
+// HELPER-NEXT: "system_roots": [
+// HELPER-NEXT:   {
+// HELPER-NEXT:     "roots": [
+// HELPER-NEXT:       {
+// HELPER-NEXT:         "identity": "{{.*}}clang version {{.*}}",
+// HELPER-NEXT:         "kind": "builtin",
+// HELPER-NEXT:         "path": "{{.*}}include"
+// HELPER-NEXT:       }
+// HELPER-NEXT:     ],
+// HELPER-NEXT:     "translation_units": 1
+// HELPER-NEXT:   }
 // HELPER-NEXT: ]{{$}}
 
 // Several translation units sharing a header.

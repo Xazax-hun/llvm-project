@@ -228,6 +228,29 @@
 // Objective-C message sends are not recorded as calls; methods are not
 // contributors whose obligations are exported.
 //
+// System code: the standard library, the SDK and the compiler's headers are
+// not scored, but trusted as a library and modeled where they are used (the
+// "system functions" and "system headers" above). What is system code is
+// decided by where the file is, not by what clang calls a system header,
+// which the code being scored can claim to be (`#pragma clang
+// system_header`, `-isystem` on its own directories, line markers): a file
+// is system code if its real path is under one of the system roots of the
+// translation unit, derived from the compilation (the sysroot, the
+// compiler's builtin headers, its toolchain's libc++, the C system include
+// directories of the driver) or given with
+// `--ssaf-unsafety-system-root=<dir>`, whether or not clang calls it a
+// system header (see UnsafetyScoreSystem.h in the implementation, which
+// also lists where clang's own analyses, which keep clang's notion, could
+// differ). A function or class is system code if its definition is, when
+// the translation unit has it, so that a function a system header declares
+// and the project defines is the project's. A function a system header
+// declares and the translation unit does not define may still be defined by
+// the link unit: its calls are recorded as those of any function, and what
+// the model of the library charges at them is charged only if the link unit
+// has no definition (CallSite::IfUnresolved), never both. Each translation
+// unit records its roots once, in the summary of an entity of its own
+// (TranslationUnitMarkerUSR), even if it has nothing else to record.
+//
 // Owner invariants: a class annotated `[[gsl::Owner]]` or
 // `SWIFT_SELF_CONTAINED` (`__attribute__((swift_attr("import_owned")))`,
 // which API notes may add too) says that it owns what its pointer fields
@@ -727,7 +750,11 @@ struct CallSite {
   /// callee's own exports apply otherwise). Their ordinals start at
   /// UnresolvedOrdinalBase, so that they are never merged with obligations
   /// of the body at the same place. Sorted by key; none for an indirect
-  /// call, whose obligations are the body's.
+  /// call, whose obligations are the body's. For a call of a function a
+  /// system header declares and the translation unit does not define (see
+  /// System code in the file comment), they are instead what the model of
+  /// the library charges at the call, which only applies if the link unit
+  /// does not define it either.
   std::vector<Obligation> IfUnresolved = {};
 
   bool operator==(const CallSite &Other) const {
@@ -859,6 +886,66 @@ struct NullabilityView {
   }
 };
 
+/// Where a system root of a translation unit comes from (see System code in
+/// the file comment).
+enum class SystemRootKind : uint8_t {
+  /// The sysroot of the compilation (`-isysroot`, `--sysroot`).
+  Sysroot,
+  /// The builtin headers of the compiler (`<resource dir>/include`).
+  Builtin,
+  /// The libc++ of the compiler's toolchain.
+  ToolchainLibcxx,
+  /// A C system include directory of the driver
+  /// (`-internal-externc-isystem`), as `/usr/include` on Linux.
+  Driver,
+  /// A directory given with `--ssaf-unsafety-system-root=`.
+  Given,
+};
+
+llvm::StringRef toString(SystemRootKind K);
+std::optional<SystemRootKind> systemRootKindFromString(llvm::StringRef Name);
+
+/// A directory whose files a translation unit trusted as system code rather
+/// than scoring them.
+struct SystemRoot {
+  /// The directory, resolved (absolute, symbolic links resolved).
+  std::string Path;
+  SystemRootKind Kind = SystemRootKind::Given;
+  /// What the root is, wherever it is, for comparing with reports made
+  /// elsewhere: for a sysroot with an SDKSettings.json, the canonical name
+  /// and version of the SDK; for the compiler's own directories, its
+  /// version. Empty otherwise: the path says (relative to the root of the
+  /// configuration of a report, for a given root).
+  std::string Identity = {};
+  /// Whether the root does not look like what its kind says: a sysroot with
+  /// neither an SDKSettings.json nor a usr/include, builtin headers without
+  /// stddef.h. Reports warn: such a root may trust the code being scored.
+  bool Unexpected = false;
+
+  auto asTuple() const { return std::tie(Path, Kind, Identity, Unexpected); }
+  bool operator==(const SystemRoot &O) const {
+    return asTuple() == O.asTuple();
+  }
+  bool operator<(const SystemRoot &O) const { return asTuple() < O.asTuple(); }
+};
+
+/// What a translation unit records once rather than for each contributor:
+/// the summary of its marker entity (TranslationUnitMarkerUSR).
+struct TranslationUnitFacts {
+  /// The system roots of the translation unit, sorted by path and unique.
+  std::vector<SystemRoot> SystemRoots;
+
+  bool operator==(const TranslationUnitFacts &O) const {
+    return SystemRoots == O.SystemRoots;
+  }
+};
+
+/// The USR of the entity whose summary every translation unit records its
+/// TranslationUnitFacts in. It names no declaration, and has internal
+/// linkage, so that linking keeps one for each translation unit.
+constexpr llvm::StringLiteral TranslationUnitMarkerUSR =
+    "@ssaf@unsafety-score@tu";
+
 struct UnsafetyScoreEntitySummary final : public EntitySummary {
   static constexpr llvm::StringLiteral Name = "UnsafetyScore";
 
@@ -943,20 +1030,25 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// apart.
   bool Internal = false;
 
+  /// For the marker entity of a translation unit only
+  /// (TranslationUnitMarkerUSR), whose summary has nothing else: what the
+  /// translation unit records once. It is not a contributor.
+  std::optional<TranslationUnitFacts> TranslationUnit;
+
   bool empty() const {
     return Obligations.empty() && Calls.empty() && AddressTaken.empty() &&
            Views.empty() && OpenNonNull.empty() && !OwnerInvariant &&
-           !(Definition && Definition->Virtual);
+           !(Definition && Definition->Virtual) && !TranslationUnit;
   }
 
   bool operator==(const UnsafetyScoreEntitySummary &Other) const {
     return std::tie(Files, Obligations, Calls, AddressTaken, Views, OpenNonNull,
                     OwnerInvariant, Definition, ReadableName, NameFile,
-                    Internal) ==
+                    Internal, TranslationUnit) ==
            std::tie(Other.Files, Other.Obligations, Other.Calls,
                     Other.AddressTaken, Other.Views, Other.OpenNonNull,
                     Other.OwnerInvariant, Other.Definition, Other.ReadableName,
-                    Other.NameFile, Other.Internal);
+                    Other.NameFile, Other.Internal, Other.TranslationUnit);
   }
 };
 

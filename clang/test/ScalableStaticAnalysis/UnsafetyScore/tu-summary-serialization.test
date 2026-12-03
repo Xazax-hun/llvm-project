@@ -18,7 +18,24 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-owner-invariant.json -o %t/tu-summary-owner-invariant.json
 // RUN: diff %S/Inputs/tu-summary-owner-invariant.json %t/tu-summary-owner-invariant.json
 
+// What a translation unit records once, in the summary of its marker: its
+// system roots.
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit.json -o %t/tu-summary-translation-unit.json
+// RUN: diff %S/Inputs/tu-summary-translation-unit.json %t/tu-summary-translation-unit.json
+
 // Negative tests:
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit-unsorted.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ROOTS-UNSORTED
+// CHECK-ROOTS-UNSORTED: but expected a non-empty 'path', the roots sorted by it and unique
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit-not-alone.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-MARKER-NOT-ALONE
+// CHECK-MARKER-NOT-ALONE: but expected a summary with nothing but 'translation_unit'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit-bad-kind.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ROOT-BAD-KIND
+// CHECK-ROOT-BAD-KIND: but expected a system root 'kind'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-owner-invariant-without-trusts.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-OWNER-WITHOUT-TRUSTS

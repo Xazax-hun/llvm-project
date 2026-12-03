@@ -33,6 +33,7 @@ add_clang_library(clangScalableStaticAnalysisAnalyses
   UnsafetyScore/UnsafetyScoreParameters.cpp
   UnsafetyScore/UnsafetyScoreReport.cpp
   UnsafetyScore/UnsafetyScoreSafeBuffers.cpp
+  UnsafetyScore/UnsafetyScoreSystem.cpp
   UnsafetyScore/UnsafetyScoreToolchain.cpp
   UnsafetyScore/UnsafetyScoreWebKit.cpp
   VirtualMethodFamily/VirtualMethodEntityExtractor.cpp
