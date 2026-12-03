@@ -67,6 +67,23 @@ bool isThis(const Expr *E) {
   return isa<CXXThisExpr>(E->IgnoreParenBaseCasts());
 }
 
+/// \returns whether \p RD says it owns what its pointer fields point to:
+/// `[[gsl::Owner]]` or Swift's `SWIFT_SELF_CONTAINED`, which is
+/// `swift_attr("import_owned")`. Only \p RD itself is asked (as an
+/// instantiation of a template so annotated is, too), not the template it
+/// specializes as lifetimes::isGslOwnerType does: an explicit or partial
+/// specialization is a class of its own, which says nothing unless
+/// annotated.
+bool isOwnerClass(const CXXRecordDecl *RD) {
+  if (RD->isUnion() || RD->isLambda())
+    return false;
+  return RD->hasAttr<OwnerAttr>() ||
+         llvm::any_of(RD->specific_attrs<SwiftAttrAttr>(),
+                      [](const SwiftAttrAttr *A) {
+                        return A->getAttribute() == "import_owned";
+                      });
+}
+
 /// \returns whether \p E is `p->` where `->` is an overloaded operator of the
 /// standard library whose precondition is charged (see
 /// getLibraryPrecondition), as that of `*` is. Any other `operator->` merely
@@ -674,6 +691,10 @@ public:
         RD && RD->isThisDeclarationADefinition() && isOpen(RD))
       for (const FieldDecl *F : RD->fields())
         addOpenDeclaration(F);
+    if (const auto *RD = dyn_cast<CXXRecordDecl>(Contributor);
+        RD && RD->isThisDeclarationADefinition() && isOwnerClass(RD))
+      if (std::optional<FileLocation> L = locate(RD->getLocation()))
+        Out.OwnerInvariant = {L->File, L->Line, L->Column, L->Expansion};
     if (const auto *VD = dyn_cast<VarDecl>(Contributor);
         VD && VD->isThisDeclarationADefinition() != VarDecl::DeclarationOnly &&
         isOpen(VD))
@@ -693,6 +714,19 @@ public:
     ThisConstructions.clear();
     EscapedFunctions.clear();
     ReturnContext = FD;
+    // Constructors and destructors run while the fields may not hold what
+    // the class owns, and a coroutine may resume once the object is gone. A
+    // class of a system header is not trusted for what the scored code
+    // defines for it (nor could a report locate it).
+    Owner = nullptr;
+    OwnerId.reset();
+    if (const auto *MD = dyn_cast_or_null<CXXMethodDecl>(FD);
+        MD && MD->isInstance() &&
+        !isa<CXXConstructorDecl, CXXDestructorDecl>(MD) &&
+        !isa_and_nonnull<CoroutineBodyStmt>(MD->getBody()) &&
+        isOwnerClass(MD->getParent()) && !System.isSystem(MD->getParent()))
+      if ((OwnerId = AddEntity(MD->getParent())))
+        Owner = MD->getParent();
     if (const auto *Ctor = dyn_cast_or_null<CXXConstructorDecl>(FD))
       for (const CXXCtorInitializer *Init : Ctor->inits())
         if (const auto *Construct =
@@ -796,6 +830,11 @@ public:
             *FD,
             {Site, Pointer, FullExpressionOf.lookup(Site), CallOn.lookup(Site)},
             Out.Obligations[Index]);
+
+    // What proves an obligation is preferred to trusting an owner class.
+    for (size_t I = FirstObligation; I < Out.Obligations.size(); ++I)
+      if (Out.Obligations[I].By != Mechanism::OwnerInvariant)
+        Out.Obligations[I].Trusts.reset();
 
     exportObligations(*FD, Origins, FirstObligation);
     finishCalls(FD, NonNull, &Proven, Origins);
@@ -2841,22 +2880,53 @@ private:
     // see is decided by that, if they agree.
     std::vector<EntityId> Assumes;
     bool Declared = declaredNonNull(Pointer, Assumes);
+    bool Owned = !isa<ArraySubscriptExpr>(Site) && isOwnedPointer(Pointer);
     if (!(Declared && Assumes.empty()) &&
         add(ObligationCategory::Null, Loc,
             Trapped    ? Mechanism::Sanitizer
             : Declared ? Mechanism::DeclaredNonNull
+            : Owned    ? Mechanism::OwnerInvariant
                        : Mechanism::None)) {
       if (Declared && !Trapped)
         Out.Obligations.back().Assumes = sortUnique(std::move(Assumes));
+      else if (Owned && !Trapped)
+        Out.Obligations.back().Trusts = OwnerId;
       NullObligations.push_back({Site, Pointer, Out.Obligations.size() - 1});
     }
-    // Blocks are analyzed on their own, so the analysis of the contributor
-    // does not prove what they dereference.
-    if (add(ObligationCategory::Lifetime, Loc) && !EmittedElsewhere) {
-      FullExpressionOf[Site] = FullExpression;
-      LifetimeObligations.push_back(
-          {Site, Pointer, Out.Obligations.size() - 1});
+    if (add(ObligationCategory::Lifetime, Loc,
+            Owned ? Mechanism::OwnerInvariant : Mechanism::None)) {
+      if (Owned)
+        Out.Obligations.back().Trusts = OwnerId;
+      // Blocks are analyzed on their own, so the analysis of the contributor
+      // does not prove what they dereference.
+      if (!EmittedElsewhere) {
+        FullExpressionOf[Site] = FullExpression;
+        LifetimeObligations.push_back(
+            {Site, Pointer, Out.Obligations.size() - 1});
+      }
     }
+  }
+
+  /// \returns whether \p Pointer is the value of a pointer field that the
+  /// owner class whose member function is collected declares, of the object
+  /// it is called on (see Mechanism::OwnerInvariant). Code emitted elsewhere
+  /// (blocks) may run once the object is gone.
+  bool isOwnedPointer(const Expr *Pointer) const {
+    if (!Owner || EmittedElsewhere)
+      return false;
+    const auto *ME = dyn_cast<MemberExpr>(Pointer->IgnoreParenImpCasts());
+    if (!ME)
+      return false;
+    // `this->p`, or `(*this).p`.
+    const Expr *Base = ME->getBase()->IgnoreParens();
+    if (const auto *UO = dyn_cast<UnaryOperator>(Base);
+        !ME->isArrow() && UO && UO->getOpcode() == UO_Deref)
+      Base = UO->getSubExpr();
+    if (!isThis(Base))
+      return false;
+    const auto *Field = dyn_cast<FieldDecl>(ME->getMemberDecl());
+    return Field && Field->getType()->isObjectPointerType() &&
+           Field->getParent()->getCanonicalDecl() == Owner->getCanonicalDecl();
   }
 
   /// Adds the Overflow obligation of signed addition, subtraction,
@@ -3046,6 +3116,11 @@ private:
   llvm::DenseSet<const BlockExpr *> BlocksCalledAtOnce;
   /// The function or block whose return statements are being traversed.
   const Decl *ReturnContext = nullptr;
+  /// The owner class whose member function the current contributor is, if
+  /// it trusts the class to keep its pointer fields valid
+  /// (Mechanism::OwnerInvariant), and its entity.
+  const CXXRecordDecl *Owner = nullptr;
+  std::optional<EntityId> OwnerId;
   /// The functions whose escape the current contributor is charged for.
   llvm::DenseSet<const FunctionDecl *> EscapedFunctions;
   /// The aggregate initializations (semantic forms) and default

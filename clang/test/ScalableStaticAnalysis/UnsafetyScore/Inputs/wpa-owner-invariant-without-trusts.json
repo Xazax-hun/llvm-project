@@ -1,0 +1,87 @@
+{
+  "id_table": [
+    {
+      "id": 0,
+      "name": {
+        "namespace": [
+          {
+            "kind": "LinkUnit",
+            "name": "lu"
+          }
+        ],
+        "suffix": "",
+        "usr": "c:@S@Box"
+      }
+    },
+    {
+      "id": 1,
+      "name": {
+        "namespace": [
+          {
+            "kind": "LinkUnit",
+            "name": "lu"
+          }
+        ],
+        "suffix": "",
+        "usr": "c:@S@Box@F@get#"
+      }
+    }
+  ],
+  "results": [
+    {
+      "analysis_name": "UnsafetyScoreResult",
+      "result": {
+        "charges": [
+          {
+            "by": "owner-invariant",
+            "category": "bounds",
+            "column": 22,
+            "file": 0,
+            "line": 3,
+            "owners": 0
+          }
+        ],
+        "counts": [],
+        "entities": [
+          {
+            "file": 0,
+            "id": {
+              "@": 0
+            },
+            "name": "Box",
+            "owner_invariant": {
+              "column": 23,
+              "file": 0,
+              "line": 1
+            }
+          },
+          {
+            "file": 0,
+            "id": {
+              "@": 1
+            },
+            "name": "Box::get"
+          }
+        ],
+        "files": [
+          "/src/box.h"
+        ],
+        "owners": [
+          [
+            {
+              "@": 1
+            }
+          ]
+        ],
+        "sources": []
+      }
+    },
+    {
+      "analysis_name": "VirtualMethodFamilyAnalysisResult",
+      "result": {
+        "families": []
+      }
+    }
+  ],
+  "type": "WPASuite"
+}

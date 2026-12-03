@@ -14,7 +14,19 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-nullability.json -o %t/tu-summary-nullability.json
 // RUN: diff %S/Inputs/tu-summary-nullability.json %t/tu-summary-nullability.json
 
+// What trusts an owner class, and where the class is.
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-owner-invariant.json -o %t/tu-summary-owner-invariant.json
+// RUN: diff %S/Inputs/tu-summary-owner-invariant.json %t/tu-summary-owner-invariant.json
+
 // Negative tests:
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-owner-invariant-without-trusts.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-OWNER-WITHOUT-TRUSTS
+// CHECK-OWNER-WITHOUT-TRUSTS: but expected a null or lifetime obligation with a key 'trusts', with 'by' being 'owner-invariant'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-trusts-without-owner-invariant.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-TRUSTS-WITHOUT-OWNER
+// CHECK-TRUSTS-WITHOUT-OWNER: but expected an entity id at key 'trusts', with 'by' being 'owner-invariant'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-view-empty-shape.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-VIEW-EMPTY-SHAPE

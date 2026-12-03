@@ -101,6 +101,16 @@
 // What costs can also be laid out by line, file and function, where it is
 // charged and where it comes from: the heat map (UnsafetyScoreHeatMap.h).
 //
+// Owner invariants: what owner classes discharge (Mechanism::
+// OwnerInvariant) is trusted as an annotation is, so the report lists, for
+// each class (by name and where it is defined, the specializations of a
+// template together), how many obligations outside excluded files it
+// discharges and what they would cost: reviewers audit the classes that
+// claim to own their pointers as they audit the allowlist. The credit is
+// keyed by the class (ChargedObligation::Trusts), so a configuration may
+// later withdraw it per class, e.g. for those whose annotation no
+// validating warning checks.
+//
 // Allowlist entries match the readable names the summaries record for
 // entities (UnsafetyScoreEntitySummary::ReadableName): qualified names
 // without template arguments or parameters, so an entry covers every
@@ -156,7 +166,10 @@ constexpr unsigned NumObligationCategories =
 /// unit sees the declarations so; API fallbacks charge the parameters an
 /// external function relies on), and the pointer nullability model of the
 /// dataflow framework discharges Null obligations.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 3;
+/// Version 4: owner classes (`[[gsl::Owner]]`, `SWIFT_SELF_CONTAINED`)
+/// discharge the Null and Lifetime obligations of dereferencing their own
+/// pointer fields in their member functions (Mechanism::OwnerInvariant).
+constexpr unsigned UnsafetyScoreAnalysisVersion = 4;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {
@@ -367,6 +380,21 @@ struct UnsafetyScoreReport {
     uint64_t Obligations = 0;
     uint64_t Penalty = 0;
   };
+  /// What an owner class is trusted for (Mechanism::OwnerInvariant): the
+  /// obligations of dereferencing its pointer fields in its member functions
+  /// that it discharges, and what they would cost otherwise. The
+  /// specializations of a class template share its name and definition, so
+  /// they are credited together.
+  struct OwnerInvariantCredit {
+    /// Its readable name (with its file if it has internal linkage).
+    std::string Name;
+    /// Where it is defined (relative to the root).
+    std::string File;
+    unsigned Line = 0;
+    unsigned Column = 0;
+    uint64_t Obligations = 0;
+    uint64_t Penalty = 0;
+  };
   struct Change {
     uint64_t Before = 0;
     uint64_t After = 0;
@@ -419,6 +447,8 @@ struct UnsafetyScoreReport {
   std::vector<Ranked> TopFiles;
   std::vector<Ranked> TopFunctions;
   std::vector<AllowlistCredit> Allowlist;
+  /// Sorted by credit, then by name and place.
+  std::vector<OwnerInvariantCredit> OwnerInvariants;
   std::vector<std::string> Warnings;
   std::optional<Delta> Compared;
 };

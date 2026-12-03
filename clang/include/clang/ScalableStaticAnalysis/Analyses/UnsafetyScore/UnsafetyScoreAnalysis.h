@@ -128,6 +128,11 @@
 //    count they take.
 //  - The readable names (and files) the summaries give for those entities
 //    (Entities), for reports to match allowlists against.
+//  - The owner class whose annotation a body charge decided by
+//    Mechanism::OwnerInvariant trusts (Trusts), and where it is defined, for
+//    reports to list what each such class is credited. Trusting a class no
+//    summary locates (UnsafetyScoreEntitySummary::OwnerInvariant) decides
+//    nothing: the charge is unsafe.
 //
 //===----------------------------------------------------------------------===//
 
@@ -253,6 +258,10 @@ struct ChargedObligation {
   /// Body: what conditional mechanisms decide, as Obligation::Conditional.
   /// Call: what they decide about the Lifetime Argument exports.
   std::vector<ConditionalVerdict> Conditional;
+  /// Body: the entity whose annotation the verdict trusts, as
+  /// Obligation::Trusts (the smallest, when copies trust several
+  /// specializations of a template).
+  std::optional<EntityId> Trusts;
 
   /// Call: the callee the call names; the fallbacks: the function (or, for
   /// the declaration of an OpenNonNull charge, the variable or class). Left
@@ -304,12 +313,13 @@ struct ChargedObligation {
   }
 
   bool operator==(const ChargedObligation &O) const {
-    return std::tie(Origin, At, Category, By, Conditional, Callee, Param,
-                    Counts, LifetimeBy, Forwards, Unprotected, Owners, Own,
-                    Through, ThroughTruncated, Sources) ==
-           std::tie(O.Origin, O.At, O.Category, O.By, O.Conditional, O.Callee,
-                    O.Param, O.Counts, O.LifetimeBy, O.Forwards, O.Unprotected,
-                    O.Owners, O.Own, O.Through, O.ThroughTruncated, O.Sources);
+    return std::tie(Origin, At, Category, By, Conditional, Trusts, Callee,
+                    Param, Counts, LifetimeBy, Forwards, Unprotected, Owners,
+                    Own, Through, ThroughTruncated, Sources) ==
+           std::tie(O.Origin, O.At, O.Category, O.By, O.Conditional, O.Trusts,
+                    O.Callee, O.Param, O.Counts, O.LifetimeBy, O.Forwards,
+                    O.Unprotected, O.Owners, O.Own, O.Through,
+                    O.ThroughTruncated, O.Sources);
   }
 };
 
@@ -359,10 +369,13 @@ struct ChargedEntity {
   /// UnsafetyScoreResult::Files.
   std::optional<unsigned> File;
   bool Internal = false;
+  /// UnsafetyScoreEntitySummary::OwnerInvariant, with File an index into
+  /// UnsafetyScoreResult::Files: where a class charges trust is defined.
+  std::optional<DeclarationLocation> OwnerInvariant = std::nullopt;
 
   bool operator==(const ChargedEntity &O) const {
-    return std::tie(Id, Name, File, Internal) ==
-           std::tie(O.Id, O.Name, O.File, O.Internal);
+    return std::tie(Id, Name, File, Internal, OwnerInvariant) ==
+           std::tie(O.Id, O.Name, O.File, O.Internal, O.OwnerInvariant);
   }
 };
 
@@ -382,7 +395,8 @@ struct UnsafetyScoreResult final : AnalysisResult {
   std::vector<std::vector<EntityId>> Owners;
 
   /// The entities that own charges, are their callees, are in their Through
-  /// sets or export their Sources, and that have a summary, sorted by id.
+  /// sets, export their Sources or are trusted by them, and that have a
+  /// summary, sorted by id.
   std::vector<ChargedEntity> Entities;
 
   /// The sets of sources the charges share (ChargedObligation::Sources),
