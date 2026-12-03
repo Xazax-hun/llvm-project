@@ -1,0 +1,787 @@
+//===- UnsafetyScoreReportTest.cpp ----------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreReport.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityIdTable.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityName.h"
+#include "llvm/Testing/Support/Error.h"
+#include "gmock/gmock.h"
+#include "gtest/gtest.h"
+#include <map>
+#include <string>
+
+using namespace clang;
+using namespace ssaf;
+using ::testing::HasSubstr;
+
+namespace {
+
+//===----------------------------------------------------------------------===//
+// Patterns
+//===----------------------------------------------------------------------===//
+
+bool matches(llvm::StringRef Pattern, llvm::StringRef S,
+             ScorePattern::Kind K = ScorePattern::Kind::Name) {
+  llvm::Expected<ScorePattern> P = ScorePattern::create(Pattern, K);
+  if (!P) {
+    ADD_FAILURE() << llvm::toString(P.takeError());
+    return false;
+  }
+  return P->match(S);
+}
+
+TEST(ScorePatternTest, StarsStopAtSeparators) {
+  EXPECT_TRUE(matches("WTF::*", "WTF::RefPtr"));
+  EXPECT_FALSE(matches("WTF::*", "WTF::RefPtr::get"));
+  EXPECT_TRUE(matches("WTF::**", "WTF::RefPtr::get"));
+  EXPECT_TRUE(matches("WTF::*Ptr", "WTF::CheckedPtr"));
+  EXPECT_FALSE(matches("WTF::*Ptr", "WTF::Ref::Ptr"));
+  EXPECT_TRUE(matches("WTF::Ref?tr", "WTF::RefPtr"));
+  // Nothing else is special.
+  EXPECT_TRUE(matches("V::operator[]", "V::operator[]"));
+  EXPECT_TRUE(matches("V::operator{}", "V::operator{}"));
+  EXPECT_TRUE(matches("V::operator\\*", "V::operator*"));
+  EXPECT_FALSE(matches("V::operator\\*", "V::operatorx"));
+  auto Path = ScorePattern::Kind::Path;
+  EXPECT_TRUE(matches("Source/WebCore/*", "Source/WebCore/a.cpp", Path));
+  EXPECT_FALSE(matches("Source/WebCore/*", "Source/WebCore/dom/a.cpp", Path));
+  EXPECT_TRUE(matches("Source/WebCore/**", "Source/WebCore/dom/a.cpp", Path));
+  EXPECT_TRUE(matches("**/a.cpp", "Source/WebCore/dom/a.cpp", Path));
+  EXPECT_TRUE(matches("*:*", "a:b", Path));
+  llvm::Expected<ScorePattern> P =
+      ScorePattern::create("Source/W*/x.cpp", Path);
+  ASSERT_THAT_EXPECTED(P, llvm::Succeeded());
+  EXPECT_EQ(P->literalPrefix(), "Source/W");
+  EXPECT_FALSE(P->isLiteral());
+  EXPECT_THAT_EXPECTED(ScorePattern::create("a\\", Path), llvm::Failed());
+}
+
+//===----------------------------------------------------------------------===//
+// Configuration
+//===----------------------------------------------------------------------===//
+
+class UnsafetyScoreConfigTest : public ::testing::Test {
+protected:
+  llvm::Expected<UnsafetyScoreConfig>
+  parse(llvm::StringRef Text,
+        llvm::StringRef Path = "/project/Tools/trusted.yaml") {
+    return UnsafetyScoreConfig::parse(
+        Text, Path, [&](llvm::StringRef Path) -> llvm::Expected<std::string> {
+          auto It = Files.find(Path.str());
+          if (It == Files.end())
+            return llvm::createStringError("no such file");
+          return It->second;
+        });
+  }
+
+  std::string error(llvm::StringRef Text) {
+    llvm::Expected<UnsafetyScoreConfig> C = parse(Text);
+    if (C)
+      return "";
+    return llvm::toString(C.takeError());
+  }
+
+  std::map<std::string, std::string> Files;
+};
+
+TEST_F(UnsafetyScoreConfigTest, ParsesEverySection) {
+  Files["/project/Source/WebCore/Expectations"] =
+      "# Files with known violations\n"
+      "dom/Legacy.cpp\n"
+      "\n"
+      "page/Old.cpp\n";
+  llvm::Expected<UnsafetyScoreConfig> C = parse(R"(
+version: 1
+root: /project
+weights:
+  default: 2000
+  categories: { bounds: 1500 }
+  indirect_call: { base: 10, per_level: 20 }
+components:
+  - { name: WebCore, paths: [ "Source/WebCore/**" ] }
+  - { name: WebCore/dom, paths: [ "Source/WebCore/dom/**" ] }
+  - { name: Generated, paths: [ "Source/**/Derived*" ] }
+conditional:
+  - family: webkit-ref-counted
+    excluded_files: [ "Source/WebCore/page/Bad*.cpp" ]
+    expectations:
+      - { file: Source/WebCore/Expectations, prefix: Source/WebCore/ }
+open_api:
+  paths: [ "Source/WebKit/API/**" ]
+  functions: [ "WebKit::WK*" ]
+exclude: [ "Source/ThirdParty/**" ]
+allowlist:
+  - name: WTF::RefPtr
+    discharges: [ null, lifetime, indirect-call ]
+    justification: Checks for null and keeps the object alive.
+    owner: security
+  - name: "WebCore::(anonymous namespace)::clamp"
+    file: Source/WebCore/Color.cpp
+    discharges: [ overflow ]
+    justification: Reviewed.
+    owner: security
+)");
+  ASSERT_THAT_EXPECTED(C, llvm::Succeeded());
+  EXPECT_EQ(C->Root, "/project");
+  EXPECT_EQ(C->RootAsWritten, "/project");
+  EXPECT_EQ(C->Weight.of(ObligationCategory::Null), 2000u);
+  EXPECT_EQ(C->Weight.of(ObligationCategory::Bounds), 1500u);
+  EXPECT_EQ(C->Weight.ofIndirectCall(3), 70u);
+  EXPECT_EQ(C->relativePath("/project/Source/WebCore/dom/Node.cpp"),
+            "Source/WebCore/dom/Node.cpp");
+  EXPECT_EQ(C->relativePath("/projectX/a.cpp"), "/projectX/a.cpp");
+  EXPECT_EQ(C->relativePath("/elsewhere/x.cpp"), "/elsewhere/x.cpp");
+  // The longest literal prefix wins.
+  EXPECT_EQ(C->componentOf("Source/WebCore/dom/Node.cpp"), 1u);
+  EXPECT_EQ(C->componentOf("Source/WebCore/page/Page.cpp"), 0u);
+  EXPECT_EQ(C->componentOf("Source/WebCore/dom/DerivedSources.cpp"), 1u);
+  EXPECT_EQ(C->componentOf("Source/WTF/wtf/Vector.h"), std::nullopt);
+  // A tie: "Source/WebCore/" against "Source/" is no tie, but two patterns
+  // with the same literal prefix are.
+  std::optional<unsigned> Tie;
+  EXPECT_EQ(C->componentOf("Source/WebCore/dom/Derived.cpp", &Tie), 1u);
+  EXPECT_EQ(Tie, std::nullopt);
+  EXPECT_TRUE(C->isExcluded("Source/ThirdParty/zlib/inflate.c"));
+  EXPECT_FALSE(C->isExcluded("Source/WebCore/dom/Node.cpp"));
+  EXPECT_TRUE(
+      C->isInForce(Mechanism::WebKitRefCounted, "Source/WebCore/dom/Node.cpp"));
+  EXPECT_FALSE(C->isInForce(Mechanism::WebKitRefCounted,
+                            "Source/WebCore/dom/Legacy.cpp"));
+  EXPECT_FALSE(C->isInForce(Mechanism::WebKitRefCounted,
+                            "Source/WebCore/page/BadThing.cpp"));
+  EXPECT_FALSE(
+      C->isInForce(Mechanism::WebKitChecked, "Source/WebCore/dom/Node.cpp"));
+  ASSERT_EQ(C->Conditional.size(), 1u);
+  ASSERT_EQ(C->Conditional[0].Expectations.size(), 1u);
+  EXPECT_EQ(C->Conditional[0].Expectations[0].second.size(), 2u);
+  EXPECT_EQ(C->Conditional[0].Expectations[0].second[1].Line, 4u);
+  ASSERT_EQ(C->Allowlist.size(), 2u);
+  EXPECT_TRUE(C->Allowlist[0].IndirectCalls);
+  EXPECT_TRUE(C->Allowlist[0].Categories[unsigned(ObligationCategory::Null)]);
+  EXPECT_FALSE(
+      C->Allowlist[0].Categories[unsigned(ObligationCategory::Bounds)]);
+  EXPECT_EQ(C->Allowlist[1].key(),
+            "WebCore::(anonymous namespace)::clamp @ Source/WebCore/Color.cpp");
+  EXPECT_EQ(C->Fingerprint.size(), 64u);
+  EXPECT_EQ(C->SectionFingerprints.size(), 7u);
+}
+
+TEST_F(UnsafetyScoreConfigTest, ComponentTies) {
+  llvm::Expected<UnsafetyScoreConfig> C = parse(R"(
+version: 1
+components:
+  - { name: A, paths: [ "src/*.cpp" ] }
+  - { name: B, paths: [ "src/*" ] }
+)");
+  ASSERT_THAT_EXPECTED(C, llvm::Succeeded());
+  std::optional<unsigned> Tie;
+  EXPECT_EQ(C->componentOf("src/x.cpp", &Tie), 0u);
+  EXPECT_EQ(Tie, 1u);
+  EXPECT_EQ(C->componentOf("src/x.h", &Tie), 1u);
+  EXPECT_EQ(Tie, std::nullopt);
+}
+
+TEST_F(UnsafetyScoreConfigTest, FingerprintsFollowTheContents) {
+  llvm::Expected<UnsafetyScoreConfig> A =
+      parse("version: 1\nexclude: [ \"a/*\" ]\n");
+  llvm::Expected<UnsafetyScoreConfig> B =
+      parse("version: 1\nexclude: [ \"b/*\" ]\n");
+  ASSERT_THAT_EXPECTED(A, llvm::Succeeded());
+  ASSERT_THAT_EXPECTED(B, llvm::Succeeded());
+  EXPECT_NE(A->Fingerprint, B->Fingerprint);
+  EXPECT_NE(A->SectionFingerprints["exclude"],
+            B->SectionFingerprints["exclude"]);
+  EXPECT_EQ(A->SectionFingerprints["allowlist"],
+            B->SectionFingerprints["allowlist"]);
+}
+
+TEST_F(UnsafetyScoreConfigTest, FingerprintsDoNotDependOnTheCheckout) {
+  // The same configuration, with a relative root and an expectations file,
+  // in two checkouts.
+  llvm::StringRef Text = R"(
+version: 1
+root: ../..
+conditional:
+  - family: webkit-checked
+    expectations: [ { file: Expectations } ]
+)";
+  Files["/one/Expectations"] = "a.cpp\n";
+  Files["/two/Expectations"] = "a.cpp\n";
+  llvm::Expected<UnsafetyScoreConfig> One = parse(Text, "/one/Tools/X/c.yaml");
+  llvm::Expected<UnsafetyScoreConfig> Two = parse(Text, "/two/Tools/X/c.yaml");
+  ASSERT_THAT_EXPECTED(One, llvm::Succeeded());
+  ASSERT_THAT_EXPECTED(Two, llvm::Succeeded());
+  EXPECT_EQ(One->Root, "/one");
+  EXPECT_EQ(Two->Root, "/two");
+  EXPECT_EQ(One->Fingerprint, Two->Fingerprint);
+  EXPECT_EQ(One->SectionFingerprints, Two->SectionFingerprints);
+}
+
+TEST_F(UnsafetyScoreConfigTest, RejectsInvalidConfigurations) {
+  EXPECT_THAT(error("version: 2\n"), HasSubstr("unsupported version 2"));
+  EXPECT_THAT(error("weights: {}\n"), HasSubstr("missing required key"));
+  EXPECT_THAT(error("version: 1\nfoo: 1\n"), HasSubstr("unknown key 'foo'"));
+  EXPECT_THAT(error("version: 1\nexclude: []\nexclude: []\n"),
+              HasSubstr("duplicated mapping key 'exclude'"));
+  EXPECT_THAT(error("version: 1\nweights: { categories: { nul: 1 } }\n"),
+              HasSubstr("unknown obligation category 'nul'"));
+  EXPECT_THAT(error("version: 1\nconditional: [ { family: sanitizer } ]\n"),
+              HasSubstr("unknown conditional mechanism family"));
+  EXPECT_THAT(error("version: 1\nallowlist: [ { name: f, discharges: [null], "
+                    "owner: me } ]\n"),
+              HasSubstr("missing required key 'justification'"));
+  EXPECT_THAT(error("version: 1\nallowlist: [ { name: f, discharges: [null], "
+                    "justification: ok } ]\n"),
+              HasSubstr("missing required key 'owner'"));
+  EXPECT_THAT(error("version: 1\nallowlist: [ { name: f, discharges: [null], "
+                    "justification: ' ', owner: me } ]\n"),
+              HasSubstr("needs a 'justification'"));
+  EXPECT_THAT(error("version: 1\nallowlist: [ { usr: 'c:@F@f', "
+                    "discharges: [null], justification: ok, owner: me } ]\n"),
+              HasSubstr("cannot name a USR"));
+  EXPECT_THAT(error("version: 1\nallowlist: [ { discharges: [null], "
+                    "justification: ok, owner: me } ]\n"),
+              HasSubstr("needs a 'name'"));
+  EXPECT_THAT(error("version: 1\nallowlist: [ { name: f, discharges: [nul], "
+                    "justification: ok, owner: me } ]\n"),
+              HasSubstr("discharges 'nul'"));
+  for (llvm::StringRef Name : {"'*'", "'*::get'", "'W*::get'", "'?'"})
+    EXPECT_THAT(error(("version: 1\nallowlist: [ { name: " + Name +
+                       ", discharges: [null], justification: ok, owner: me "
+                       "} ]\n")
+                          .str()),
+                HasSubstr("needs a literal leading scope"));
+  EXPECT_THAT(error("version: 1\nallowlist:\n"
+                    "  - { name: f, discharges: [null], justification: a, "
+                    "owner: b }\n"
+                    "  - { name: f, discharges: [bounds], justification: c, "
+                    "owner: d }\n"),
+              HasSubstr("'f' is listed twice"));
+  // Distinct files make distinct entries.
+  EXPECT_EQ(error("version: 1\nallowlist:\n"
+                  "  - { name: f, file: a.cpp, discharges: [null], "
+                  "justification: a, owner: b }\n"
+                  "  - { name: f, file: b.cpp, discharges: [null], "
+                  "justification: c, owner: d }\n"),
+            "");
+  EXPECT_THAT(error("version: 1\ncomponents: [ { name: A, paths: [a] }, "
+                    "{ name: A, paths: [b] } ]\n"),
+              HasSubstr("defined twice"));
+  EXPECT_THAT(error("version: 1\nconditional: [ { family: webkit-checked, "
+                    "expectations: [ { file: missing } ] } ]\n"),
+              HasSubstr("cannot read the expectations file"));
+}
+
+//===----------------------------------------------------------------------===//
+// Reports
+//===----------------------------------------------------------------------===//
+
+class UnsafetyScoreReportFixture : public ::testing::Test {
+protected:
+  /// The entity named \p Name, declared in \p File, created on first use.
+  EntityId entity(llvm::StringRef Name, llvm::StringRef File = "/p/a.cpp",
+                  bool Internal = false) {
+    std::string Key = Name.str() + "@" + File.str();
+    auto It = Ids.find(Key);
+    if (It != Ids.end())
+      return It->second;
+    EntityId Id = Table.getId(EntityName("c:" + Key, "", {}));
+    Ids.emplace(Key, Id);
+    R.Entities.push_back({Id, Name.str(), file(File), Internal});
+    llvm::sort(R.Entities, [](const ChargedEntity &L, const ChargedEntity &R) {
+      return L.Id < R.Id;
+    });
+    return Id;
+  }
+
+  unsigned file(llvm::StringRef Path) {
+    auto It = llvm::find(R.Files, Path);
+    if (It != R.Files.end())
+      return It - R.Files.begin();
+    R.Files.push_back(Path.str());
+    return R.Files.size() - 1;
+  }
+
+  unsigned set(std::vector<EntityId> Set) {
+    llvm::sort(Set);
+    R.Owners.push_back(Set);
+    return R.Owners.size() - 1;
+  }
+
+  ChargedObligation &body(llvm::StringRef File, ObligationCategory Cat,
+                          std::vector<EntityId> Owners,
+                          Mechanism By = Mechanism::None) {
+    ChargedObligation C;
+    C.At = {file(File), unsigned(R.Charges.size() + 1), 1, 0, 0};
+    C.Category = Cat;
+    C.By = By;
+    C.Owners = set(std::move(Owners));
+    return R.Charges.emplace_back(std::move(C));
+  }
+
+  unsigned row(ExportCounts Counts) {
+    R.Counts.push_back(Counts);
+    return R.Counts.size() - 1;
+  }
+
+  ChargedObligation &charge(ChargeOrigin Origin, llvm::StringRef File,
+                            EntityId Callee, ExportCounts Counts) {
+    ChargedObligation C;
+    C.Origin = Origin;
+    C.At = {file(File), unsigned(R.Charges.size() + 1), 1, 0, 0};
+    C.Callee = Callee;
+    C.Param = 0;
+    C.Counts = row(Counts);
+    return R.Charges.emplace_back(std::move(C));
+  }
+
+  llvm::Expected<UnsafetyScoreReport> tryReport(llvm::StringRef ConfigText) {
+    llvm::Expected<UnsafetyScoreConfig> C = UnsafetyScoreConfig::parse(
+        ConfigText, "/p/config.yaml",
+        [&](llvm::StringRef) -> llvm::Expected<std::string> {
+          return Expectations;
+        });
+    if (!C)
+      return C.takeError();
+    return computeUnsafetyScoreReport(R, *C, 0);
+  }
+
+  UnsafetyScoreReport report(llvm::StringRef ConfigText) {
+    llvm::Expected<UnsafetyScoreReport> Rep = tryReport(ConfigText);
+    if (!Rep) {
+      ADD_FAILURE() << llvm::toString(Rep.takeError());
+      return {};
+    }
+    return std::move(*Rep);
+  }
+
+  static const ScoreCell &cell(const ScoreSection &S, llvm::StringRef Category,
+                               llvm::StringRef Outcome) {
+    static const ScoreCell None;
+    auto Row = S.Matrix.find(Category.str());
+    if (Row == S.Matrix.end())
+      return None;
+    auto It = Row->second.find(Outcome.str());
+    return It == Row->second.end() ? None : It->second;
+  }
+
+  static const UnsafetyScoreReport::Component *
+  component(const UnsafetyScoreReport &Rep, llvm::StringRef Name) {
+    for (const UnsafetyScoreReport::Component &C : Rep.Components)
+      if (C.Name == Name)
+        return &C;
+    return nullptr;
+  }
+
+  static bool warns(const UnsafetyScoreReport &Rep, llvm::StringRef What) {
+    return llvm::any_of(Rep.Warnings, [&](const std::string &W) {
+      return llvm::StringRef(W).contains(What);
+    });
+  }
+
+  EntityIdTable Table;
+  std::map<std::string, EntityId> Ids;
+  UnsafetyScoreResult R;
+  std::string Expectations = "excluded/Old.cpp\n";
+
+  static constexpr auto Null = ObligationCategory::Null;
+  static constexpr auto Lifetime = ObligationCategory::Lifetime;
+  static constexpr auto Bounds = ObligationCategory::Bounds;
+};
+
+TEST_F(UnsafetyScoreReportFixture, WeighsVerdicts) {
+  EntityId F = entity("f");
+  body("/p/a.cpp", Null, {F});
+  body("/p/a.cpp", Bounds, {F});
+  body("/p/a.cpp", Null, {F}, Mechanism::KnownNonNull);
+  body("/p/a.cpp", Null, {F}, Mechanism::Sanitizer);
+  body("/p/a.cpp", Bounds, {F}, Mechanism::SafeBuffersOptOut);
+  ChargedObligation &Ind = R.Charges.emplace_back();
+  Ind.Origin = ChargeOrigin::IndirectCall;
+  Ind.At = {0, 99, 1, 0, 0};
+  Ind.Unprotected = 2;
+  Ind.Owners = set({F});
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+weights:
+  categories: { bounds: 1500 }
+  indirect_call: { base: 100, per_level: 250 }
+)");
+  // Null 1000 + Bounds 1500 + suppressed Bounds 1500 + 100 + 2 × 250.
+  EXPECT_EQ(Rep.Total.Penalty, 4600u);
+  EXPECT_EQ(Rep.Total.Obligations, 5u);
+  EXPECT_EQ(Rep.Total.Unsafe, 3u);
+  EXPECT_EQ(Rep.Total.Suppressed, 1u);
+  EXPECT_EQ(Rep.Total.Indirect.Penalty, 600u);
+  EXPECT_EQ(Rep.Total.Indirect.Levels, 2u);
+  EXPECT_EQ(Rep.Total.Indirect.CostingLevels, 2u);
+  EXPECT_EQ(cell(Rep.Total, "null", "discharged:known-non-null").Credit, 1000u);
+  EXPECT_EQ(cell(Rep.Total, "null", "trapped:sanitizer").Penalty, 0u);
+  EXPECT_EQ(
+      cell(Rep.Total, "bounds", "suppressed:safe-buffers-opt-out").Penalty,
+      1500u);
+  EXPECT_EQ(Rep.Total.Suppressions["safe-buffers-opt-out"].Penalty, 1500u);
+  ASSERT_EQ(Rep.TopFunctions.size(), 1u);
+  EXPECT_EQ(Rep.TopFunctions[0].Name, "f");
+  EXPECT_EQ(Rep.TopFunctions[0].Penalty, 4600u);
+  // A weight of 0 still counts what costs.
+  Rep = report("version: 1\nweights: { default: 0 }\n");
+  EXPECT_EQ(Rep.Total.byCategory()["null"].Obligations, 1u);
+}
+
+TEST_F(UnsafetyScoreReportFixture, WarnsOnSaturation) {
+  EntityId F = entity("f");
+  body("/p/a.cpp", Null, {F});
+  body("/p/a.cpp", Null, {F});
+  UnsafetyScoreReport Rep =
+      report("version: 1\nweights: { default: 18446744073709551615 }\n");
+  EXPECT_EQ(Rep.Total.Penalty, std::numeric_limits<uint64_t>::max());
+  EXPECT_TRUE(warns(Rep, "saturated"));
+}
+
+TEST_F(UnsafetyScoreReportFixture, ConditionalMechanismsInForce) {
+  EntityId F = entity("f");
+  for (llvm::StringRef File :
+       {"/p/in.cpp", "/p/excluded/Old.cpp", "/p/excluded/Glob.cpp"}) {
+    body(File, Lifetime, {F}).Conditional = {
+        {Mechanism::WebKitRefCounted, false},
+        {Mechanism::WebKitChecked, false}};
+    body(File, Lifetime, {F}).Conditional = {
+        {Mechanism::WebKitRefCounted, true}};
+  }
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+root: /p
+conditional:
+  - family: webkit-ref-counted
+    excluded_files: [ "excluded/Glob*", "nothing/*" ]
+    expectations: [ { file: expectations } ]
+)");
+  EXPECT_EQ(Rep.InForce, std::vector<std::string>{"webkit-ref-counted"});
+  // In force in in.cpp only: one discharged, one suppressed; the other files
+  // are charged both.
+  EXPECT_EQ(
+      cell(Rep.Total, "lifetime", "discharged:webkit-ref-counted").Obligations,
+      1u);
+  EXPECT_EQ(Rep.Total.Suppressions["webkit-ref-counted"].Obligations, 1u);
+  EXPECT_EQ(Rep.Total.Penalty, 5000u);
+  EXPECT_EQ(Rep.Total.Counterfactuals["webkit-ref-counted"].Obligations, 2u);
+  EXPECT_EQ(Rep.Total.Counterfactuals["webkit-checked"].Obligations, 2u);
+  // The pattern that matches no file.
+  EXPECT_TRUE(warns(Rep, "'excluded_files' pattern 'nothing/*'"));
+  EXPECT_FALSE(warns(Rep, "'excluded/Glob*'"));
+}
+
+TEST_F(UnsafetyScoreReportFixture, ExpectationsThatMatchNothing) {
+  EntityId F = entity("f");
+  body("/p/src/a.cpp", Null, {F});
+  llvm::StringRef Config = R"(
+version: 1
+root: /p
+conditional:
+  - family: webkit-checked
+    expectations: [ { file: expectations, prefix: src/ } ]
+exclude: [ "gone/**" ]
+)";
+  Expectations = "a.cpp\n# a comment\nmissing.cpp\n";
+  UnsafetyScoreReport Rep = report(Config);
+  EXPECT_TRUE(warns(Rep, "expectations:3: 'src/missing.cpp' matches no file"));
+  EXPECT_FALSE(warns(Rep, "src/a.cpp"));
+  EXPECT_TRUE(warns(Rep, "'exclude' pattern 'gone/**' matches no file"));
+  // A wrong prefix: no line matches.
+  Expectations = "Source/a.cpp\nSource/b.cpp\n";
+  llvm::Expected<UnsafetyScoreReport> Bad = tryReport(Config);
+  ASSERT_THAT_EXPECTED(Bad, llvm::Failed());
+}
+
+TEST_F(UnsafetyScoreReportFixture, FilesOutsideTheRoot) {
+  EntityId F = entity("f");
+  body("/p/a.cpp", Null, {F});
+  body("/usr/include/x.h", Null, {F});
+  body("/other/y.h", Null, {F});
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+root: /p
+components:
+  - { name: Outside, paths: [ "/other/**" ] }
+)");
+  EXPECT_TRUE(warns(Rep, "2 of 3 files are not under the root '/p'"));
+  ASSERT_TRUE(component(Rep, "Outside"));
+  EXPECT_EQ(component(Rep, "Outside")->Total.Penalty, 1000u);
+}
+
+TEST_F(UnsafetyScoreReportFixture, CountsExportsAtCalls) {
+  EntityId F = entity("f");
+  EntityId G = entity("g");
+  ExportCounts Row;
+  Row[ExportCounts::NullArgument] = 2;
+  Row[ExportCounts::LifetimeArgument] = 3;
+  ChargedObligation &Call = charge(ChargeOrigin::Call, "/p/a.cpp", G, Row);
+  Call.NullBy = Mechanism::KnownNonNull;
+  Call.Owners = set({F});
+  UnsafetyScoreReport Rep = report("version: 1\n");
+  EXPECT_EQ(Rep.Total.Penalty, 3000u);
+  EXPECT_EQ(cell(Rep.Total, "null", "discharged:known-non-null").Obligations,
+            2u);
+  EXPECT_EQ(Rep.Total.Origins["call"].Obligations, 3u);
+}
+
+TEST_F(UnsafetyScoreReportFixture, OpenApi) {
+  EntityId Api = entity("WebKit::WKPageLoad");
+  EntityId Other = entity("helper");
+  ExportCounts Row;
+  Row[ExportCounts::NullArgument] = 1;
+  charge(ChargeOrigin::ApiFallback, "/p/src/a.cpp", Api, Row);
+  charge(ChargeOrigin::ApiFallback, "/p/src/b.cpp", Other, Row);
+  charge(ChargeOrigin::ApiFallback, "/p/api/c.cpp", Other, Row);
+  charge(ChargeOrigin::BodyFallback, "/p/src/b.cpp", Other, Row);
+  EXPECT_EQ(report("version: 1\n").Total.Penalty, 1000u);
+  EXPECT_EQ(report("version: 1\nopen_api: { all: true }\n").Total.Penalty,
+            4000u);
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+root: /p
+open_api: { paths: [ "api/*" ], functions: [ "WebKit::WK*" ] }
+)");
+  EXPECT_EQ(Rep.Total.Penalty, 3000u);
+  EXPECT_EQ(cell(Rep.Total, "null", "not-counted").Obligations, 1u);
+}
+
+TEST_F(UnsafetyScoreReportFixture, AllowlistByOwners) {
+  EntityId Get = entity("WTF::RefPtr::get", "/p/RefPtr.h");
+  EntityId Lambda =
+      entity("WTF::RefPtr::get::(lambda)::operator()", "/p/RefPtr.h");
+  EntityId Use = entity("use");
+  // In every instantiation of RefPtr::get, and in a lambda in it.
+  body("/p/RefPtr.h", Null, {Get, Lambda});
+  body("/p/RefPtr.h", Bounds, {Get});
+  // Shared by RefPtr::get and a function that is not allowlisted.
+  body("/p/RefPtr.h", Null, {Get, Use});
+  body("/p/a.cpp", Null, {Use});
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+allowlist:
+  - name: WTF::RefPtr
+    discharges: [ null, lifetime ]
+    justification: Trusted.
+    owner: me
+  - name: WTF::*
+    discharges: [ bounds ]
+    justification: A class of WTF.
+    owner: you
+  - name: Gone::Away
+    discharges: [ null ]
+    justification: Was trusted.
+    owner: them
+)");
+  ASSERT_EQ(Rep.Allowlist.size(), 3u);
+  EXPECT_EQ(Rep.Allowlist[0].Obligations, 1u);
+  EXPECT_EQ(Rep.Allowlist[0].Entities, 2u);
+  EXPECT_EQ(Rep.Allowlist[0].Files, 1u);
+  EXPECT_EQ(Rep.Allowlist[0].Examples.size(), 2u);
+  // `*` does not cross `::`: WTF::* is the classes of WTF, and their members.
+  EXPECT_EQ(Rep.Allowlist[1].Obligations, 1u);
+  EXPECT_EQ(Rep.Allowlist[2].Entities, 0u);
+  EXPECT_TRUE(warns(Rep, "'Gone::Away'"));
+  // The shared Null and the Null in use cost.
+  EXPECT_EQ(Rep.Total.Penalty, 2000u);
+}
+
+TEST_F(UnsafetyScoreReportFixture, AllowlistByCallee) {
+  EntityId Ctor = entity("WTF::RefPtr::RefPtr", "/p/RefPtr.h");
+  EntityId Adopt = entity("WTF::adoptRef", "/p/RefPtr.h");
+  EntityId Leak = entity("WebCore::leak");
+  EntityId Use = entity("use");
+  ExportCounts Row;
+  Row[ExportCounts::NullArgument] = 2;
+  Row[ExportCounts::LifetimeArgument] = 1;
+  ExportCounts OwnRow;
+  OwnRow[ExportCounts::NullArgument] = 1;
+  // The constructor exports one Null itself and forwards to adoptRef...
+  ChargedObligation &Trusted =
+      charge(ChargeOrigin::Call, "/p/a.cpp", Ctor, Row);
+  Trusted.Owners = set({Use});
+  Trusted.Own = row(OwnRow);
+  Trusted.Through = set({Adopt});
+  // ... or to an untrusted function.
+  ChargedObligation &Untrusted =
+      charge(ChargeOrigin::Call, "/p/a.cpp", Ctor, Row);
+  Untrusted.Owners = set({Use});
+  Untrusted.Own = row(OwnRow);
+  Untrusted.Through = set({Adopt, Leak});
+  // ... or through too many to list.
+  ChargedObligation &Truncated =
+      charge(ChargeOrigin::BodyFallback, "/p/RefPtr.h", Ctor, Row);
+  Truncated.Own = row(OwnRow);
+  Truncated.ThroughTruncated = true;
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+allowlist:
+  - name: WTF
+    discharges: [ null, lifetime ]
+    justification: Trusted.
+    owner: me
+)");
+  // All of the first; the own Null of the others.
+  EXPECT_EQ(Rep.Allowlist[0].Obligations, 3u + 1u + 1u);
+  EXPECT_EQ(Rep.Total.Penalty, 2u * 2000u);
+  EXPECT_EQ(cell(Rep.Total, "lifetime", "unsafe").Obligations, 2u);
+  EXPECT_EQ(cell(Rep.Total, "null", "unsafe").Obligations, 2u);
+}
+
+TEST_F(UnsafetyScoreReportFixture, AllowlistOfInternalEntities) {
+  EntityId Trusted = entity("WebCore::(anonymous namespace)::helper",
+                            "/p/WebCore/trusted.cpp", /*Internal=*/true);
+  EntityId Other = entity("WebCore::(anonymous namespace)::helper",
+                          "/p/WebCore/other.cpp", /*Internal=*/true);
+  body("/p/WebCore/trusted.cpp", Null, {Trusted});
+  body("/p/WebCore/other.cpp", Null, {Other});
+  // Without a file, no internal entity matches.
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+root: /p
+allowlist:
+  - name: "WebCore::(anonymous namespace)::helper"
+    discharges: [ null ]
+    justification: Checks.
+    owner: me
+)");
+  EXPECT_EQ(Rep.Allowlist[0].Entities, 0u);
+  EXPECT_TRUE(warns(Rep, "matches 2 with internal linkage"));
+  Rep = report(R"(
+version: 1
+root: /p
+allowlist:
+  - name: "WebCore::(anonymous namespace)::helper"
+    file: WebCore/trusted.cpp
+    discharges: [ null ]
+    justification: Checks.
+    owner: me
+)");
+  EXPECT_EQ(Rep.Allowlist[0].Entities, 1u);
+  EXPECT_EQ(Rep.Allowlist[0].Files, 1u);
+  EXPECT_EQ(Rep.Allowlist[0].Obligations, 1u);
+  EXPECT_EQ(Rep.Total.Penalty, 1000u);
+  ASSERT_EQ(Rep.TopFunctions.size(), 1u);
+  EXPECT_EQ(Rep.TopFunctions[0].Name,
+            "WebCore::(anonymous namespace)::helper (WebCore/other.cpp)");
+}
+
+TEST_F(UnsafetyScoreReportFixture, ComponentsAndExclusions) {
+  EntityId F = entity("f");
+  body("/p/Source/WebCore/page/Page.cpp", Null, {F});
+  body("/p/Source/WebCore/dom/Node.cpp", Null, {F});
+  body("/p/Source/WebCore/dom/Node.cpp", Null, {F});
+  body("/p/Source/WTF/Vector.h", Null, {F});
+  body("/p/Source/ThirdParty/z.c", Null, {F});
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+root: /p
+components:
+  - { name: WebCore/dom, paths: [ "Source/WebCore/dom/**" ] }
+  - { name: WebCore, paths: [ "Source/WebCore/**" ] }
+  - { name: Tie, paths: [ "Source/WebCore/page/*" ] }
+  - { name: Tie2, paths: [ "Source/WebCore/page/**" ] }
+exclude: [ "Source/ThirdParty/**" ]
+)");
+  EXPECT_EQ(Rep.Total.Penalty, 4000u);
+  EXPECT_EQ(Rep.Excluded.Penalty, 1000u);
+  ASSERT_TRUE(component(Rep, "WebCore"));
+  EXPECT_EQ(component(Rep, "WebCore")->Total.Penalty, 2000u);
+  EXPECT_EQ(component(Rep, "WebCore/dom")->Total.Penalty, 2000u);
+  EXPECT_EQ(component(Rep, "Tie")->Total.Penalty, 1000u);
+  EXPECT_TRUE(warns(Rep, "components 'Tie' and 'Tie2' match"));
+  EXPECT_EQ(component(Rep, "(unassigned)")->Total.Penalty, 1000u);
+  ASSERT_FALSE(Rep.TopFiles.empty());
+  EXPECT_EQ(Rep.TopFiles[0].Name, "Source/WebCore/dom/Node.cpp");
+  EXPECT_EQ(Rep.TopFiles[0].Component, "WebCore/dom");
+}
+
+TEST_F(UnsafetyScoreReportFixture, ComparesWithABaseline) {
+  EntityId Get = entity("WTF::RefPtr::get");
+  EntityId Use = entity("use");
+  body("/p/RefPtr.h", Null, {Get});
+  body("/p/a.cpp", Null, {Use});
+  body("/p/a.cpp", Lifetime, {Use});
+  llvm::StringRef Base = "version: 1\n";
+  UnsafetyScoreReport BaseReport = report(Base);
+  BaseReport.LinkUnit = "lu";
+  llvm::json::Value Baseline = toJSON(BaseReport);
+
+  // Same configuration, more code: the code explains everything.
+  body("/p/a.cpp", Null, {Use});
+  UnsafetyScoreReport Rep = report(Base);
+  Rep.LinkUnit = "lu";
+  ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Succeeded());
+  ASSERT_TRUE(Rep.Compared);
+  EXPECT_FALSE(Rep.Compared->ConfigChanged);
+  EXPECT_EQ(Rep.Compared->Penalty.delta(), 1000);
+  EXPECT_EQ(Rep.Compared->Categories["null"].delta(), 1000);
+  EXPECT_EQ(Rep.Compared->Attribution,
+            (std::map<std::string, int64_t>{{"code", 1000}}));
+  EXPECT_FALSE(warns(Rep, "link unit"));
+
+  // An allowlist entry: the drop is the configuration's.
+  llvm::StringRef Allowing = R"(
+version: 1
+allowlist:
+  - { name: WTF::RefPtr, discharges: [null], justification: x, owner: y }
+)";
+  Rep = report(Allowing);
+  ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Succeeded());
+  EXPECT_TRUE(Rep.Compared->ConfigChanged);
+  EXPECT_EQ(Rep.Compared->ChangedSections,
+            std::vector<std::string>{"allowlist"});
+  EXPECT_EQ(Rep.Compared->Penalty.delta(), 0);
+  EXPECT_EQ(Rep.Compared->AllowlistCredit.delta(), 1000);
+  EXPECT_EQ(Rep.Compared->Attribution["allowlist"], -1000);
+  EXPECT_EQ(Rep.Compared->Attribution["code"], 1000);
+  EXPECT_FALSE(Rep.Compared->WeightsChanged);
+  // Another link unit.
+  EXPECT_TRUE(warns(Rep, "the baseline is a report of link unit 'lu'"));
+
+  // Exactly, with the report of the current code under the configuration of
+  // the baseline.
+  UnsafetyScoreReport Rescored = report(Base);
+  Rep = report(Allowing);
+  ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline, &Rescored),
+                    llvm::Succeeded());
+  EXPECT_TRUE(Rep.Compared->Exact);
+  EXPECT_EQ(Rep.Compared->Attribution, (std::map<std::string, int64_t>{
+                                           {"code", 1000}, {"config", -1000}}));
+
+  // Weights: the costing obligations rescored under the old ones.
+  Rep = report("version: 1\nweights: { categories: { lifetime: 5000 } }\n");
+  ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Succeeded());
+  EXPECT_TRUE(Rep.Compared->WeightsChanged);
+  EXPECT_EQ(Rep.Compared->Penalty.delta(), 5000);
+  EXPECT_EQ(Rep.Compared->Attribution["weights"], 4000);
+  EXPECT_EQ(Rep.Compared->Attribution["code"], 1000);
+
+  // Exclusions.
+  Rep = report("version: 1\nroot: /p\nexclude: [ RefPtr.h ]\n");
+  ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Succeeded());
+  EXPECT_EQ(Rep.Compared->ExcludedPenalty.delta(), 1000);
+  EXPECT_EQ(Rep.Compared->Attribution["exclude"], -1000);
+  EXPECT_EQ(Rep.Compared->Attribution["code"], 1000);
+
+  EXPECT_THAT_ERROR(compareWithBaseline(Rep, llvm::json::Object{}),
+                    llvm::Failed());
+}
+
+TEST_F(UnsafetyScoreReportFixture, WritesAmountsAsStrings) {
+  EntityId F = entity("f");
+  body("/p/a.cpp", Null, {F});
+  llvm::json::Value V = toJSON(
+      report("version: 1\nweights: { default: 18446744073709551615 }\n"));
+  const llvm::json::Object *Total = V.getAsObject()->getObject("total");
+  ASSERT_TRUE(Total);
+  EXPECT_EQ(Total->getString("penalty"), "18446744073709551615");
+}
+
+} // namespace

@@ -1,0 +1,419 @@
+//===- UnsafetyScoreReport.h ------------------------------------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// The report step of the unsafety score: it applies the configuration of a
+// project (UnsafetyScoreConfig) to the UnsafetyScoreResult of a link unit and
+// computes the penalty and how it breaks down (UnsafetyScoreReport).
+//
+// The configuration is a reviewed YAML file checked into the project:
+//
+//   version: 1
+//   root: ../..                    # optional; relative to the file
+//   weights:                       # millipoints; 1000 by default
+//     default: 1000
+//     categories: { bounds: 1500, cast: 500 }
+//     indirect_call: { base: 100, per_level: 250 }
+//   components:                    # the longest literal prefix wins
+//     - { name: WebCore, paths: [ "Source/WebCore/**" ] }
+//     - { name: WebCore/dom, paths: [ "Source/WebCore/dom/**" ] }
+//   conditional:                   # conditional mechanisms in force
+//     - family: webkit-ref-counted
+//       excluded_files: [ "Source/WebCore/page/Legacy*.cpp" ]
+//       expectations:              # files listing one path per line
+//         - file: Source/WebCore/SaferCPPExpectations/UncountedExpectations
+//           prefix: Source/WebCore/  # what the paths it lists are under
+//   open_api:                      # whether api-fallback charges count
+//     all: false
+//     paths: [ "Source/WebKit/UIProcess/API/**" ]
+//     functions: [ "WebKit::WKPage*" ]
+//   exclude: [ "Source/ThirdParty/**" ]
+//   allowlist:
+//     - name: WTF::RefPtr
+//       discharges: [ null, lifetime ]
+//       justification: The smart pointer checks for null and keeps the
+//         object alive.
+//       owner: webkit-security@
+//     - name: "WebCore::(anonymous namespace)::clampTo"
+//       file: Source/WebCore/platform/graphics/Color.cpp
+//       discharges: [ overflow ]
+//       justification: Clamps.
+//       owner: graphics@
+//
+// Every key is checked: an unknown or repeated key, a missing `version`,
+// `justification` or `owner`, an unknown category or family, a repeated
+// component, family or allowlist entry is an error.
+//
+// Patterns (ScorePattern): `*` matches any characters but the separator (`/`
+// in paths, `:` in names, so `WTF::*` matches `WTF::RefPtr` but not
+// `WTF::RefPtr::get`), `**` any characters, `?` one character but the
+// separator, `\` escapes; nothing else is special. Paths are matched against
+// the path of a file relative to the root, or its absolute path if it is not
+// under the root (the report warns how many files are not). Files the
+// configuration reads (expectations files, whose lines are paths, `#`
+// starting a comment) are relative to the root, or to the directory of the
+// configuration if it has none. The report warns about the lines of
+// expectations files, `excluded_files` and `exclude` patterns that match no
+// file of the link unit, and fails if no line of an expectations file does
+// (its prefix is probably wrong). A file belongs to the component whose
+// matching pattern has the longest literal prefix (the first one declared
+// on a tie, with a warning).
+//
+// The configuration is fingerprinted (SHA-256 of the file and of the
+// expectations files it reads, and of each section: the root as written,
+// not as resolved on the machine, and the allowlist without justifications
+// and owners), so that a report says which configuration it applies, the
+// same in every checkout, and a delta which change of the configuration
+// explains a change of the score.
+//
+// How a charge is scored, for each part of it (one category, one verdict):
+//  1. Charges in an excluded file go to the excluded section, not the score.
+//  2. api-fallback charges count only if the exported API is open (`open_api`
+//     says so for their file or function); otherwise they are "not counted".
+//  3. The verdict: that of the mechanism that decides it whatever the
+//     configuration, otherwise the most favorable of the conditional
+//     mechanisms in force for the file of the charge (a family is in force
+//     where it is configured and the file is neither one of its excluded
+//     files nor listed by one of its expectations files).
+//  4. An unsafe or suppressed part is "allowlisted" by the first entry that
+//     lists its category and matches
+//      - every owner of the charge (its code is in trusted functions), or
+//      - for a call or a fallback, its callee: the part the callee exports
+//        itself (ChargePart::Own), and the rest only if the entry also
+//        matches every function it comes from or passes through
+//        (ChargedObligation::Through; never if there are too many to list).
+//        Trusting a callee does not trust an untrusted function it
+//        forwards its parameter to.
+//  5. An unsafe or suppressed part costs the weight of its category per
+//     obligation; discharged, trapped, allowlisted and not counted parts cost
+//     nothing (their weight is reported as credit). An indirect call costs
+//     base + per_level × its unprotected indirection levels.
+//
+// Allowlist entries match the readable names the summaries record for
+// entities (UnsafetyScoreEntitySummary::ReadableName): qualified names
+// without template arguments or parameters, so an entry covers every
+// specialization and overload of what it names. A name matches an entity
+// whose name, or one of its enclosing scopes, matches it: `WTF::RefPtr`
+// covers every member of every specialization of `RefPtr`, and the lambdas
+// in them. Its leading scope must be literal (`*::get` is rejected). An
+// entity with internal linkage (Internal) only matches an entry whose `file`
+// matches the file it is declared in, since other files may have other
+// entities of the same name; `file` restricts any entry to the entities of
+// matching files. The report gives for each entry the entities and files it
+// matches, and some of their names. USRs are not used: they are exact, but
+// not something reviewers can read; an entry cannot single out one overload.
+//
+// TODO(FU-3): a small flat penalty per line of code for the undefined
+// behavior the obligations do not model would be a weight here, applied per
+// component; the result does not carry line counts yet.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_CLANG_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREREPORT_H
+#define LLVM_CLANG_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREREPORT_H
+
+#include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
+#include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreAnalysis.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSet.h"
+#include "llvm/Support/Error.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/raw_ostream.h"
+#include <array>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace clang::ssaf {
+
+constexpr unsigned NumObligationCategories =
+    static_cast<unsigned>(ObligationCategory::Precondition) + 1;
+
+/// A pattern of the configuration: a path or a name (see the file comment).
+class ScorePattern {
+public:
+  enum class Kind { Path, Name };
+
+  static llvm::Expected<ScorePattern> create(llvm::StringRef Text, Kind K);
+
+  llvm::StringRef text() const { return Text; }
+  /// What every string it matches starts with.
+  llvm::StringRef literalPrefix() const { return Prefix; }
+  bool isLiteral() const { return Tokens.empty(); }
+  bool match(llvm::StringRef S) const;
+
+private:
+  struct Token {
+    enum { Literal, Star, DoubleStar, Question } What;
+    std::string Text;
+  };
+
+  std::string Text;
+  char Separator = '/';
+  /// The literal part the pattern starts with, unescaped.
+  std::string Prefix;
+  /// What follows it.
+  std::vector<Token> Tokens;
+};
+
+struct UnsafetyScoreConfig {
+  struct Weights {
+    std::array<uint64_t, NumObligationCategories> Category;
+    uint64_t IndirectBase = 100;
+    uint64_t IndirectPerLevel = 250;
+
+    Weights() { Category.fill(1000); }
+    uint64_t of(ObligationCategory C) const {
+      return Category[static_cast<unsigned>(C)];
+    }
+    /// \returns the weight of an indirect call with \p Unprotected levels.
+    uint64_t ofIndirectCall(unsigned Unprotected) const;
+    bool operator==(const Weights &O) const {
+      return Category == O.Category && IndirectBase == O.IndirectBase &&
+             IndirectPerLevel == O.IndirectPerLevel;
+    }
+  };
+
+  struct Component {
+    std::string Name;
+    std::vector<ScorePattern> Paths;
+  };
+
+  /// A path an expectations file lists, and where.
+  struct ExpectedFile {
+    std::string Path;
+    std::string Source;
+    unsigned Line = 0;
+  };
+
+  struct Family {
+    Mechanism By;
+    std::vector<ScorePattern> ExcludedFiles;
+    /// The paths each expectations file lists (with their prefix), by file.
+    std::vector<std::pair<std::string, std::vector<ExpectedFile>>> Expectations;
+    llvm::StringSet<> ExpectedPaths;
+  };
+
+  struct OpenApi {
+    bool All = false;
+    std::vector<ScorePattern> Paths;
+    /// Matched against the readable names of the functions.
+    std::vector<ScorePattern> Functions;
+  };
+
+  struct AllowlistEntry {
+    ScorePattern Name;
+    std::optional<ScorePattern> File;
+    std::array<bool, NumObligationCategories> Categories = {};
+    bool IndirectCalls = false;
+    std::vector<std::string> Discharges;
+    std::string Justification;
+    std::string Owner;
+
+    /// What identifies the entry in reports: its name, and its file if any.
+    std::string key() const;
+  };
+
+  unsigned Version = 1;
+  /// The root as the configuration writes it, and resolved (absolute), or
+  /// empty.
+  std::string RootAsWritten;
+  std::string Root;
+  Weights Weight;
+  std::vector<Component> Components;
+  std::vector<Family> Conditional;
+  OpenApi Api;
+  std::vector<ScorePattern> Exclude;
+  std::vector<AllowlistEntry> Allowlist;
+
+  /// SHA-256 of the configuration file and of the expectations files.
+  std::string Fingerprint;
+  /// SHA-256 of each section as it was parsed, keyed by section name.
+  std::map<std::string, std::string> SectionFingerprints;
+
+  /// Reads a file the configuration refers to.
+  using FileReader =
+      llvm::function_ref<llvm::Expected<std::string>(llvm::StringRef Path)>;
+
+  /// Parses and validates the configuration \p Text of the file \p Path
+  /// (named in errors; a relative root is relative to its directory).
+  static llvm::Expected<UnsafetyScoreConfig>
+  parse(llvm::StringRef Text, llvm::StringRef Path, FileReader Read);
+
+  /// The path of \p File for matching: relative to the root if under it.
+  llvm::StringRef relativePath(llvm::StringRef File) const;
+  bool isUnderRoot(llvm::StringRef File) const;
+
+  /// \returns the index of the component of \p RelPath, if any, and in
+  /// \p Tie another component that matches it as specifically, if any.
+  std::optional<unsigned>
+  componentOf(llvm::StringRef RelPath,
+              std::optional<unsigned> *Tie = nullptr) const;
+  bool isExcluded(llvm::StringRef RelPath) const;
+  /// \returns whether the conditional mechanism \p M is in force in the file.
+  bool isInForce(Mechanism M, llvm::StringRef RelPath) const;
+};
+
+/// An amount of obligations and their penalty.
+struct ScoreTally {
+  uint64_t Obligations = 0;
+  uint64_t Penalty = 0;
+  void add(uint64_t N, uint64_t P);
+  void add(const ScoreTally &O) { add(O.Obligations, O.Penalty); }
+  bool operator==(const ScoreTally &O) const {
+    return Obligations == O.Obligations && Penalty == O.Penalty;
+  }
+};
+
+/// One cell of the category × outcome matrix.
+struct ScoreCell {
+  uint64_t Obligations = 0;
+  /// What the obligations cost.
+  uint64_t Penalty = 0;
+  /// What they would cost if they were unsafe and they do not.
+  uint64_t Credit = 0;
+  void add(const ScoreCell &O);
+};
+
+struct ScoreSection {
+  uint64_t Penalty = 0;
+  /// Every obligation, whatever its verdict (not the indirect calls).
+  uint64_t Obligations = 0;
+  /// The obligations that cost: unsafe or suppressed.
+  uint64_t Unsafe = 0;
+  uint64_t Suppressed = 0;
+  /// Category -> outcome ("unsafe", "suppressed:<mechanism>",
+  /// "discharged:<mechanism>", "trapped:<mechanism>", "allowlisted",
+  /// "not-counted").
+  std::map<std::string, std::map<std::string, ScoreCell>> Matrix;
+  /// Suppressing mechanism -> what it suppresses.
+  std::map<std::string, ScoreTally> Suppressions;
+  /// Conditional family -> what would no longer cost if it were in force
+  /// where it is not.
+  std::map<std::string, ScoreTally> Counterfactuals;
+  /// Charge origin -> what costs: body-fallback is the cost of unknown
+  /// callers, api-fallback of the open API, indirect-call of unknown callees
+  /// (whose "obligations" are the calls).
+  std::map<std::string, ScoreTally> Origins;
+  struct {
+    uint64_t Calls = 0;
+    uint64_t Levels = 0;
+    uint64_t Penalty = 0;
+    uint64_t Allowlisted = 0;
+    /// The levels of the calls that cost.
+    uint64_t CostingLevels = 0;
+  } Indirect;
+
+  void add(const ScoreSection &O);
+  /// \returns category -> what costs.
+  std::map<std::string, ScoreTally> byCategory() const;
+  /// The credit of the cells whose outcome starts with \p OutcomePrefix.
+  uint64_t credit(llvm::StringRef OutcomePrefix) const;
+};
+
+struct UnsafetyScoreReport {
+  struct Component {
+    std::string Name;
+    /// Its charges and those of the components nested in it.
+    ScoreSection Total;
+  };
+  struct Ranked {
+    std::string Name;
+    std::string Component;
+    uint64_t Penalty = 0;
+    uint64_t Unsafe = 0;
+  };
+  struct AllowlistCredit {
+    std::string Key;
+    std::string Owner;
+    std::vector<std::string> Discharges;
+    /// The entities and files of the link unit it matches, and the first
+    /// few of their names.
+    uint64_t Entities = 0;
+    uint64_t Files = 0;
+    std::vector<std::string> Examples;
+    uint64_t Obligations = 0;
+    uint64_t Penalty = 0;
+  };
+  struct Change {
+    uint64_t Before = 0;
+    uint64_t After = 0;
+    int64_t delta() const;
+  };
+  struct Delta {
+    std::string BaselineFingerprint;
+    std::string BaselineLinkUnit;
+    bool ConfigChanged = false;
+    std::vector<std::string> ChangedSections;
+    bool WeightsChanged = false;
+    /// Whether the attribution is exact: the current result was also
+    /// scored under the configuration of the baseline.
+    bool Exact = false;
+    Change Penalty;
+    Change ExcludedPenalty;
+    Change AllowlistCredit;
+    std::map<std::string, Change> Components;
+    std::map<std::string, Change> Categories;
+    std::map<std::string, Change> Allowlist;
+    /// What explains the change of the penalty. Exact: "config" and "code".
+    /// Otherwise estimated: "weights" (the costing obligations rescored
+    /// under the weights of the baseline), "allowlist", "open_api",
+    /// "conditional", "exclude" (from the change of their credit, for the
+    /// sections that changed), and "code", the rest.
+    std::map<std::string, int64_t> Attribution;
+  };
+
+  /// The link unit, as the tool names it (its input file).
+  std::string LinkUnit;
+  std::string Fingerprint;
+  std::map<std::string, std::string> SectionFingerprints;
+  std::string RootAsWritten;
+  UnsafetyScoreConfig::Weights Weight;
+  std::vector<std::string> InForce;
+  bool OpenApiAll = false;
+
+  ScoreSection Total;
+  ScoreSection Excluded;
+  /// Sorted by name; parents are made for nested components that have none,
+  /// and "(unassigned)" holds the files no component matches.
+  std::vector<Component> Components;
+  std::vector<Ranked> TopFiles;
+  std::vector<Ranked> TopFunctions;
+  std::vector<AllowlistCredit> Allowlist;
+  std::vector<std::string> Warnings;
+  std::optional<Delta> Compared;
+};
+
+/// Computes the report of \p Result under \p Config. Only the \p Top files
+/// and functions that cost the most are kept, all if 0. Fails if no line of
+/// an expectations file matches a file of the result.
+llvm::Expected<UnsafetyScoreReport>
+computeUnsafetyScoreReport(const UnsafetyScoreResult &Result,
+                           const UnsafetyScoreConfig &Config, unsigned Top);
+
+/// Compares \p Report with the report \p Baseline (in JSON, as toJSON writes
+/// it) and records the changes in Report.Compared. \p Rescored, if given, is
+/// the report of the same result as \p Report under the configuration of the
+/// baseline, which makes the attribution exact.
+llvm::Error compareWithBaseline(UnsafetyScoreReport &Report,
+                                const llvm::json::Value &Baseline,
+                                const UnsafetyScoreReport *Rescored = nullptr);
+
+/// The report in JSON. 64-bit amounts (obligations, penalties, credits, in
+/// millipoints) are strings of decimal digits, as JSON numbers above 2^53 are
+/// not exact everywhere; deltas are strings with a sign.
+llvm::json::Value toJSON(const UnsafetyScoreReport &Report);
+
+/// The report for humans: points with three decimals.
+void printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &Report);
+
+} // namespace clang::ssaf
+
+#endif // LLVM_CLANG_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREREPORT_H

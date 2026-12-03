@@ -135,6 +135,8 @@ tools = [
     ),
     "clang-ssaf-linker",
     "clang-ssaf-format",
+    "clang-ssaf-analyzer",
+    "clang-ssaf-unsafety-report",
 ]
 
 if config.clang_enable_cir:

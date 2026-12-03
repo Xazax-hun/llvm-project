@@ -8,6 +8,7 @@ add_distinct_clang_unittest(ClangScalableAnalysisTests
   Analyses/UnsafeBufferUsage/UnsafeBufferUsageTest.cpp
   Analyses/UnsafeBufferUsage/UnsafeBufferUsageWPATest.cpp
   Analyses/UnsafetyScore/UnsafetyScoreExtractorTest.cpp
+  Analyses/UnsafetyScore/UnsafetyScoreReportTest.cpp
   Analyses/VirtualMethodFamily/VirtualMethodFamilyAnalysisTest.cpp
   Analyses/VirtualMethodFamily/VirtualMethodFamilyExtractorTest.cpp
   ASTEntityMappingTest.cpp
