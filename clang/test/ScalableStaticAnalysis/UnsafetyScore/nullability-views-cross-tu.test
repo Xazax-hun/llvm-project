@@ -35,7 +35,9 @@
 // RUN: %{extract}
 // REDEFINE: %{tu} = knr-use
 // RUN: %{extract}
-// RUN: FileCheck %s --check-prefix=VIEWS --input-file=%t/nested-def.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/nested-def.summary.json \
+// RUN:   -o %t/nested-def.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=VIEWS --input-file=%t/nested-def.summary.pretty.json
 
 // DEFINE: %{lu} = nested
 // DEFINE: %{config} = closed

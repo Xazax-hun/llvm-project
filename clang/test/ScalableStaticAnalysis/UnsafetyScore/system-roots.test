@@ -21,10 +21,11 @@
 // RUN:   --ssaf-unsafety-system-root=%t/third \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=use \
 // RUN:   --ssaf-tu-summary-file=%t/use.summary.json
-// RUN: FileCheck %s --check-prefix=SCORED --input-file=%t/use.summary.json
-// RUN: FileCheck %s --check-prefix=TRUSTED --input-file=%t/use.summary.json
-// RUN: FileCheck %s --check-prefix=ROOTS --input-file=%t/use.summary.json
-// RUN: FileCheck %s --check-prefix=ONCE --input-file=%t/use.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/use.summary.json -o %t/use.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=SCORED --input-file=%t/use.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=TRUSTED --input-file=%t/use.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=ROOTS --input-file=%t/use.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=ONCE --input-file=%t/use.summary.pretty.json
 
 // SCORED-DAG: "name": "viaPragma"
 // SCORED-DAG: "name": "viaIsystem"
@@ -80,8 +81,9 @@
 // RUN:   --ssaf-unsafety-system-root=%t/third-link \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=given \
 // RUN:   --ssaf-tu-summary-file=%t/given.summary.json
-// RUN: FileCheck %s --check-prefix=GIVEN --input-file=%t/given.summary.json
-// RUN: FileCheck %s --check-prefix=GIVENTRUSTED --input-file=%t/given.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/given.summary.json -o %t/given.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=GIVEN --input-file=%t/given.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=GIVENTRUSTED --input-file=%t/given.summary.pretty.json
 // GIVEN:       "name": "alsoUser"
 // GIVENTRUSTED-NOT: "name": "inGivenRoot"
 
@@ -91,7 +93,8 @@
 // RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/given.cpp -I %t/third \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=other \
 // RUN:   --ssaf-tu-summary-file=%t/other.summary.json
-// RUN: FileCheck %s --check-prefix=OTHER --input-file=%t/other.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/other.summary.json -o %t/other.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=OTHER --input-file=%t/other.summary.pretty.json
 // OTHER: "name": "inGivenRoot"
 // RUN: clang-ssaf-linker %t/use.summary.json %t/other.summary.json \
 // RUN:   -o %t/lu.json
@@ -145,7 +148,8 @@
 // RUN:   -remap-file "%t/sdk/usr/include/sdk.h;%t/proj/evil2.h" \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=remap \
 // RUN:   --ssaf-tu-summary-file=%t/remap.summary.json
-// RUN: FileCheck %s --check-prefix=REMAP --input-file=%t/remap.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/remap.summary.json -o %t/remap.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=REMAP --input-file=%t/remap.summary.pretty.json
 // REMAP-DAG: "name": "viaMadeUp"
 // REMAP-DAG: "name": "viaReplaced"
 
@@ -162,7 +166,8 @@
 // RUN:   -include-pch %t/pch.pch \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=pch \
 // RUN:   --ssaf-tu-summary-file=%t/pch.summary.json
-// RUN: FileCheck %s --check-prefix=PCH --input-file=%t/pch.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/pch.summary.json -o %t/pch.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=PCH --input-file=%t/pch.summary.pretty.json
 // PCH-DAG: "name": "viaSame"
 // PCH-DAG: "name": "viaMadeUp"
 
@@ -172,7 +177,8 @@
 // RUN:   -isystem %t/sdk/usr/include -ivfsoverlay %t/overlay.yaml \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=vfs \
 // RUN:   --ssaf-tu-summary-file=%t/vfs.summary.json
-// RUN: FileCheck %s --check-prefix=VFS --input-file=%t/vfs.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/vfs.summary.json -o %t/vfs.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=VFS --input-file=%t/vfs.summary.pretty.json
 // VFS:     "{{.*}}proj/same.h"
 // VFS:     "name": "viaSame"
 // VFS-NOT: usr/include/same.h
@@ -190,7 +196,8 @@
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=sema \
 // RUN:   --ssaf-tu-summary-file=%t/sema.summary.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=SEMAWARN
-// RUN: FileCheck %s --check-prefix=SEMA --input-file=%t/sema.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/sema.summary.json -o %t/sema.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=SEMA --input-file=%t/sema.summary.pretty.json
 // SEMAWARN: analyzed.h:1:{{[0-9]+}}: warning: unsafe buffer access
 // SEMAWARN-NOT: pragma2.h
 // SEMA:      "name": "localPlain"
@@ -199,7 +206,7 @@
 // SEMA-NOT:  "by": "lifetime-safety"
 // SEMA-NOT:  "by": "safe-buffers-opt-out"
 // SEMA:      "name": "semaUser"
-// RUN: FileCheck %s --check-prefix=SEMATRUSTED --input-file=%t/sema.summary.json
+// RUN: FileCheck %s --check-prefix=SEMATRUSTED --input-file=%t/sema.summary.pretty.json
 // SEMATRUSTED-NOT: "name": "analyzedRoot"
 
 //--- config.yaml

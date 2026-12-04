@@ -11,8 +11,8 @@
 // RUN: %clang_cc1 -fsyntax-only -std=c++20 -I %S %s \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=cu \
 // RUN:   --ssaf-tu-summary-file=%t/tu.json
-// RUN: FileCheck %s --input-file=%t/tu.json
-
+// RUN: clang-ssaf-format --encoding --pretty %t/tu.json -o %t/tu.pretty.json
+// RUN: FileCheck %s --input-file=%t/tu.pretty.json
 // The checkers report exactly where the expected-warnings say: they are silent
 // about every use below that is not decided.
 // RUN: %clang_analyze_cc1 -std=c++20 -I %S \

@@ -18,11 +18,12 @@
 // RUN: %{extract}
 // REDEFINE: %{tu} = b
 // RUN: %{extract}
-// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/a.summary.json -o %t/a.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.summary.pretty.json
 
 // DEFINE: %{lu} = ab
 // DEFINE: %{score} = \
-// DEFINE:   clang-ssaf-analyzer %t/%{lu}.lu.json -o %t/%{lu}.wpa.json \
+// DEFINE:   clang-ssaf-analyzer %t/%{lu}.lu.json --pretty -o %t/%{lu}.wpa.json \
 // DEFINE:     -a UnsafetyScoreResult && \
 // DEFINE:   clang-ssaf-unsafety-report %t/%{lu}.wpa.json \
 // DEFINE:     --config %t/config.yaml --text -o %t/%{lu}.txt && \

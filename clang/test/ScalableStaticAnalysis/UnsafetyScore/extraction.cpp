@@ -6,7 +6,8 @@
 // RUN:   --ssaf-extract-summaries=UnsafetyScore \
 // RUN:   --ssaf-compilation-unit-id=tu1 \
 // RUN:   --ssaf-tu-summary-file=%t/tu1.summary.json
-// RUN: FileCheck %s --input-file=%t/tu1.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/tu1.summary.json -o %t/tu1.summary.pretty.json
+// RUN: FileCheck %s --input-file=%t/tu1.summary.pretty.json
 
 // The summary survives a round trip through the JSON format.
 // RUN: clang-ssaf-format --type tu %t/tu1.summary.json -o %t/tu1.roundtrip.json
@@ -18,7 +19,7 @@
 // RUN:   --ssaf-extract-summaries=UnsafetyScore \
 // RUN:   --ssaf-compilation-unit-id=tu2 \
 // RUN:   --ssaf-tu-summary-file=%t/tu2.summary.json
-// RUN: clang-ssaf-linker %t/tu1.summary.json %t/tu2.summary.json -o %t/lu.json
+// RUN: clang-ssaf-linker %t/tu1.summary.json %t/tu2.summary.json --pretty -o %t/lu.json
 // RUN: FileCheck %s --check-prefix=LU --input-file=%t/lu.json
 
 // Entities are emitted in the order they are first seen.

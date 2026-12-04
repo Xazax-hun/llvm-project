@@ -40,13 +40,14 @@
 // second.
 // RUN: %{extract} %{root} %t/two.cpp --ssaf-compilation-unit-id=two \
 // RUN:   --ssaf-tu-summary-file=%t/tworoot.two.json
+// RUN: clang-ssaf-format --encoding --pretty %t/tworoot.two.json -o %t/tworoot-two.pretty.json
 // RUN: %{extract} %{root} %t/defs.cpp --ssaf-compilation-unit-id=defs \
 // RUN:   --ssaf-tu-summary-file=%t/tworoot.defs.json
 // RUN: %{extract} %t/two.cpp --ssaf-compilation-unit-id=two \
 // RUN:   --ssaf-tu-summary-file=%t/two.two.json
 // RUN: %{extract} %t/defs.cpp --ssaf-compilation-unit-id=defs \
 // RUN:   --ssaf-tu-summary-file=%t/two.defs.json
-// RUN: FileCheck %s --check-prefix=TU --input-file=%t/tworoot.two.json
+// RUN: FileCheck %s --check-prefix=TU --input-file=%t/tworoot-two.pretty.json
 // TU:      "calls": [
 // TU-NEXT:   {
 // TU-NEXT:     "args": [
