@@ -21,7 +21,9 @@
 //    memory, a destructor, an inline assembly statement, an atomic or
 //    volatile access (another thread or a handler may have written; the
 //    analysis is sound for programs without data races), or a store that
-//    may overlap them. A store to a field only overlaps the places whose
+//    may overlap them. Assigning one a non-null value (a store, assigning or
+//    resetting a smart pointer) makes it known to be non-null. A store to a
+//    field only overlaps the places whose
 //    chain has a field of its type (unless it is a union member, a
 //    reference, or of class or array type, which may contain other fields);
 //    one to a variable, the places rooted at it; any other store (through a
@@ -160,6 +162,10 @@ class TrackableVariableFinder : public ConstDynamicRecursiveASTVisitor {
 public:
   /// The candidate variables, mapped to whether they can be tracked.
   llvm::MapVector<const VarDecl *, bool> Variables;
+  /// The assignments (built-in or overloaded) and member calls that are
+  /// full expressions, whose order of evaluation with respect to other code
+  /// the CFG shows.
+  llvm::DenseSet<const Expr *> FullExpressions;
 
   bool VisitDeclRefExpr(const DeclRefExpr *DRE) override {
     const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
@@ -182,7 +188,7 @@ public:
   }
 
   bool VisitBinaryOperator(const BinaryOperator *BO) override {
-    if (BO->getOpcode() == BO_Assign && FullAssignments.contains(BO))
+    if (BO->getOpcode() == BO_Assign && FullExpressions.contains(BO))
       allow(BO->getLHS());
     return true;
   }
@@ -198,7 +204,7 @@ public:
     if (Call->getNumArgs() == 0)
       return true;
     if (isSmartPointerObserver(MD) ||
-        (Call->getOperator() == OO_Equal && FullAssignments.contains(Call) &&
+        (Call->getOperator() == OO_Equal && FullExpressions.contains(Call) &&
          MD && isSmartPointer(MD->getParent())))
       allowObject(Call->getArg(0));
     else if (isSmartPointerComparison(Call))
@@ -249,7 +255,11 @@ private:
       E = Cleanups->getSubExpr()->IgnoreParens();
     if (const auto *Call = dyn_cast<CXXOperatorCallExpr>(E);
         Call && Call->getOperator() == OO_Equal) {
-      FullAssignments.insert(Call);
+      FullExpressions.insert(Call);
+      return;
+    }
+    if (isa<CXXMemberCallExpr>(E)) {
+      FullExpressions.insert(E);
       return;
     }
     const auto *BO = dyn_cast<BinaryOperator>(E);
@@ -259,7 +269,7 @@ private:
       markFullExpression(BO->getLHS());
       markFullExpression(BO->getRHS());
     } else if (BO->getOpcode() == BO_Assign) {
-      FullAssignments.insert(BO);
+      FullExpressions.insert(BO);
     }
   }
 
@@ -270,7 +280,6 @@ private:
 
   void allowObject(const Expr *E) { allow(ignoreParenNoOpCasts(E)); }
 
-  llvm::DenseSet<const Expr *> FullAssignments;
   llvm::DenseSet<const DeclRefExpr *> Allowed;
 };
 
@@ -312,6 +321,7 @@ public:
       for (auto [VD, Trackable] : Finder.Variables)
         if (Trackable)
           PrivateVariables.insert(VD);
+      FullExpressions = std::move(Finder.FullExpressions);
       for (const VarDecl *VD : PrivateVariables) {
         Place P;
         P.Root = VD;
@@ -412,8 +422,10 @@ private:
     CFG::BuildOptions Options;
     Options.setAllAlwaysAdd();
     // Destructors may write memory.
-    if (Memory.any())
+    if (Memory.any()) {
       Options.AddImplicitDtors = Options.AddTemporaryDtors = true;
+      findMovedFromTemporaries();
+    }
     std::unique_ptr<CFG> Graph =
         CFG::buildCFG(FD, FD->getBody(), &Ctx, Options);
     if (!Graph)
@@ -455,6 +467,47 @@ private:
       llvm::BitVector State = *In[B->getBlockID()];
       for (const CFGElement &Elem : *B)
         transfer(State, Elem, /*Record=*/true);
+    }
+  }
+
+  /// Finds the temporary standard smart pointers that a standard smart
+  /// pointer is assigned or constructed from by a move (MovedFrom), which
+  /// hold null when they are destroyed.
+  void findMovedFromTemporaries() {
+    auto Note = [this](const FunctionDecl *Callee, unsigned Param,
+                       const Expr *Arg) {
+      if (Param >= Callee->getNumParams() ||
+          !Callee->getParamDecl(Param)->getType()->isRValueReferenceType() ||
+          !isSmartPointer(Arg->getType()))
+        return;
+      while (true) {
+        Arg = ignoreParenNoOpCasts(Arg);
+        if (const auto *Temporary = dyn_cast<MaterializeTemporaryExpr>(Arg))
+          Arg = Temporary->getSubExpr();
+        else if (const auto *Cast = dyn_cast<CXXFunctionalCastExpr>(Arg))
+          Arg = Cast->getSubExpr();
+        else
+          break;
+      }
+      if (const auto *Bind = dyn_cast<CXXBindTemporaryExpr>(Arg))
+        MovedFrom.insert(Bind);
+    };
+    llvm::SmallVector<const Stmt *, 32> Worklist{FD ? FD->getBody() : nullptr};
+    while (!Worklist.empty()) {
+      const Stmt *S = Worklist.pop_back_val();
+      if (!S)
+        continue;
+      llvm::append_range(Worklist, S->children());
+      if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(S)) {
+        const auto *MD = dyn_cast_or_null<CXXMethodDecl>(Op->getDirectCallee());
+        if (MD && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2 &&
+            isSmartPointer(MD->getParent()))
+          Note(MD, 0, Op->getArg(1));
+      } else if (const auto *Construct = dyn_cast<CXXConstructExpr>(S)) {
+        if (Construct->getNumArgs() >= 1 &&
+            isSmartPointer(Construct->getConstructor()->getParent()))
+          Note(Construct->getConstructor(), 0, Construct->getArg(0));
+      }
     }
   }
 
@@ -578,8 +631,12 @@ private:
   void transfer(llvm::BitVector &State, const CFGElement &Elem, bool Record) {
     std::optional<CFGStmt> CS = Elem.getAs<CFGStmt>();
     // The other elements the CFG has (destructors, cleanup functions) run
-    // code.
+    // code; but destroying a smart pointer moved from (the temporary of
+    // `u = std::make_unique<T>()`) does nothing.
     if (!CS) {
+      if (std::optional<CFGTemporaryDtor> Dtor = Elem.getAs<CFGTemporaryDtor>();
+          Dtor && MovedFrom.contains(Dtor->getBindTemporaryExpr()))
+        return;
       State.reset(Memory);
       return;
     }
@@ -598,27 +655,85 @@ private:
           State.set(*P);
         }
     }
-    // The variables assigned or declared, with whether their value is
-    // non-null in the state before.
+    // The places assigned or declared, with whether their value is non-null
+    // in the state before. A place in memory assigned by a full expression
+    // (where the order of evaluation is what the CFG shows) is non-null
+    // until something may write it again, as one in a variable is.
     llvm::SmallVector<std::pair<unsigned, bool>, 1> Assigned;
+    bool Full = isa<Expr>(S) && FullExpressions.contains(cast<Expr>(S));
     if (const auto *BO = dyn_cast<BinaryOperator>(S);
         BO && BO->getOpcode() == BO_Assign)
       if (std::optional<unsigned> P = placeOf(BO->getLHS());
-          P && Places[*P].Private)
+          P && (Places[*P].Private || Full))
         Assigned.push_back({*P, isNonNull(BO->getRHS(), State)});
+    // Assigning a smart pointer (`u = std::make_unique<T>()`), or resetting
+    // it to a pointer (`u.reset(new T)`).
+    if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(S);
+        Full && Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2)
+      if (std::optional<unsigned> P = placeOf(Op->getArg(0));
+          P && isSmartPointer(Op->getArg(0)->getType()))
+        Assigned.push_back({*P, isNonNullSmartPointer(Op->getArg(1), State)});
+    if (const auto *Call = dyn_cast<CXXMemberCallExpr>(S); Call && Full) {
+      const CXXMethodDecl *MD = Call->getMethodDecl();
+      if (MD && isSmartPointer(MD->getParent()) && MD->getIdentifier() &&
+          MD->getName() == "reset" && Call->getNumArgs() >= 1 &&
+          Call->getArg(0)->getType()->isPointerType())
+        if (std::optional<unsigned> P =
+                placeOf(Call->getImplicitObjectArgument()))
+          Assigned.push_back({*P, isNonNull(Call->getArg(0), State)});
+    }
     if (const auto *DS = dyn_cast<DeclStmt>(S))
       for (const Decl *D : DS->decls())
         if (const auto *VD = dyn_cast<VarDecl>(D)) {
           auto It = Index.find({VD});
           if (It != Index.end() && Places[It->second].Private)
             Assigned.push_back(
-                {It->second, VD->getType()->isObjectPointerType() &&
-                                 VD->getInit() &&
-                                 isNonNull(VD->getInit(), State)});
+                {It->second,
+                 VD->getInit() &&
+                     (VD->getType()->isObjectPointerType()
+                          ? isNonNull(VD->getInit(), State)
+                          : isNonNullSmartPointer(VD->getInit(), State))});
         }
     forgetWritten(State, S);
     for (auto [P, NonNull] : Assigned)
       State[P] = NonNull;
+  }
+
+  /// \returns whether the standard smart pointer \p E, initializing or
+  /// assigned to another, is non-null in \p State: what `std::make_unique`
+  /// and the like return (they throw rather than return null), one
+  /// constructed from a non-null pointer or from a non-null smart pointer,
+  /// or a place known to be non-null.
+  bool isNonNullSmartPointer(const Expr *E,
+                             const llvm::BitVector &State) const {
+    E = E->IgnoreImplicit();
+    if (const auto *Cast = dyn_cast<CXXFunctionalCastExpr>(E))
+      return isNonNullSmartPointer(Cast->getSubExpr(), State);
+    if (const auto *Construct = dyn_cast<CXXConstructExpr>(E)) {
+      if (!isSmartPointer(Construct->getType()) || Construct->getNumArgs() == 0)
+        return false;
+      const Expr *Arg = Construct->getArg(0);
+      // `std::shared_ptr<T>(p, deleter)` holds `p`; the aliasing
+      // constructor (`std::shared_ptr<T>(r, p)`) is not followed.
+      if (Arg->getType()->isPointerType())
+        return isNonNull(Arg, State);
+      return Construct->getNumArgs() == 1 && isNonNullSmartPointer(Arg, State);
+    }
+    if (const auto *Call = dyn_cast<CallExpr>(E)) {
+      const FunctionDecl *Callee = Call->getDirectCallee();
+      if (!Callee || !Callee->isInStdNamespace() || !Callee->getIdentifier())
+        return false;
+      StringRef Name = Callee->getName();
+      if (Name == "move" && Call->getNumArgs() == 1)
+        return isNonNullSmartPointer(Call->getArg(0), State);
+      return isSmartPointer(Call->getType()) &&
+             llvm::is_contained({"make_unique", "make_shared",
+                                 "allocate_shared", "make_unique_for_overwrite",
+                                 "make_shared_for_overwrite"},
+                                Name);
+    }
+    std::optional<unsigned> P = placeOf(E);
+    return P && State.test(*P);
   }
 
   /// Forgets what \p S may change: what a call, or a store, may write, or the
@@ -840,6 +955,8 @@ private:
   llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull;
   bool StrictAliasing;
   llvm::DenseSet<const VarDecl *> PrivateVariables;
+  /// See TrackableVariableFinder::FullExpressions.
+  llvm::DenseSet<const Expr *> FullExpressions;
   std::vector<Place> Places;
   std::map<std::vector<const void *>, unsigned> Index;
   /// The places in memory; those a reference designates; those with a
@@ -852,9 +969,13 @@ private:
   llvm::DenseSet<const Expr *> MaybeNullValues;
   /// The values evaluated in the body analyzed.
   llvm::DenseSet<const Expr *> Evaluated;
+  /// See findMovedFromTemporaries.
+  llvm::DenseSet<const CXXBindTemporaryExpr *> MovedFrom;
 };
 
 } // namespace
+
+bool ssaf::isTrackedSmartPointer(QualType T) { return isSmartPointer(T); }
 
 bool ssaf::refersToWeak(const Expr *E) {
   while (true) {

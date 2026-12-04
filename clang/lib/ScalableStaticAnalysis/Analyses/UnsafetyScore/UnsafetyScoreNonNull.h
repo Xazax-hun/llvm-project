@@ -27,7 +27,8 @@ class FunctionDecl;
 namespace ssaf {
 
 /// Maps each dereference charged a Null obligation (`*p`, `p->m`, `p[i]`,
-/// `p->*m`, and `*p`, `p->m`, `p[i]` of a standard smart pointer) to the
+/// `p->*m`, and `*p`, `p->m`, `p[i]`, `p.operator*()` of a standard smart
+/// pointer) to the
 /// pointer (or smart pointer) it dereferences, and each value charged one for
 /// being converted to a pointer declared non-null to itself.
 using DereferenceSites = llvm::DenseMap<const Expr *, const Expr *>;
@@ -43,7 +44,8 @@ struct NonNullResults {
 /// function (e.g. the initializer of a global variable), to find:
 ///  - the dereferences among \p Sites whose pointer is non-null on every
 ///    path reaching them: it was compared against null (`p`, `p != nullptr`,
-///    `p.get()` for a smart pointer), assigned a non-null value, or
+///    `p.get()` for a smart pointer), assigned a non-null value (`new T`
+///    without `std::nothrow`, `std::make_unique<T>()`, `u.reset(new T)`), or
 ///    dereferenced at an earlier site (where it being null would already
 ///    have been undefined), and nothing since may have changed it. The
 ///    pointer is a local variable or parameter, a global or static
@@ -66,6 +68,11 @@ analyzeNonNull(const FunctionDecl *FD, const DereferenceSites &Sites,
                llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx,
                llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull,
                bool StrictAliasing);
+
+/// \returns whether \p T is a standard smart pointer whose null checks the
+/// analysis follows: a `std::shared_ptr`, or a `std::unique_ptr` holding a
+/// raw pointer (not one whose deleter names a fancy `pointer` type).
+bool isTrackedSmartPointer(QualType T);
 
 /// \returns whether \p E designates (part of) a weak declaration, whose
 /// address may be null: `w`, `w.m`, `w.a[i]`.

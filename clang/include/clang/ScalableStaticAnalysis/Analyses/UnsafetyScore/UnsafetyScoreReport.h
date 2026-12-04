@@ -284,7 +284,11 @@ constexpr unsigned NumObligationCategories =
 /// that method (ChargedObligation::Override), if it stays the worst whatever
 /// the callers of the caller and the conditional mechanisms decide; an
 /// allowlist covers such a call only if it covers every method.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 14;
+/// Version 16: owner classes also discharge the Null obligation of
+/// dereferencing their own `std::unique_ptr` and `std::shared_ptr` fields
+/// (`*m`, `m->f()`, `m[i]`) in their member functions
+/// (Mechanism::OwnerInvariant).
+constexpr unsigned UnsafetyScoreAnalysisVersion = 16;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {
