@@ -106,17 +106,17 @@ int guardianInOtherFile() {
 }
 
 // Decided.
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 60{{$}}
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 65{{$}}
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 49,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 67{{$}}
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 28,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 68{{$}}
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-checked": "trapped"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 71{{$}}
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 50,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "suppressed"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 73{{$}}
+// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 60{{$}}
+// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 65{{$}}
+// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 49,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 67{{$}}
+// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 28,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 68{{$}}
+// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-checked": "trapped"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 71{{$}}
+// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 50,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "suppressed"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 73{{$}}
 // Not decided.
-// CHECK-DAG: {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 80{{$}}
-// CHECK-DAG: {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 24,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 84{{$}}
-// CHECK-DAG: {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 93{{$}}
-// CHECK-DAG: {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}"file": {{[0-9]+}},{{[[:space:]]+}}"line": 104{{$}}
+// CHECK-DAG: {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"line": 80{{$}}
+// CHECK-DAG: {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 24,{{[[:space:]]+}}"line": 84{{$}}
+// CHECK-DAG: {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}"line": 93{{$}}
+// CHECK-DAG: {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}{{("file": [0-9]+,[[:space:]]+)?}}"line": 104{{$}}
 // Exported; `update` may end the object, so what the callers know about
 // its lifetime does not decide it.
-// CHECK-DAG: {{[{][[:space:]]+}}"by": "exported",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 28,{{[[:space:]]+}}"export": "opaque",{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 86,{{[[:space:]]+}}"param": 0{{$}}
+// CHECK-DAG: {{[{][[:space:]]+}}"by": "exported",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 28,{{[[:space:]]+}}"export": "opaque",{{[[:space:]]+}}"line": 86,{{[[:space:]]+}}"param": 0{{$}}

@@ -1,0 +1,64 @@
+{
+  "data": [
+    {
+      "summary_data": [
+        {
+          "entity_id": 0,
+          "entity_summary": {
+            "files": [
+              "/src/a.cpp"
+            ],
+            "obligations": []
+          }
+        },
+        {
+          "entity_id": 1,
+          "entity_summary": {
+            "files": [],
+            "obligations": [],
+            "translation_unit": {
+              "system_roots": []
+            }
+          }
+        }
+      ],
+      "summary_name": "UnsafetyScore"
+    }
+  ],
+  "id_table": [
+    {
+      "id": 0,
+      "name": {
+        "suffix": "",
+        "usr": "c:@F@f#"
+      }
+    },
+    {
+      "id": 1,
+      "name": {
+        "suffix": "",
+        "usr": "@ssaf@unsafety-score@tu"
+      }
+    }
+  ],
+  "linkage_table": [
+    {
+      "id": 0,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 1,
+      "linkage": {
+        "type": "Internal"
+      }
+    }
+  ],
+  "target_triple": "arm64-apple-macosx",
+  "tu_namespace": {
+    "kind": "CompilationUnit",
+    "name": "tu"
+  },
+  "type": "TUSummary"
+}

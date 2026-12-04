@@ -99,7 +99,8 @@
                     "column": 5,
                     "file": 0,
                     "line": 3,
-                    "ordinal": 1
+                    "count": 2,
+                    "ordinal": 4294967295
                   },
                   {
                     "by": "exported",

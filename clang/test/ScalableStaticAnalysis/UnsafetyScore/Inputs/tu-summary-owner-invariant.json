@@ -13,7 +13,6 @@
             "obligations": [],
             "owner_invariant": {
               "column": 23,
-              "file": 0,
               "line": 1
             }
           }
@@ -23,9 +22,7 @@
           "entity_summary": {
             "definition": {
               "column": 7,
-              "file": 0,
-              "line": 3,
-              "visibility": "discardable"
+              "line": 3
             },
             "files": [
               "/src/box.h"
@@ -35,19 +32,11 @@
             "obligations": [
               {
                 "by": "owner-invariant",
-                "category": "null",
+                "categories": [
+                  "null",
+                  "lifetime"
+                ],
                 "column": 22,
-                "file": 0,
-                "line": 3,
-                "trusts": {
-                  "@": 0
-                }
-              },
-              {
-                "by": "owner-invariant",
-                "category": "lifetime",
-                "column": 22,
-                "file": 0,
                 "line": 3,
                 "trusts": {
                   "@": 0

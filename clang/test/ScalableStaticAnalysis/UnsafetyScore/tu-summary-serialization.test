@@ -19,7 +19,7 @@
 // RUN: diff %S/Inputs/tu-summary-owner-invariant.json %t/tu-summary-owner-invariant.json
 
 // What a translation unit records once, in the summary of its marker: its
-// system roots.
+// system roots and how it sees declarations.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit.json -o %t/tu-summary-translation-unit.json
 // RUN: diff %S/Inputs/tu-summary-translation-unit.json %t/tu-summary-translation-unit.json
 
@@ -28,6 +28,85 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-annotations.json -o %t/tu-summary-annotations.json
 // RUN: diff %S/Inputs/tu-summary-annotations.json %t/tu-summary-annotations.json
 
+// Obligations are written as runs, whatever their order: those of each
+// category at one location with consecutive ordinals and the same verdict
+// (the levels of indirection of an argument), joined across categories with
+// the same ordinals, lifetime, bounds and escape by default; the ordinals of
+// unresolved calls relative to their base. Duplicates stay apart. Writing
+// what is read gives the same.
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-runs.json -o %t/tu-summary-runs.json
+// RUN: FileCheck %s --check-prefix=RUNS --input-file=%t/tu-summary-runs.json
+// RUN: clang-ssaf-format --type tu %t/tu-summary-runs.json -o %t/tu-summary-runs.2.json
+// RUN: diff %t/tu-summary-runs.json %t/tu-summary-runs.2.json
+// RUNS:      "if_unresolved": [
+// RUNS-NEXT:   {
+// RUNS-NEXT:     "category": "null",
+// RUNS-NEXT:     "column": 3,
+// RUNS-NEXT:     "line": 9
+// RUNS-NEXT:   },
+// RUNS-NEXT:   {
+// RUNS-NEXT:     "category": "lifetime",
+// RUNS-NEXT:     "column": 5,
+// RUNS-NEXT:     "line": 9
+// RUNS-NEXT:   },
+// RUNS-NEXT:   {
+// RUNS-NEXT:     "category": "escape",
+// RUNS-NEXT:     "column": 5,
+// RUNS-NEXT:     "count": 2,
+// RUNS-NEXT:     "line": 9
+// RUNS-NEXT:   }
+// RUNS-NEXT: ],
+// RUNS:      "obligations": [
+// RUNS-NEXT:   {
+// RUNS-NEXT:     "column": 7,
+// RUNS-NEXT:     "count": 3,
+// RUNS-NEXT:     "line": 5
+// RUNS-NEXT:   },
+// RUNS-NEXT:   {
+// RUNS-NEXT:     "by": "exported",
+// RUNS-NEXT:     "categories": [
+// RUNS-NEXT:       "lifetime",
+// RUNS-NEXT:       "escape"
+// RUNS-NEXT:     ],
+// RUNS-NEXT:     "column": 3,
+// RUNS-NEXT:     "line": 6,
+// RUNS-NEXT:     "param": 0
+// RUNS-NEXT:   },
+// RUNS-NEXT:   {
+// RUNS-NEXT:     "by": "exported",
+// RUNS-NEXT:     "category": "lifetime",
+// RUNS-NEXT:     "column": 3,
+// RUNS-NEXT:     "export": "opaque",
+// RUNS-NEXT:     "line": 6,
+// RUNS-NEXT:     "ordinal": 1,
+// RUNS-NEXT:     "param": 0
+// RUNS-NEXT:   },
+// RUNS-NEXT:   {
+// RUNS-NEXT:     "category": "escape",
+// RUNS-NEXT:     "column": 1,
+// RUNS-NEXT:     "line": 7
+// RUNS-NEXT:   },
+// RUNS-NEXT:   {
+// RUNS-NEXT:     "category": "escape",
+// RUNS-NEXT:     "column": 1,
+// RUNS-NEXT:     "line": 7
+// RUNS-NEXT:   },
+// RUNS-NEXT:   {
+// RUNS-NEXT:     "category": "null",
+// RUNS-NEXT:     "column": 7,
+// RUNS-NEXT:     "file": 1,
+// RUNS-NEXT:     "line": 5
+// RUNS-NEXT:   }
+// RUNS-NEXT: ]
+// RUNS:      "translation_unit": {
+// RUNS-NEXT:   "system_roots": [],
+// RUNS-NEXT:   "views": [
+// RUNS-NEXT:     {
+// RUNS-NEXT:       "decl": {
+// RUNS-NEXT:         "@": 0
+// RUNS-NEXT:       },
+// RUNS-NEXT:       "shape": "(;*)"
+// RUNS-NEXT:     },
 // Negative tests:
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-annotations-unsorted.json 2>&1 \
@@ -100,7 +179,9 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-category.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NO-CATEGORY
-// CHECK-NO-CATEGORY: saw an object of 3 key(s) but expected an object with a key 'category'
+// An obligation without a category is one of each level of indirection of an
+// argument (lifetime, bounds and escape); several are listed in order.
+// CHECK-NO-CATEGORY: but expected an array of at least two obligation categories, in increasing order, at key 'categories'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-category.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-BAD-CATEGORY
@@ -179,9 +260,54 @@
 // RUN:   | FileCheck %s --check-prefix=CHECK-CALL-BAD-CONTRACT
 // CHECK-CALL-BAD-CONTRACT: saw 5 but expected the ordinal of a bounds obligation at the location of the call, in a call with a callee
 
+// The ordinals of a run (here, of an unresolved call, relative to their base)
+// stay within 2^30 of their base.
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-unresolved-ordinal.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-UNRESOLVED-ORDINAL
-// CHECK-UNRESOLVED-ORDINAL: but expected an obligation with an ordinal of at least 1073741824
+// CHECK-UNRESOLVED-ORDINAL: but expected an ordinal (relative to 1073741824) and a count of obligations whose ordinals are less than 1073741824 from it
+
+// Runs of the body: a count is positive, and the ordinals stay below those
+// of unresolved calls (which also bounds what a count makes the reader
+// allocate); one category is "category", several are "categories".
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-zero-count.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-RUN-ZERO-COUNT
+// CHECK-RUN-ZERO-COUNT: saw 0 but expected a positive count at key 'count'
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-ordinal-overflow.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-RUN-RANGE
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-reaches-unresolved.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-RUN-RANGE
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-huge-count.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-RUN-RANGE
+// CHECK-RUN-RANGE: but expected an ordinal (relative to 0) and a count of obligations whose ordinals are less than 1073741824 from it
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-both-categories.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-RUN-BOTH-CATEGORIES
+// CHECK-RUN-BOTH-CATEGORIES: but expected an object with a key 'category' or 'categories'
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-one-category.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-RUN-ONE-CATEGORY
+// CHECK-RUN-ONE-CATEGORY: but expected an array of at least two obligation categories, in increasing order, at key 'categories'
+
+// A run without categories is a lifetime, a bounds and an escape obligation
+// for each of its ordinals.
+// RUN: clang-ssaf-linker %S/Inputs/tu-summary-run-default.json -o %t/run-default.lu.json
+// RUN: clang-ssaf-analyzer %t/run-default.lu.json -a UnsafetyScoreResult -o %t/run-default.wpa.json
+// RUN: clang-ssaf-unsafety-report %t/run-default.wpa.json --text -o %t/run-default.txt
+// RUN: FileCheck %s --check-prefix=CHECK-RUN-DEFAULT --input-file=%t/run-default.txt
+// CHECK-RUN-DEFAULT:      by category (penalty, and obligations by outcome):
+// CHECK-RUN-DEFAULT-NEXT:   bounds {{.*}} (2 unsafe)
+// CHECK-RUN-DEFAULT-NEXT:     unsafe 2
+// CHECK-RUN-DEFAULT-NEXT:   escape {{.*}} (2 unsafe)
+// CHECK-RUN-DEFAULT-NEXT:     unsafe 2
+// CHECK-RUN-DEFAULT-NEXT:   lifetime {{.*}} (2 unsafe)
+// CHECK-RUN-DEFAULT-NEXT:     unsafe 2
+// CHECK-RUN-DEFAULT-NEXT: by origin:
+
+// The marker of a translation unit has its views, never located.
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-marker-without-views.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-MARKER-WITHOUT-VIEWS
+// CHECK-MARKER-WITHOUT-VIEWS: but expected an object with 'system_roots' and 'views' at key 'translation_unit'
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-marker-located-view.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-MARKER-LOCATED-VIEW
+// CHECK-MARKER-LOCATED-VIEW: but expected an object with nothing but an entity id at key 'decl' and a non-empty string at key 'shape'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-bad-into.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARG-BAD-INTO

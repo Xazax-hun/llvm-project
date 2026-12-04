@@ -13,13 +13,11 @@
                 "by": "known-non-null",
                 "category": "null",
                 "column": 5,
-                "file": 0,
                 "line": 3
               },
               {
                 "category": "lifetime",
                 "column": 5,
-                "file": 0,
                 "line": 3,
                 "ordinal": 1
               },
@@ -27,27 +25,23 @@
                 "by": "sanitizer",
                 "category": "overflow",
                 "column": 7,
-                "file": 0,
                 "line": 3
               },
               {
                 "by": "safe-buffers-opt-out",
                 "category": "bounds",
                 "column": 3,
-                "file": 0,
                 "line": 4
               },
               {
                 "by": "lifetime-safety",
                 "category": "lifetime",
                 "column": 4,
-                "file": 0,
                 "line": 5
               },
               {
                 "category": "lifetime",
                 "column": 6,
-                "file": 0,
                 "if": {
                   "webkit-checked": "trapped",
                   "webkit-ref-counted": "suppressed"
@@ -57,7 +51,6 @@
               {
                 "category": "lifetime",
                 "column": 6,
-                "file": 0,
                 "if": {
                   "webkit-ref-counted": "discharged"
                 },

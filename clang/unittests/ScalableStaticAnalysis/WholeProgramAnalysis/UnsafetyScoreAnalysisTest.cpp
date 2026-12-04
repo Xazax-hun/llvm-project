@@ -1367,6 +1367,17 @@ TEST_F(UnsafetyScoreAnalysisTest, AssumedNonNullIsUnsafeWhereSeenOtherwise) {
                                        std::max(entity("g"), entity("use"))}));
 }
 
+TEST_F(UnsafetyScoreAnalysisTest, ViewsOfTranslationUnitsDecideToo) {
+  // A translation unit records the views that declare nothing non-null only
+  // in its marker: seeing f otherwise there makes f inconsistent all the
+  // same, and its view in f is charged (to f).
+  body("f", Null, 1, Mechanism::DeclaredNonNull).Assumes = {entity("f")};
+  summary("f").Views = {{entity("f"), "(;*!)", DeclarationLocation{0, 70, 1}}};
+  TranslationUnitFacts &TU = summary("tu").TranslationUnit.emplace();
+  TU.Views = {{entity("f"), "(;*)"}};
+  EXPECT_EQ(charges(), (Charges{"body:null@1", "body:null@70"}));
+}
+
 TEST_F(UnsafetyScoreAnalysisTest, DeclarationsOpenToTheApi) {
   // A global and a field declared non-null that code outside the link unit
   // may store to cost one Null obligation each in API fallbacks, charged to

@@ -7,7 +7,6 @@
           "entity_summary": {
             "definition": {
               "column": 5,
-              "file": 0,
               "line": 1,
               "trusted_params": [
                 0
@@ -30,7 +29,6 @@
                 "by": "declared-non-null",
                 "category": "null",
                 "column": 37,
-                "file": 0,
                 "line": 1
               },
               {
@@ -45,7 +43,6 @@
                 "by": "sanitizer",
                 "category": "null",
                 "column": 40,
-                "file": 0,
                 "line": 1
               }
             ],
@@ -53,7 +50,6 @@
               {
                 "column": 15,
                 "expansion": "00000000000000ab",
-                "file": 0,
                 "line": 2
               }
             ],
@@ -63,7 +59,6 @@
                 "decl": {
                   "@": 1
                 },
-                "file": 0,
                 "line": 1,
                 "shape": "(;*!)"
               },

@@ -33,11 +33,12 @@
 //    converts it, and dereferencing a pointer declared non-null is none (see
 //    UnsafetyScoreNullability.h for what is trusted). Another translation
 //    unit may see the declaration without `_Nonnull` and convert nothing:
-//    each contributor records how it sees the declarations with external
-//    linkage it uses (UnsafetyScoreEntitySummary::Views), what relies on
-//    one says so (Obligation::Assumes), and the whole-program step charges
-//    what relies on a declaration that translation units see differently
-//    (see NullabilityView).
+//    each translation unit records how it sees the declarations with
+//    external linkage its contributors use (TranslationUnitFacts::Views, and
+//    UnsafetyScoreEntitySummary::Views for where each is charged), what
+//    relies on one says so (Obligation::Assumes), and the whole-program step
+//    charges what relies on a declaration that translation units see
+//    differently (see NullabilityView).
 //  - Caller-only obligations (isCallerOnly: Lifetime, Bounds, Cast, Union,
 //    Escape) are about what only the caller knows: whether the object a
 //    parameter points to is alive, how large its buffer is, what type the
@@ -86,7 +87,12 @@
 // indirect call in a helper costs as much as written in its callers. A cast
 // or a union read is the callee's own: charged in its body, if it is in the
 // link unit (once, at its BodyFallback, since its address is taken), and not
-// at all otherwise.
+// at all otherwise. (Each pointer a field of what an argument holds or points
+// to holds is a level of its own, so an object of a class rich in pointers
+// counts many: 63 for the object of a method of LLVM's `Function`. Whether
+// those should rather count as one level is an open question; summaries write
+// the obligations of consecutive levels with the same verdict as one record, so
+// the count costs little space.)
 //
 // Unresolved calls: a call of a function that the link unit does not define
 // and that is not declared in a system header (whose functions are modeled
@@ -811,7 +817,8 @@ struct CallArgument {
 };
 
 /// The first ordinal of the obligations of a call whose callee may have no
-/// definition in the link unit (CallSite::IfUnresolved).
+/// definition in the link unit (CallSite::IfUnresolved). Summaries write
+/// them relative to it.
 constexpr unsigned UnresolvedOrdinalBase = 1u << 30;
 
 /// A call made by a contributor.
@@ -1097,9 +1104,19 @@ struct SystemRoot {
 struct TranslationUnitFacts {
   /// The system roots of the translation unit, sorted by path and unique.
   std::vector<SystemRoot> SystemRoots;
+  /// How the translation unit sees the declarations its contributors use, as
+  /// UnsafetyScoreEntitySummary::Views says, without where they are
+  /// declared: one view per declaration and shape, recorded once for the
+  /// translation unit (a view depends on the declaration, not on the
+  /// contributor seeing it). The whole-program step compares them across
+  /// translation units. A contributor itself only keeps its views that
+  /// declare something non-null, located where it is charged for them if
+  /// the declaration is inconsistent. Unique; sorted when extracted, in any
+  /// order once linked (linking rewrites the entity ids in place).
+  std::vector<NullabilityView> Views = {};
 
   bool operator==(const TranslationUnitFacts &O) const {
-    return SystemRoots == O.SystemRoots;
+    return SystemRoots == O.SystemRoots && Views == O.Views;
   }
 };
 
@@ -1155,9 +1172,13 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// the fields of the classes it has objects of or pointers to (which it
   /// may write without naming them, as `memset` or a copy does), and of
   /// those they hold by value (NullabilityView): those whose shape is
-  /// recorded. Unique, sorted when extracted or merged (linking rewrites the
-  /// entity ids in place); the copies of a contributor in several
-  /// translation units may have several views of one declaration.
+  /// recorded, and that declare something non-null (\c At): the place it is
+  /// charged when the declaration is inconsistent. The others are only
+  /// recorded with the views of its translation unit
+  /// (TranslationUnitFacts::Views), as those are too. Unique, sorted when
+  /// extracted or merged (linking rewrites the entity ids in place); the
+  /// copies of a contributor in several translation units may have several
+  /// views of one declaration.
   std::vector<NullabilityView> Views;
 
   /// The declarations the contributor defines, declared `_Nonnull` at some

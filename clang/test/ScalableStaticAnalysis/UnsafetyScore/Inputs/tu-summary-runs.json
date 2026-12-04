@@ -1,0 +1,113 @@
+{
+  "data": [
+    {
+      "summary_data": [
+        {
+          "entity_id": 1,
+          "entity_summary": {
+            "calls": [
+              {
+                "callee": {
+                  "@": 0
+                },
+                "column": 3,
+                "if_unresolved": [
+                  {"category": "escape", "column": 5, "line": 9, "ordinal": 1},
+                  {"category": "lifetime", "column": 5, "line": 9},
+                  {"category": "escape", "column": 5, "line": 9},
+                  {"category": "null", "column": 3, "line": 9}
+                ],
+                "line": 9
+              }
+            ],
+            "files": [
+              "/src/a.cpp",
+              "/src/b.h"
+            ],
+            "obligations": [
+              {"category": "escape", "column": 7, "line": 5, "ordinal": 2},
+              {"category": "lifetime", "column": 7, "line": 5},
+              {"category": "bounds", "column": 7, "line": 5},
+              {"category": "escape", "column": 7, "line": 5},
+              {"category": "lifetime", "column": 7, "line": 5, "ordinal": 1},
+              {"category": "bounds", "column": 7, "line": 5, "ordinal": 1},
+              {"category": "escape", "column": 7, "line": 5, "ordinal": 1},
+              {"category": "lifetime", "column": 7, "line": 5, "ordinal": 2},
+              {"category": "bounds", "column": 7, "line": 5, "ordinal": 2},
+              {"category": "null", "column": 7, "file": 1, "line": 5},
+              {"category": "lifetime", "column": 3, "line": 6, "by": "exported", "param": 0},
+              {"category": "lifetime", "column": 3, "line": 6, "ordinal": 1, "by": "exported", "export": "opaque", "param": 0},
+              {"category": "escape", "column": 3, "line": 6, "by": "exported", "param": 0},
+              {"category": "escape", "column": 1, "line": 7},
+              {"category": "escape", "column": 1, "line": 7}
+            ]
+          }
+        },
+        {
+          "entity_id": 2,
+          "entity_summary": {
+            "files": [],
+            "obligations": [],
+            "translation_unit": {
+              "system_roots": [],
+              "views": [
+                {"decl": {"@": 0}, "shape": "(;*)"},
+                {"decl": {"@": 1}, "shape": "(;*!)|(;*)"}
+              ]
+            }
+          }
+        }
+      ],
+      "summary_name": "UnsafetyScore"
+    }
+  ],
+  "id_table": [
+    {
+      "id": 1,
+      "name": {
+        "suffix": "",
+        "usr": "c:@F@f#"
+      }
+    },
+    {
+      "id": 0,
+      "name": {
+        "suffix": "",
+        "usr": "c:@F@g#"
+      }
+    },
+    {
+      "id": 2,
+      "name": {
+        "suffix": "",
+        "usr": "@ssaf@unsafety-score@tu"
+      }
+    }
+  ],
+  "linkage_table": [
+    {
+      "id": 0,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 1,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 2,
+      "linkage": {
+        "type": "Internal"
+      }
+    }
+  ],
+  "target_triple": "arm64-apple-macosx",
+  "tu_namespace": {
+    "kind": "CompilationUnit",
+    "name": "tu"
+  },
+  "type": "TUSummary"
+}

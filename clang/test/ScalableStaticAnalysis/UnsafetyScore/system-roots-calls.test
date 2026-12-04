@@ -51,7 +51,7 @@
 // TU-NEXT:   {
 // TU-NEXT:     "args": [
 // TU:          "callee": {
-// TU:          "kind": "direct",
+// TU:          "column": 29,
 // TU-NEXT:     "line": 2
 // TU:          "name": "caller"
 // TU:          "calls": [

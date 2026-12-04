@@ -8,6 +8,7 @@
             "files": [],
             "obligations": [],
             "translation_unit": {
+              "views": [],
               "system_roots": [
                 {
                   "identity": "clang version 24",

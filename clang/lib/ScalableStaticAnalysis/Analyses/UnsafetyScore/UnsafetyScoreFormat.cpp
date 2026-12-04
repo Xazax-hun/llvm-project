@@ -9,44 +9,70 @@
 // JSON serialization of UnsafetyScoreEntitySummary, and of the whole-program
 // results of UnsafetyScoreAnalysis.h (see below):
 //
-//   {"files": ["/path/a.cpp"],
-//    "obligations": [{"category": "null", "file": 0, "line": 3, "column": 5,
+//   {"files": ["/path/a.cpp", "/path/b.h"],
+//    "obligations": [{"category": "null", "line": 3, "column": 5,
 //                     "ordinal": 1, "by": "known-non-null"},
-//                    {"category": "null", "file": 0, "line": 4, "column": 9,
+//                    {"category": "null", "file": 1, "line": 4, "column": 9,
 //                     "by": "declared-non-null",
-//                     "assumes": [<entity id>]}],
-//    "calls": [{"kind": "direct", "callee": <entity id>, "file": 0,
-//               "line": 4, "column": 3, "ordinal": 1, "contract": 0,
+//                     "assumes": [<entity id>]},
+//                    {"line": 6, "column": 7, "count": 3,
+//                     "by": "exported", "export": "opaque", "param": 0},
+//                    {"categories": ["lifetime", "escape"], "line": 8,
+//                     "column": 3, "by": "exported", "param": 1}],
+//    "calls": [{"callee": <entity id>, "line": 4, "column": 3,
+//               "ordinal": 1, "contract": 0,
 //               "args": [{"param": 0, "lifetime": "lifetime-safety",
 //                         "escape": "static-storage",
-//                         "into": "own-storage", "forwards": 1}]}],
+//                         "into": "own-storage", "forwards": 1}]},
+//              {"kind": "virtual", "callee": <entity id>, "line": 9,
+//               "column": 5, "if_unresolved": [{"line": 9, "column": 3,
+//                                               "count": 2}]}],
 //    "address_taken": [<entity id>],
-//    "views": [{"decl": <entity id>, "shape": "(;*!)", "file": 0,
-//               "line": 1, "column": 5},
-//              {"decl": <entity id>, "shape": "*"}],
-//    "open_non_null": [{"file": 0, "line": 2, "column": 15}],
-//    "owner_invariant": {"file": 0, "line": 1, "column": 21},
-//    "definition": {"file": 0, "line": 1, "column": 5,
-//                   "visibility": "external", "virtual": true,
-//                   "trusted_params": [0],
+//    "views": [{"decl": <entity id>, "shape": "(;*!)", "line": 1,
+//               "column": 5}],
+//    "open_non_null": [{"line": 2, "column": 15}],
+//    "owner_invariant": {"line": 1, "column": 21},
+//    "definition": {"line": 1, "column": 5, "visibility": "external",
+//                   "virtual": true, "trusted_params": [0],
 //                   "annotations": [{"kind": "noescape", "param": 0,
-//                                    "file": 0, "line": 1, "column": 12,
+//                                    "line": 1, "column": 12,
 //                                    "check": "checked"}]},
 //    "name": "WebCore::Node::ref", "name_file": 0, "internal": true}
 //
 // and the summary of the marker entity of a translation unit
 // (TranslationUnitMarkerUSR) has nothing but
 //
-//   {"translation_unit": {"system_roots": [
+//   {"files": [], "obligations": [],
+//    "translation_unit": {"system_roots": [
 //      {"path": "/path/sdk", "kind": "sysroot",
 //       "identity": "macosx27.0 27.0"},
-//      {"path": "/path/sdk2", "kind": "sysroot", "unexpected": true}]}}
+//      {"path": "/path/sdk2", "kind": "sysroot", "unexpected": true}],
+//      "views": [{"decl": <entity id>, "shape": "(;*)"}]}}
 //
 // its system roots (TranslationUnitFacts) sorted by path and unique, each
 // with its kind ("sysroot", "builtin", "toolchain-libcxx", "driver",
-// "given"); "identity" is omitted when empty, "unexpected" when false.
+// "given"); "identity" is omitted when empty, "unexpected" when false; and
+// the views of its contributors (TranslationUnitFacts::Views, required, so
+// that summaries of older versions are rejected), never located, in any
+// order (linking rewrites their entity ids in place).
 //
-// "ordinal" is omitted when it is zero, and "by" when nothing decided the
+// An entry of "obligations" is a run of obligations: those of each of its
+// categories at its location whose ordinals are "ordinal" (omitted when
+// zero) up to "ordinal" + "count" - 1 ("count" omitted when 1, and the
+// ordinals less than UnresolvedOrdinalBase, which bounds the count), and
+// that are otherwise the same. Its categories are "category", or
+// "categories" (at least two, in the order of ObligationCategory), or, if it
+// has neither, lifetime, bounds and escape: those of each level of
+// indirection of an argument of a callee that is not known, the levels of
+// indirection of one argument being consecutive ordinals at one location.
+// The writer joins what it can (in any order of the obligations), and the
+// reader expands the runs into obligations sorted by key, so a summary does
+// not depend on the order in which its obligations were found. Runs may
+// overlap: the obligations they give are kept as given, even with the same
+// key (the writer keeps duplicate obligations, which the extractor never
+// makes, as separate runs, as the summary has them).
+//
+// "by" is omitted when nothing decided the
 // verdict, i.e. the obligation is unsafe. An exported obligation has
 // "by": "exported", how it is exported as "export" unless it is "argument",
 // and the parameter it depends on, if any, as "param", or else, for an
@@ -57,13 +83,15 @@
 // obligation decided by "owner-invariant" names the owner class it trusts
 // as "trusts" (Obligation::Trusts), which nothing else has.
 //
-// A call is located as an obligation is. (An array, "at": [file, line,
-// column], was measured to be larger as the summaries are pretty-printed,
-// one element per line.) Its "contract" is the ordinal of the Bounds
+// Everything is located by "file", the index of a file in "files" (omitted
+// when 0), "line" and "column". A call is located as an obligation is. (An
+// array, "at": [file, line, column], was measured to be larger as the
+// summaries are pretty-printed, one element per line.) Its "kind" is
+// omitted when "direct". Its "contract" is the ordinal of the Bounds
 // obligation at the same location that charges it. Its "if_unresolved"
 // lists, as "obligations" does, those charged if the link unit defines no
-// function it may reach (CallSite::IfUnresolved), their ordinals from
-// UnresolvedOrdinalBase on; never in an indirect call.
+// function it may reach (CallSite::IfUnresolved), their ordinals written
+// relative to UnresolvedOrdinalBase; never in an indirect call.
 //
 // What conditional mechanisms would decide, if they are in force, is listed
 // (when "by" is omitted and there is any) as
@@ -76,8 +104,10 @@
 //
 // An obligation, a call or a definition in a macro has its expansion key
 // (Obligation::Expansion) as "expansion", 16 hexadecimal digits (a string:
-// JSON numbers above 2^53 are not exact everywhere). "virtual" is omitted
-// when false, "trusted_params" when empty, "definition" for a contributor
+// JSON numbers above 2^53 are not exact everywhere). "visibility" is omitted
+// when "discardable" (the most frequent: inline functions and template
+// instantiations), "virtual" when false, "trusted_params" when empty,
+// "definition" for a contributor
 // that is not a function with a body. "annotations" (FunctionDefinition::
 // Annotations), omitted when empty, are sorted by kind and parameter, each
 // located where the parameter is declared, with how the warning checking it
@@ -91,12 +121,16 @@
 // "callee" for an indirect call (which has no "args" either), "contract" and
 // "args", and in an argument every key but "param" that has its default
 // value. A view
-// (NullabilityView) has a non-empty shape, and is located (as an obligation
-// is) where it declares something non-null; so is a declaration open to code
-// outside the link unit. "owner_invariant", omitted for a contributor that
-// is not an owner class (UnsafetyScoreEntitySummary::OwnerInvariant), is
+// (NullabilityView) has a non-empty shape; a contributor only records those
+// located (as an obligation is) where they declare something non-null, the
+// others being its translation unit's. So is a declaration open to code
+// outside the link unit located. "owner_invariant", omitted for a contributor
+// that is not an owner class (UnsafetyScoreEntitySummary::OwnerInvariant), is
 // where the class is defined. Entity ids are written as the JSON format writes
-// them, so the linker can rewrite them.
+// them, so the linker can rewrite them. (Files are listed by each summary
+// rather than once for a translation unit: the summaries of an entity that
+// several translation units have are merged by the linker without the
+// marker of their translation units, and must remain readable without it.)
 //
 //===----------------------------------------------------------------------===//
 
@@ -106,10 +140,14 @@
 #include "clang/ScalableStaticAnalysis/Core/EntityLinker/EntitySummaryMerger.h"
 #include "clang/ScalableStaticAnalysis/Core/Serialization/JSONFormat.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/JSON.h"
+#include <cassert>
 #include <limits>
+#include <map>
+#include <tuple>
 
 using namespace clang;
 using namespace ssaf;
@@ -131,8 +169,14 @@ static void serializeExpansion(Object &Obj, uint64_t Expansion) {
                                        /*Width=*/16);
 }
 
+/// Writes the index \p File of a file of a summary, unless it is the first.
+static void serializeFile(Object &Obj, unsigned File) {
+  if (File)
+    Obj["file"] = File;
+}
+
 static void serializeLocation(Object &Obj, const DeclarationLocation &L) {
-  Obj["file"] = L.File;
+  serializeFile(Obj, L.File);
   Obj["line"] = L.Line;
   Obj["column"] = L.Column;
   serializeExpansion(Obj, L.Expansion);
@@ -198,33 +242,142 @@ static llvm::Error readRoots(const llvm::json::Value &V,
   return llvm::Error::success();
 }
 
-static Object serializeObligation(const Obligation &O,
-                                  JSONFormat::EntityIdToJSONFn ToJSON) {
-  Object Obj{{"category", toString(O.Category)},
-             {"file", O.File},
-             {"line", O.Line},
-             {"column", O.Column}};
-  if (O.Ordinal)
-    Obj["ordinal"] = O.Ordinal;
-  if (O.By != Mechanism::None)
-    Obj["by"] = toString(O.By);
-  if (O.By == Mechanism::Exported && O.Export != ExportKind::Argument)
-    Obj["export"] = toString(O.Export);
-  if (O.Param)
-    Obj["param"] = *O.Param;
-  if (!O.Params.empty())
-    Obj["params"] = Array(O.Params);
-  serializeConditional(Obj, O.Conditional);
-  serializeExpansion(Obj, O.Expansion);
-  if (!O.Assumes.empty()) {
+/// The categories of a run of obligations that names none: those of each
+/// level of indirection of an argument of a callee that is not known.
+static constexpr ObligationCategory DefaultRunCategories[] = {
+    ObligationCategory::Lifetime, ObligationCategory::Bounds,
+    ObligationCategory::Escape};
+
+static bool sameLocation(const Obligation &A, const Obligation &B) {
+  return std::tie(A.File, A.Line, A.Column, A.Expansion) ==
+         std::tie(B.File, B.Line, B.Column, B.Expansion);
+}
+
+/// \returns whether the obligations \p A and \p B are the same but for their
+/// category and ordinal.
+static bool sameButKey(const Obligation &A, const Obligation &B) {
+  return std::tie(A.File, A.Line, A.Column, A.Expansion, A.By, A.Conditional,
+                  A.Export, A.Param, A.Params, A.Assumes, A.Trusts) ==
+         std::tie(B.File, B.Line, B.Column, B.Expansion, B.By, B.Conditional,
+                  B.Export, B.Param, B.Params, B.Assumes, B.Trusts);
+}
+
+/// Writes the run of obligations of \p Categories that are \p First but for
+/// their category and ordinal, \p Count of each from the ordinal of
+/// \p First, written relative to \p Base.
+static Object serializeRun(const Obligation &First,
+                           llvm::ArrayRef<ObligationCategory> Categories,
+                           unsigned Count, unsigned Base,
+                           JSONFormat::EntityIdToJSONFn ToJSON) {
+  assert(First.Ordinal >= Base && "an ordinal below the base");
+  Object Obj;
+  if (Categories.size() == 1) {
+    Obj["category"] = toString(Categories.front());
+  } else if (!llvm::equal(Categories, DefaultRunCategories)) {
+    Array Names;
+    for (ObligationCategory C : Categories)
+      Names.push_back(toString(C));
+    Obj["categories"] = std::move(Names);
+  }
+  serializeFile(Obj, First.File);
+  Obj["line"] = First.Line;
+  Obj["column"] = First.Column;
+  if (First.Ordinal != Base)
+    Obj["ordinal"] = First.Ordinal - Base;
+  if (Count != 1)
+    Obj["count"] = Count;
+  if (First.By != Mechanism::None)
+    Obj["by"] = toString(First.By);
+  if (First.By == Mechanism::Exported && First.Export != ExportKind::Argument)
+    Obj["export"] = toString(First.Export);
+  if (First.Param)
+    Obj["param"] = *First.Param;
+  if (!First.Params.empty())
+    Obj["params"] = Array(First.Params);
+  serializeConditional(Obj, First.Conditional);
+  serializeExpansion(Obj, First.Expansion);
+  if (!First.Assumes.empty()) {
     Array Assumes;
-    for (EntityId Id : O.Assumes)
+    for (EntityId Id : First.Assumes)
       Assumes.push_back(ToJSON(Id));
     Obj["assumes"] = std::move(Assumes);
   }
-  if (O.Trusts)
-    Obj["trusts"] = ToJSON(*O.Trusts);
+  if (First.Trusts)
+    Obj["trusts"] = ToJSON(*First.Trusts);
   return Obj;
+}
+
+/// Writes \p Obligations, whose ordinals are from \p Base on, as runs: the
+/// obligations of one category at one location with consecutive ordinals and
+/// the same verdict are one run, and the runs of several categories at one
+/// location with the same ordinals and verdict are one, as those of the
+/// levels of indirection of an argument are. Sorted by location, ordinal
+/// and categories; the order of \p Obligations does not matter.
+static Array serializeObligations(const std::vector<Obligation> &Obligations,
+                                  unsigned Base,
+                                  JSONFormat::EntityIdToJSONFn ToJSON) {
+  std::vector<const Obligation *> Sorted;
+  for (const Obligation &O : Obligations)
+    Sorted.push_back(&O);
+  llvm::stable_sort(Sorted, [](const Obligation *L, const Obligation *R) {
+    return std::tie(L->File, L->Line, L->Column, L->Expansion, L->Category,
+                    L->Ordinal) < std::tie(R->File, R->Line, R->Column,
+                                           R->Expansion, R->Category,
+                                           R->Ordinal);
+  });
+  struct Run {
+    const Obligation *First;
+    unsigned Count;
+    llvm::SmallVector<ObligationCategory, 3> Categories;
+  };
+  // The runs of one category, sorted as the obligations.
+  std::vector<Run> Single;
+  for (const Obligation *O : Sorted) {
+    if (!Single.empty()) {
+      Run &Last = Single.back();
+      if (Last.First->Category == O->Category &&
+          uint64_t(Last.First->Ordinal) + Last.Count == O->Ordinal &&
+          sameButKey(*Last.First, *O)) {
+        ++Last.Count;
+        continue;
+      }
+    }
+    Single.push_back({O, 1, {O->Category}});
+  }
+  // Those of several categories at one location joined, in the order of
+  // their first category.
+  std::vector<Run> Runs;
+  std::map<std::pair<unsigned, unsigned>, llvm::SmallVector<size_t, 1>>
+      AtOrdinal;
+  for (size_t I = 0; I < Single.size(); ++I) {
+    const Obligation &O = *Single[I].First;
+    if (I && !sameLocation(O, *Single[I - 1].First))
+      AtOrdinal.clear();
+    llvm::SmallVector<size_t, 1> &Same =
+        AtOrdinal[{O.Ordinal, Single[I].Count}];
+    // The categories of a run are increasing (and duplicate obligations
+    // stay apart).
+    auto It = llvm::find_if(Same, [&](size_t R) {
+      return Runs[R].Categories.back() < O.Category &&
+             sameButKey(*Runs[R].First, O);
+    });
+    if (It != Same.end()) {
+      Runs[*It].Categories.push_back(O.Category);
+      continue;
+    }
+    Same.push_back(Runs.size());
+    Runs.push_back(std::move(Single[I]));
+  }
+  llvm::stable_sort(Runs, [](const Run &L, const Run &R) {
+    const Obligation &A = *L.First, &B = *R.First;
+    return std::tie(A.File, A.Line, A.Column, A.Expansion, A.Ordinal) <
+           std::tie(B.File, B.Line, B.Column, B.Expansion, B.Ordinal);
+  });
+  Array Result;
+  for (const Run &R : Runs)
+    Result.push_back(
+        serializeRun(*R.First, R.Categories, R.Count, Base, ToJSON));
+  return Result;
 }
 
 static Object serialize(const EntitySummary &S,
@@ -233,18 +386,16 @@ static Object serialize(const EntitySummary &S,
   Array Files;
   for (const std::string &F : Summary.Files)
     Files.push_back(F);
-  Array Obligations;
-  for (const Obligation &O : Summary.Obligations)
-    Obligations.push_back(serializeObligation(O, ToJSON));
   Object Result{{"files", std::move(Files)},
-                {"obligations", std::move(Obligations)}};
+                {"obligations", serializeObligations(Summary.Obligations,
+                                                     /*Base=*/0, ToJSON)}};
 
   Array Calls;
   for (const CallSite &C : Summary.Calls) {
-    Object Obj{{"kind", toString(C.Kind)},
-               {"file", C.File},
-               {"line", C.Line},
-               {"column", C.Column}};
+    Object Obj{{"line", C.Line}, {"column", C.Column}};
+    if (C.Kind != CallKind::Direct)
+      Obj["kind"] = toString(C.Kind);
+    serializeFile(Obj, C.File);
     if (C.Callee)
       Obj["callee"] = ToJSON(*C.Callee);
     if (C.Ordinal)
@@ -268,11 +419,9 @@ static Object serialize(const EntitySummary &S,
     }
     if (!Args.empty())
       Obj["args"] = std::move(Args);
-    Array Unresolved;
-    for (const Obligation &O : C.IfUnresolved)
-      Unresolved.push_back(serializeObligation(O, ToJSON));
-    if (!Unresolved.empty())
-      Obj["if_unresolved"] = std::move(Unresolved);
+    if (!C.IfUnresolved.empty())
+      Obj["if_unresolved"] =
+          serializeObligations(C.IfUnresolved, UnresolvedOrdinalBase, ToJSON);
     Calls.push_back(std::move(Obj));
   }
   if (!Calls.empty())
@@ -310,10 +459,10 @@ static Object serialize(const EntitySummary &S,
   }
 
   if (const std::optional<FunctionDefinition> &D = Summary.Definition) {
-    Object Def{{"file", D->File},
-               {"line", D->Line},
-               {"column", D->Column},
-               {"visibility", toString(D->Vis)}};
+    Object Def{{"line", D->Line}, {"column", D->Column}};
+    serializeFile(Def, D->File);
+    if (D->Vis != FunctionVisibility::Discardable)
+      Def["visibility"] = toString(D->Vis);
     serializeExpansion(Def, D->Expansion);
     if (D->Virtual)
       Def["virtual"] = true;
@@ -332,9 +481,14 @@ static Object serialize(const EntitySummary &S,
     Result["name_file"] = *Summary.NameFile;
   if (Summary.Internal)
     Result["internal"] = true;
-  if (const std::optional<TranslationUnitFacts> &TU = Summary.TranslationUnit)
+  if (const std::optional<TranslationUnitFacts> &TU = Summary.TranslationUnit) {
+    Array TUViews;
+    for (const NullabilityView &V : TU->Views)
+      TUViews.push_back(Object{{"decl", ToJSON(V.Decl)}, {"shape", V.Shape}});
     Result["translation_unit"] =
-        Object{{"system_roots", serializeRoots(TU->SystemRoots)}};
+        Object{{"system_roots", serializeRoots(TU->SystemRoots)},
+               {"views", std::move(TUViews)}};
+  }
   return Result;
 }
 
@@ -375,22 +529,36 @@ static llvm::Error readExpansion(const Object &Obj, uint64_t &Out) {
   return llvm::Error::success();
 }
 
+/// Reads the index of a file at key "file" of \p Obj into \p Out, 0 if there
+/// is none, which must be less than \p NumFiles.
+static llvm::Error readFile(const Object &Obj, size_t NumFiles, unsigned &Out) {
+  std::optional<unsigned> File;
+  if (llvm::Error Err = readOptionalUnsigned(Obj, "file", File))
+    return Err;
+  Out = File.value_or(0);
+  if (Out >= NumFiles)
+    return File ? makeSawButExpectedError(
+                      *Obj.get("file"), "a file index less than %zu", NumFiles)
+                : makeSawButExpectedError(
+                      Obj, "a location in a summary whose 'files' is not "
+                           "empty (no key 'file' is file 0)");
+  return llvm::Error::success();
+}
+
 /// Reads the location of a declaration from the keys "file", "line",
 /// "column" and "expansion" of \p Obj.
 static llvm::Expected<DeclarationLocation> readLocation(const Object &Obj,
                                                         size_t NumFiles) {
   DeclarationLocation L;
   for (auto [Field, Key] :
-       {std::pair{&L.File, "file"}, std::pair{&L.Line, "line"},
-        std::pair{&L.Column, "column"}}) {
+       {std::pair{&L.Line, "line"}, std::pair{&L.Column, "column"}}) {
     llvm::Expected<unsigned> Value = readUnsigned(Obj, Key);
     if (!Value)
       return Value.takeError();
     *Field = *Value;
   }
-  if (L.File >= NumFiles)
-    return makeSawButExpectedError(*Obj.get("file"),
-                                   "a file index less than %zu", NumFiles);
+  if (llvm::Error Err = readFile(Obj, NumFiles, L.File))
+    return std::move(Err);
   if (llvm::Error Err = readExpansion(Obj, L.Expansion))
     return std::move(Err);
   return L;
@@ -559,31 +727,21 @@ static llvm::Error readTrusts(const Object &Obj, ObligationCategory Category,
   return llvm::Error::success();
 }
 
+/// Reads the obligation of category \p Category of the run \p Obj (see
+/// readObligations), with the ordinal as written.
 static llvm::Expected<Obligation>
-readObligation(const llvm::json::Value &V, size_t NumFiles,
+readObligation(const Object *Obj, ObligationCategory Category, size_t NumFiles,
                JSONFormat::EntityIdFromJSONFn FromJSON) {
-  const Object *Obj = V.getAsObject();
-  if (!Obj)
-    return makeSawButExpectedError(V, "an object");
-
-  const llvm::json::Value *CategoryValue = Obj->get("category");
-  if (!CategoryValue)
-    return makeSawButExpectedError(*Obj, "an object with a key 'category'");
-  std::optional<llvm::StringRef> CategoryName = CategoryValue->getAsString();
-  std::optional<ObligationCategory> Category =
-      CategoryName ? categoryFromString(*CategoryName) : std::nullopt;
-  if (!Category)
-    return makeSawButExpectedError(*CategoryValue, "an obligation category");
-
-  Obligation O{*Category, 0, 0, 0};
+  Obligation O{Category, 0, 0, 0};
   for (auto [Field, Key] :
-       {std::pair{&O.File, "file"}, std::pair{&O.Line, "line"},
-        std::pair{&O.Column, "column"}}) {
+       {std::pair{&O.Line, "line"}, std::pair{&O.Column, "column"}}) {
     llvm::Expected<unsigned> Value = readUnsigned(*Obj, Key);
     if (!Value)
       return Value.takeError();
     *Field = *Value;
   }
+  if (llvm::Error Err = readFile(*Obj, NumFiles, O.File))
+    return std::move(Err);
   if (Obj->get("ordinal")) {
     llvm::Expected<unsigned> Ordinal = readUnsigned(*Obj, "ordinal");
     if (!Ordinal)
@@ -686,10 +844,90 @@ readObligation(const llvm::json::Value &V, size_t NumFiles,
                                    toString(O.By).str().c_str());
   if (llvm::Error Err = readTrusts(*Obj, O.Category, O.By, FromJSON, O.Trusts))
     return std::move(Err);
-  if (O.File >= NumFiles)
-    return makeSawButExpectedError(*Obj->get("file"),
-                                   "a file index less than %zu", NumFiles);
   return O;
+}
+
+/// \returns the obligation category named by the string \p V, if it is one.
+static std::optional<ObligationCategory>
+readCategory(const llvm::json::Value &V) {
+  std::optional<llvm::StringRef> Name = V.getAsString();
+  return Name ? categoryFromString(*Name) : std::nullopt;
+}
+
+/// Reads the runs of obligations of the array \p V (see serializeObligations)
+/// into \p Out, their ordinals relative to \p Base, sorted by key. The
+/// ordinals of a run must be less than \p Base + UnresolvedOrdinalBase: those
+/// of the body below the base of those of unresolved calls, which bounds how
+/// many obligations a run stands for too.
+static llvm::Error readObligations(const llvm::json::Value &V, size_t NumFiles,
+                                   JSONFormat::EntityIdFromJSONFn FromJSON,
+                                   unsigned Base,
+                                   std::vector<Obligation> &Out) {
+  const Array *Runs = V.getAsArray();
+  if (!Runs)
+    return makeSawButExpectedError(V, "an array of obligations");
+  for (const llvm::json::Value &RunValue : *Runs) {
+    const Object *Obj = RunValue.getAsObject();
+    if (!Obj)
+      return makeSawButExpectedError(RunValue, "an object");
+    llvm::SmallVector<ObligationCategory, 3> Categories;
+    const llvm::json::Value *One = Obj->get("category");
+    const llvm::json::Value *Several = Obj->get("categories");
+    if (One && Several)
+      return makeSawButExpectedError(
+          *Obj, "an object with a key 'category' or 'categories'");
+    if (One) {
+      std::optional<ObligationCategory> C = readCategory(*One);
+      if (!C)
+        return makeSawButExpectedError(*One, "an obligation category");
+      Categories.push_back(*C);
+    } else if (Several) {
+      const Array *Names = Several->getAsArray();
+      if (Names)
+        for (const llvm::json::Value &Name : *Names) {
+          std::optional<ObligationCategory> C = readCategory(Name);
+          if (!C || (!Categories.empty() && Categories.back() >= *C)) {
+            Names = nullptr;
+            break;
+          }
+          Categories.push_back(*C);
+        }
+      if (!Names || Categories.size() < 2)
+        return makeSawButExpectedError(
+            *Several, "an array of at least two obligation categories, in "
+                      "increasing order, at key 'categories'");
+    } else {
+      Categories.append(std::begin(DefaultRunCategories),
+                        std::end(DefaultRunCategories));
+    }
+    std::optional<unsigned> Count;
+    if (llvm::Error Err = readOptionalUnsigned(*Obj, "count", Count))
+      return Err;
+    if (Count == 0u)
+      return makeSawButExpectedError(*Obj->get("count"),
+                                     "a positive count at key 'count'");
+    for (ObligationCategory C : Categories) {
+      llvm::Expected<Obligation> O = readObligation(Obj, C, NumFiles, FromJSON);
+      if (!O)
+        return O.takeError();
+      if (uint64_t(O->Ordinal) + Count.value_or(1) > UnresolvedOrdinalBase)
+        return makeSawButExpectedError(
+            *Obj,
+            "an ordinal (relative to %u) and a count of obligations whose "
+            "ordinals are less than %u from it",
+            Base, UnresolvedOrdinalBase);
+      for (unsigned I = 0; I < Count.value_or(1); ++I) {
+        Out.push_back(*O);
+        Out.back().Ordinal = Base + O->Ordinal + I;
+      }
+    }
+  }
+  llvm::stable_sort(Out, [](const Obligation &L, const Obligation &R) {
+    return std::tie(L.File, L.Line, L.Column, L.Expansion, L.Ordinal,
+                    L.Category) < std::tie(R.File, R.Line, R.Column,
+                                           R.Expansion, R.Ordinal, R.Category);
+  });
+  return llvm::Error::success();
 }
 
 static llvm::Expected<CallArgument> readArgument(const llvm::json::Value &V) {
@@ -725,27 +963,26 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
   if (!Obj)
     return makeSawButExpectedError(V, "an object");
 
-  const llvm::json::Value *KindValue = Obj->get("kind");
-  if (!KindValue)
-    return makeSawButExpectedError(*Obj, "an object with a key 'kind'");
-  std::optional<llvm::StringRef> KindName = KindValue->getAsString();
-  std::optional<CallKind> Kind =
-      KindName ? callKindFromString(*KindName) : std::nullopt;
-  if (!Kind)
-    return makeSawButExpectedError(*KindValue, "a call kind");
+  CallKind Kind = CallKind::Direct;
+  if (const llvm::json::Value *KindValue = Obj->get("kind")) {
+    std::optional<llvm::StringRef> KindName = KindValue->getAsString();
+    std::optional<CallKind> K =
+        KindName ? callKindFromString(*KindName) : std::nullopt;
+    if (!K)
+      return makeSawButExpectedError(*KindValue, "a call kind");
+    Kind = *K;
+  }
 
-  CallSite C{*Kind, std::nullopt, 0, 0, 0};
+  CallSite C{Kind, std::nullopt, 0, 0, 0};
   for (auto [Field, Key] :
-       {std::pair{&C.File, "file"}, std::pair{&C.Line, "line"},
-        std::pair{&C.Column, "column"}}) {
+       {std::pair{&C.Line, "line"}, std::pair{&C.Column, "column"}}) {
     llvm::Expected<unsigned> Value = readUnsigned(*Obj, Key);
     if (!Value)
       return Value.takeError();
     *Field = *Value;
   }
-  if (C.File >= Summary.Files.size())
-    return makeSawButExpectedError(
-        *Obj->get("file"), "a file index less than %zu", Summary.Files.size());
+  if (llvm::Error Err = readFile(*Obj, Summary.Files.size(), C.File))
+    return std::move(Err);
   std::optional<unsigned> Ordinal;
   if (llvm::Error Err = readOptionalUnsigned(*Obj, "ordinal", Ordinal))
     return std::move(Err);
@@ -755,7 +992,7 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
 
   const llvm::json::Value *Callee = Obj->get("callee");
   if (Callee) {
-    if (*Kind == CallKind::Indirect)
+    if (Kind == CallKind::Indirect)
       return makeSawButExpectedError(*Callee,
                                      "no key 'callee' in an indirect call");
     const Object *CalleeObj = Callee->getAsObject();
@@ -765,7 +1002,7 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
     if (!Id)
       return Id.takeError();
     C.Callee = *Id;
-  } else if (*Kind != CallKind::Indirect) {
+  } else if (Kind != CallKind::Indirect) {
     return makeSawButExpectedError(*Obj, "an object with a key 'callee'");
   }
 
@@ -787,7 +1024,7 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
     const Array *Args = ArgsValue->getAsArray();
     if (!Args)
       return makeSawButExpectedError(*ArgsValue, "an array at key 'args'");
-    if (*Kind == CallKind::Indirect)
+    if (Kind == CallKind::Indirect)
       return makeSawButExpectedError(*ArgsValue,
                                      "no key 'args' in an indirect call");
     for (const llvm::json::Value &ArgValue : *Args) {
@@ -803,21 +1040,13 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
   }
 
   if (const llvm::json::Value *Value = Obj->get("if_unresolved")) {
-    const Array *List = Value->getAsArray();
-    if (!List || *Kind == CallKind::Indirect)
+    if (Kind == CallKind::Indirect)
       return makeSawButExpectedError(
           *Value, "an array at key 'if_unresolved', in a call with a callee");
-    for (const llvm::json::Value &V : *List) {
-      llvm::Expected<Obligation> O =
-          readObligation(V, Summary.Files.size(), FromJSON);
-      if (!O)
-        return O.takeError();
-      if (O->Ordinal < UnresolvedOrdinalBase)
-        return makeSawButExpectedError(
-            V, "an obligation with an ordinal of at least %u",
-            UnresolvedOrdinalBase);
-      C.IfUnresolved.push_back(std::move(*O));
-    }
+    if (llvm::Error Err =
+            readObligations(*Value, Summary.Files.size(), FromJSON,
+                            UnresolvedOrdinalBase, C.IfUnresolved))
+      return std::move(Err);
   }
   return C;
 }
@@ -837,16 +1066,13 @@ deserialize(const Object &Data, EntityIdTable &,
     Summary->Files.push_back(Path->str());
   }
 
-  const Array *Obligations = Data.getArray("obligations");
-  if (!Obligations)
+  const llvm::json::Value *Obligations = Data.get("obligations");
+  if (!Obligations || !Obligations->getAsArray())
     return makeSawButExpectedError(Data, "an array at key 'obligations'");
-  for (const llvm::json::Value &V : *Obligations) {
-    llvm::Expected<Obligation> O =
-        readObligation(V, Summary->Files.size(), FromJSON);
-    if (!O)
-      return O.takeError();
-    Summary->Obligations.push_back(std::move(*O));
-  }
+  if (llvm::Error Err =
+          readObligations(*Obligations, Summary->Files.size(), FromJSON,
+                          /*Base=*/0, Summary->Obligations))
+    return std::move(Err);
 
   if (const llvm::json::Value *CallsValue = Data.get("calls")) {
     const Array *Calls = CallsValue->getAsArray();
@@ -896,7 +1122,7 @@ deserialize(const Object &Data, EntityIdTable &,
       if (!Id)
         return Id.takeError();
       NullabilityView View{*Id, Shape->str()};
-      if (Obj->get("file")) {
+      if (Obj->get("line")) {
         llvm::Expected<DeclarationLocation> At =
             readLocation(*Obj, Summary->Files.size());
         if (!At)
@@ -946,25 +1172,26 @@ deserialize(const Object &Data, EntityIdTable &,
                                      "an object at key 'definition'");
     FunctionDefinition D;
     for (auto [Field, Key] :
-         {std::pair{&D.File, "file"}, std::pair{&D.Line, "line"},
-          std::pair{&D.Column, "column"}}) {
+         {std::pair{&D.Line, "line"}, std::pair{&D.Column, "column"}}) {
       llvm::Expected<unsigned> Value = readUnsigned(*Def, Key);
       if (!Value)
         return Value.takeError();
       *Field = *Value;
     }
-    if (D.File >= Summary->Files.size())
-      return makeSawButExpectedError(*Def->get("file"),
-                                     "a file index less than %zu",
-                                     Summary->Files.size());
+    if (llvm::Error Err = readFile(*Def, Summary->Files.size(), D.File))
+      return std::move(Err);
     if (llvm::Error Err = readExpansion(*Def, D.Expansion))
       return std::move(Err);
-    std::optional<llvm::StringRef> Vis = Def->getString("visibility");
-    std::optional<FunctionVisibility> V =
-        Vis ? visibilityFromString(*Vis) : std::nullopt;
-    if (!V)
-      return makeSawButExpectedError(*Def, "a visibility at key 'visibility'");
-    D.Vis = *V;
+    D.Vis = FunctionVisibility::Discardable;
+    if (const llvm::json::Value *VisValue = Def->get("visibility")) {
+      std::optional<llvm::StringRef> Vis = VisValue->getAsString();
+      std::optional<FunctionVisibility> V =
+          Vis ? visibilityFromString(*Vis) : std::nullopt;
+      if (!V)
+        return makeSawButExpectedError(*Def,
+                                       "a visibility at key 'visibility'");
+      D.Vis = *V;
+    }
     if (const llvm::json::Value *Virtual = Def->get("virtual")) {
       std::optional<bool> B = Virtual->getAsBoolean();
       if (!B)
@@ -1015,9 +1242,11 @@ deserialize(const Object &Data, EntityIdTable &,
   if (const llvm::json::Value *TU = Data.get("translation_unit")) {
     const Object *Obj = TU->getAsObject();
     const llvm::json::Value *Roots = Obj ? Obj->get("system_roots") : nullptr;
-    if (!Roots)
+    const Array *TUViews = Obj ? Obj->getArray("views") : nullptr;
+    if (!Roots || !TUViews)
       return makeSawButExpectedError(
-          *TU, "an object with 'system_roots' at key 'translation_unit'");
+          *TU, "an object with 'system_roots' and 'views' at key "
+               "'translation_unit'");
     if (!Summary->empty() || Summary->Definition || !Summary->Files.empty() ||
         !Summary->ReadableName.empty())
       return makeSawButExpectedError(
@@ -1026,6 +1255,22 @@ deserialize(const Object &Data, EntityIdTable &,
     if (llvm::Error Err =
             readRoots(*Roots, Summary->TranslationUnit->SystemRoots))
       return std::move(Err);
+    // As the views of a contributor, but never located: a marker has no
+    // files.
+    for (const llvm::json::Value &V : *TUViews) {
+      const Object *ViewObj = V.getAsObject();
+      const Object *DeclObj = ViewObj ? ViewObj->getObject("decl") : nullptr;
+      std::optional<llvm::StringRef> Shape =
+          ViewObj ? ViewObj->getString("shape") : std::nullopt;
+      if (!DeclObj || !Shape || Shape->empty() || ViewObj->size() != 2)
+        return makeSawButExpectedError(
+            V, "an object with nothing but an entity id at key 'decl' and a "
+               "non-empty string at key 'shape'");
+      llvm::Expected<EntityId> Id = FromJSON(*DeclObj);
+      if (!Id)
+        return Id.takeError();
+      Summary->TranslationUnit->Views.push_back({*Id, Shape->str()});
+    }
   }
   return std::move(Summary);
 }

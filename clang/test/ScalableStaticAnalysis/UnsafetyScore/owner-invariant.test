@@ -45,19 +45,17 @@
 // SUMMARY:      "name": "Buf",
 // SUMMARY:      "owner_invariant": {
 // SUMMARY-NEXT:   "column": 29,
-// SUMMARY-NEXT:   "file": {{[0-9]+}},
 // SUMMARY-NEXT:   "line": 3
 // SUMMARY:      "name": "Buf::first",
 // SUMMARY:      "by": "owner-invariant",
-// SUMMARY-NEXT: "category": "null",
-// SUMMARY:      "trusts": {
-// SUMMARY:      "by": "owner-invariant",
-// SUMMARY-NEXT: "category": "lifetime",
+// SUMMARY-NEXT: "categories": [
+// SUMMARY-NEXT:   "null",
+// SUMMARY-NEXT:   "lifetime"
+// SUMMARY-NEXT: ],
 // SUMMARY:      "trusts": {
 // SUMMARY:      "name": "Vec",
 // SUMMARY:      "owner_invariant": {
 // SUMMARY-NEXT:   "column": 45,
-// SUMMARY-NEXT:   "file": {{[0-9]+}},
 // SUMMARY-NEXT:   "line": 1
 // SUMMARY:      "name": "Vec::front",
 // SUMMARY:      "by": "owner-invariant",
@@ -84,7 +82,7 @@
 // TEXT-NEXT:     defined at vec.h:1:45
 // TEXT-NOT:    Plain
 
-// JSON:      "analysis_version": 8,
+// JSON:      "analysis_version": 9,
 // JSON:      "owner_invariant": "4000"
 // JSON:      "owner_invariants": [
 // JSON-NEXT:   {

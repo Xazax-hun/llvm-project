@@ -227,7 +227,14 @@ constexpr unsigned NumObligationCategories =
 /// have a trap representation (now also a dynamic class; an enumeration only
 /// in C++ and without a fixed type); see Casts in the library in
 /// UnsafetyScore.h.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 8;
+/// Version 9: the score is the same as in version 8; only the summaries
+/// changed: obligations are written as runs (the levels of indirection of an
+/// argument of an unresolved or indirect call as one entry), the ordinals of
+/// unresolved calls relative to their base, keys with their default values
+/// omitted, and the nullability views of a translation unit once, in its
+/// marker, rather than with each contributor seeing them. Summaries of
+/// earlier versions are rejected.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 9;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {

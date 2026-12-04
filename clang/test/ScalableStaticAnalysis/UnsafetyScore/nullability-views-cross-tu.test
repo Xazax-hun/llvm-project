@@ -88,7 +88,6 @@
 // VIEWS-NEXT:     "decl": {
 // VIEWS-NEXT:       "@": {{[0-9]+}}
 // VIEWS-NEXT:     },
-// VIEWS-NEXT:     "file": 0,
 // VIEWS-NEXT:     "line": 1,
 // VIEWS-NEXT:     "shape": "(;**!)"
 // VIEWS-NEXT:   }

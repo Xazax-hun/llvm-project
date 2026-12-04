@@ -556,13 +556,18 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
   // being non-null is unsafe.
   std::map<EntityId, llvm::StringRef> Shapes;
   llvm::DenseSet<EntityId> Inconsistent;
+  auto NoteShape = [&](const NullabilityView &V) {
+    auto [It, Inserted] = Shapes.try_emplace(V.Decl, V.Shape);
+    if ((!Inserted && It->second != V.Shape) ||
+        llvm::StringRef(V.Shape).contains('|'))
+      Inconsistent.insert(V.Decl);
+  };
+  for (const TranslationUnitFacts *TU : TranslationUnits)
+    for (const NullabilityView &V : TU->Views)
+      NoteShape(V);
   for (const auto &[Id, S] : Summaries)
-    for (const NullabilityView &V : S->Views) {
-      auto [It, Inserted] = Shapes.try_emplace(V.Decl, V.Shape);
-      if ((!Inserted && It->second != V.Shape) ||
-          llvm::StringRef(V.Shape).contains('|'))
-        Inconsistent.insert(V.Decl);
-    }
+    for (const NullabilityView &V : S->Views)
+      NoteShape(V);
   // The owner classes defined where a report can locate them: trusting any
   // other class (one no translation unit scores) decides nothing.
   llvm::DenseSet<EntityId> OwnerClasses;
