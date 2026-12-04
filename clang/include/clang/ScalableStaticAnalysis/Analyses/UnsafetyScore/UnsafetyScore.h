@@ -55,7 +55,22 @@
 //    too (ImplicitObjectParam), and charged where the call names the object;
 //    `this` is otherwise assumed valid in the body, its Lifetime being
 //    charged where the call names the object, as the dereference in
-//    `p->f()`.
+//    `p->f()`. A const member function of a view (a class annotated
+//    `[[gsl::Pointer]]`) exports for the object the Lifetime obligations of
+//    dereferencing the pointer fields of the view: they are about what the
+//    view views, which the call decides as it would for a pointer.
+//
+// Views: accessing an element through a view of the library (`s[i]` and
+// `s.front()` of a `std::span`, the same of a `std::string_view`, `*it` of an
+// iterator of a container) has the Lifetime obligation dereferencing the
+// pointer the view holds has, about the view: proven by the lifetime safety
+// analysis as for a pointer, exported for a view parameter (passed by value),
+// and decided at calls by what they know about a view argument, as for a
+// pointer argument (UnsafetyScoreLifetime.h). It has no Null obligation (the
+// Bounds obligation of accessing an empty view covers it). A range-based for
+// over a view is one such access (over an owner, none). A view of the scored
+// code is scored in its member functions instead (above).
+//
 // The summary records what each call knows about its arguments for that
 // (CallSite), and the functions that may be called where no call shows it
 // (AddressTaken). Whether code outside the link unit may call a function is
@@ -528,7 +543,9 @@ namespace clang::ssaf {
 enum class ObligationCategory : uint8_t {
   /// Dereferencing a pointer that may be null.
   Null,
-  /// Dereferencing a pointer that may dangle.
+  /// Dereferencing a pointer that may dangle, or accessing an element
+  /// through a view (a class annotated `[[gsl::Pointer]]`: `std::span`,
+  /// `std::string_view`, an iterator) whose elements may have ended.
   Lifetime,
   /// Pointer arithmetic or indexing that may leave the bounds of an object.
   Bounds,
@@ -705,8 +722,9 @@ enum class ExportKind : uint8_t {
   /// (`p->m`), or an Escape obligation of storing it (`g = p`), of a
   /// pointer whose every value is that of the parameter
   /// Obligation::Param as the caller passed it (possibly copied, offset or
-  /// chosen by a conditional; see ParameterOrigin). A call is charged it
-  /// unless what the call knows about the argument decides it
+  /// chosen by a conditional; see ParameterOrigin), or of accessing an
+  /// element through a view parameter (passed by value) so passed. A call is
+  /// charged it unless what the call knows about the argument decides it
   /// (CallArgument; only Lifetime and Escape obligations can be decided so
   /// far), or it forwards it to a parameter of the caller.
   Argument,

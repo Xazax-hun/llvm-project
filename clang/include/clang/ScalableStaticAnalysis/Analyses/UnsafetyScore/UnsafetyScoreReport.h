@@ -284,11 +284,20 @@ constexpr unsigned NumObligationCategories =
 /// that method (ChargedObligation::Override), if it stays the worst whatever
 /// the callers of the caller and the conditional mechanisms decide; an
 /// allowlist covers such a call only if it covers every method.
+/// Version 15 was not used.
 /// Version 16: owner classes also discharge the Null obligation of
 /// dereferencing their own `std::unique_ptr` and `std::shared_ptr` fields
 /// (`*m`, `m->f()`, `m[i]`) in their member functions
 /// (Mechanism::OwnerInvariant).
-constexpr unsigned UnsafetyScoreAnalysisVersion = 16;
+/// Version 17: accessing an element through a view (a class annotated
+/// `[[gsl::Pointer]]`: `std::span`, `std::string_view`, the iterators of the
+/// containers) has the Lifetime obligation a dereference of a pointer has:
+/// charged at the access for the views of the library (`s[i]`, `*it`,
+/// `sv.front()`, once for a range-based for over a view), and exported for
+/// the object by the const member functions of a view of the scored code. A
+/// view is proven, exported, and decided at calls (by-value arguments,
+/// objects of such accessors) as a pointer is.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 17;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {

@@ -24,6 +24,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "UnsafetyScoreLifetime.h"
+#include "UnsafetyScoreLibrary.h"
 #include "UnsafetyScoreParameters.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
@@ -74,6 +75,39 @@ bool isOwnAutomaticVariable(const ValueDecl *D, const FunctionDecl &FD) {
 bool isLocalPointer(const VarDecl *VD, const FunctionDecl &FD) {
   return isOwnAutomaticVariable(VD, FD) && !isa<ParmVarDecl>(VD) &&
          VD->getType()->isPointerType() && !VD->getType().isVolatileQualified();
+}
+
+/// \returns whether \p VD is a local view variable (not a parameter) of
+/// \p FD.
+bool isLocalView(const VarDecl *VD, const FunctionDecl &FD) {
+  return isOwnAutomaticVariable(VD, FD) && !isa<ParmVarDecl>(VD) &&
+         isViewType(VD->getType()) && !VD->getType().isVolatileQualified();
+}
+
+/// \returns whether \p MD is a member function of a view of the standard
+/// library (an iterator, say), trusted not to end what it views, nor itself;
+/// a const one does not change the view either.
+bool isStdViewMethod(const CXXMethodDecl *MD) {
+  return MD && MD->isImplicitObjectMemberFunction() &&
+         MD->getParent()->isInStdNamespace() &&
+         isViewType(MD->getFunctionObjectParameterType());
+}
+
+/// \returns whether \p FD is a function of the standard library: declared
+/// in namespace `std`, or a member of a class that is.
+bool isInStd(const FunctionDecl *FD) {
+  if (const auto *MD = dyn_cast<CXXMethodDecl>(FD))
+    return MD->getParent()->isInStdNamespace();
+  return FD->isInStdNamespace();
+}
+
+/// \returns whether \p Ctor copies a view (implicitly, or as the standard
+/// library does), or constructs a view of the standard library, which views
+/// what it is given.
+bool constructsViewExactly(const CXXConstructorDecl *Ctor) {
+  return Ctor && isViewType(Ctor->getFunctionObjectParameterType()) &&
+         (Ctor->getParent()->isInStdNamespace() ||
+          (Ctor->isCopyOrMoveConstructor() && Ctor->isDefaulted()));
 }
 
 /// \returns the load of the variable that \p Pointer reads, as the implicit
@@ -278,11 +312,17 @@ bool collectPointerInits(const InitListExpr *ILE, const ASTContext &Ctx,
 ///    assignment or increment is only read. Taking their address, binding a
 ///    reference to them (or to the result of assigning them), or capturing
 ///    them by reference disqualifies them, as their value could then change
-///    through the alias;
+///    through the alias. Likewise the local view variables (isViewType) that
+///    are only copied, iterated over by a range-based for (a view of the
+///    standard library), or that const member functions of the standard
+///    library are called on, which change nothing;
 ///  - the expressions designating objects whose lifetime an operation may
 ///    end, or whose storage it may reuse: arguments of calls through which a
 ///    non-const object is reachable, objects of non-const member calls,
-///    placement arguments of `new`, objects of pseudo-destructor calls;
+///    placement arguments of `new`, objects of pseudo-destructor calls. The
+///    member functions of the views of the standard library, and the calls
+///    given a view of elements it cannot change by value
+///    (viewsConstElements), end nothing;
 ///  - the variables lambdas and blocks capture by reference, which they may
 ///    end behind the analysis' back.
 class FunctionScanner : public ConstDynamicRecursiveASTVisitor {
@@ -315,6 +355,10 @@ public:
   llvm::SmallVector<const Expr *> Deletions;
   /// Variables captured by reference.
   llvm::SmallPtrSet<const ValueDecl *, 4> CapturedByReference;
+  /// The variables a range-based for over a view of the library declares
+  /// (`__range`, `__begin`, `__end`): only the loop uses them, to iterate
+  /// with operations of the library that end nothing.
+  llvm::SmallPtrSet<const ValueDecl *, 4> RangeVariables;
   /// The local variables of class type initialized by a braced list, mapped
   /// to whether they are only copied into by-value arguments, or have their
   /// fields holding no pointers read.
@@ -329,7 +373,7 @@ public:
         Copied = false;
       return true;
     }
-    if (!isLocalPointer(VD, FD))
+    if (!isLocalPointer(VD, FD) && !isLocalView(VD, FD))
       return true;
     bool &Unaliased = Pointers.try_emplace(VD, true).first->second;
     // In the body of a lambda that captures the variable by copy, it names
@@ -427,6 +471,24 @@ public:
     return Result;
   }
 
+  // A range-based for over a view of the library binds a reference to it,
+  // only to call its const `begin()` and `end()`.
+  bool VisitCXXForRangeStmt(const CXXForRangeStmt *S) override {
+    const Expr *Range = S->getRangeInit();
+    if (Range && isViewType(Range->getType()))
+      if (const CXXRecordDecl *RD = Range->getType()->getAsCXXRecordDecl();
+          RD && RD->isInStdNamespace()) {
+        allowView(Range);
+        for (const DeclStmt *DS :
+             {S->getRangeStmt(), S->getBeginStmt(), S->getEndStmt()})
+          if (DS)
+            for (const Decl *D : DS->decls())
+              if (const auto *VD = dyn_cast<VarDecl>(D))
+                RangeVariables.insert(VD);
+      }
+    return true;
+  }
+
   bool VisitCXXTryStmt(const CXXTryStmt *) override { return refuse(); }
   bool VisitSEHTryStmt(const SEHTryStmt *) override { return refuse(); }
   bool VisitIndirectGotoStmt(const IndirectGotoStmt *) override {
@@ -453,16 +515,26 @@ public:
     }
     llvm::ArrayRef<const Expr *> Args(CE->getArgs(), CE->getNumArgs());
     const auto *Method = dyn_cast_or_null<CXXMethodDecl>(Callee);
+    // A member function of a view of the library (`++it`) ends neither it
+    // nor what it views; a const one does not change it either.
+    bool StdView = isStdViewMethod(Method);
     if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(CE)) {
-      if (const Expr *Object = MCE->getImplicitObjectArgument())
-        Endings.push_back({Object, !Method || !Method->isConst(), CE,
-                           /*IsObject=*/true});
+      if (const Expr *Object = MCE->getImplicitObjectArgument()) {
+        if (StdView && Method->isConst())
+          allowView(Object);
+        else if (!StdView)
+          Endings.push_back({Object, !Method || !Method->isConst(), CE,
+                             /*IsObject=*/true});
+      }
     } else if (isa<CXXOperatorCallExpr>(CE) && Method && !Args.empty()) {
       // The object of an operator that is a member function is its first
       // argument; a static operator does not take it.
       if (Method->isImplicitObjectMemberFunction()) {
-        Endings.push_back(
-            {Args.front(), !Method->isConst(), CE, /*IsObject=*/true});
+        if (StdView && Method->isConst())
+          allowView(Args.front());
+        else if (!StdView)
+          Endings.push_back(
+              {Args.front(), !Method->isConst(), CE, /*IsObject=*/true});
         Args = Args.drop_front();
       } else if (Method->isStatic()) {
         Args = Args.drop_front();
@@ -475,6 +547,13 @@ public:
   bool VisitCXXConstructExpr(const CXXConstructExpr *CCE) override {
     if (Nested)
       return true;
+    // Copying a view reads it. Such a construction only views what it is
+    // given; it ends nothing.
+    if (constructsViewExactly(CCE->getConstructor())) {
+      if (CCE->getNumArgs() == 1 && isViewType(CCE->getArg(0)->getType()))
+        allowView(CCE->getArg(0));
+      return true;
+    }
     addArguments(
         CCE->getConstructor()->getType()->getAs<FunctionProtoType>(),
         llvm::ArrayRef<const Expr *>(CCE->getArgs(), CCE->getNumArgs()), CCE);
@@ -526,6 +605,8 @@ private:
   /// \p Proto, through which the callee may end an object.
   void addArguments(const FunctionProtoType *Proto,
                     llvm::ArrayRef<const Expr *> Args, const Expr *Call) {
+    const auto *CE = dyn_cast<CallExpr>(Call);
+    const FunctionDecl *Callee = CE ? CE->getDirectCallee() : nullptr;
     for (auto [I, Arg] : llvm::enumerate(Args)) {
       if (isa<CXXDefaultArgExpr>(Arg))
         continue;
@@ -535,10 +616,24 @@ private:
       if (T->isRecordType())
         if (const DeclRefExpr *Copied = getCopiedVariable(Arg))
           AllowedAggregateRefs.insert(Copied);
+      // A pointer bound to a const reference cannot change through it.
+      if (const auto *Ref = T->getAs<ReferenceType>();
+          Ref && Ref->getPointeeType().isConstQualified() &&
+          Ref->getPointeeType()->isPointerType())
+        allowThroughNoOp(Arg);
       // What is passed by value (a view, an object holding pointers), or
       // through a non-const pointer or reference, may be ended; through a
-      // const one, only what it points to may be.
+      // const one, only what it points to may be. A view of elements it
+      // cannot change is as a pointer to const.
       bool ByValue = !T->isReferenceType() && !T->isAnyPointerType();
+      if (ByValue && isViewType(T) && viewsConstElements(T))
+        continue;
+      // Nor does a function of the library given one of its views (`it !=
+      // end` comparing iterators).
+      QualType View = T.getNonReferenceType();
+      if (Callee && isInStd(Callee) && isViewType(View) &&
+          View->getAsCXXRecordDecl()->isInStdNamespace())
+        continue;
       Endings.push_back({Arg, ByValue || mayEndThrough(T), Call,
                          /*IsObject=*/false, ByValue});
     }
@@ -555,6 +650,25 @@ private:
   void allow(const Expr *E) {
     if (const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParens()))
       Allowed.insert(DRE);
+  }
+
+  /// Allows the reference \p E that is only read, through no-op conversions
+  /// (to const).
+  void allowThroughNoOp(const Expr *E) {
+    while (true) {
+      E = E->IgnoreParens();
+      const auto *Cast = dyn_cast<ImplicitCastExpr>(E);
+      if (!Cast || Cast->getCastKind() != CK_NoOp)
+        break;
+      E = Cast->getSubExpr();
+    }
+    allow(E);
+  }
+
+  /// Allows the reference to a view \p E that is only read.
+  void allowView(const Expr *E) {
+    if (isViewType(E->IgnoreParenImpCasts()->getType()))
+      allowThroughNoOp(E);
   }
 
   const FunctionDecl &FD;
@@ -684,6 +798,18 @@ struct CallQuery {
   OriginID Value;
 };
 
+/// An access through a view.
+struct ViewQuery {
+  const Expr *Site;
+  /// The view, as the access uses it.
+  const Expr *View;
+  /// The origin of what the view views.
+  OriginID Value;
+  /// For the accesses of a range-based for over the view, the iterator
+  /// each iteration dereferences (\c Site).
+  const Expr *Iterator = nullptr;
+};
+
 /// A pointer argument of a call.
 struct ArgumentQuery {
   /// The call or construction.
@@ -767,6 +893,33 @@ public:
       CallQueries.push_back({Site, List->getOuterOriginID()});
   }
 
+  /// Asks whether the access \p Site through the view \p View is proven:
+  /// whether what the view holds where the access uses it only borrows live
+  /// objects, as for the dereference of a pointer. For a range-based for
+  /// over the view, \p Site is the dereference of the iterator each
+  /// iteration makes: what the view holds where the loop reads it must
+  /// borrow live objects, which must still be alive at each iteration (the
+  /// view itself is not used in the loop, so the analysis does not keep
+  /// its borrows there).
+  void addViewQuery(const Expr *Site, const Expr *View) {
+    std::optional<OriginID> Value = getExactValue(View);
+    if (!Value)
+      return;
+    ViewQuery Q{Site, View, *Value};
+    if (const auto *Call = dyn_cast<CallExpr>(Site)) {
+      lifetimes::FunctionCallInfo Info(Call);
+      if (!Info.Args.empty() &&
+          Info.Args.front()->IgnoreParens() != View->IgnoreParens())
+        Q.Iterator = Info.Args.front();
+    } else if (const auto *UO = dyn_cast<UnaryOperator>(Site);
+               UO && UO->getOpcode() == UO_Deref) {
+      Q.Iterator = UO->getSubExpr();
+    } else if (Site != View) {
+      return;
+    }
+    ViewQueries.push_back(Q);
+  }
+
   /// Asks whether every value the pointer argument \p Arg of \p Call may
   /// have is the address of a live object, where the call is made. What the
   /// call itself may do to the object (end it, through a non-const pointer)
@@ -774,14 +927,8 @@ public:
   /// the pointer a braced list given to the call initializes a field with.
   void addArgumentQuery(const Expr *Call, const Expr *Arg,
                         bool AtWriters = false) {
-    bool Missing;
-    OriginList *List = getExistingList(Arg, Missing);
-    // An argument bound to a reference to a pointer designates the pointer.
-    if (List && Arg->isGLValue())
-      List = List->peelOuterOrigin();
-    if (List)
-      ArgumentQueries.push_back(
-          {Call, Arg, List->getOuterOriginID(), AtWriters});
+    if (std::optional<OriginID> Value = getExactValue(Arg))
+      ArgumentQueries.push_back({Call, Arg, *Value, AtWriters});
   }
 
   /// Asks whether every pointer \p Inits, those initializing the fields of
@@ -803,7 +950,8 @@ public:
 
   bool hasQueries() const {
     return !Queries.empty() || !ArgumentQueries.empty() ||
-           !CallQueries.empty() || !AggregateQueries.empty();
+           !CallQueries.empty() || !ViewQueries.empty() ||
+           !AggregateQueries.empty();
   }
 
   /// Prepares the analysis given the scan of the function. \returns false if
@@ -813,8 +961,14 @@ public:
     // A base escapes when a variable the analysis does not follow (a global,
     // a field, an aliased pointer) or a closure holds it: anything may then
     // end it. Variables captured by reference may be ended by the closure.
+    // The variables of a range-based for over a view of the library are
+    // followed by the loop alone (FunctionScanner::RangeVariables).
     for (const auto &[B, Holders] : BaseHolders)
-      if (llvm::any_of(Holders, [&](OriginID OID) { return escapesInto(OID); }))
+      if (llvm::any_of(Holders, [&](OriginID OID) {
+            const ValueDecl *D = Origins.getOrigin(OID).getDecl();
+            return escapesInto(OID) &&
+                   !(D && Scanner.RangeVariables.contains(D));
+          }))
         Escaped.insert(B);
     for (const ValueDecl *D : Scanner.CapturedByReference)
       Escaped.insert(D);
@@ -859,6 +1013,26 @@ public:
       if (auto W = Writers.find(Q.Value); W != Writers.end())
         for (const Fact *F : W->second)
           CallPoints[F].push_back(I);
+    // A view, where the access uses it, or else (the range of a for) where
+    // it is computed; the iterator of a range-based for, where it is used,
+    // or else computed.
+    auto PointsOf = [&](const Expr *E) -> llvm::ArrayRef<const Fact *> {
+      if (auto It = UseFacts.find(E->IgnoreParens()); It != UseFacts.end())
+        return It->second;
+      bool Missing;
+      if (OriginList *List = getExistingList(E, Missing))
+        if (auto W = Writers.find(List->getOuterOriginID()); W != Writers.end())
+          return W->second;
+      return {};
+    };
+    RangeResults.resize(ViewQueries.size());
+    for (auto [I, Q] : llvm::enumerate(ViewQueries)) {
+      for (const Fact *F : PointsOf(Q.View))
+        ViewPoints[F].push_back(I);
+      if (Q.Iterator)
+        for (const Fact *F : PointsOf(Q.Iterator))
+          IteratorPoints[F].push_back(I);
+    }
     // A copy of a local aggregate, where its pointers are computed and where
     // the call copies it.
     for (auto [I, Q] : llvm::enumerate(AggregateQueries)) {
@@ -954,6 +1128,34 @@ public:
               Unproven.insert(Q.Site);
             }
           }
+        if (auto It = ViewPoints.find(F); It != ViewPoints.end())
+          for (unsigned I : It->second) {
+            const ViewQuery &Q = ViewQueries[I];
+            if (!holdsLiveBorrows(Q.View, Q.Value, *F, State)) {
+              Unproven.insert(Q.Site);
+              continue;
+            }
+            noteTrust(Q.Site, Q.Value, *F);
+            if (!Q.Iterator) {
+              Result.Dereferences.insert(Q.Site);
+              continue;
+            }
+            RangeResult &R = RangeResults[I];
+            R.Read = true;
+            for (LoanID LID : Loans.getLoans(Q.Value, F))
+              R.Bases.insert(getBase(*FactMgr.getLoanMgr().getLoan(LID)));
+          }
+        if (auto It = IteratorPoints.find(F); It != IteratorPoints.end())
+          for (unsigned I : It->second) {
+            RangeResult &R = RangeResults[I];
+            if (Reports.Uses.contains(
+                    ViewQueries[I].Iterator->IgnoreParenImpCasts()))
+              Unproven.insert(ViewQueries[I].Site);
+            if (R.Alive)
+              *R.Alive &= State;
+            else
+              R.Alive = State;
+          }
         if (auto It = InitPoints.find(F); It != InitPoints.end())
           for (auto [I, J] : It->second) {
             const Expr *Init = AggregateQueries[I].Inits[J].first;
@@ -1006,6 +1208,18 @@ public:
         }
       }
     }
+    // The accesses of a range-based for: the bases the range borrowed where
+    // it was read are alive at every iteration.
+    for (auto [I, Q] : llvm::enumerate(ViewQueries)) {
+      const RangeResult &R = RangeResults[I];
+      if (!Q.Iterator)
+        continue;
+      if (R.Read && R.Alive &&
+          llvm::all_of(R.Bases, [&](Base B) { return isAlive(*R.Alive, B); }))
+        Result.Dereferences.insert(Q.Site);
+      else
+        Unproven.insert(Q.Site);
+    }
     // A site that appears more than once must be proven at each.
     for (const Expr *Site : Unproven)
       Result.Dereferences.erase(Site);
@@ -1036,6 +1250,24 @@ public:
   }
 
 private:
+  /// \returns the origin of the value of \p E: of the pointer (or view) a
+  /// glvalue designates (an argument bound to a reference to a pointer, the
+  /// object of an accessor of a view). The origin of a variable is only
+  /// queried if it is a source of exact values (addUnaliasedVariable): an
+  /// alias the analysis does not see may have changed it.
+  std::optional<OriginID> getExactValue(const Expr *E) {
+    bool Missing;
+    OriginList *List = getExistingList(E, Missing);
+    if (List && E->isGLValue())
+      List = List->peelOuterOrigin();
+    if (!List)
+      return std::nullopt;
+    OriginID Value = List->getOuterOriginID();
+    if (Origins.getOrigin(Value).getDecl() && !ExactSources.contains(Value))
+      return std::nullopt;
+    return Value;
+  }
+
   /// \returns the origins of \p VD, if the analysis created them. Creating
   /// them now would add origins it knows nothing about.
   OriginList *getExistingList(const VarDecl *VD) {
@@ -1586,8 +1818,12 @@ private:
   /// \returns whether a value flowing into \p OID is exact if its source is.
   /// What a call returns is not: the flow from its arguments models a
   /// lifetimebound contract, an upper bound on the lifetime of the result.
+  /// A view that a copy, or a constructor of the standard library, makes
+  /// views exactly what it is given (constructsViewExactly).
   bool isExactDestination(OriginID OID) const {
     const Expr *E = Origins.getOrigin(OID).getExpr();
+    if (const auto *CCE = dyn_cast_or_null<CXXConstructExpr>(E))
+      return constructsViewExactly(CCE->getConstructor());
     return !isa_and_nonnull<CallExpr, CXXConstructExpr, CXXNewExpr, LambdaExpr,
                             BlockExpr, CXXStdInitializerListExpr>(E);
   }
@@ -1635,6 +1871,21 @@ private:
   /// The call queries answered at each fact: where the call computes its
   /// result.
   llvm::DenseMap<const Fact *, llvm::SmallVector<unsigned, 1>> CallPoints;
+  llvm::SmallVector<ViewQuery> ViewQueries;
+  /// The view queries answered at each fact: where the access uses the view
+  /// (or the range-based for reads it), and where a range-based for uses
+  /// its iterator.
+  llvm::DenseMap<const Fact *, llvm::SmallVector<unsigned, 1>> ViewPoints;
+  llvm::DenseMap<const Fact *, llvm::SmallVector<unsigned, 1>> IteratorPoints;
+  struct RangeResult {
+    /// Whether the range was read with live borrows (the bases they borrow),
+    /// and the state where the iterator is used, intersected over the places
+    /// it is.
+    bool Read = false;
+    llvm::SmallSetVector<Base, 2> Bases;
+    std::optional<llvm::BitVector> Alive;
+  };
+  std::vector<RangeResult> RangeResults;
   llvm::SmallVector<AggregateQuery> AggregateQueries;
   /// Where the pointers of each aggregate query (query, pointer) are
   /// computed, and where its call copies the variable.
@@ -1812,6 +2063,10 @@ const LifetimeProofs &LifetimeSafetyModel::findProven(
   llvm::SmallVector<Aggregate> Aggregates;
   llvm::SmallVector<std::pair<const Expr *, const Expr *>> Args;
   for (auto [Call, Arg] : Arguments) {
+    // A view is proven as a pointer is; one that is an aggregate also by
+    // the pointers its fields are initialized with, as below.
+    if (isViewType(Arg->getType()))
+      Args.push_back({Call, Arg});
     if (Arg->getType()->isRecordType()) {
       Aggregate A{Call, Arg, nullptr, {}};
       const InitListExpr *ILE = getInitList(Arg);
@@ -1829,21 +2084,25 @@ const LifetimeProofs &LifetimeSafetyModel::findProven(
   }
 
   // Only dereferences of local pointer variables, or of what a call
-  // returns, may be proven; look for them before building anything.
+  // returns, and accesses through views may be proven; look for them before
+  // building anything.
   llvm::SmallVector<std::pair<const Expr *, const ImplicitCastExpr *>>
       Candidates;
   llvm::SmallVector<std::pair<const Expr *, const Expr *>> CallCandidates;
+  llvm::SmallVector<std::pair<const Expr *, const Expr *>> ViewCandidates;
   for (auto [Site, Pointer] : Sites) {
-    if (const ImplicitCastExpr *Load = getVariableLoad(Pointer);
-        Load && isLocalPointer(getLoadedVariable(Load), FD))
+    if (isViewType(Pointer->getType()))
+      ViewCandidates.push_back({Site, Pointer});
+    else if (const ImplicitCastExpr *Load = getVariableLoad(Pointer);
+             Load && isLocalPointer(getLoadedVariable(Load), FD))
       Candidates.push_back({Site, Load});
     else if (const auto *Call = dyn_cast<CallExpr>(stripTemporaries(Pointer));
              Call && Call->getType()->isPointerType() &&
              propagatesLifetimeBound(Call))
       CallCandidates.push_back({Site, Call});
   }
-  if (Candidates.empty() && CallCandidates.empty() && Args.empty() &&
-      Aggregates.empty())
+  if (Candidates.empty() && CallCandidates.empty() && ViewCandidates.empty() &&
+      Args.empty() && Aggregates.empty())
     return It->second;
 
   FunctionScanner Scanner(FD);
@@ -1856,8 +2115,8 @@ const LifetimeProofs &LifetimeSafetyModel::findProven(
   llvm::erase_if(Aggregates, [&](const Aggregate &A) {
     return A.Ref && !Scanner.Aggregates.lookup(cast<VarDecl>(A.Ref->getDecl()));
   });
-  if (Candidates.empty() && CallCandidates.empty() && Args.empty() &&
-      Aggregates.empty())
+  if (Candidates.empty() && CallCandidates.empty() && ViewCandidates.empty() &&
+      Args.empty() && Aggregates.empty())
     return It->second;
 
   const LangOptions &LangOpts = Ctx.getLangOpts();
@@ -1891,6 +2150,8 @@ const LifetimeProofs &LifetimeSafetyModel::findProven(
     Exact.addQuery(Site, Load);
   for (auto [Site, Call] : CallCandidates)
     Exact.addCallQuery(Site, Call);
+  for (auto [Site, View] : ViewCandidates)
+    Exact.addViewQuery(Site, View);
   for (auto [Call, Arg] : Args)
     Exact.addArgumentQuery(Call, Arg);
   for (const Aggregate &A : Aggregates) {

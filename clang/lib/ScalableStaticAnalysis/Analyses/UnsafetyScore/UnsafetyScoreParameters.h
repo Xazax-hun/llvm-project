@@ -59,7 +59,13 @@ struct ParameterOrigin {
     /// object parameter (`this`) is numbered after the others. A pointer
     /// field of a parameter of class type passed by value that the function
     /// never changes (`b.p` for `Box b`) is the parameter's: whether it
-    /// dangles is what the caller knows about what it passed for it. With
+    /// dangles is what the caller knows about what it passed for it. The
+    /// value of a view (a class annotated `[[gsl::Pointer]]`) is what it
+    /// views: a view parameter that is only copied or given to const member
+    /// functions (of a class without mutable fields), a copy of it, and a
+    /// view of the library constructed from a pointer are that parameter's
+    /// (or pointer's); in a const member function of a view, a pointer (or
+    /// view) field of `this` that the class declares is `this`'s. With
     /// Via, the value is what a call of Via returns, taking it to borrow only
     /// from its arguments for `lifetimebound` parameters, of which this is
     /// the one (see Via).

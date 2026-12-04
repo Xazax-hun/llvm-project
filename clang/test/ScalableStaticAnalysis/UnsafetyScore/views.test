@@ -1,0 +1,260 @@
+// Accessing an element through a view (`std::span`, `std::string_view`, an
+// iterator: a class annotated `[[gsl::Pointer]]`) accesses what it views: it
+// has the Lifetime obligation a dereference of a pointer has, decided the
+// same way. Indexing a span in a helper costs the lifetime that indexing a
+// pointer costs (`p[i]` and `s[i]` below), with or without -Wlifetime-safety,
+// which proves the local array both helpers are given where they are called.
+// A view of the scored code exports what its const member functions
+// dereference through its pointer field, so each call is charged. A
+// range-based for over a view is one access through it; over an owner (an
+// array, a container) it is not charged.
+
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/sys \
+// DEFINE:   --ssaf-unsafety-system-root=%t/sys \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+// DEFINE: %{report} = clang-ssaf-unsafety-report --config %t/config.yaml \
+// DEFINE:   --format=text
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+
+// RUN: %{extract} %t/raw.cpp --ssaf-compilation-unit-id=raw \
+// RUN:   --ssaf-tu-summary-file=%t/raw.json
+// RUN: clang-ssaf-linker %t/raw.json -o %t/raw.lu.json
+// RUN: clang-ssaf-analyzer %t/raw.lu.json -o %t/raw.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/raw.wpa.json -o %t/raw.txt
+// RUN: FileCheck %s --check-prefixes=OFF,RAW --input-file=%t/raw.txt
+
+// RUN: %{extract} %t/span.cpp --ssaf-compilation-unit-id=span \
+// RUN:   --ssaf-tu-summary-file=%t/span.json
+// RUN: clang-ssaf-linker %t/span.json -o %t/span.lu.json
+// RUN: clang-ssaf-analyzer %t/span.lu.json -o %t/span.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/span.wpa.json -o %t/span.txt
+// RUN: FileCheck %s --check-prefixes=OFF,SPAN --input-file=%t/span.txt
+
+// RUN: %{extract} -Wlifetime-safety %t/raw.cpp --ssaf-compilation-unit-id=raw \
+// RUN:   --ssaf-tu-summary-file=%t/raw-on.json
+// RUN: clang-ssaf-linker %t/raw-on.json -o %t/raw-on.lu.json
+// RUN: clang-ssaf-analyzer %t/raw-on.lu.json -o %t/raw-on.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/raw-on.wpa.json -o %t/raw-on.txt
+// RUN: FileCheck %s --check-prefix=ON --input-file=%t/raw-on.txt
+
+// RUN: %{extract} -Wlifetime-safety %t/span.cpp \
+// RUN:   --ssaf-compilation-unit-id=span --ssaf-tu-summary-file=%t/span-on.json
+// RUN: clang-ssaf-linker %t/span-on.json -o %t/span-on.lu.json
+// RUN: clang-ssaf-analyzer %t/span-on.lu.json -o %t/span-on.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/span-on.wpa.json -o %t/span-on.txt
+// RUN: FileCheck %s --check-prefix=ON --input-file=%t/span-on.txt
+
+// RUN: %{extract} -Wlifetime-safety %t/credits.cpp \
+// RUN:   --ssaf-compilation-unit-id=credits --ssaf-tu-summary-file=%t/credits.json
+// RUN: clang-ssaf-linker %t/credits.json -o %t/credits.lu.json
+// RUN: clang-ssaf-analyzer %t/credits.lu.json -o %t/credits.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/credits.wpa.json -o %t/credits.txt
+// RUN: FileCheck %s --check-prefix=CREDITS --input-file=%t/credits.txt
+
+// RUN: %{extract} -Wlifetime-safety %t/user.cpp \
+// RUN:   --ssaf-compilation-unit-id=user --ssaf-tu-summary-file=%t/user.json
+// RUN: clang-ssaf-linker %t/user.json -o %t/user.lu.json
+// RUN: clang-ssaf-analyzer %t/user.lu.json -o %t/user.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/user.wpa.json -o %t/user.txt
+// RUN: FileCheck %s --check-prefix=USER --input-file=%t/user.txt
+
+// RUN: %{extract} -Wlifetime-safety %t/range.cpp \
+// RUN:   --ssaf-compilation-unit-id=range --ssaf-tu-summary-file=%t/range.json
+// RUN: clang-ssaf-linker %t/range.json -o %t/range.lu.json
+// RUN: clang-ssaf-analyzer %t/range.lu.json -o %t/range.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/range.wpa.json -o %t/range.txt
+// RUN: FileCheck %s --check-prefix=RANGE --input-file=%t/range.txt
+
+// The helper's Lifetime obligation is charged at its call (and once more by
+// its API fallback, not counted). The pointer also has a Null obligation; the
+// span has none (an empty span's Bounds obligation covers a null one).
+// OFF:      by category (penalty, and obligations by outcome):
+// OFF:        lifetime{{ +}}1.000  (1 unsafe)
+// OFF-NEXT:     not-counted{{ +}}1  credit 1.000
+// OFF-NEXT:     unsafe{{ +}}1
+// RAW-NEXT:   null{{ +}}1.000  (1 unsafe)
+// SPAN-NOT:   null
+
+// ON:      by category (penalty, and obligations by outcome):
+// ON:        lifetime{{ +}}0.000  (0 unsafe)
+// ON-NEXT:     discharged:lifetime-safety{{ +}}1  credit 1.000
+// ON-NEXT:     not-counted{{ +}}1  credit 1.000
+
+// The accesses in `local` (2) and the call in `callForward` are proven, that
+// in `string` trusts the conversion, the two calls in `statics` pass static
+// storage. The two accesses `unknown` forwards to `callUnknown` are unsafe.
+// CREDITS:      by category (penalty, and obligations by outcome):
+// CREDITS:        lifetime{{ +}}2.000  (2 unsafe)
+// CREDITS-NEXT:     discharged:lifetime-safety{{ +}}3  credit 3.000
+// CREDITS-NEXT:     discharged:lifetimebound{{ +}}1  credit 1.000
+// CREDITS-NEXT:     discharged:static-storage{{ +}}2  credit 2.000
+// CREDITS-NEXT:     not-counted{{ +}}5  credit 5.000
+// CREDITS-NEXT:     unsafe{{ +}}2
+
+// `twice` exports its two accesses to its calls: that in `local` proves the
+// view of a live local array, that in `use` does not prove a view of what a
+// parameter points to. `get` is not const (it may change the view first), so
+// its dereference is charged once, in its body.
+// USER:      by category (penalty, and obligations by outcome):
+// USER:        lifetime{{ +}}3.000  (3 unsafe)
+// USER-NEXT:     discharged:lifetime-safety{{ +}}2  credit 2.000
+// USER-NEXT:     not-counted{{ +}}2  credit 2.000
+// USER-NEXT:     unsafe{{ +}}3
+
+// The loop in `sum` is exported to its two calls, which pass a live local
+// array and static storage; that in `local` is proven. In `ended`, a call
+// given an element may end the array (the loop is charged), and is an
+// unresolved call charged a Lifetime and an Escape obligation. The loop over
+// the array in `owner` is not charged.
+// RANGE:      by category (penalty, and obligations by outcome):
+// RANGE:        lifetime{{ +}}2.000  (2 unsafe)
+// RANGE-NEXT:     discharged:lifetime-safety{{ +}}2  credit 2.000
+// RANGE-NEXT:     discharged:static-storage{{ +}}1  credit 1.000
+// RANGE-NEXT:     not-counted{{ +}}1  credit 1.000
+// RANGE-NEXT:     unsafe{{ +}}2
+
+//--- sys/span.h
+namespace std {
+template <class T> class span {
+  T *data_;
+  unsigned long size_;
+
+public:
+  template <unsigned long N> span(T (&a)[N]) : data_(a), size_(N) {}
+  span(T *p, unsigned long n) : data_(p), size_(n) {}
+  T &operator[](unsigned long i) const { return data_[i]; }
+  T &front() const { return data_[0]; }
+  T *data() const { return data_; }
+  T *begin() const { return data_; }
+  T *end() const { return data_ + size_; }
+};
+template <class C> class basic_string_view {
+  const C *data_;
+  unsigned long size_;
+
+public:
+  basic_string_view(const C *s) : data_(s), size_(1) {}
+  const C &operator[](unsigned long i) const { return data_[i]; }
+};
+using string_view = basic_string_view<char>;
+template <class C> class basic_string {
+  C *data_;
+
+public:
+  basic_string();
+  ~basic_string();
+  operator basic_string_view<C>() const [[clang::lifetimebound]];
+};
+using string = basic_string<char>;
+} // namespace std
+
+//--- raw.cpp
+int at(int *p, unsigned long i) { return p[i]; }
+void use() {
+  int buf[4] = {};
+  at(buf, 2);
+}
+
+//--- span.cpp
+#include <span.h>
+int at(std::span<int> s, unsigned long i) { return s[i]; }
+void use() {
+  int buf[4] = {};
+  at(buf, 2);
+}
+
+//--- credits.cpp
+#include <span.h>
+static int G[4];
+// Exported to the calls, which decide them by what they pass.
+int at(std::span<int> s, unsigned long i) { return s[i]; }
+int first(std::string_view v) { return v[0]; }
+// Proven where they are: the span views a live local array; the view borrows
+// from the string through its `lifetimebound` conversion, trusted.
+int local() {
+  int a[4] = {};
+  std::span<int> s = a;
+  return s[1] + s.front();
+}
+int string() {
+  std::string t;
+  std::string_view v = t;
+  return v[0];
+}
+int statics() { return at(G, 1) + first("abc"); }
+int forward(std::span<int> s) { return at(s, 0); }
+int callForward() {
+  int a[2] = {};
+  return forward(a);
+}
+// A span of what `p` points to is `p`'s, as `p` is. Dereferencing what its
+// `data()` returns is one dereference of a pointer, not an access through
+// the view too.
+int unknown(int *p) {
+  return at(std::span<int>(p, 2), 0) + *std::span<int>(p, 2).data();
+}
+extern int *P;
+int callUnknown() { return unknown(P); }
+
+//--- user.cpp
+struct [[gsl::Pointer(int)]] View {
+  int *p;
+  int &operator[](unsigned long i) const { return p[i]; }
+  int &get() { return *p; }
+};
+int twice(View v) { return v[0] + v[1]; }
+int use(int *q) { return twice(View{q}); }
+int local() {
+  int a[2] = {};
+  return twice(View{a});
+}
+
+//--- range.cpp
+#include <span.h>
+static int G[4];
+int sum(std::span<int> s) {
+  int r = 0;
+  for (int x : s)
+    r += x;
+  return r;
+}
+int local() {
+  int a[4] = {};
+  std::span<int> s = a;
+  int r = 0;
+  for (int x : s)
+    r += x;
+  return r;
+}
+void reset(int *);
+int ended() {
+  int a[4] = {};
+  std::span<int> s = a;
+  int r = 0;
+  for (int &x : s)
+    reset(&x), r += x;
+  return r;
+}
+int owner() {
+  int a[4] = {};
+  int r = 0;
+  for (int x : a)
+    r += x;
+  return r;
+}
+int callers() {
+  int a[4] = {};
+  return sum(a) + sum(G);
+}
+
+//--- config.yaml
+version: 1

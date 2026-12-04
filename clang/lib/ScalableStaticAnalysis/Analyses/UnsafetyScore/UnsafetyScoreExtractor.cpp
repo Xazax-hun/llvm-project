@@ -877,6 +877,17 @@ bool exportsForObject(const FunctionDecl *FD) {
          !isa<CXXDestructorDecl>(MD) && !MD->getParent()->isLambda();
 }
 
+/// \returns whether \p FD is a const member function of a view (isViewType),
+/// whose dereferences of the pointer fields of the view are accesses through
+/// it: they are exported for the object (ParameterOrigin::Exact), and each
+/// call decides them by what it knows about the view, as it would decide
+/// them for a pointer.
+bool isViewAccessor(const FunctionDecl *FD) {
+  const auto *MD = dyn_cast<CXXMethodDecl>(FD);
+  return MD && MD->isConst() && exportsForObject(MD) &&
+         isViewType(MD->getFunctionObjectParameterType());
+}
+
 /// \returns whether \p FD may export obligations: it has a parameter that
 /// may carry what a caller-only obligation depends on (mayCarry), may export
 /// obligations about the object it is called on (exportsForObject), is
@@ -1451,11 +1462,16 @@ public:
     // about the pointers the Null obligations are about.
     llvm::SmallVector<const Expr *> Values;
     llvm::SmallVector<std::pair<const Expr *, const Expr *>> Borrows;
-    for (const PendingCall &Call : PendingCalls)
+    for (const PendingCall &Call : PendingCalls) {
+      if (Call.EmittedElsewhere)
+        continue;
       for (const PendingArgument &Arg : Call.Args)
-        if ((isPointerLike(Arg.ParamType) || passesFields(Arg.ParamType)) &&
-            !Call.EmittedElsewhere)
+        if (isPointerLike(Arg.ParamType) || passesFields(Arg.ParamType) ||
+            isViewType(Arg.ParamType))
           Borrows.push_back({Call.Call, Arg.Arg});
+      if (isViewObject(Call))
+        Borrows.push_back({Call.Call, Call.Object});
+    }
     for (auto [Site, Pointer, Index] : NullObligations)
       Values.push_back(Pointer);
     // What is known without relying on declarations other translation units
@@ -1683,6 +1699,7 @@ public:
     addImplicitCalls(S->getEndStmt());
     addImplicitCalls(S->getCond());
     addImplicitCalls(S->getInc());
+    addRangeAccess(S);
     return ConstDynamicRecursiveASTVisitor::TraverseCXXForRangeStmt(S);
   }
   bool TraverseCoroutineBodyStmt(const CoroutineBodyStmt *S) override {
@@ -2049,6 +2066,12 @@ public:
       noteUnionConstruction(Call->getArg(0));
     addLibraryCast(Call, Loc);
     bool AddedBounds = addLibraryPrecondition(Call, Loc);
+    // The views of the library are not scored: accessing an element through
+    // one is charged here (a view of the scored code exports what its
+    // accessors dereference, see isViewAccessor).
+    if (Direct && System.isSystem(Direct))
+      if (const Expr *View = getAccessedView(Call))
+        addViewAccess(Call, View, Loc);
     InUnresolved = SavedInUnresolved;
     std::pair<size_t, size_t> LibraryCharges{
         LibraryBegin, Library ? Out.Obligations.size() : LibraryBegin};
@@ -4638,7 +4661,8 @@ private:
             O.join(Origins.traceObject(E.Object));
           if (!O.dependsOnCaller())
             continue;
-          llvm::SmallBitVector Params(FD.getNumParams());
+          // `this` is numbered after the parameters.
+          llvm::SmallBitVector Params(FD.getNumParams() + 1);
           for (unsigned I : O.Params.set_bits())
             if (I < Params.size())
               Params.set(I);
@@ -4654,7 +4678,9 @@ private:
         }
       }
       return llvm::any_of(*Endings, [&](const Ending &E) {
-        return (!ByCall || E.Call != ByCall) && E.Params.test(Param) &&
+        return (!ByCall || E.Call != ByCall) &&
+               E.Params.test(Param == ImplicitObjectParam ? FD.getNumParams()
+                                                          : Param) &&
                !(Via && E.SparedBy == Via);
       });
     };
@@ -4681,12 +4707,14 @@ private:
         return;
       O.By = Mechanism::Exported;
       O.Param = getParam(From, FD);
-      // What a call knows about its argument is about an address: a value
-      // passed by value (an integer, a union) is Opaque.
+      // What a call knows about its argument is about an address, or what a
+      // view refers to: a value passed by value (an integer, a union) is
+      // Opaque.
       O.Export = From.K == ParameterOrigin::Exact && O.Param &&
                          (*O.Param == ImplicitObjectParam ||
                           passesAddress(FD.getParamDecl(*O.Param)->getType()) ||
-                          passesFields(FD.getParamDecl(*O.Param)->getType()))
+                          passesFields(FD.getParamDecl(*O.Param)->getType()) ||
+                          isViewType(FD.getParamDecl(*O.Param)->getType()))
                      ? ExportKind::Argument
                      : ExportKind::Opaque;
       if (O.Category == ObligationCategory::Lifetime &&
@@ -4778,11 +4806,15 @@ private:
 
   /// \returns whether obligations of category \p C (any category, if none)
   /// that depend on the origin \p I of \p FD (a parameter, or `this`
-  /// numbered after them; see ParameterOrigin) may be exported for it.
+  /// numbered after them; see ParameterOrigin) may be exported for it. For
+  /// `this`, Lifetime obligations are only exported by the accessors of a
+  /// view (isViewAccessor).
   bool mayExportFor(const FunctionDecl &FD, unsigned I,
                     std::optional<ObligationCategory> C) const {
     if (I == FD.getNumParams())
-      return exportsForObject(&FD) && (!C || isExportedForObject(*C));
+      return exportsForObject(&FD) &&
+             (!C || isExportedForObject(*C) ||
+              (*C == ObligationCategory::Lifetime && isViewAccessor(&FD)));
     return I < FD.getNumParams() &&
            mayCarry(FD.getParamDecl(I)->getType(), Ctx);
   }
@@ -5526,6 +5558,12 @@ private:
                    Arg.ParamType->isObjectPointerType())
             SaferCpp.decideArgument(*FD, Call.Call, Arg.Arg, Arg.ParamType,
                                     Call.FullExpression, A);
+        } else if (isViewType(Arg.ParamType)) {
+          // A view that is an aggregate is also decided by its fields.
+          A.Lifetime = decideView(Proven, Arg.Arg);
+          if (A.Lifetime == Mechanism::None && Proven &&
+              passesFields(Arg.ParamType))
+            A.Lifetime = decideFields(*Proven, Arg.Arg);
         } else if (Proven && passesFields(Arg.ParamType)) {
           A.Lifetime = decideFields(*Proven, Arg.Arg);
         }
@@ -5564,8 +5602,14 @@ private:
       // variable of static storage duration, nor what `new` allocates).
       std::optional<unsigned> Object;
       bool IntoOwn = false;
+      Mechanism ObjectLifetime = Mechanism::None;
       if (Call.ConstructsThis && FD && exportsForObject(FD)) {
         Object = ImplicitObjectParam;
+      } else if (Call.Object && isViewObject(Call)) {
+        // What an accessor of a view exports about the object is about the
+        // pointer the view holds (isViewAccessor), as for a pointer argument.
+        Object = Forwarded(Origins.trace(Call.Object));
+        ObjectLifetime = decideView(Proven, Call.Object);
       } else if (Call.Object) {
         bool Pointer = Call.Object->getType()->isPointerType();
         Object = Forwarded(Pointer ? Origins.trace(Call.Object)
@@ -5577,14 +5621,68 @@ private:
         IntoOwn = !Call.ConstructsThis &&
                   !NotOwnConstructions.contains(Call.Constructs);
       }
-      if (Object || IntoOwn) {
+      if (Object || IntoOwn || ObjectLifetime != Mechanism::None) {
         CallArgument A{ImplicitObjectParam};
         A.Forwards = Object;
+        A.Lifetime = ObjectLifetime;
         if (IntoOwn)
           A.Into = Mechanism::OwnStorage;
         Site.Arguments.push_back(std::move(A));
       }
     }
+  }
+
+  /// \returns whether the object of \p Call is a view (not a pointer to one)
+  /// that a const member function is called on: an accessor of it, if the
+  /// view is of the scored code (isViewAccessor).
+  static bool isViewObject(const PendingCall &Call) {
+    return Call.Object && !Call.StoresIntoObject &&
+           isViewType(Call.Object->getType());
+  }
+
+  /// \returns what decides the Lifetime exports for the view \p View, an
+  /// argument passed by value or the object of an accessor: LifetimeSafety
+  /// if it is proven, as a pointer argument is (\p Proven), StaticStorage if
+  /// it only views static storage (viewsStaticStorage).
+  Mechanism decideView(const LifetimeProofs *Proven, const Expr *View) const {
+    if (Proven && Proven->Arguments.contains(View))
+      return Mechanism::LifetimeSafety;
+    return viewsStaticStorage(View) ? Mechanism::StaticStorage
+                                    : Mechanism::None;
+  }
+
+  /// \returns whether the view \p E only views static storage: a view of the
+  /// standard library constructed from a pointer to static storage, an array
+  /// of static storage (a string literal) or another such view. The
+  /// constructors of the library view what they are given.
+  bool viewsStaticStorage(const Expr *E) const {
+    while (true) {
+      E = E->IgnoreParens();
+      if (const auto *Full = dyn_cast<FullExpr>(E))
+        E = Full->getSubExpr();
+      else if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
+        E = MTE->getSubExpr();
+      else if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E))
+        E = BTE->getSubExpr();
+      else if (const auto *Cast = dyn_cast<ImplicitCastExpr>(E);
+               Cast && (Cast->getCastKind() == CK_NoOp ||
+                        Cast->getCastKind() == CK_ConstructorConversion))
+        E = Cast->getSubExpr();
+      else
+        break;
+    }
+    const auto *Construct = dyn_cast<CXXConstructExpr>(E);
+    if (!Construct || Construct->getNumArgs() == 0 ||
+        !isViewType(Construct->getType()) ||
+        !Construct->getConstructor()->getParent()->isInStdNamespace() ||
+        !System.isSystem(Construct->getConstructor()))
+      return false;
+    const Expr *Arg = Construct->getArg(0);
+    if (isViewType(Arg->getType()))
+      return viewsStaticStorage(Arg);
+    if (Arg->getType()->isPointerType())
+      return pointsToStaticStorage(Arg);
+    return Arg->getType()->isArrayType() && designatesStaticStorage(Arg);
   }
 
   /// \returns what decides the Lifetime exports for a by-value argument
@@ -5682,6 +5780,34 @@ private:
             {Site, Pointer, Out.Obligations.size() - 1});
       }
     }
+  }
+
+  /// Adds the Lifetime obligation of the range-based for \p S iterating over
+  /// a view: one, at the `:`, about the view, as one access through it (its
+  /// site is the access each iteration makes, the initializer of the loop
+  /// variable). Iterating over an owner (a container, an array) accesses
+  /// its own elements, which is not charged.
+  void addRangeAccess(const CXXForRangeStmt *S) {
+    const Expr *Range = S->getRangeInit();
+    if (!Range || !isViewType(Range->getType()))
+      return;
+    const VarDecl *Var = S->getLoopVariable();
+    const Expr *Access =
+        Var && Var->getInit() ? Var->getInit()->IgnoreImplicit() : Range;
+    addViewAccess(Access, Range, S->getColonLoc());
+  }
+
+  /// Adds the Lifetime obligation of \p Site accessing an element through
+  /// the view \p View, as a dereference of the pointer it holds has (see
+  /// getAccessedView). It has no Null obligation: the Bounds obligation of
+  /// accessing an empty view covers a view holding null. Through a pointer to
+  /// the view (`p->front()`), nothing decides it.
+  void addViewAccess(const Expr *Site, const Expr *View, SourceLocation Loc) {
+    if (!add(ObligationCategory::Lifetime, Loc) ||
+        View->getType()->isPointerType() || EmittedElsewhere)
+      return;
+    FullExpressionOf[Site] = FullExpression;
+    LifetimeObligations.push_back({Site, View, Out.Obligations.size() - 1});
   }
 
   /// \returns whether \p Pointer is the value of a pointer field that the

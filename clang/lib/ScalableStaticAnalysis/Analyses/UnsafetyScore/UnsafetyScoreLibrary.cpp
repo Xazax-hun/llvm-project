@@ -10,9 +10,11 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
+#include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/StmtCXX.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/SourceManager.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -195,6 +197,54 @@ ssaf::getLibraryPrecondition(const Expr *E) {
               Precondition(ObligationCategory::Null, /*Checkable=*/false)};
   }
   return {};
+}
+
+const Expr *ssaf::getAccessedView(const CallExpr *Call) {
+  const auto *MD = dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee());
+  if (!MD || !MD->isImplicitObjectMemberFunction() ||
+      !lifetimes::isGslPointerType(MD->getFunctionObjectParameterType()))
+    return nullptr;
+  const Expr *Object = nullptr;
+  if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(Call))
+    Object = MCE->getImplicitObjectArgument();
+  else if (isa<CXXOperatorCallExpr>(Call) && Call->getNumArgs())
+    Object = Call->getArg(0);
+  if (!Object)
+    return nullptr;
+  switch (MD->getOverloadedOperator()) {
+  case OO_Star:
+    return MD->getNumParams() == 0 ? Object : nullptr;
+  case OO_Subscript:
+    return Object;
+  case OO_Arrow:
+    return getLibraryPrecondition(Call).empty() ? nullptr : Object;
+  case OO_None:
+    break;
+  default:
+    return nullptr;
+  }
+  return llvm::is_contained({"span", "basic_string_view"},
+                            getStdClassName(MD->getParent())) &&
+                 MD->getIdentifier() &&
+                 llvm::is_contained({"front", "back", "at"}, MD->getName())
+             ? Object
+             : nullptr;
+}
+
+bool ssaf::isViewType(QualType T) {
+  return !T->isReferenceType() && !T->isDependentType() &&
+         lifetimes::isGslPointerType(T);
+}
+
+bool ssaf::viewsConstElements(QualType T) {
+  const auto *Spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
+      T->getAsCXXRecordDecl());
+  StringRef Class = getStdClassName(Spec);
+  if (Class == "basic_string_view")
+    return true;
+  return Class == "span" && Spec->getTemplateArgs().size() != 0 &&
+         Spec->getTemplateArgs()[0].getKind() == TemplateArgument::Type &&
+         Spec->getTemplateArgs()[0].getAsType().isConstQualified();
 }
 
 /// \returns whether \p S calls `std::is_constant_evaluated` or the like.

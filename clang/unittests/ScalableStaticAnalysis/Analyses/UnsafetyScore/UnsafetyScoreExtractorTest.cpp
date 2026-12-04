@@ -2303,12 +2303,15 @@ TEST_F(UnsafetyScoreLibraryTest, HardeningWinsOverOwnerInvariant) {
 TEST_F(UnsafetyScoreLibraryTest, UncheckedLibrary) {
   // `at` throws instead. Only the constant index into `std::array` is known
   // to be within bounds. Dereferencing `u` makes it known to be non-null.
+  // Indexing the span (a view) is accessing what it views; its non-const
+  // `operator[]` may change it, so what it views is computed from the
+  // parameters some other way than copying them.
   EXPECT_THAT(library(),
               UnorderedElementsAre("bounds@7:23", "bounds@8:13", "bounds@8:19",
                                    "bounds@8:42", "bounds@8:49=constant-index",
-                                   "bounds@8:56", "precondition@8:61",
-                                   "precondition@8:70", "null@9:11",
-                                   "null@9:20=known-non-null"));
+                                   "bounds@8:56", "lifetime@8:56=opaque",
+                                   "precondition@8:61", "precondition@8:70",
+                                   "null@9:11", "null@9:20=known-non-null"));
 }
 
 TEST_F(UnsafetyScoreLibraryTest, CheckingLibraryTraps) {
@@ -2319,8 +2322,9 @@ TEST_F(UnsafetyScoreLibraryTest, CheckingLibraryTraps) {
                   "bounds@7:23", "bounds@8:13=hardening",
                   "bounds@8:19=hardening", "bounds@8:42=hardening",
                   "bounds@8:49=constant-index", "bounds@8:56=hardening",
-                  "precondition@8:61=hardening", "precondition@8:70=hardening",
-                  "null@9:11", "null@9:20=known-non-null"));
+                  "lifetime@8:56=opaque", "precondition@8:61=hardening",
+                  "precondition@8:70=hardening", "null@9:11",
+                  "null@9:20=known-non-null"));
 }
 
 TEST_F(UnsafetyScoreLibraryTest, ObservingLibraryDoesNotTrap) {
@@ -2850,6 +2854,200 @@ void top() {
                           "direct:escapes@19:3 0:live,own", "direct:unbox@20:3",
                           "direct:unbox@23:3", "direct:nested@24:3 0:live",
                           "direct:unbox@26:3 0:live:static"));
+}
+
+/// Views of the library (`[[gsl::Pointer]]`, as clang infers for `std::span`,
+/// `std::basic_string_view` and the iterators of the containers), in a
+/// system header.
+constexpr StringRef ViewLibrary = R"cpp(
+# 1 "views.h" 3
+namespace std {
+template <class T> struct wrap_iter {
+  T *p;
+  T &operator*() const { return *p; } wrap_iter &operator++() { ++p; return *this; } bool operator!=(const wrap_iter &o) const { return p != o.p; }
+};
+template <class T> struct vector {
+  typedef wrap_iter<T> iterator;
+  iterator begin() [[clang::lifetimebound]];
+};
+template <class T> class span {
+  T *data_;
+  unsigned long size_;
+public:
+  template <unsigned long N> span(T (&a)[N]) : data_(a), size_(N) {}
+  span(T *p, unsigned long n) : data_(p), size_(n) {}
+  T &operator[](unsigned long i) const { return data_[i]; }
+  T &front() const { return data_[0]; }
+  T *data() const { return data_; }
+  unsigned long size() const { return size_; } wrap_iter<T> begin() const { return {data_}; } wrap_iter<T> end() const { return {data_ + size_}; }
+};
+template <class C> class basic_string_view {
+  const C *data_;
+public:
+  basic_string_view(const C *s) : data_(s) {}
+  const C &at(unsigned long i) const { return data_[i]; }
+};
+using string_view = basic_string_view<char>;
+} // namespace std
+# 31 "input.cc" 1
+)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, AccessesThroughViewsHaveLifetime) {
+  extract((ViewLibrary + R"cpp(
+int raw() { int a[4] = {}; int *p = a; return p[1]; }
+int view() { int a[4] = {}; std::span<int> s = a; return s[1] + s.front(); }
+int literal() { std::string_view v = "ab"; return v.at(1); }
+int viaData() { int a[4] = {}; std::span<int> s = a; return *s.data(); }
+int param(std::span<int> s) { return s[0] + (int)s.size(); }
+int copied(std::span<int> s) { std::span<int> t = s; return t[0]; }
+int changed(std::span<int> s, std::span<int> o) { s = o; return s[0]; }
+int iterated(std::vector<int> &v) { return *v.begin(); }
+int pointed(int *p) { std::span<int> s(p, 2); return s[1]; }
+)cpp")
+              .str(),
+          LifetimeSafetyArgs);
+  // Indexing a span is as indexing a pointer: proven where the span views a
+  // live local array. No credit for a view of a string literal at the
+  // access, as for a pointer to one.
+  EXPECT_THAT(lifetimes(obligationsOf("raw")),
+              ElementsAre("lifetime@33:50=lifetime-safety"));
+  EXPECT_THAT(lifetimes(obligationsOf("view")),
+              ElementsAre("lifetime@34:61=lifetime-safety",
+                          "lifetime@34:67=lifetime-safety"));
+  EXPECT_THAT(lifetimes(obligationsOf("literal")),
+              ElementsAre("lifetime@35:53"));
+  // What `data()` returns is a pointer, whose dereference is charged (and
+  // proven, trusting what clang infers of the view); the call is no access
+  // of its own.
+  EXPECT_THAT(lifetimes(obligationsOf("viaData")),
+              ElementsAre("lifetime@36:61=lifetimebound"));
+  // A span parameter (or a copy of it, or a span of a pointer parameter) is
+  // the parameter's: exported to the calls. A const member function of the
+  // span neither changes it nor ends what it views; an assignment changes
+  // it.
+  EXPECT_THAT(lifetimes(obligationsOf("param")),
+              ElementsAre("lifetime@37:41=exported:0"));
+  EXPECT_THAT(lifetimes(obligationsOf("copied")),
+              ElementsAre("lifetime@38:64=exported:0"));
+  EXPECT_THAT(lifetimes(obligationsOf("changed")),
+              ElementsAre("lifetime@39:68=opaque"));
+  EXPECT_THAT(lifetimes(obligationsOf("pointed")),
+              ElementsAre("lifetime@41:57=exported:0"));
+  // An iterator is a view; what `begin()` returns borrows from the
+  // container, trusting its annotation.
+  EXPECT_THAT(lifetimes(obligationsOf("iterated")),
+              ElementsAre("lifetime@40:44=exported:0"));
+  EXPECT_THAT(trustsOf("iterated"),
+              ElementsAre("lifetime@40:44 std::vector::begin@9:12"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ViewsAreDecidedAtCalls) {
+  extract((ViewLibrary + R"cpp(
+int param(std::span<int> s) { return s[0]; }
+int forward(std::span<int> s) { return param(s); }
+static int G[4];
+int callers(int *p) {
+  int a[4] = {};
+  return param(a) + param(G) + param(std::span<int>(p, 4)) + forward(a);
+}
+)cpp")
+              .str(),
+          LifetimeSafetyArgs);
+  // A view of a live local array is proven, one of static storage decides
+  // it too; a parameter forwards it. (A call given a span by value may end
+  // what it views, so the last call is not proven.)
+  EXPECT_THAT(callsOf("forward"),
+              ElementsAre("direct:param@34:40 0:forwards=0"));
+  EXPECT_THAT(callsOf("callers"),
+              ElementsAre("direct:param@38:10 0:live",
+                          "direct:param@38:21 0:live:static",
+                          "direct:param@38:32 0:forwards=0",
+                          "direct:forward@38:62"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, RangeForOverViewsHasLifetime) {
+  extract((ViewLibrary + R"cpp(
+int ranged() { int a[4] = {}; std::span<int> s = a; int r = 0; for (int x : s) r += x; return r + s[0]; }
+int param(std::span<int> s) { int r = 0; for (int x : s) r += x; return r; }
+void grow(int *);
+int ended() { int a[4] = {}; std::span<int> s = a; int r = 0; for (int &x : s) grow(&x); return r; }
+int array() { int a[4] = {}; int r = 0; for (int x : a) r += x; return r; }
+)cpp")
+              .str(),
+          LifetimeSafetyArgs);
+  // A range-based for over a view is one access through it, decided as
+  // one: proven if what the view borrows where the loop reads it is alive
+  // at every iteration (the iteration ends nothing, so the access after the
+  // loop is proven too), exported for a view parameter. A call given an
+  // element in the loop may end the array. Iterating over an array is free.
+  EXPECT_THAT(lifetimes(obligationsOf("ranged")),
+              ElementsAre("lifetime@33:75=lifetime-safety",
+                          "lifetime@33:102=lifetime-safety"));
+  EXPECT_THAT(lifetimes(obligationsOf("param")),
+              ElementsAre("lifetime@34:53=exported:0"));
+  EXPECT_THAT(lifetimes(obligationsOf("ended")), Contains("lifetime@36:75"));
+  EXPECT_THAT(lifetimes(obligationsOf("array")), ElementsAre());
+}
+
+TEST_F(UnsafetyScoreExtractorTest, AggregateViewsAreDecidedByTheirFields) {
+  extract(R"cpp(
+struct [[gsl::Pointer(int)]] V2 { int *p, *q; };
+int f(V2 v) { return *v.q; }
+extern int *P;
+int both() { int a[1] = {}, b[1] = {}; return f(V2{a, b}); }
+int first() { int a[1] = {}; return f(V2{a, P}); }
+int second() { int a[1] = {}; return f(V2{P, a}); }
+)cpp",
+          LifetimeSafetyArgs);
+  // A view that is an aggregate is decided as one when it is not as a view:
+  // every pointer its fields are initialized with is proven.
+  EXPECT_THAT(callsOf("both"), ElementsAre("direct:f@5:47 0:live"));
+  EXPECT_THAT(callsOf("first"), ElementsAre("direct:f@6:37"));
+  EXPECT_THAT(callsOf("second"), ElementsAre("direct:f@7:38"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, PointersBoundToReferencesMustBeUnaliased) {
+  extract(R"cpp(
+int deref(int *const &p) { return *p; }
+int plain() { int x = 0; int *p = &x; return deref(p); }
+int aliased() {
+  int x = 0;
+  int *p = &x;
+  int *&r = p;
+  {
+    int y = 0;
+    r = &y;
+  }
+  return deref(p);
+}
+)cpp",
+          LifetimeSafetyArgs);
+  // The pointer a reference argument designates is proven only if nothing
+  // the analysis does not follow may have changed it: here `r` makes it
+  // point to `y`, whose scope has ended.
+  EXPECT_THAT(callsOf("plain"), ElementsAre("direct:deref@3:46 0:live"));
+  EXPECT_THAT(callsOf("aliased"), ElementsAre("direct:deref@12:10"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ViewAccessorsExportForTheObject) {
+  extract(R"cpp(
+struct [[gsl::Pointer(int)]] View {
+  int *p;
+  int &operator[](unsigned i) const { return p[i]; }
+  int &get() { return *p; }
+};
+int user(View v) { return v[0]; }
+)cpp",
+          LifetimeSafetyArgs);
+  // A const member function of a view of the scored code dereferencing its
+  // pointer field accesses what the view views where it is called: exported
+  // for the object, and forwarded by a view parameter. A non-const one may
+  // change the view first: charged in its body.
+  EXPECT_THAT(lifetimes(obligationsOf("operator[]")),
+              ElementsAre("lifetime@4:49=exported:this"));
+  EXPECT_THAT(lifetimes(obligationsOf("get")), ElementsAre("lifetime@5:23"));
+  EXPECT_THAT(callsOf("user"),
+              ElementsAre("operator:View::operator[]@7:30 this:forwards=0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyInLambdas) {
