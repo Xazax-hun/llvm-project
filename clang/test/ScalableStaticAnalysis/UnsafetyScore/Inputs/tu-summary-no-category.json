@@ -6,16 +6,27 @@
           "entity_id": 0,
           "entity_summary": {
             "files": [
-              "/src/a.cpp"
+              {
+                "@": 1
+              }
             ],
             "obligations": [
               {
+                "categories": [
+                  "escape",
+                  "lifetime"
+                ],
                 "column": 5,
-                "categories": ["escape", "lifetime"],
                 "file": 0,
                 "line": 3
               }
             ]
+          }
+        },
+        {
+          "entity_id": 1,
+          "entity_summary": {
+            "path": "/src/a.cpp"
           }
         }
       ],
@@ -23,6 +34,13 @@
     }
   ],
   "id_table": [
+    {
+      "id": 1,
+      "name": {
+        "suffix": "",
+        "usr": "@ssaf@unsafety-score@file@a127165e4506bde40b3ff822db1265f8"
+      }
+    },
     {
       "id": 0,
       "name": {
@@ -34,6 +52,12 @@
   "linkage_table": [
     {
       "id": 0,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 1,
       "linkage": {
         "type": "External"
       }

@@ -21,11 +21,14 @@
 // RUN:   --ssaf-tu-summary-file=%t/tu2.summary.json
 // RUN: clang-ssaf-linker %t/tu1.summary.json %t/tu2.summary.json --pretty -o %t/lu.json
 // RUN: FileCheck %s --check-prefix=LU --input-file=%t/lu.json
+// RUN: FileCheck %s --check-prefix=LU-FILE --input-file=%t/lu.json
 
-// Entities are emitted in the order they are first seen.
+// Entities are emitted in the order they are first seen, each file the
+// first time a summary refers to it: an entity whose summary has its path.
 // CHECK:      "entity_id": 0,
 // CHECK:      "files": [
-// CHECK-NEXT:   "{{.*}}header.h"
+// CHECK-NEXT:   {
+// CHECK-NEXT:     "@": 1
 // CHECK:      "category": "null",
 // CHECK-NEXT: "column": 41,
 // CHECK-NEXT: "line": 1
@@ -33,24 +36,51 @@
 // CHECK-NEXT: "column": 41,
 // CHECK-NEXT: "line": 1
 // CHECK:      "entity_id": 1,
+// CHECK-NEXT: "entity_summary": {
+// CHECK-NEXT:   "path": "{{.*}}header.h"
+// CHECK-NEXT: }
+// CHECK:      "entity_id": 2,
 // CHECK:      "files": [
-// CHECK-NEXT:   "{{.*}}tu1.cpp"
+// CHECK-NEXT:   {
+// CHECK-NEXT:     "@": 3
 // CHECK:      "category": "overflow",
 // CHECK-NEXT: "column": 29,
 // CHECK-NEXT: "line": 2
-// CHECK:      "entity_id": 2,
+// CHECK:      "entity_id": 3,
+// CHECK-NEXT: "entity_summary": {
+// CHECK-NEXT:   "path": "{{.*}}tu1.cpp"
+// CHECK-NEXT: }
+// CHECK:      "entity_id": 4,
+// CHECK:      "files": [
+// CHECK-NEXT:   {
+// CHECK-NEXT:     "@": 3
 // CHECK:      "by": "known-non-null",
 // CHECK-NEXT: "category": "null",
 // CHECK-NEXT: "column": 34,
 // CHECK-NEXT: "line": 3
+// CHECK:      "id": 3,
+// CHECK-NEXT: "name": {
+// CHECK-NEXT:   "suffix": "",
+// CHECK-NEXT:   "usr": "@ssaf@unsafety-score@file@{{[0-9a-f]+}}"
+// CHECK:      "id": 1,
+// CHECK-NEXT: "name": {
+// CHECK-NEXT:   "suffix": "",
+// CHECK-NEXT:   "usr": "@ssaf@unsafety-score@file@{{[0-9a-f]+}}"
 // CHECK:      "id": 0,
 // CHECK-NEXT: "name": {
 // CHECK-NEXT:   "suffix": "",
 // CHECK-NEXT:   "usr": "c:@F@deref#*1I#"
-// CHECK:      "id": 1,
+// CHECK:      "id": 2,
 // CHECK-NEXT: "name": {
 // CHECK-NEXT:   "suffix": "",
 // CHECK-NEXT:   "usr": "c:@F@twice#I#"
+// CHECK:      "id": 1,
+// CHECK-NEXT: "linkage": {
+// CHECK-NEXT:   "type": "External"
+
+// The file both translation units refer to is one entity of the link unit.
+// LU-FILE-COUNT-1: "path": "{{.*}}header.h"
+// LU-FILE-NOT:     "path": "{{.*}}header.h"
 
 // LU-COUNT-1: "usr": "c:@F@deref#*1I#"
 // LU-NOT:     "usr": "c:@F@deref#*1I#"

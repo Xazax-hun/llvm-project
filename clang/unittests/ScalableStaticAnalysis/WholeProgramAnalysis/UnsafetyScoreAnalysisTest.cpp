@@ -109,24 +109,36 @@ protected:
     return Id;
   }
 
+  /// The entity of the file \p Path, with its summary.
+  EntityId file(llvm::StringRef Path) {
+    EntityId Id = entity(getFileEntityUSR(Path));
+    auto &S = getData(*LU)[UnsafetyScoreEntitySummary::summaryName()][Id];
+    if (!S) {
+      auto New = std::make_unique<UnsafetyScoreEntitySummary>();
+      New->FilePath = Path.str();
+      S = std::move(New);
+    }
+    return Id;
+  }
+
   /// The summary of \p Name, created on first use, in "f.cpp": a function
   /// defined at line 900 + n (the n-th summary), Discardable unless set.
   UnsafetyScoreEntitySummary &summary(llvm::StringRef Name) {
     auto &Data = getData(*LU)[UnsafetyScoreEntitySummary::summaryName()];
-    auto &S = Data[entity(Name)];
-    if (!S) {
+    EntityId Id = entity(Name);
+    if (!Data.count(Id)) {
       auto New = std::make_unique<UnsafetyScoreEntitySummary>();
-      New->Files.push_back("f.cpp");
+      New->Files.push_back(file("f.cpp"));
       New->ReadableName = Name.str();
       New->NameFile = 0;
       FunctionDefinition Def;
-      Def.Line = 900 + Data.size();
+      Def.Line = 900 + ++NumSummaries;
       Def.Column = 1;
       Def.Vis = FunctionVisibility::Discardable;
       New->Definition = Def;
-      S = std::move(New);
+      Data[Id] = std::move(New);
     }
-    return static_cast<UnsafetyScoreEntitySummary &>(*S);
+    return static_cast<UnsafetyScoreEntitySummary &>(*Data[Id]);
   }
 
   void define(llvm::StringRef Fn, unsigned Line, FunctionVisibility Vis) {
@@ -260,6 +272,7 @@ protected:
 
   std::unique_ptr<LUSummary> LU;
   std::map<std::string, EntityId> Entities;
+  unsigned NumSummaries = 0;
   UnsafetyScoreResult R;
 
   static constexpr auto Null = ObligationCategory::Null;
@@ -1097,12 +1110,62 @@ TEST_F(UnsafetyScoreAnalysisTest, FallbacksOfFunctionsAtOneLocation) {
 TEST_F(UnsafetyScoreAnalysisTest, FallbackWithoutDefinition) {
   exported("f", Cast, 1, 0);
   summary("f").Definition.reset();
-  summary("f").Files.push_back("z.cpp");
+  summary("f").Files.push_back(file("z.cpp"));
   summary("f").NameFile = 1;
   charges();
   ASSERT_EQ(R.Charges.size(), 1u);
   EXPECT_EQ(R.Charges[0].Origin, ChargeOrigin::ApiFallback);
   EXPECT_EQ(R.Files[R.Charges[0].At.File], "z.cpp");
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, FilesAreNotContributors) {
+  exported("f", Cast, 1, 0);
+  file("unused.h");
+  call("g", "f", 10, {known(0)});
+  charges();
+  // Only the files contributors refer to, and no file entity is named.
+  EXPECT_EQ(R.Files, std::vector<std::string>{"f.cpp"});
+  for (const ChargedEntity &E : R.Entities)
+    EXPECT_TRUE(E.Name == "f" || E.Name == "g") << E.Name;
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, CopiesInSeveralFilesAreLocatedByPath) {
+  // Copies of f merged from "z.h" (the summary's file 1) and "a.h" (file 2):
+  // where it is named, defined and declares its annotated parameter is the
+  // first by path, a.h, whichever file the merged summary has first.
+  exported("f", Cast, 1, 0);
+  UnsafetyScoreEntitySummary &F = summary("f");
+  F.Files.push_back(file("z.h"));
+  F.Files.push_back(file("a.h"));
+  F.NameFile = 1;
+  F.NameFilesElsewhere = {2};
+  F.Definition->setLocation({1, 5, 1, 0});
+  F.Definition->Vis = FunctionVisibility::External;
+  F.Definition->Elsewhere = {{2, 9, 1, 0}};
+  CheckedAnnotation A;
+  A.At = {1, 5, 7, 0};
+  A.AtElsewhere = {{2, 9, 3, 0}};
+  F.Definition->Annotations.push_back(A);
+  charges();
+  ASSERT_EQ(R.Files, (std::vector<std::string>{"a.h", "f.cpp", "z.h"}));
+  ASSERT_EQ(R.Charges.size(), 1u);
+  EXPECT_EQ(R.Charges[0].Origin, ChargeOrigin::ApiFallback);
+  EXPECT_EQ(R.Charges[0].At, (ChargeLocation{0, 9, 1, 0, 0}));
+  ASSERT_TRUE(R.getEntity(entity("f")));
+  EXPECT_EQ(R.getEntity(entity("f"))->File, 0u);
+  ASSERT_EQ(R.Annotations.size(), 1u);
+  EXPECT_EQ(R.Annotations[0].Annotation.At, (DeclarationLocation{0, 9, 3, 0}));
+  EXPECT_TRUE(R.Annotations[0].Annotation.AtElsewhere.empty());
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, FileWithoutPath) {
+  exported("f", Cast, 1, 0);
+  summary("f").Files.push_back(entity(getFileEntityUSR("z.cpp")));
+  AnalysisDriver Driver(std::move(LU));
+  auto Suite = Driver.run<UnsafetyScoreResult>();
+  ASSERT_FALSE(Suite);
+  EXPECT_NE(llvm::toString(Suite.takeError()).find("whose entity has no path"),
+            std::string::npos);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsOfDeclaredFamiliesAreIndirect) {

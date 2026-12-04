@@ -30,7 +30,9 @@
               "visibility": "external"
             },
             "files": [
-              "/src/keep.cpp"
+              {
+                "@": 1
+              }
             ],
             "name": "keep",
             "name_file": 0,
@@ -45,12 +47,25 @@
               }
             ]
           }
+        },
+        {
+          "entity_id": 1,
+          "entity_summary": {
+            "path": "/src/keep.cpp"
+          }
         }
       ],
       "summary_name": "UnsafetyScore"
     }
   ],
   "id_table": [
+    {
+      "id": 1,
+      "name": {
+        "suffix": "",
+        "usr": "@ssaf@unsafety-score@file@a42060632be30d8413f608ff78ece0ac"
+      }
+    },
     {
       "id": 0,
       "name": {
@@ -62,6 +77,12 @@
   "linkage_table": [
     {
       "id": 0,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 1,
       "linkage": {
         "type": "External"
       }

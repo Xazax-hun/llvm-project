@@ -8,14 +8,25 @@
 
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/SHA256.h"
 #include <cassert>
 #include <map>
+#include <set>
 #include <tuple>
 
 using namespace clang;
 using namespace ssaf;
+
+std::string ssaf::getFileEntityUSR(llvm::StringRef Path) {
+  std::array<uint8_t, 32> Hash =
+      llvm::SHA256::hash(llvm::arrayRefFromStringRef(Path));
+  return (FileEntityUSRPrefix +
+          llvm::toHex(llvm::ArrayRef(Hash).take_front(16), /*LowerCase=*/true))
+      .str();
+}
 
 llvm::StringRef ssaf::toString(ObligationCategory C) {
   switch (C) {
@@ -463,28 +474,62 @@ std::optional<EntityId> ssaf::mergeTrusts(Mechanism By, Mechanism IntoBy,
 }
 
 namespace {
-/// Rewrites the file indices of summaries into those of a merged file list.
+/// Rewrites the file indices of summaries into those of a merged file list,
+/// sorted by entity (the paths are in the summaries of the files).
 struct FileMerger {
-  std::vector<std::string> Files;
+  std::vector<EntityId> Files;
   std::vector<unsigned> IntoMap, FromMap;
 
-  FileMerger(const std::vector<std::string> &Into,
-             const std::vector<std::string> &From) {
-    std::map<std::string, unsigned> Paths;
-    for (const std::string &F : Into)
-      Paths.try_emplace(F, 0);
-    for (const std::string &F : From)
-      Paths.try_emplace(F, 0);
-    for (auto &[Path, Index] : Paths) {
+  FileMerger(const std::vector<EntityId> &Into,
+             const std::vector<EntityId> &From) {
+    std::map<EntityId, unsigned> Ids;
+    for (EntityId F : Into)
+      Ids.try_emplace(F, 0);
+    for (EntityId F : From)
+      Ids.try_emplace(F, 0);
+    for (auto &[Id, Index] : Ids) {
       Index = Files.size();
-      Files.push_back(Path);
+      Files.push_back(Id);
     }
-    for (const std::string &F : Into)
-      IntoMap.push_back(Paths.at(F));
-    for (const std::string &F : From)
-      FromMap.push_back(Paths.at(F));
+    for (EntityId F : Into)
+      IntoMap.push_back(Ids.at(F));
+    for (EntityId F : From)
+      FromMap.push_back(Ids.at(F));
   }
 };
+
+/// \returns the location \p L and its candidates in other files
+/// \p Elsewhere, their files rewritten with \p Map if it is not null.
+std::vector<DeclarationLocation>
+candidates(const DeclarationLocation &L,
+           const std::vector<DeclarationLocation> &Elsewhere,
+           const std::vector<unsigned> *Map) {
+  std::vector<DeclarationLocation> Result{L};
+  llvm::append_range(Result, Elsewhere);
+  if (Map)
+    for (DeclarationLocation &C : Result)
+      C.File = (*Map)[C.File];
+  return Result;
+}
+
+/// Keeps of \p Candidates the first in each file, by line, column and
+/// expansion: that in the first file (by entity) as \p L, the others as
+/// \p Elsewhere, sorted. Which file is first is up to the whole-program
+/// step, which knows the paths.
+void setCandidates(DeclarationLocation &L,
+                   std::vector<DeclarationLocation> &Elsewhere,
+                   std::vector<DeclarationLocation> Candidates) {
+  assert(!Candidates.empty() && "no location");
+  llvm::sort(Candidates);
+  Candidates.erase(llvm::unique(Candidates,
+                                [](const DeclarationLocation &A,
+                                   const DeclarationLocation &B) {
+                                  return A.File == B.File;
+                                }),
+                   Candidates.end());
+  L = Candidates.front();
+  Elsewhere.assign(std::next(Candidates.begin()), Candidates.end());
+}
 
 auto obligationKey(const Obligation &O) {
   return std::make_tuple(O.File, O.Line, O.Column, O.Expansion, O.Ordinal,
@@ -631,6 +676,13 @@ void mergeCall(CallSite &Into, const CallSite &From) {
 
 void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
                           const UnsafetyScoreEntitySummary &From) {
+  // The entity of a file is named by the hash of its path: two paths are two
+  // files whose hashes collide, which the link unit cannot tell apart.
+  if (Into.FilePath != From.FilePath)
+    llvm::reportFatalUsageError(
+        llvm::Twine("UnsafetyScore: one file entity has the paths '") +
+        Into.FilePath.value_or("") + "' and '" + From.FilePath.value_or("") +
+        "' (a hash collision)");
   FileMerger Files(Into.Files, From.Files);
 
   std::map<decltype(obligationKey(std::declval<Obligation>())), Obligation>
@@ -663,68 +715,85 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
   }
 
   if (Into.Definition) {
-    Into.Definition->File = Files.IntoMap[Into.Definition->File];
-    for (CheckedAnnotation &A : Into.Definition->Annotations)
-      A.At.File = Files.IntoMap[A.At.File];
+    FunctionDefinition &I = *Into.Definition;
+    DeclarationLocation L;
+    setCandidates(L, I.Elsewhere,
+                  candidates(I.getLocation(), I.Elsewhere, &Files.IntoMap));
+    I.setLocation(L);
+    for (CheckedAnnotation &A : I.Annotations)
+      setCandidates(A.At, A.AtElsewhere,
+                    candidates(A.At, A.AtElsewhere, &Files.IntoMap));
   }
   if (From.Definition) {
-    FunctionDefinition D = *From.Definition;
-    D.File = Files.FromMap[D.File];
-    for (CheckedAnnotation &A : D.Annotations)
-      A.At.File = Files.FromMap[A.At.File];
-    if (!Into.Definition) {
-      Into.Definition = D;
+    const FunctionDefinition &D = *From.Definition;
+    std::vector<DeclarationLocation> Locations =
+        candidates(D.getLocation(), D.Elsewhere, &Files.FromMap);
+    if (Into.Definition) {
+      const FunctionDefinition &I = *Into.Definition;
+      llvm::append_range(Locations,
+                         candidates(I.getLocation(), I.Elsewhere, nullptr));
     } else {
-      FunctionDefinition &I = *Into.Definition;
-      if (std::tie(D.File, D.Line, D.Column, D.Expansion) <
-          std::tie(I.File, I.Line, I.Column, I.Expansion)) {
-        I.File = D.File;
-        I.Line = D.Line;
-        I.Column = D.Column;
-        I.Expansion = D.Expansion;
-      }
-      I.Vis = std::max(I.Vis, D.Vis);
-      I.Virtual |= D.Virtual;
-      llvm::append_range(I.TrustedParams, D.TrustedParams);
-      llvm::sort(I.TrustedParams);
-      I.TrustedParams.erase(llvm::unique(I.TrustedParams),
-                            I.TrustedParams.end());
-      // The copies of a definition checked the same annotation.
-      std::vector<CheckedAnnotation> Annotations;
-      auto II = I.Annotations.begin(), IE = I.Annotations.end();
-      auto DI = D.Annotations.begin(), DE = D.Annotations.end();
-      while (II != IE || DI != DE) {
-        if (DI == DE || (II != IE && II->key() < DI->key())) {
-          Annotations.push_back(*II++);
-        } else if (II == IE || DI->key() < II->key()) {
-          Annotations.push_back(*DI++);
-        } else {
-          CheckedAnnotation A = *II++;
-          A.At = std::min(A.At, DI->At);
-          A.Check = mergeAnnotationCheck(A.Check, DI->Check);
-          Annotations.push_back(A);
-          ++DI;
-        }
-      }
-      I.Annotations = std::move(Annotations);
+      Into.Definition = D;
+      Into.Definition->Annotations.clear();
     }
+    FunctionDefinition &I = *Into.Definition;
+    DeclarationLocation L;
+    setCandidates(L, I.Elsewhere, std::move(Locations));
+    I.setLocation(L);
+    I.Vis = std::max(I.Vis, D.Vis);
+    I.Virtual |= D.Virtual;
+    llvm::append_range(I.TrustedParams, D.TrustedParams);
+    llvm::sort(I.TrustedParams);
+    I.TrustedParams.erase(llvm::unique(I.TrustedParams), I.TrustedParams.end());
+    // The copies of a definition checked the same annotation.
+    std::vector<CheckedAnnotation> Annotations;
+    auto II = I.Annotations.begin(), IE = I.Annotations.end();
+    auto DI = D.Annotations.begin(), DE = D.Annotations.end();
+    while (II != IE || DI != DE) {
+      if (DI == DE || (II != IE && II->key() < DI->key())) {
+        Annotations.push_back(*II++);
+        continue;
+      }
+      CheckedAnnotation A = *DI;
+      std::vector<DeclarationLocation> At =
+          candidates(DI->At, DI->AtElsewhere, &Files.FromMap);
+      if (II != IE && II->key() == DI->key()) {
+        llvm::append_range(At, candidates(II->At, II->AtElsewhere, nullptr));
+        A.Check = mergeAnnotationCheck(II->Check, DI->Check);
+        ++II;
+      }
+      setCandidates(A.At, A.AtElsewhere, std::move(At));
+      Annotations.push_back(std::move(A));
+      ++DI;
+    }
+    I.Annotations = std::move(Annotations);
   }
 
-  // The copies of one entity have the same name; keep the smaller (and the
-  // first file) if they do not, so the result does not depend on the order.
-  if (Into.NameFile)
-    Into.NameFile = Files.IntoMap[*Into.NameFile];
-  std::optional<unsigned> FromNameFile;
-  if (From.NameFile)
-    FromNameFile = Files.FromMap[*From.NameFile];
+  // The copies of one entity have the same name; keep the smaller if they
+  // do not, so the result does not depend on the order, and the files they
+  // are named in.
+  std::set<unsigned> NameFiles;
+  for (auto [S, Map] : {std::pair{&std::as_const(Into), &Files.IntoMap},
+                        std::pair{&From, &Files.FromMap}}) {
+    if (S->NameFile)
+      NameFiles.insert((*Map)[*S->NameFile]);
+    for (unsigned F : S->NameFilesElsewhere)
+      NameFiles.insert((*Map)[F]);
+  }
   if (Into.ReadableName.empty() ||
       (!From.ReadableName.empty() && From.ReadableName < Into.ReadableName))
     Into.ReadableName = From.ReadableName;
-  if (!Into.NameFile || (FromNameFile && *FromNameFile < *Into.NameFile))
-    Into.NameFile = FromNameFile;
+  Into.NameFile = std::nullopt;
+  Into.NameFilesElsewhere.clear();
+  if (!NameFiles.empty()) {
+    Into.NameFile = *NameFiles.begin();
+    Into.NameFilesElsewhere.assign(std::next(NameFiles.begin()),
+                                   NameFiles.end());
+  }
   Into.Internal |= From.Internal;
   // TranslationUnit is that of a marker entity, which has internal linkage:
-  // each translation unit's is its own, never merged.
+  // each translation unit's is its own, never merged. FilePath is the same
+  // (checked above).
 
   Into.Files = std::move(Files.Files);
   Into.Obligations.clear();
@@ -757,14 +826,19 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
   llvm::sort(Into.OpenNonNull);
   Into.OpenNonNull.erase(llvm::unique(Into.OpenNonNull),
                          Into.OpenNonNull.end());
-  // Where the class is defined, the same in every copy (deterministically
-  // the first if not).
+  // Where the class is defined, the same in every copy (the first in each
+  // file if not).
+  std::vector<DeclarationLocation> Owners;
   if (Into.OwnerInvariant)
-    Into.OwnerInvariant->File = Files.IntoMap[Into.OwnerInvariant->File];
-  if (From.OwnerInvariant) {
-    DeclarationLocation D = *From.OwnerInvariant;
-    D.File = Files.FromMap[D.File];
-    if (!Into.OwnerInvariant || D < *Into.OwnerInvariant)
-      Into.OwnerInvariant = D;
+    Owners = candidates(*Into.OwnerInvariant, Into.OwnerInvariantElsewhere,
+                        &Files.IntoMap);
+  if (From.OwnerInvariant)
+    llvm::append_range(Owners, candidates(*From.OwnerInvariant,
+                                          From.OwnerInvariantElsewhere,
+                                          &Files.FromMap));
+  if (!Owners.empty()) {
+    Into.OwnerInvariant.emplace();
+    setCandidates(*Into.OwnerInvariant, Into.OwnerInvariantElsewhere,
+                  std::move(Owners));
   }
 }

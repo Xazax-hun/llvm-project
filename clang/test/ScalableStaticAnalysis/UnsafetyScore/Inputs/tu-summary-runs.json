@@ -12,34 +12,130 @@
                 },
                 "column": 3,
                 "if_unresolved": [
-                  {"category": "escape", "column": 5, "line": 9, "ordinal": 1},
-                  {"category": "lifetime", "column": 5, "line": 9},
-                  {"category": "escape", "column": 5, "line": 9},
-                  {"category": "null", "column": 3, "line": 9}
+                  {
+                    "category": "escape",
+                    "column": 5,
+                    "line": 9,
+                    "ordinal": 1
+                  },
+                  {
+                    "category": "lifetime",
+                    "column": 5,
+                    "line": 9
+                  },
+                  {
+                    "category": "escape",
+                    "column": 5,
+                    "line": 9
+                  },
+                  {
+                    "category": "null",
+                    "column": 3,
+                    "line": 9
+                  }
                 ],
                 "line": 9
               }
             ],
             "files": [
-              "/src/a.cpp",
-              "/src/b.h"
+              {
+                "@": 3
+              },
+              {
+                "@": 4
+              }
             ],
             "obligations": [
-              {"category": "escape", "column": 7, "line": 5, "ordinal": 2},
-              {"category": "lifetime", "column": 7, "line": 5},
-              {"category": "bounds", "column": 7, "line": 5},
-              {"category": "escape", "column": 7, "line": 5},
-              {"category": "lifetime", "column": 7, "line": 5, "ordinal": 1},
-              {"category": "bounds", "column": 7, "line": 5, "ordinal": 1},
-              {"category": "escape", "column": 7, "line": 5, "ordinal": 1},
-              {"category": "lifetime", "column": 7, "line": 5, "ordinal": 2},
-              {"category": "bounds", "column": 7, "line": 5, "ordinal": 2},
-              {"category": "null", "column": 7, "file": 1, "line": 5},
-              {"category": "lifetime", "column": 3, "line": 6, "by": "exported", "param": 0},
-              {"category": "lifetime", "column": 3, "line": 6, "ordinal": 1, "by": "exported", "export": "opaque", "param": 0},
-              {"category": "escape", "column": 3, "line": 6, "by": "exported", "param": 0},
-              {"category": "escape", "column": 1, "line": 7},
-              {"category": "escape", "column": 1, "line": 7}
+              {
+                "category": "escape",
+                "column": 7,
+                "line": 5,
+                "ordinal": 2
+              },
+              {
+                "category": "lifetime",
+                "column": 7,
+                "line": 5
+              },
+              {
+                "category": "bounds",
+                "column": 7,
+                "line": 5
+              },
+              {
+                "category": "escape",
+                "column": 7,
+                "line": 5
+              },
+              {
+                "category": "lifetime",
+                "column": 7,
+                "line": 5,
+                "ordinal": 1
+              },
+              {
+                "category": "bounds",
+                "column": 7,
+                "line": 5,
+                "ordinal": 1
+              },
+              {
+                "category": "escape",
+                "column": 7,
+                "line": 5,
+                "ordinal": 1
+              },
+              {
+                "category": "lifetime",
+                "column": 7,
+                "line": 5,
+                "ordinal": 2
+              },
+              {
+                "category": "bounds",
+                "column": 7,
+                "line": 5,
+                "ordinal": 2
+              },
+              {
+                "category": "null",
+                "column": 7,
+                "file": 1,
+                "line": 5
+              },
+              {
+                "by": "exported",
+                "category": "lifetime",
+                "column": 3,
+                "line": 6,
+                "param": 0
+              },
+              {
+                "by": "exported",
+                "category": "lifetime",
+                "column": 3,
+                "export": "opaque",
+                "line": 6,
+                "ordinal": 1,
+                "param": 0
+              },
+              {
+                "by": "exported",
+                "category": "escape",
+                "column": 3,
+                "line": 6,
+                "param": 0
+              },
+              {
+                "category": "escape",
+                "column": 1,
+                "line": 7
+              },
+              {
+                "category": "escape",
+                "column": 1,
+                "line": 7
+              }
             ]
           }
         },
@@ -51,10 +147,32 @@
             "translation_unit": {
               "system_roots": [],
               "views": [
-                {"decl": {"@": 0}, "shape": "(;*)"},
-                {"decl": {"@": 1}, "shape": "(;*!)|(;*)"}
+                {
+                  "decl": {
+                    "@": 0
+                  },
+                  "shape": "(;*)"
+                },
+                {
+                  "decl": {
+                    "@": 1
+                  },
+                  "shape": "(;*!)|(;*)"
+                }
               ]
             }
+          }
+        },
+        {
+          "entity_id": 3,
+          "entity_summary": {
+            "path": "/src/a.cpp"
+          }
+        },
+        {
+          "entity_id": 4,
+          "entity_summary": {
+            "path": "/src/b.h"
           }
         }
       ],
@@ -62,6 +180,27 @@
     }
   ],
   "id_table": [
+    {
+      "id": 4,
+      "name": {
+        "suffix": "",
+        "usr": "@ssaf@unsafety-score@file@277607f11867ca988bc91603dedb93b5"
+      }
+    },
+    {
+      "id": 3,
+      "name": {
+        "suffix": "",
+        "usr": "@ssaf@unsafety-score@file@a127165e4506bde40b3ff822db1265f8"
+      }
+    },
+    {
+      "id": 2,
+      "name": {
+        "suffix": "",
+        "usr": "@ssaf@unsafety-score@tu"
+      }
+    },
     {
       "id": 1,
       "name": {
@@ -74,13 +213,6 @@
       "name": {
         "suffix": "",
         "usr": "c:@F@g#"
-      }
-    },
-    {
-      "id": 2,
-      "name": {
-        "suffix": "",
-        "usr": "@ssaf@unsafety-score@tu"
       }
     }
   ],
@@ -101,6 +233,18 @@
       "id": 2,
       "linkage": {
         "type": "Internal"
+      }
+    },
+    {
+      "id": 3,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 4,
+      "linkage": {
+        "type": "External"
       }
     }
   ],

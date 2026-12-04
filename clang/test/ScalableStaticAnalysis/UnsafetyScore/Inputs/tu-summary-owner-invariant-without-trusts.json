@@ -6,7 +6,9 @@
           "entity_id": 1,
           "entity_summary": {
             "files": [
-              "/src/box.h"
+              {
+                "@": 2
+              }
             ],
             "obligations": [
               {
@@ -18,12 +20,25 @@
               }
             ]
           }
+        },
+        {
+          "entity_id": 2,
+          "entity_summary": {
+            "path": "/src/box.h"
+          }
         }
       ],
       "summary_name": "UnsafetyScore"
     }
   ],
   "id_table": [
+    {
+      "id": 2,
+      "name": {
+        "suffix": "",
+        "usr": "@ssaf@unsafety-score@file@1e9b3e93ed5c545f38d582d176d4050e"
+      }
+    },
     {
       "id": 1,
       "name": {
@@ -35,6 +50,12 @@
   "linkage_table": [
     {
       "id": 1,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 2,
       "linkage": {
         "type": "External"
       }

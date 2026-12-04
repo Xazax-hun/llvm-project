@@ -954,12 +954,16 @@ struct CheckedAnnotation {
   /// Where the parameter is declared in the definition, as for Obligation.
   DeclarationLocation At;
   AnnotationCheck Check = AnnotationCheck::Checked;
+  /// Where copies of the definition in other files declare the parameter
+  /// (see mergeSummaries): at most one per file, sorted by file, none in the
+  /// file of At. The whole-program step takes the first by path.
+  std::vector<DeclarationLocation> AtElsewhere = {};
 
   /// The copies of a definition have one annotation per key.
   auto key() const { return std::make_tuple(Kind, Param); }
   bool operator==(const CheckedAnnotation &O) const {
-    return std::tie(Kind, Param, At, Check) ==
-           std::tie(O.Kind, O.Param, O.At, O.Check);
+    return std::tie(Kind, Param, At, Check, AtElsewhere) ==
+           std::tie(O.Kind, O.Param, O.At, O.Check, O.AtElsewhere);
   }
 };
 
@@ -988,13 +992,27 @@ struct FunctionDefinition {
   /// file comment). A summary with any is kept even if it has nothing else,
   /// so that how every copy of the definition fared is merged.
   std::vector<CheckedAnnotation> Annotations = {};
+  /// Where copies of the definition in other files are (see
+  /// mergeSummaries): at most one per file, sorted by file, none in File.
+  /// The whole-program step takes the first by path.
+  std::vector<DeclarationLocation> Elsewhere = {};
+
+  DeclarationLocation getLocation() const {
+    return {File, Line, Column, Expansion};
+  }
+  void setLocation(const DeclarationLocation &L) {
+    File = L.File;
+    Line = L.Line;
+    Column = L.Column;
+    Expansion = L.Expansion;
+  }
 
   bool operator==(const FunctionDefinition &Other) const {
     return std::tie(File, Line, Column, Expansion, Vis, Virtual, TrustedParams,
-                    Annotations) ==
+                    Annotations, Elsewhere) ==
            std::tie(Other.File, Other.Line, Other.Column, Other.Expansion,
                     Other.Vis, Other.Virtual, Other.TrustedParams,
-                    Other.Annotations);
+                    Other.Annotations, Other.Elsewhere);
   }
 };
 
@@ -1126,6 +1144,18 @@ struct TranslationUnitFacts {
 constexpr llvm::StringLiteral TranslationUnitMarkerUSR =
     "@ssaf@unsafety-score@tu";
 
+/// The prefix of the USRs of file entities: the entity of a file is named by
+/// its real path's hash (getFileEntityUSR), and its summary has nothing but
+/// the path (UnsafetyScoreEntitySummary::FilePath). It names no declaration,
+/// and has external linkage, so that linking keeps one for the link unit.
+constexpr llvm::StringLiteral FileEntityUSRPrefix =
+    "@ssaf@unsafety-score@file@";
+
+/// \returns the USR of the entity of the file \p Path: FileEntityUSRPrefix
+/// followed by the first 128 bits of the SHA-256 of the path, in lowercase
+/// hexadecimal.
+std::string getFileEntityUSR(llvm::StringRef Path);
+
 struct UnsafetyScoreEntitySummary final : public EntitySummary {
   static constexpr llvm::StringLiteral Name = "UnsafetyScore";
 
@@ -1133,9 +1163,11 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
 
   SummaryName getSummaryName() const override { return summaryName(); }
 
-  /// The files obligations and calls refer to, by real path when it is
-  /// known.
-  std::vector<std::string> Files;
+  /// The files obligations and calls refer to: their entities, whose
+  /// summaries have their paths (FilePath), by real path when it is known.
+  /// Unique. A file is one entity in the link unit, so the copies of an
+  /// entity merged by linking refer to the same entities for the same files.
+  std::vector<EntityId> Files;
 
   std::vector<Obligation> Obligations;
 
@@ -1194,6 +1226,10 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// keep its pointer fields valid (Mechanism::OwnerInvariant): where it is
   /// defined, for reports to locate what they credit it.
   std::optional<DeclarationLocation> OwnerInvariant;
+  /// Where copies of the class in other files are defined (see
+  /// mergeSummaries): at most one per file, sorted by file, none in the file
+  /// of OwnerInvariant. The whole-program step takes the first by path.
+  std::vector<DeclarationLocation> OwnerInvariantElsewhere;
 
   /// For a contributor that is a function with a body.
   std::optional<FunctionDefinition> Definition;
@@ -1208,6 +1244,10 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// The file the contributor is declared in (for a function, defined in),
   /// an index into Files.
   std::optional<unsigned> NameFile;
+  /// The files copies of the contributor are declared in besides NameFile
+  /// (see mergeSummaries), sorted. The whole-program step takes the first
+  /// by path.
+  std::vector<unsigned> NameFilesElsewhere;
   /// Whether the contributor, or a scope enclosing it, has internal linkage
   /// (a static function, an anonymous namespace): other translation units
   /// may have other entities of the same name, which only NameFile tells
@@ -1219,22 +1259,29 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// translation unit records once. It is not a contributor.
   std::optional<TranslationUnitFacts> TranslationUnit;
 
+  /// For the entity of a file only (FileEntityUSRPrefix), whose summary has
+  /// nothing else: the path of the file. It is not a contributor.
+  std::optional<std::string> FilePath;
+
   bool empty() const {
     return Obligations.empty() && Calls.empty() && AddressTaken.empty() &&
            Views.empty() && OpenNonNull.empty() && !OwnerInvariant &&
            !(Definition &&
              (Definition->Virtual || !Definition->Annotations.empty())) &&
-           !TranslationUnit;
+           !TranslationUnit && !FilePath;
   }
 
   bool operator==(const UnsafetyScoreEntitySummary &Other) const {
     return std::tie(Files, Obligations, Calls, AddressTaken, Views, OpenNonNull,
-                    OwnerInvariant, Definition, ReadableName, NameFile,
-                    Internal, TranslationUnit) ==
+                    OwnerInvariant, OwnerInvariantElsewhere, Definition,
+                    ReadableName, NameFile, NameFilesElsewhere, Internal,
+                    TranslationUnit, FilePath) ==
            std::tie(Other.Files, Other.Obligations, Other.Calls,
                     Other.AddressTaken, Other.Views, Other.OpenNonNull,
-                    Other.OwnerInvariant, Other.Definition, Other.ReadableName,
-                    Other.NameFile, Other.Internal, Other.TranslationUnit);
+                    Other.OwnerInvariant, Other.OwnerInvariantElsewhere,
+                    Other.Definition, Other.ReadableName, Other.NameFile,
+                    Other.NameFilesElsewhere, Other.Internal,
+                    Other.TranslationUnit, Other.FilePath);
   }
 };
 
@@ -1281,7 +1328,17 @@ std::optional<EntityId> mergeTrusts(Mechanism By, Mechanism IntoBy,
 /// declarations open to code outside the link unit and the parameters their
 /// definitions rely on, and the annotations of their definitions, each with
 /// the checks of the copies merged (mergeAnnotationCheck). The result is
-/// sorted, so it does not depend on the order of the merges.
+/// sorted, so it does not depend on the order of the merges. Files are
+/// ordered by their entities, whose ids depend on the order of linking, so
+/// where the copies of an entity are located in different files (the file
+/// it is named in, its definition, an annotated parameter, an owner class;
+/// only for the file it is named in or with an ODR violation), the merged
+/// summary keeps the first location in each file (by line, column and
+/// expansion) as a candidate (NameFilesElsewhere, FunctionDefinition::
+/// Elsewhere, CheckedAnnotation::AtElsewhere, OwnerInvariantElsewhere), and
+/// the whole-program step, which knows the paths, takes the first by path,
+/// line, column and expansion. Summaries of a file entity must have the
+/// same path: different paths are a hash collision, a fatal error.
 void mergeSummaries(UnsafetyScoreEntitySummary &Into,
                     const UnsafetyScoreEntitySummary &From);
 

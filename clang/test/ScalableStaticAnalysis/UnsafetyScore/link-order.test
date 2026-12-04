@@ -1,0 +1,142 @@
+// The copies of an inline function in several files are merged by the linker
+// without the paths of the files, so the report must not depend on the order
+// in which translation units are linked: where the copies are named and
+// defined is the first by path, line and column, as an allowlist entry's
+// file sees it.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{tu} =
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t %t/%{tu}.cpp \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore \
+// DEFINE:   --ssaf-compilation-unit-id=%{tu} --ssaf-tu-summary-file=%t/%{tu}.json
+// REDEFINE: %{tu} = a
+// RUN: %{extract}
+// REDEFINE: %{tu} = b
+// RUN: %{extract}
+// REDEFINE: %{tu} = c
+// RUN: %{extract}
+// REDEFINE: %{tu} = oa
+// RUN: %{extract}
+// REDEFINE: %{tu} = ob
+// RUN: %{extract}
+
+// DEFINE: %{lu} =
+// DEFINE: %{inputs} =
+// DEFINE: %{config} =
+// DEFINE: %{link} = clang-ssaf-linker %{inputs} -o %t/%{lu}.lu.json && \
+// DEFINE:   clang-ssaf-analyzer %t/%{lu}.lu.json -a UnsafetyScoreResult \
+// DEFINE:     -o %t/%{lu}.wpa.json && \
+// DEFINE:   clang-ssaf-unsafety-report %t/%{lu}.wpa.json --link-unit=lu \
+// DEFINE:     --config %t/%{config}.yaml --top=0 --text -o %t/%{lu}.txt && \
+// DEFINE:   clang-ssaf-unsafety-report %t/%{lu}.wpa.json --link-unit=lu \
+// DEFINE:     --config %t/%{config}.yaml --top=0 -o %t/%{lu}.json
+
+// Identical copies of `g` in x/h.h and y/h.h: `g` is in x/h.h, the first by
+// path, in every order, so only the entry for x/h.h matches it.
+// REDEFINE: %{config} = config-x
+// REDEFINE: %{lu} = abc-x
+// REDEFINE: %{inputs} = %t/a.json %t/b.json %t/c.json
+// RUN: %{link}
+// REDEFINE: %{lu} = bac-x
+// REDEFINE: %{inputs} = %t/b.json %t/a.json %t/c.json
+// RUN: %{link}
+// REDEFINE: %{lu} = cba-x
+// REDEFINE: %{inputs} = %t/c.json %t/b.json %t/a.json
+// RUN: %{link}
+// RUN: diff %t/abc-x.txt %t/bac-x.txt
+// RUN: diff %t/abc-x.txt %t/cba-x.txt
+// RUN: diff %t/abc-x.json %t/bac-x.json
+// RUN: diff %t/abc-x.json %t/cba-x.json
+// RUN: FileCheck %s --check-prefix=X --input-file=%t/abc-x.txt
+// X: Unsafety score: 2.000 points
+
+// REDEFINE: %{config} = config-y
+// REDEFINE: %{lu} = abc-y
+// REDEFINE: %{inputs} = %t/a.json %t/b.json %t/c.json
+// RUN: %{link} 2> %t/abc-y.err
+// REDEFINE: %{lu} = bac-y
+// REDEFINE: %{inputs} = %t/b.json %t/a.json %t/c.json
+// RUN: %{link} 2> %t/bac-y.err
+// RUN: diff %t/abc-y.txt %t/bac-y.txt
+// RUN: diff %t/abc-y.json %t/bac-y.json
+// RUN: FileCheck %s --check-prefix=Y --input-file=%t/abc-y.txt
+// RUN: FileCheck %s --check-prefix=Y-ERR --input-file=%t/bac-y.err
+// Y: Unsafety score: 6.000 points
+// Y-ERR: allowlist entry 'g @ y/h.h' (owner: o) matches no function or class of the link unit
+
+// An ODR violation: `f` is defined on different lines of oa.cpp and
+// ob.cpp. Its definition (where a fallback is charged) and the file it is
+// named in are oa.cpp's, the first by path, in either order.
+// REDEFINE: %{config} = config-odr
+// REDEFINE: %{lu} = odr1
+// REDEFINE: %{inputs} = %t/oa.json %t/ob.json
+// RUN: %{link} 2> /dev/null
+// REDEFINE: %{lu} = odr2
+// REDEFINE: %{inputs} = %t/ob.json %t/oa.json
+// RUN: %{link} 2> /dev/null
+// RUN: diff %t/odr1.txt %t/odr2.txt
+// RUN: diff %t/odr1.json %t/odr2.json
+// RUN: FileCheck %s --check-prefix=ODR --input-file=%t/odr1.json
+// RUN: FileCheck %s --check-prefix=ODR-TEXT --input-file=%t/odr1.txt
+// ODR:      "key": "f @ ob.cpp",
+// ODR-NEXT: "matched": false,
+// ODR-TEXT: Unsafety score: 8.000 points
+
+//--- x/h.h
+inline int g(int *p) { return *p + 1; }
+
+//--- y/h.h
+inline int g(int *p) { return *p + 1; }
+
+//--- a.cpp
+#include "x/h.h"
+int ua(int *q) { return g(q); }
+
+//--- b.cpp
+#include "y/h.h"
+int ub(int *q) { return g(q); }
+
+//--- c.cpp
+int ua(int *q);
+int uc(int *q) { return ua(q) + *q; }
+
+//--- oa.cpp
+inline int f(int *p) { return *p + 1; }
+int useA(int *q) { return f(q) + q[1]; }
+
+//--- ob.cpp
+
+
+inline int f(int *p) { return *p + 1; }
+int useB(int *q) { return f(q) + q[2]; }
+
+//--- config-x.yaml
+version: 1
+root: .
+allowlist:
+  - name: g
+    file: x/h.h
+    discharges: [ null, overflow ]
+    justification: j
+    owner: o
+
+//--- config-y.yaml
+version: 1
+root: .
+allowlist:
+  - name: g
+    file: y/h.h
+    discharges: [ null, overflow ]
+    justification: j
+    owner: o
+
+//--- config-odr.yaml
+version: 1
+root: .
+allowlist:
+  - name: f
+    file: ob.cpp
+    discharges: [ null, overflow ]
+    justification: j
+    owner: o
