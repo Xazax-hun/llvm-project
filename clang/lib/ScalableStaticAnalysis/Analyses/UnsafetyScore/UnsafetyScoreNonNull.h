@@ -27,7 +27,8 @@ class FunctionDecl;
 namespace ssaf {
 
 /// Maps each dereference charged a Null obligation (`*p`, `p->m`, `p[i]`,
-/// `p->*m`) to the pointer it dereferences, and each value charged one for
+/// `p->*m`, and `*p`, `p->m`, `p[i]` of a standard smart pointer) to the
+/// pointer (or smart pointer) it dereferences, and each value charged one for
 /// being converted to a pointer declared non-null to itself.
 using DereferenceSites = llvm::DenseMap<const Expr *, const Expr *>;
 
@@ -40,22 +41,31 @@ struct NonNullResults {
 
 /// Analyzes the body of \p FD, which may be null for code that is not in a
 /// function (e.g. the initializer of a global variable), to find:
-///  - the dereferences among \p Sites whose pointer is a local variable or
-///    parameter that is non-null on every path reaching them: it was
-///    compared against null, assigned a non-null value, or dereferenced at an
-///    earlier site (where it being null would already have been undefined);
+///  - the dereferences among \p Sites whose pointer is non-null on every
+///    path reaching them: it was compared against null (`p`, `p != nullptr`,
+///    `p.get()` for a smart pointer), assigned a non-null value, or
+///    dereferenced at an earlier site (where it being null would already
+///    have been undefined), and nothing since may have changed it. The
+///    pointer is a local variable or parameter, a global or static
+///    variable, or a chain of fields of one or of `this` (`this->m`,
+///    `p->a->b`, `r.a`); see UnsafetyScoreNonNull.cpp for what may change
+///    each;
 ///  - the expressions among \p Values that are non-null wherever they are
-///    evaluated: such a variable, or a value that is never null, as `&x`,
+///    evaluated: such a pointer, or a value that is never null, as `&x`,
 ///    `this`, an array or a function, or a non-placement `new`, or one
 ///    \p IsDeclaredNonNull accepts (whose type says so). The body is only
-///    analyzed if a dereference or value depends on a variable it tracks.
+///    analyzed if a dereference or value depends on a pointer it tracks.
 /// A site that converts a variable to a pointer declared non-null makes it
 /// non-null after it, as a dereference does: had it been null, that
-/// obligation would have been violated.
+/// obligation would have been violated. \p StrictAliasing is whether code
+/// generation assumes the strict aliasing rules (no -fno-strict-aliasing),
+/// under which a store of an `int`, say, does not change a pointer.
+/// The analysis is sound for programs without data races.
 NonNullResults
 analyzeNonNull(const FunctionDecl *FD, const DereferenceSites &Sites,
                llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx,
-               llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull);
+               llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull,
+               bool StrictAliasing);
 
 /// \returns whether \p E designates (part of) a weak declaration, whose
 /// address may be null: `w`, `w.m`, `w.a[i]`.

@@ -33,6 +33,7 @@
 #include "clang/AST/TypeLoc.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/Basic/Builtins.h"
+#include "clang/Basic/CodeGenOptions.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Lex/HeaderSearch.h"
@@ -1161,11 +1162,11 @@ public:
       SaferCppModel &SaferCpp, SystemCodeScanner &System,
       NullabilityModel &Nullability, IndirectionCounter &Indirection,
       llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity,
-      UnsafetyScoreEntitySummary &Out)
+      bool StrictAliasing, UnsafetyScoreEntitySummary &Out)
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
         SafeBuffers(SafeBuffers), Lifetimes(Lifetimes), SaferCpp(SaferCpp),
         System(System), Nullability(Nullability), Indirection(Indirection),
-        AddEntity(AddEntity), Out(Out) {
+        AddEntity(AddEntity), StrictAliasing(StrictAliasing), Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
   }
@@ -1333,20 +1334,26 @@ public:
     // on all of them (those the analysis may have used).
     std::vector<EntityId> Assumed;
     auto RelyOn = [&](const Expr *E) { return declaredNonNull(E, Assumed); };
-    NonNullResults Relying = analyzeNonNull(FD, Sites, Values, Ctx, RelyOn);
+    NonNullResults Relying =
+        analyzeNonNull(FD, Sites, Values, Ctx, RelyOn, StrictAliasing);
     Assumed = sortUnique(std::move(Assumed));
     NonNullResults NonNull =
-        Assumed.empty()
-            ? Relying
-            : analyzeNonNull(FD, Sites, Values, Ctx, [this](const Expr *E) {
-                return Nullability.isDeclaredNonNull(E);
-              });
+        Assumed.empty() ? Relying
+                        : analyzeNonNull(
+                              FD, Sites, Values, Ctx,
+                              [this](const Expr *E) {
+                                return Nullability.isDeclaredNonNull(E);
+                              },
+                              StrictAliasing);
     for (auto [Site, Pointer, Index] : NullObligations) {
       Obligation &O = Out.Obligations[Index];
       if (NonNull.Dereferences.contains(Site) ||
           NonNull.Values.contains(Pointer)) {
+        // A check wins over the owner invariant, and over the hardening of a
+        // smart pointer.
         O.By = Mechanism::KnownNonNull;
         O.Assumes.clear();
+        O.Trusts.reset();
       } else if (O.By == Mechanism::None && !Assumed.empty() &&
                  (Relying.Dereferences.contains(Site) ||
                   Relying.Values.contains(Pointer))) {
@@ -2891,7 +2898,14 @@ private:
           Library.stopsOnViolation(Pre.Callee))
         By = Mechanism::Hardening;
       if (Pre.Category != ObligationCategory::Bounds) {
-        add(Pre.Category, Loc, By);
+        // A null check of a smart pointer discharges the Null obligation of
+        // its dereference, as one of a raw pointer does.
+        if (add(Pre.Category, Loc, By) &&
+            Pre.Category == ObligationCategory::Null)
+          if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(E);
+              Op && Op->getNumArgs() >= 1)
+            NullObligations.push_back(
+                {E, Op->getArg(0), Out.Obligations.size() - 1});
         continue;
       }
       addBounds(E, Loc, By);
@@ -5728,6 +5742,8 @@ private:
   NullabilityModel &Nullability;
   IndirectionCounter &Indirection;
   llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity;
+  /// Whether code generation assumes the strict aliasing rules.
+  bool StrictAliasing;
   UnsafetyScoreEntitySummary &Out;
   const NamedDecl *Root = nullptr;
   /// How the contributor sees the declarations it uses (see
@@ -5867,6 +5883,9 @@ private:
           PP->getHeaderSearchInfo().getHeaderSearchOpts(), SM.getFileManager());
     SystemRoots Roots(SM, std::move(Derived), getOptions().UnsafetySystemRoots);
     TrapOracle Traps(Ctx, SummaryBuilder.getCodeGenOptions());
+    // Without code generation options, clang's default.
+    const CodeGenOptions *CodeGenOpts = SummaryBuilder.getCodeGenOptions();
+    bool StrictAliasing = !CodeGenOpts || !CodeGenOpts->RelaxedAliasing;
     LibraryChecks Library(Ctx, Roots);
     SafeBuffersModel SafeBuffers(Ctx, SummaryBuilder.getPreprocessor());
     LifetimeSafetyModel Lifetimes(Ctx);
@@ -5898,7 +5917,7 @@ private:
       auto AddEntity = [this](const NamedDecl *D) { return addEntity(D); };
       ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers, Lifetimes,
                                     SaferCpp, System, Nullability, Indirection,
-                                    AddEntity, *Summary);
+                                    AddEntity, StrictAliasing, *Summary);
       for (const NamedDecl *D : Decls)
         Collector.collect(D);
       Collector.finish();

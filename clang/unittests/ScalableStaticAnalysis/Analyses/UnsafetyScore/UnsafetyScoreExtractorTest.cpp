@@ -1297,8 +1297,8 @@ extern int weak __attribute__((weak));
 void *operator new(unsigned long, void *p) noexcept;
 void soundness(int *p, int *q, int *r, S *s, int *volatile v, void *buf) {
   static int *st;
-  if (!st)
-    abort();
+  if (!st) abort();
+  use(nullptr, 0);
   *st = 1;
   switch (p != nullptr) {
   case false:
@@ -1324,6 +1324,368 @@ void soundness(int *p, int *q, int *r, S *s, int *volatile v, void *buf) {
   // None of these pointers is known to be non-null where it is dereferenced.
   for (const std::string &O : obligationsOf("soundness"))
     EXPECT_THAT(O, testing::Not(testing::HasSubstr("known-non-null")));
+}
+
+/// \returns the Null obligations among \p Obligations.
+static std::vector<std::string>
+nullObligations(std::vector<std::string> Obligations) {
+  llvm::erase_if(Obligations, [](const std::string &O) {
+    return !StringRef(O).starts_with("null");
+  });
+  return Obligations;
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullChecksOfFieldsAndGlobals) {
+  extract(R"cpp(
+struct Node { int v; Node *next; void f(); };
+Node *g;
+struct Holder {
+  Node *m;
+  int member() { return m ? m->v : 0; }
+  int viaThis() { return this->m ? this->m->v : 0; }
+  int paren() { return (*this).m ? m->v : 0; }
+  int call() { if (!m) return 0; m->f(); return m->v; }
+};
+int fields(Node *pp, Node &pr, Node s) {
+  int r = 0;
+  if (pp->next) r += pp->next->v;
+  if (pr.next) r += pr.next->v;
+  if (s.next) r += s.next->v;
+  if (g) r += g->v;
+  if (pp->next->next) r += pp->next->next->v;
+  return r;
+}
+)cpp");
+  EXPECT_THAT(nullObligations(obligationsOf("Holder::member")),
+              ElementsAre("null@6:30=known-non-null"));
+  EXPECT_THAT(nullObligations(obligationsOf("Holder::viaThis")),
+              ElementsAre("null@7:43=known-non-null"));
+  EXPECT_THAT(nullObligations(obligationsOf("Holder::paren")),
+              ElementsAre("null@8:37=known-non-null"));
+  // The member function `m->f()` calls may change `m`.
+  EXPECT_THAT(nullObligations(obligationsOf("Holder::call")),
+              ElementsAre("null@9:35=known-non-null", "null@9:50"));
+  // Through a pointer or reference parameter, of a parameter passed by
+  // value, a global; a field of a field.
+  EXPECT_THAT(nullObligations(obligationsOf("fields")),
+              UnorderedElementsAre(
+                  "null@13:9", "null@13:24=known-non-null",
+                  "null@13:30=known-non-null", "null@14:28=known-non-null",
+                  "null@15:26=known-non-null", "null@16:16=known-non-null",
+                  "null@17:9=known-non-null", "null@17:15",
+                  "null@17:30=known-non-null", "null@17:36=known-non-null",
+                  "null@17:42=known-non-null"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullChecksOfFieldsAreForgottenWhenWritten) {
+  extract(R"cpp(
+struct Node { int v; Node *next; };
+struct Other { Node *link; };
+void touch();
+int pure(int) __attribute__((const));
+Node *g;
+int written(Node *pp, Node *q, Other *o, Node **alias, int *ip) {
+  int r = 0;
+  if (pp->next) { touch(); r += pp->next->v; }
+  if (pp->next) { q->next = q; r += pp->next->v; }
+  if (pp->next) { o->link = q; r += pp->next->v; }
+  if (pp->next) { *alias = q; r += pp->next->v; }
+  if (pp->next) { *ip = 1; q->v = 2; r += pure(r) + pp->next->v; }
+  if (g) { touch(); r += g->v; }
+  if (g) { *alias = q; r += g->v; }
+  if (g) { q->next = q; r += g->v; }
+  if (pp->next) { pp = q; r += pp->next->v; }
+  return r;
+}
+int escaped(Node *pp) {
+  Node **e = &pp->next;
+  if (!pp->next)
+    return 0;
+  *e = nullptr;
+  return pp->next->v;
+}
+)cpp");
+  // A call, a store to a field of the same type (of any class) or through a
+  // pointer, and reassigning the base forget the check of `pp->next`; a
+  // store of an `int` and a call of a `const` function do not. A store to a
+  // field does not change a variable.
+  std::vector<std::string> Credited;
+  for (const std::string &O : nullObligations(obligationsOf("written")))
+    if (StringRef(O).ends_with("=known-non-null"))
+      Credited.push_back(O);
+  EXPECT_THAT(Credited,
+              UnorderedElementsAre(
+                  // The bases `pp->`, known since the first condition.
+                  "null@9:35=known-non-null", "null@10:9=known-non-null",
+                  "null@10:39=known-non-null", "null@11:9=known-non-null",
+                  "null@11:39=known-non-null", "null@12:9=known-non-null",
+                  "null@12:38=known-non-null", "null@13:9=known-non-null",
+                  "null@17:9=known-non-null",
+                  // `pp->next->`.
+                  "null@13:55=known-non-null", "null@13:61=known-non-null",
+                  // `g->` after `q->next = q`.
+                  "null@16:31=known-non-null"));
+  // Its address was taken before the check, and a store through it changed
+  // it.
+  EXPECT_THAT(nullObligations(obligationsOf("escaped")),
+              UnorderedElementsAre("null@21:17", "null@22:10=known-non-null",
+                                   "null@24:3=known-non-null",
+                                   "null@25:12=known-non-null", "null@25:18"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullChecksOfFieldsSoundness) {
+  extract(R"cpp(
+struct Node { int v; Node *next; };
+struct Guard { ~Guard(); };
+union U { Node *p; long i; };
+struct V { Node *volatile p; };
+void touch();
+Node *volatile vg;
+int soundness(Node *pp, U *u, Node *&ref, Node *q, V *vp) {
+  int r = 0;
+  if (pp->next) { { Guard g; } r += pp->next->v; }
+  if (u->p) { u->i = 0; r += u->p->v; }
+  if (ref) { q->next = q; r += ref->v; }
+  if (vg) r += vg->v;
+  if (vp->p) r += vp->p->v;
+  if (pp->next) r += (touch(), pp->next->v);
+  if (pp->next) { asm(""); r += pp->next->v; }
+  if (pp->next) { Guard{}; r += pp->next->v; }
+  return r;
+}
+int lambda(Node *pp) {
+  if (pp->next) { [&] { pp->next = nullptr; }(); return pp->next->v; }
+  return 0;
+}
+)cpp");
+  // A destructor, a union member, a store to a pointer a reference may
+  // designate, volatile pointers, a call within an expression, inline
+  // assembly, a temporary's destructor, a lambda call: only the bases (`pp->`,
+  // `u->`, `vp->`), parameters nothing changes, are known to be non-null.
+  std::vector<std::string> Credited;
+  for (const std::string &O : nullObligations(obligationsOf("soundness")))
+    if (StringRef(O).ends_with("=known-non-null"))
+      Credited.push_back(O);
+  EXPECT_THAT(Credited,
+              UnorderedElementsAre(
+                  "null@10:39=known-non-null", "null@11:16=known-non-null",
+                  "null@11:31=known-non-null", "null@14:21=known-non-null",
+                  "null@15:9=known-non-null", "null@15:34=known-non-null",
+                  "null@16:9=known-non-null", "null@16:35=known-non-null",
+                  "null@17:9=known-non-null", "null@17:35=known-non-null"));
+  for (const std::string &O : nullObligations(obligationsOf("lambda")))
+    EXPECT_THAT(O, testing::Not(testing::HasSubstr("known-non-null")));
+}
+
+TEST_F(UnsafetyScoreExtractorTest,
+       NullChecksForgetStoresThroughReferenceFields) {
+  extract(R"cpp(
+struct S { int *p; };
+struct R { int *&r; };
+struct I { int &i; };
+int *g;
+int e1(S &s, R &o) { if (s.p) { o.r = nullptr; return *s.p; } return 0; }
+int e2(R &o) { if (g) { o.r = nullptr; return *g; } return 0; }
+int e3(S *s, R *o) { if (s->p) { o->r = nullptr; return *s->p; } return 0; }
+int ints(S &s, I &o) { if (s.p) { o.i = 0; return *s.p; } return 0; }
+)cpp");
+  // A reference field may designate any pointer; but an `int` is no pointer.
+  EXPECT_THAT(nullObligations(obligationsOf("e1")), ElementsAre("null@6:55"));
+  EXPECT_THAT(nullObligations(obligationsOf("e2")), ElementsAre("null@7:47"));
+  EXPECT_THAT(nullObligations(obligationsOf("e3")),
+              UnorderedElementsAre("null@8:27", "null@8:35", "null@8:57",
+                                   "null@8:59=known-non-null"));
+  EXPECT_THAT(nullObligations(obligationsOf("ints")),
+              ElementsAre("null@9:51=known-non-null"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullChecksForgetAtomicAndVolatileAccesses) {
+  AST = tooling::buildASTFromCodeWithArgs(
+      R"c(
+struct S { int *p; };
+int *g;
+_Atomic int flag, ack;
+volatile int vflag;
+int f1(void) { if (g) { flag = 1; while (!ack) {} return *g; } return 0; }
+int f2(struct S *s) { if (s->p) { flag = 1; while (!ack) {} return *s->p; } return 0; }
+int f4(void) { if (g) { ++flag; return *g; } return 0; }
+int load(void) { if (g) { while (!ack) {} return *g; } return 0; }
+int v1(void) { if (g) { vflag = 1; return *g; } return 0; }
+int v2(void) { if (g) { while (!vflag) {} return *g; } return 0; }
+int dmb(void) { if (g) { __builtin_arm_dmb(11); return *g; } return 0; }
+int fetch(void) { if (g) { __builtin_prefetch(g); return *g; } return 0; }
+int plain(int *ip) { if (g) { *ip = 1; return *g + __builtin_expect(*ip, 1); } return 0; }
+)c",
+      {"-std=c11", "--target=aarch64-apple-macos"}, "input.c");
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  // Another thread may have changed the pointers before an atomic access (the
+  // analysis is sound for programs without data races), a device or a
+  // handler before a volatile one; a barrier and a builtin called for its
+  // effect may matter too. Only the base `s->` of f2 is known.
+  for (StringRef F : {"f1", "f4", "load", "v1", "v2", "dmb", "fetch"})
+    for (const std::string &O : nullObligations(obligationsOf(F)))
+      EXPECT_THAT(O, testing::Not(testing::HasSubstr("known-non-null"))) << F;
+  EXPECT_THAT(nullObligations(obligationsOf("f2")),
+              UnorderedElementsAre("null@7:28", "null@7:68",
+                                   "null@7:70=known-non-null"));
+  EXPECT_THAT(nullObligations(obligationsOf("plain")),
+              UnorderedElementsAre("null@14:31", "null@14:47=known-non-null",
+                                   "null@14:69=known-non-null"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullChecksWithoutStrictAliasing) {
+  CodeGenOpts.RelaxedAliasing = true;
+  compiled();
+  extract(R"cpp(
+struct S { int *p; };
+struct W { void *v; };
+int *g;
+int t4(S *s) { if (s->p) { *(long *)&s->p = 0; return *s->p; } return 0; }
+int t17(int *ip) { if (g) { *ip = 0; return *g; } return 0; }
+int t19(S *s, W *w) { if (s->p) { w->v = nullptr; return *s->p; } return 0; }
+long l;
+int scalar() { if (g) { l = 0; return *g; } return 0; }
+)cpp");
+  // With -fno-strict-aliasing, a store of any type may change a pointer: only
+  // the bases `s->` are known.
+  EXPECT_THAT(nullObligations(obligationsOf("t4")),
+              UnorderedElementsAre("null@5:21", "null@5:28",
+                                   "null@5:39=known-non-null", "null@5:55",
+                                   "null@5:57=known-non-null"));
+  EXPECT_THAT(nullObligations(obligationsOf("t17")),
+              UnorderedElementsAre("null@6:29", "null@6:45"));
+  EXPECT_THAT(nullObligations(obligationsOf("t19")),
+              UnorderedElementsAre("null@7:28", "null@7:36", "null@7:58",
+                                   "null@7:60=known-non-null"));
+  EXPECT_THAT(nullObligations(obligationsOf("scalar")),
+              ElementsAre("null@9:39"));
+}
+
+constexpr StringRef SmartPointers = R"cpp(
+namespace std {
+template <class T> struct unique_ptr {
+  T *p;
+  T &operator*() const;
+  T *operator->() const;
+  T *get() const;
+  explicit operator bool() const;
+  void reset();
+  unique_ptr &operator=(unique_ptr &&);
+};
+template <class T> bool operator==(const unique_ptr<T> &, decltype(nullptr));
+template <class T> struct shared_ptr {
+  T *p;
+  T &operator*() const;
+  T *operator->() const;
+  explicit operator bool() const;
+};
+template <class T> T &&move(T &t) { return static_cast<T &&>(t); }
+} // namespace std
+)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, NullChecksOfSmartPointers) {
+  extract((SmartPointers + R"cpp(
+struct S { int v; void f(); };
+std::unique_ptr<S> gu;
+struct H {
+  std::unique_ptr<S> m;
+  int member() { return m ? m->v : 0; }
+};
+int smart(std::unique_ptr<S> &r, std::shared_ptr<S> sp) {
+  std::unique_ptr<S> l;
+  int x = 0;
+  if (l) x += l->v;
+  if (!r) return 0;
+  x += (*r).v;
+  if (r.get()) x += r->v;
+  if (gu != nullptr) x += gu->v;
+  if (sp) { sp->f(); x += sp->v; }
+  if (l.get() != nullptr) { l->f(); x += l->v; }
+  return x;
+}
+)cpp")
+              .str());
+  EXPECT_THAT(nullObligations(obligationsOf("H::member")),
+              ElementsAre("null@26:30=known-non-null"));
+  // `sp`, a parameter, and `l`, a local, nothing else may change: a call does
+  // not forget them.
+  EXPECT_THAT(nullObligations(obligationsOf("smart")),
+              UnorderedElementsAre(
+                  "null@31:16=known-non-null", "null@33:9=known-non-null",
+                  "null@34:22=known-non-null", "null@35:29=known-non-null",
+                  "null@36:15=known-non-null", "null@36:29=known-non-null",
+                  "null@37:30=known-non-null", "null@37:43=known-non-null"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullChecksOfFancyPointersAreNotFollowed) {
+  extract(R"cpp(
+namespace std {
+template <class T> struct default_delete { using pointer = T *; };
+template <class T, class D = default_delete<T>> struct unique_ptr {
+  using pointer = typename D::pointer;
+  pointer p;
+  T &operator*() const;
+  explicit operator bool() const;
+};
+} // namespace std
+struct Handle { int *raw; explicit operator bool() const; };
+struct HandleDelete { using pointer = Handle; };
+int fancy(std::unique_ptr<int> a, std::unique_ptr<int, HandleDelete> b) {
+  return (a ? *a : 0) + (b ? *b : 0);
+}
+)cpp");
+  // The operations of a pointer the deleter names may run any code.
+  EXPECT_THAT(nullObligations(obligationsOf("fancy")),
+              UnorderedElementsAre("null@14:15=known-non-null", "null@14:30"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullChecksOfSmartPointersAreForgotten) {
+  extract((SmartPointers + R"cpp(
+struct S { int v; };
+void touch();
+void take(std::unique_ptr<S> &);
+std::unique_ptr<S> gu;
+int forgotten(std::unique_ptr<S> &r, std::unique_ptr<S> &other) {
+  std::unique_ptr<S> l, m, n;
+  int x = 0;
+  if (l) { l.reset(); x += l->v; }
+  if (m) { m = std::move(other); x += m->v; }
+  if (n) { take(n); x += n->v; }
+  if (r) { touch(); x += r->v; }
+  if (gu) { other.reset(); x += gu->v; }
+  return x;
+}
+)cpp")
+              .str());
+  for (const std::string &O : nullObligations(obligationsOf("forgotten")))
+    EXPECT_THAT(O, testing::Not(testing::HasSubstr("known-non-null")));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullChecksOfOwnedFieldsWin) {
+  extract(R"cpp(
+struct [[gsl::Owner]] Box {
+  int *p;
+  int checked() { return p ? *p : 0; }
+  int unchecked() { return *p; }
+};
+)cpp");
+  // The check discharges the Null obligation; the class still vouches for
+  // the lifetime.
+  EXPECT_THAT(obligationsOf("Box::checked"),
+              UnorderedElementsAre("null@4:30=known-non-null",
+                                   "lifetime@4:30=owner-invariant"));
+  EXPECT_THAT(obligationsOf("Box::unchecked"),
+              UnorderedElementsAre("null@5:28=owner-invariant",
+                                   "lifetime@5:28=owner-invariant"));
+  // Only what the class discharges trusts it.
+  const UnsafetyScoreEntitySummary *Checked =
+      summaryOf(declNamed("Box::checked"));
+  ASSERT_TRUE(Checked);
+  for (const Obligation &O : Checked->Obligations)
+    EXPECT_EQ(O.Trusts.has_value(), O.By == Mechanism::OwnerInvariant);
 }
 
 TEST_F(UnsafetyScoreExtractorTest, AddressOfDereferenceInC) {
@@ -1907,12 +2269,13 @@ struct UnsafetyScoreLibraryTest : UnsafetyScoreExtractorTest {
 
 TEST_F(UnsafetyScoreLibraryTest, UncheckedLibrary) {
   // `at` throws instead. Only the constant index into `std::array` is known
-  // to be within bounds.
-  EXPECT_THAT(library(), UnorderedElementsAre(
-                             "bounds@7:23", "bounds@8:13", "bounds@8:19",
-                             "bounds@8:42", "bounds@8:49=constant-index",
-                             "bounds@8:56", "precondition@8:61",
-                             "precondition@8:70", "null@9:11", "null@9:20"));
+  // to be within bounds. Dereferencing `u` makes it known to be non-null.
+  EXPECT_THAT(library(),
+              UnorderedElementsAre("bounds@7:23", "bounds@8:13", "bounds@8:19",
+                                   "bounds@8:42", "bounds@8:49=constant-index",
+                                   "bounds@8:56", "precondition@8:61",
+                                   "precondition@8:70", "null@9:11",
+                                   "null@9:20=known-non-null"));
 }
 
 TEST_F(UnsafetyScoreLibraryTest, CheckingLibraryTraps) {
@@ -1924,7 +2287,7 @@ TEST_F(UnsafetyScoreLibraryTest, CheckingLibraryTraps) {
                   "bounds@8:19=hardening", "bounds@8:42=hardening",
                   "bounds@8:49=constant-index", "bounds@8:56=hardening",
                   "precondition@8:61=hardening", "precondition@8:70=hardening",
-                  "null@9:11", "null@9:20"));
+                  "null@9:11", "null@9:20=known-non-null"));
 }
 
 TEST_F(UnsafetyScoreLibraryTest, ObservingLibraryDoesNotTrap) {
@@ -4054,13 +4417,14 @@ static int refs(int *q) {
 )cpp",
           {"-std=c++20", "-Wno-everything"});
   // Binding a reference to a pointer declared non-null converts, as
-  // initializing one does.
+  // initializing one does; `q` is known to be non-null after that.
   EXPECT_THAT(obligationsOf("bad"), ElementsAre("null@6:44"));
   EXPECT_THAT(obligationsOf("refs"),
-              UnorderedElementsAre(
-                  "null@8:28", "null@9:7", "null@10:23=declared-non-null",
-                  "lifetime@10:10=opaque:0", "overflow@10:13", "lifetime@10:15",
-                  "overflow@10:21", "lifetime@10:23=opaque:0"));
+              UnorderedElementsAre("null@8:28", "null@9:7=known-non-null",
+                                   "null@10:23=declared-non-null",
+                                   "lifetime@10:10=opaque:0", "overflow@10:13",
+                                   "lifetime@10:15", "overflow@10:21",
+                                   "lifetime@10:23=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NonNullInAnonymousStructs) {

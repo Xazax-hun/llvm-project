@@ -1,0 +1,167 @@
+// A null check discharges the Null obligation of the dereferences it
+// protects not only for local pointers, but also for fields (`m`,
+// `this->m`, `p->a`, `r.a`), globals and standard smart pointers, as long as
+// nothing that may change the pointer comes between: a call, a store that
+// may overlap it, reassigning what holds it, resetting or assigning the
+// smart pointer. The owner invariant still vouches for the lifetime of what
+// an owner's checked field points to.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -I %t/sys \
+// RUN:   --ssaf-unsafety-system-root=%t/sys \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore %t/a.cpp \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-format --encoding --pretty %t/a.json -o %t/a.pretty.json
+// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.pretty.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/a.lu.json
+// RUN: clang-ssaf-analyzer %t/a.lu.json --pretty -o %t/a.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/a.wpa.json --text -o %t/a.txt
+// RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/a.txt
+
+// Under the strict aliasing rules a store of a `long` changes no pointer; with
+// -fno-strict-aliasing it may, and only the base `p->` stays known.
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore %t/b.cpp \
+// RUN:   --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/strict.json
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -relaxed-aliasing \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore %t/b.cpp \
+// RUN:   --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/relaxed.json
+// RUN: clang-ssaf-format --encoding --pretty %t/strict.json -o %t/strict.pretty.json
+// RUN: clang-ssaf-format --encoding --pretty %t/relaxed.json -o %t/relaxed.pretty.json
+// RUN: grep -c known-non-null %t/strict.pretty.json | FileCheck %s --check-prefix=STRICT
+// RUN: grep -c known-non-null %t/relaxed.pretty.json | FileCheck %s --check-prefix=RELAXED
+// STRICT: 2
+// RELAXED: 1
+
+// SUMMARY:      "name": "Holder::checked",
+// SUMMARY-NEXT: "name_file": 0,
+// SUMMARY-NEXT: "obligations": [
+// SUMMARY-NEXT:   {
+// SUMMARY-NEXT:     "by": "known-non-null",
+// SUMMARY-NEXT:     "category": "null",
+// SUMMARY-NEXT:     "column": 31,
+// SUMMARY-NEXT:     "line": 7
+// SUMMARY-NEXT:   },
+// SUMMARY-NEXT:   {
+// SUMMARY-NEXT:     "by": "owner-invariant",
+// SUMMARY-NEXT:     "category": "lifetime",
+
+// The call may change `m`.
+// SUMMARY:      "name": "Holder::called",
+// SUMMARY-NEXT: "name_file": 0,
+// SUMMARY-NEXT: "obligations": [
+// SUMMARY-NEXT:   {
+// SUMMARY-NEXT:     "by": "owner-invariant",
+// SUMMARY-NEXT:     "categories": [
+// SUMMARY-NEXT:       "null",
+// SUMMARY-NEXT:       "lifetime"
+// SUMMARY-NEXT:     ],
+// SUMMARY-NEXT:     "column": 53,
+// SUMMARY-NEXT:     "line": 8
+
+// SUMMARY:      "name": "Holder::smart",
+// SUMMARY-NEXT: "name_file": 0,
+// SUMMARY-NEXT: "obligations": [
+// SUMMARY-NEXT:   {
+// SUMMARY-NEXT:     "by": "known-non-null",
+// SUMMARY-NEXT:     "category": "null",
+// SUMMARY-NEXT:     "column": 43,
+// SUMMARY-NEXT:     "line": 9
+
+// Resetting the smart pointer forgets the check.
+// SUMMARY:      "name": "Holder::reset",
+// SUMMARY-NEXT: "name_file": 0,
+// SUMMARY-NEXT: "obligations": [
+// SUMMARY-NEXT:   {
+// SUMMARY-NEXT:     "category": "null",
+// SUMMARY-NEXT:     "column": 54,
+// SUMMARY-NEXT:     "line": 10
+
+// SUMMARY:      "name": "fields",
+// SUMMARY-NEXT: "name_file": 0,
+// SUMMARY-NEXT: "obligations": [
+// `p->` in the condition, then `p->`, `p->next->` and `r.next->` after it.
+// SUMMARY-NEXT:   {
+// SUMMARY-NEXT:     "category": "null",
+// SUMMARY-NEXT:     "column": 8,
+// SUMMARY-NEXT:     "line": 15
+// SUMMARY:          "by": "known-non-null",
+// SUMMARY-NEXT:     "category": "null",
+// SUMMARY-NEXT:     "column": 22,
+// SUMMARY-NEXT:     "line": 15
+// SUMMARY:          "by": "known-non-null",
+// SUMMARY-NEXT:     "category": "null",
+// SUMMARY-NEXT:     "column": 28,
+// SUMMARY-NEXT:     "line": 15
+// SUMMARY:          "by": "known-non-null",
+// SUMMARY-NEXT:     "category": "null",
+// SUMMARY-NEXT:     "column": 26,
+// SUMMARY-NEXT:     "line": 16
+// SUMMARY:          "by": "known-non-null",
+// SUMMARY-NEXT:     "category": "null",
+// SUMMARY-NEXT:     "column": 8,
+// SUMMARY-NEXT:     "line": 17
+// SUMMARY:          "by": "known-non-null",
+// SUMMARY-NEXT:     "category": "null",
+// SUMMARY-NEXT:     "column": 42,
+// SUMMARY-NEXT:     "line": 17
+// The store through `alias` may change `p->next`.
+// SUMMARY:          "category": "null",
+// SUMMARY-NEXT:     "column": 48,
+// SUMMARY-NEXT:     "line": 17
+
+// SUMMARY:      "name": "global",
+// SUMMARY-NEXT: "name_file": 0,
+// SUMMARY-NEXT: "obligations": [
+// SUMMARY-NEXT:   {
+// SUMMARY-NEXT:     "by": "known-non-null",
+// SUMMARY-NEXT:     "category": "null",
+// SUMMARY-NEXT:     "column": 28,
+// SUMMARY-NEXT:     "line": 20
+
+// TEXT:      null 4.000 (4 unsafe)
+// TEXT-NEXT:   discharged:known-non-null 8 credit 8.000
+// TEXT-NEXT:   discharged:owner-invariant 1 credit 1.000
+// TEXT-NEXT:   unsafe 4
+
+//--- sys/memory.h
+namespace std {
+template <class T> struct unique_ptr {
+  T *p;
+  T &operator*() const { return *p; }
+  T *operator->() const { return p; }
+  explicit operator bool() const { return p; }
+  void reset() { p = nullptr; }
+};
+} // namespace std
+
+//--- a.cpp
+#include <memory.h>
+struct Node { int v; Node *next; };
+void touch();
+Node *g;
+struct [[gsl::Owner]] Holder {
+  Node *m;
+  int checked() { return m ? m->v : 0; }
+  int called() { if (!m) return 0; touch(); return m->v; }
+  int smart() { if (!u) return 0; return u->v; }
+  int reset() { if (!u) return 0; u.reset(); return u->v; }
+  std::unique_ptr<Node> u;
+};
+int fields(Node *p, Node &r, Node **alias) {
+  int x = 0;
+  if (p->next) x += p->next->v;
+  if (r.next) x += r.next->v;
+  if (p->next) { *alias = nullptr; x += p->next->v; }
+  return x;
+}
+int global() { return g ? g->v : 0; }
+
+//--- b.cpp
+struct Node { int v; Node *next; };
+int stores(Node *p, long *l) {
+  if (p->next) { *l = 0; return p->next->v; }
+  return 0;
+}
