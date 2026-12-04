@@ -699,6 +699,45 @@ TEST_F(UnsafetyScoreAnalysisTest, CallsReachingNoDefinitionChargeArguments) {
                "call@50#0 [lifetime=1]", "indirect-call@30"}));
 }
 
+TEST_F(UnsafetyScoreAnalysisTest,
+       AnnotationsOutsideTheLinkUnitWhereUnresolved) {
+  // An escape a call records in case the link unit does not define the
+  // callee, decided by the callee's `noescape`, trusted unchecked.
+  auto Trusting = [&](llvm::StringRef Fn, unsigned Line, llvm::StringRef Decl) {
+    Obligation O{Escape, 0, Line, 5};
+    O.Ordinal = UnresolvedOrdinalBase;
+    O.By = Mechanism::UncheckedAnnotation;
+    O.Trusts = entity(Decl);
+    summary(Fn).TrustedDeclarations.push_back(
+        {entity(Decl), Decl.str(), false, {0, Line + 100, 6, 0}});
+    return std::vector<Obligation>{O};
+  };
+  // Credited where nothing defines `ext`; two callers see it declared in
+  // two places, the first of which locates it.
+  call("a", "ext", 10).IfUnresolved = Trusting("a", 10, "ext");
+  call("b", "ext", 5).IfUnresolved = Trusting("b", 5, "ext");
+  // `lib` is defined: what it exports applies (its own annotation is
+  // checked, or not, as any of the link unit), and nothing is credited.
+  exported("lib", Escape, 1, 0);
+  call("a", "lib", 20).IfUnresolved = Trusting("a", 20, "lib");
+  // Trusting a declaration no summary locates decides nothing.
+  body("a", Escape, 30, Mechanism::UncheckedAnnotation).Trusts =
+      entity("nowhere");
+  EXPECT_EQ(charges(),
+            (Charges{"body:escape@5:5.1073741824=unchecked-annotation",
+                     "body:escape@10:5.1073741824=unchecked-annotation",
+                     "body:escape@30", "call@20#0 [escape=1]"}));
+  const ChargedEntity *Ext = R.getEntity(entity("ext"));
+  ASSERT_TRUE(Ext);
+  EXPECT_EQ(Ext->Name, "ext");
+  ASSERT_TRUE(Ext->TrustedAt);
+  EXPECT_EQ(Ext->TrustedAt->Line, 105u);
+  const ChargedEntity *Lib = R.getEntity(entity("lib"));
+  ASSERT_TRUE(Lib);
+  EXPECT_FALSE(Lib->TrustedAt);
+  EXPECT_FALSE(R.getEntity(entity("nowhere")));
+}
+
 TEST_F(UnsafetyScoreAnalysisTest, MemberPointerTakesTheFamily) {
   virtualMethod("B::get");
   virtualMethod("D::get", {"B::get"});

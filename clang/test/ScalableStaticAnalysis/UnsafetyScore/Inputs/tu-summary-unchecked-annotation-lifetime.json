@@ -1,0 +1,96 @@
+{
+  "data": [
+    {
+      "summary_data": [
+        {
+          "entity_id": 1,
+          "entity_summary": {
+            "files": [
+              {
+                "@": 2
+              }
+            ],
+            "obligations": [
+              {
+                "by": "unchecked-annotation",
+                "category": "lifetime",
+                "column": 22,
+                "file": 0,
+                "line": 3,
+                "trusts": {
+                  "@": 3
+                }
+              }
+            ],
+            "trusted_declarations": [
+              {
+                "column": 6,
+                "decl": {
+                  "@": 3
+                },
+                "line": 1,
+                "name": "ext"
+              }
+            ]
+          }
+        },
+        {
+          "entity_id": 2,
+          "entity_summary": {
+            "path": "/src/box.h"
+          }
+        }
+      ],
+      "summary_name": "UnsafetyScore"
+    }
+  ],
+  "id_table": [
+    {
+      "id": 2,
+      "name": {
+        "suffix": "",
+        "usr": "@ssaf@unsafety-score@file@1e9b3e93ed5c545f38d582d176d4050e"
+      }
+    },
+    {
+      "id": 1,
+      "name": {
+        "suffix": "",
+        "usr": "c:@F@use#"
+      }
+    },
+    {
+      "id": 3,
+      "name": {
+        "suffix": "",
+        "usr": "c:@F@ext#*I#"
+      }
+    }
+  ],
+  "linkage_table": [
+    {
+      "id": 1,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 2,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 3,
+      "linkage": {
+        "type": "External"
+      }
+    }
+  ],
+  "target_triple": "arm64-apple-macosx",
+  "tu_namespace": {
+    "kind": "CompilationUnit",
+    "name": "tu"
+  },
+  "type": "TUSummary"
+}

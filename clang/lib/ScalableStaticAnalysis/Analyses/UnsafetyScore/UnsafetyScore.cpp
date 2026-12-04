@@ -92,6 +92,7 @@ Verdict ssaf::getVerdict(Mechanism M) {
   case Mechanism::OwnerInvariant:
   case Mechanism::StaticStorage:
   case Mechanism::OwnStorage:
+  case Mechanism::UncheckedAnnotation:
     return Verdict::Discharged;
   case Mechanism::WebKitChecked:
   case Mechanism::Sanitizer:
@@ -104,6 +105,10 @@ Verdict ssaf::getVerdict(Mechanism M) {
     return Verdict::Exported;
   }
   llvm_unreachable("unknown Mechanism");
+}
+
+bool ssaf::trustsAnnotation(Mechanism M) {
+  return M == Mechanism::OwnerInvariant || M == Mechanism::UncheckedAnnotation;
 }
 
 bool ssaf::isConditional(Mechanism M) {
@@ -206,6 +211,8 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "static-storage";
   case Mechanism::OwnStorage:
     return "own-storage";
+  case Mechanism::UncheckedAnnotation:
+    return "unchecked-annotation";
   case Mechanism::Exported:
     return "exported";
   }
@@ -295,6 +302,7 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("owner-invariant", Mechanism::OwnerInvariant)
       .Case("static-storage", Mechanism::StaticStorage)
       .Case("own-storage", Mechanism::OwnStorage)
+      .Case("unchecked-annotation", Mechanism::UncheckedAnnotation)
       .Case("exported", Mechanism::Exported)
       .Default(std::nullopt);
 }
@@ -464,12 +472,14 @@ std::optional<EntityId> ssaf::mergeTrusts(Mechanism By, Mechanism IntoBy,
                                           std::optional<EntityId> Into,
                                           Mechanism FromBy,
                                           std::optional<EntityId> From) {
-  if (By != Mechanism::OwnerInvariant)
+  if (!trustsAnnotation(By))
     return std::nullopt;
-  if (IntoBy != Mechanism::OwnerInvariant || !Into)
-    return FromBy == Mechanism::OwnerInvariant ? From : std::nullopt;
-  if (FromBy != Mechanism::OwnerInvariant || !From)
-    return Into;
+  if (IntoBy != By)
+    Into = std::nullopt;
+  if (FromBy != By)
+    From = std::nullopt;
+  if (!Into || !From)
+    return Into ? Into : From;
   return std::min(*Into, *From);
 }
 
@@ -826,6 +836,15 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
   llvm::sort(Into.OpenNonNull);
   Into.OpenNonNull.erase(llvm::unique(Into.OpenNonNull),
                          Into.OpenNonNull.end());
+  for (TrustedDeclaration &D : Into.TrustedDeclarations)
+    D.At.File = Files.IntoMap[D.At.File];
+  for (TrustedDeclaration D : From.TrustedDeclarations) {
+    D.At.File = Files.FromMap[D.At.File];
+    Into.TrustedDeclarations.push_back(std::move(D));
+  }
+  llvm::sort(Into.TrustedDeclarations);
+  Into.TrustedDeclarations.erase(llvm::unique(Into.TrustedDeclarations),
+                                 Into.TrustedDeclarations.end());
   // Where the class is defined, the same in every copy (the first in each
   // file if not).
   std::vector<DeclarationLocation> Owners;

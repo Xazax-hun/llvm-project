@@ -253,6 +253,32 @@ struct UnsafetyScoreExtractorTest : TestFixture {
     return Result;
   }
 
+  /// \returns the obligations of the entity named \p Name (those of its
+  /// unresolved calls too) that trust a declaration unchecked
+  /// (Mechanism::UncheckedAnnotation), as "category@line:column" followed by
+  /// the declaration they trust, as the summary records it
+  /// (TrustedDeclarations): "name@line:column".
+  std::vector<std::string> trustsOf(StringRef Name) {
+    std::vector<std::string> Result;
+    const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name));
+    if (!S)
+      return Result;
+    auto Add = [&](const Obligation &O) {
+      if (O.By != Mechanism::UncheckedAnnotation)
+        return;
+      std::string Decl = "?";
+      for (const TrustedDeclaration &D : S->TrustedDeclarations)
+        if (O.Trusts && D.Decl == *O.Trusts)
+          Decl = llvm::formatv("{0}@{1}:{2}", D.Name, D.At.Line, D.At.Column);
+      Result.push_back(llvm::formatv("{0}@{1}:{2} {3}", toString(O.Category),
+                                     O.Line, O.Column, Decl));
+    };
+    llvm::for_each(S->Obligations, Add);
+    for (const CallSite &C : S->Calls)
+      llvm::for_each(C.IfUnresolved, Add);
+    return Result;
+  }
+
   std::vector<std::string> obligationsOf(const NamedDecl *D) {
     std::vector<std::string> Result;
     if (const UnsafetyScoreEntitySummary *S = summaryOf(D))
@@ -438,7 +464,7 @@ struct UnsafetyScoreExtractorTest : TestFixture {
          getData(Summary)[UnsafetyScoreEntitySummary::summaryName()])
       for (const Obligation &O :
            static_cast<const UnsafetyScoreEntitySummary &>(*S).Obligations) {
-        EXPECT_EQ(O.By == Mechanism::OwnerInvariant, O.Trusts.has_value());
+        EXPECT_EQ(trustsAnnotation(O.By), O.Trusts.has_value());
         if (O.By == Mechanism::OwnerInvariant)
           Result.push_back(
               llvm::formatv("{0}@{1}:{2} {3}", toString(O.Category), O.Line,
@@ -5455,14 +5481,62 @@ void calls(void (*fp)(__attribute__((noescape)) int *, int *), int *p) {
 }
 )cpp",
           {"-std=c++20", "-Wlifetime-safety-noescape"});
-  // `noescape` in the type of the callee is not trusted: no warning checks
-  // it against the functions the call may reach. That the callee may end the
-  // object it is given is the callee's own: the lifetime of what the call
-  // passes is decided by what it passes.
+  // `noescape` in the type of the callee is trusted unchecked, as that of
+  // the parameter holding the pointer: the escape of the argument it is
+  // given (only its outer level) is decided, not exported. That the callee
+  // may end the object it is given is the callee's own: the lifetime of what
+  // the call passes is decided by what it passes.
   EXPECT_THAT(obligationsOf("calls"),
               ElementsAre("lifetime@3:6=exported:1", "bounds@3:6=exported:1",
-                          "escape@3:6=exported:1", "lifetime@3:9=exported:1",
-                          "bounds@3:9=exported:1", "escape@3:9=exported:1"));
+                          "escape@3:6=unchecked-annotation",
+                          "lifetime@3:9=exported:1", "bounds@3:9=exported:1",
+                          "escape@3:9=exported:1"));
+  EXPECT_THAT(trustsOf("calls"), ElementsAre("escape@3:6 calls::fp@2:19"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, AnnotationsOutsideTheLinkUnit) {
+  extract(R"cpp(
+struct Pair { int *a; int *b; };
+using Fn = void (*)(__attribute__((noescape)) Pair *);
+struct S { Fn field; };
+Fn get();
+Fn arr[2];
+int global;
+void ext(__attribute__((noescape)) Pair *, __attribute__((noescape)) int *);
+void calls(S s, S *ps, Pair *q) {
+  Fn local = get();
+  s.field(q);
+  ps->field(q);
+  (*local)(q);
+  get()(q);
+  arr[0](q);
+  ext(q, &global);
+}
+)cpp",
+          {"-std=c++20", "-fblocks"});
+  // What holds the pointer called (a field, a local, through `*`) is trusted
+  // for the annotation of its type; a pointer computed otherwise (a call
+  // result, an array element) is not credited. Only the outer level of the
+  // argument is decided; what proves an escape harmless (a pointer to static
+  // storage) is preferred to the annotation.
+  EXPECT_THAT(ofCategory(obligationsOf("calls"), "escape"),
+              ElementsAre("escape@11:11=unchecked-annotation",
+                          "escape@11:11#1=opaque:2", "escape@11:11#2=opaque:2",
+                          "escape@12:13=unchecked-annotation",
+                          "escape@12:13#1=opaque:2", "escape@12:13#2=opaque:2",
+                          "escape@13:12=unchecked-annotation",
+                          "escape@13:12#1=opaque:2", "escape@13:12#2=opaque:2",
+                          "escape@14:9=exported:2", "escape@14:9#1=opaque:2",
+                          "escape@14:9#2=opaque:2", "escape@15:10=exported:2",
+                          "escape@15:10#1=opaque:2",
+                          "escape@15:10#2=opaque:2"));
+  EXPECT_THAT(unresolvedOf("calls"),
+              testing::IsSupersetOf({"ext:escape@16:7=unchecked-annotation",
+                                     "ext:escape@16:10=static-storage"}));
+  EXPECT_THAT(trustsOf("calls"), ElementsAre("escape@11:11 S::field@4:15",
+                                             "escape@12:13 S::field@4:15",
+                                             "escape@13:12 calls::local@10:6",
+                                             "escape@16:7 ext@8:6"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, EscapesToGlobalsAndFields) {
@@ -5659,6 +5733,37 @@ void forwards(__attribute__((noescape)) int *p) { ext(p); }
               ElementsAre("noescape:0@18:46=checked"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, RenamedCalleesAreNotTrusted) {
+  extract(R"cpp(
+void labeled(__attribute__((noescape)) int *) __asm__("_esc2");
+int *_Nonnull labeledResult() __asm__("_mk2");
+void plain(__attribute__((noescape)) int *);
+extern void (*fp)(__attribute__((noescape)) int *);
+int calls(int *q) {
+  labeled(q);
+  plain(q);
+  fp(q);
+  return *labeledResult();
+}
+)cpp");
+  // A declaration naming another symbol may reach a definition of the link
+  // unit under another name, which the whole-program step does not match
+  // with it: its annotations are not trusted.
+  EXPECT_THAT(unresolvedOf("calls"),
+              testing::IsSupersetOf({"labeled:escape@7:11=exported:0",
+                                     "plain:escape@8:9=unchecked-annotation",
+                                     "labeledResult:null@10:11"}));
+  EXPECT_THAT(trustsOf("calls"),
+              ElementsAre("escape@9:6 fp@5:15", "escape@8:9 plain@4:6"));
+  // The summary tells functions from what holds a pointer called.
+  const UnsafetyScoreEntitySummary *S = summaryOf(declNamed("calls"));
+  ASSERT_TRUE(S);
+  std::vector<std::string> Trusted;
+  for (const TrustedDeclaration &D : S->TrustedDeclarations)
+    Trusted.push_back(D.Name + (D.Holder ? " holder" : ""));
+  EXPECT_THAT(Trusted, testing::UnorderedElementsAre("plain", "fp holder"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, NonNullResultsOfFunctionsNotDefinedHere) {
   extract(R"cpp(
 int *_Nonnull declared();
@@ -5668,11 +5773,15 @@ int *nullable();
 int use() { return *declared() + *attributed() + *defined() + *nullable(); }
 )cpp");
   // Nothing in the translation unit converts what a function it does not
-  // define returns: if the link unit does not define it either, its call is
-  // charged one Null obligation, as a conversion. The dereferences trust
-  // the declarations.
+  // define returns: if the link unit does not define it either, its call has
+  // one Null obligation, as a conversion, which trusts the declaration (an
+  // annotation outside the link unit). The dereferences trust the
+  // declarations.
   EXPECT_THAT(unresolvedOf("use"),
-              ElementsAre("declared:null@6:21", "attributed:null@6:35"));
+              ElementsAre("declared:null@6:21=unchecked-annotation",
+                          "attributed:null@6:35=unchecked-annotation"));
+  EXPECT_THAT(trustsOf("use"), ElementsAre("null@6:21 declared@2:15",
+                                           "null@6:35 attributed@3:6"));
   EXPECT_THAT(ofCategory(obligationsOf("use"), "null"),
               ElementsAre("null@6:20=declared-non-null",
                           "null@6:34=declared-non-null",
@@ -5683,12 +5792,16 @@ TEST_F(UnsafetyScoreExtractorTest, NonNullResultsOfIndirectCalls) {
   extract(R"cpp(
 int *_Nonnull (*fp)();
 int *(*nullable)();
-int use() { return *fp() + *nullable(); }
+int *_Nonnull (*fps[1])();
+int use() { return *fp() + *nullable() + *fps[0](); }
 )cpp");
   // No return converts to what the type of an indirect callee declares: the
-  // call is charged it (its dereference trusts it).
-  EXPECT_THAT(ofCategory(obligationsOf("use"), "null"),
-              ElementsAre("null@4:21", "null@4:28"));
+  // call has a Null obligation, which trusts the declaration of what holds
+  // the pointer if the call names it (its dereference trusts the type).
+  EXPECT_THAT(
+      ofCategory(obligationsOf("use"), "null"),
+      ElementsAre("null@5:21=unchecked-annotation", "null@5:28", "null@5:43"));
+  EXPECT_THAT(trustsOf("use"), ElementsAre("null@5:21 fp@2:17"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NoEscapeOfLargeFunctionsIsNotAnalyzed) {
@@ -6048,8 +6161,9 @@ void calls(int *q, O &o, O *po) {
   // arguments is recorded with the call, as an indirect call charges it,
   // for the whole-program step to charge if the link unit does not define
   // it either: a parameter's (exported), the object a reference designates
-  // (only its escape), a `noescape` parameter's (whose annotation nothing in
-  // the link unit checks then), the address of a global
+  // (only its escape), a `noescape` parameter's (whose escape the
+  // annotation decides, trusted unchecked: the call is only charged if no
+  // definition is in the link unit), the address of a global
   // (alive and outliving anything), the object of a member function (only
   // its escape). Nothing for a callee defined here, nor for a system one.
   EXPECT_THAT(
@@ -6060,7 +6174,7 @@ void calls(int *q, O &o, O *po) {
           "declared:escape@12:12=exported:0", "declared:lifetime@12:15=opaque",
           "declared:bounds@12:15=opaque", "declared:escape@12:15",
           "declared:escape@12:15#1=opaque", "declared:lifetime@12:22",
-          "declared:bounds@12:22", "declared:escape@12:22",
+          "declared:bounds@12:22", "declared:escape@12:22=unchecked-annotation",
           "declared:lifetime@13:12=static-storage", "declared:bounds@13:12",
           "declared:escape@13:12=static-storage", "declared:lifetime@13:16",
           "declared:bounds@13:16", "declared:escape@13:16",

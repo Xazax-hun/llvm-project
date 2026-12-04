@@ -1,0 +1,169 @@
+// Annotations of code outside the link unit cannot be checked, and are
+// trusted: `noescape` on a parameter of a function the link unit does not
+// define (or of the method a virtual call none of whose overriders it
+// defines names), or in the type of a pointer to a function or block a call
+// names the holder of, discharges the escape of the argument; the non-null
+// result of such a callee is no Null obligation of the call. The report lists
+// each as "unchecked (outside the link unit)" (functions) or "unchecked
+// (callee unknown)" (what holds a pointer) with what it discharges. Once
+// the link unit defines the function, its own annotation is credited only if
+// -Wlifetime-safety-noescape checked it, as any annotation of the link unit.
+
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -fblocks -I %t \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+// DEFINE: %{report} = clang-ssaf-unsafety-report --config %t/config.yaml
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %{extract} %t/use.cpp --ssaf-compilation-unit-id=use \
+// RUN:   --ssaf-tu-summary-file=%t/use.json
+// RUN: %{extract} -Wlifetime-safety-noescape %t/defined.cpp \
+// RUN:   --ssaf-compilation-unit-id=defined --ssaf-tu-summary-file=%t/on.json
+// RUN: %{extract} %t/defined.cpp --ssaf-compilation-unit-id=defined \
+// RUN:   --ssaf-tu-summary-file=%t/off.json
+
+// Nothing defines `ext`, `make`, `B::v` or what the pointers point to.
+// RUN: clang-ssaf-linker %t/use.json -o %t/undefined.lu.json
+// RUN: clang-ssaf-analyzer %t/undefined.lu.json -o %t/undefined.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/undefined.wpa.json --format=text -o %t/undefined.txt
+// RUN: FileCheck %s --check-prefix=UNDEFINED \
+// RUN:   --input-file=%t/undefined.txt
+// RUN: %{report} %t/undefined.wpa.json -o %t/undefined.json
+// RUN: FileCheck %s --check-prefix=JSON --input-file=%t/undefined.json
+
+// Another translation unit defines `ext` and `make`: `ext`'s annotation is
+// checked by the warning, or not.
+// RUN: clang-ssaf-linker %t/use.json %t/on.json -o %t/on.lu.json
+// RUN: clang-ssaf-analyzer %t/on.lu.json -o %t/on.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/on.wpa.json --format=text -o %t/on.txt
+// RUN: FileCheck %s --check-prefix=ON --input-file=%t/on.txt
+// RUN: clang-ssaf-linker %t/on.json %t/use.json -o %t/on2.lu.json
+// RUN: clang-ssaf-analyzer %t/on2.lu.json -o %t/on2.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/on2.wpa.json --format=text -o %t/on2.txt
+// RUN: diff %t/on.txt %t/on2.txt
+// RUN: clang-ssaf-linker %t/off.json %t/use.json -o %t/off.lu.json
+// RUN: clang-ssaf-analyzer %t/off.lu.json -o %t/off.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/off.wpa.json --format=text -o %t/off.txt
+// RUN: FileCheck %s --check-prefix=OFF --input-file=%t/off.txt
+
+// A declaration naming another symbol may reach a definition of the link
+// unit that the analysis does not match with it: no credit.
+// RUN: %{extract} %t/renamed-use.cpp --ssaf-compilation-unit-id=renamed-use \
+// RUN:   --ssaf-tu-summary-file=%t/renamed-use.json
+// RUN: %{extract} %t/renamed-def.cpp --ssaf-compilation-unit-id=renamed-def \
+// RUN:   --ssaf-tu-summary-file=%t/renamed-def.json
+// RUN: clang-ssaf-linker %t/renamed-use.json %t/renamed-def.json \
+// RUN:   -o %t/renamed.lu.json
+// RUN: clang-ssaf-analyzer %t/renamed.lu.json -o %t/renamed.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/renamed.wpa.json --format=text -o %t/renamed.txt
+// RUN: FileCheck %s --check-prefix=RENAMED --input-file=%t/renamed.txt
+
+// The escapes of what is given to `ext` (twice), to `fp`, to `B::v` and to
+// the block are discharged by the annotations, and so are the Null
+// obligations of the results of `make` and `makeFp`; each annotation is
+// listed with its credit.
+// UNDEFINED:      escape                                          0.000  (0 unsafe)
+// UNDEFINED-NEXT:   discharged:unchecked-annotation{{ +}}5  credit 5.000
+// UNDEFINED:      null                                            0.000  (0 unsafe)
+// UNDEFINED-NEXT:   discharged:declared-non-null{{ +}}1  credit 1.000
+// UNDEFINED-NEXT:   discharged:unchecked-annotation{{ +}}2  credit 2.000
+// UNDEFINED:      Trusted annotations
+// UNDEFINED-NEXT:   noescape ext at {{.*}}ext.h:1:6: unchecked (outside the link unit), 2.000 points (2 obligations)
+// UNDEFINED-NEXT:   nonnull make at {{.*}}ext.h:2:15: unchecked (outside the link unit), 1.000 points (1 obligation)
+// UNDEFINED-NEXT:   noescape fp at {{.*}}ext.h:3:15: unchecked (callee unknown), 1.000 points (1 obligation)
+// UNDEFINED-NEXT:   nonnull makeFp at {{.*}}ext.h:4:24: unchecked (callee unknown), 1.000 points (1 obligation)
+// UNDEFINED-NEXT:   noescape B::v at {{.*}}ext.h:5:25: unchecked (outside the link unit), 1.000 points (1 obligation)
+// UNDEFINED-NEXT:   noescape viaBlock::b at {{.*}}use.cpp:11:22: unchecked (callee unknown), 1.000 points (1 obligation)
+// UNDEFINED-NOT:  Untrusted annotations
+
+// Defined, `ext` is charged what it exports: with its annotation checked,
+// the escape of its parameter in its body (once); unchecked, at each call
+// (twice). What `make` returns is converted (and proven non-null) where it
+// returns it. Neither is trusted unchecked any more.
+// ON:      escape                                          1.000  (1 unsafe)
+// ON-NEXT:   discharged:unchecked-annotation{{ +}}3  credit 3.000
+// ON:      null                                            0.000  (0 unsafe)
+// ON-NEXT:   discharged:declared-non-null{{ +}}1  credit 1.000
+// ON-NEXT:   discharged:known-non-null{{ +}}1  credit 1.000
+// ON-NEXT:   discharged:unchecked-annotation{{ +}}1  credit 1.000
+// ON:      Trusted annotations
+// ON-NEXT:   noescape ext param 0 at {{.*}}defined.cpp:3:41: checked
+// ON-NEXT:   noescape fp at {{.*}}ext.h:3:15: unchecked (callee unknown), 1.000 points (1 obligation)
+// ON-NEXT:   nonnull makeFp at {{.*}}ext.h:4:24: unchecked (callee unknown), 1.000 points (1 obligation)
+// ON-NEXT:   noescape B::v at {{.*}}ext.h:5:25: unchecked (outside the link unit), 1.000 points (1 obligation)
+// ON-NEXT:   noescape viaBlock::b at {{.*}}use.cpp:11:22: unchecked (callee unknown), 1.000 points (1 obligation)
+// ON-NOT:  Untrusted annotations
+
+// OFF:      escape                                          2.000  (2 unsafe)
+// OFF-NEXT:   discharged:unchecked-annotation{{ +}}3  credit 3.000
+// OFF:      Trusted annotations
+// OFF-NEXT:   noescape fp at {{.*}}ext.h:3:15: unchecked (callee unknown), 1.000 points (1 obligation)
+// OFF-NEXT:   nonnull makeFp at {{.*}}ext.h:4:24: unchecked (callee unknown), 1.000 points (1 obligation)
+// OFF-NEXT:   noescape B::v at {{.*}}ext.h:5:25: unchecked (outside the link unit), 1.000 points (1 obligation)
+// OFF-NEXT:   noescape viaBlock::b at {{.*}}use.cpp:11:22: unchecked (callee unknown), 1.000 points (1 obligation)
+// OFF-EMPTY:
+// OFF-NEXT: Untrusted annotations (credit withdrawn)
+// OFF-NEXT:   noescape ext param 0 at {{.*}}defined.cpp:3:41: disabled
+
+// RENAMED:      escape                                          1.000  (1 unsafe)
+// RENAMED:      null                                            1.000  (1 unsafe)
+// RENAMED-NOT:  unchecked-annotation
+// RENAMED-NOT:  Trusted annotations
+
+// JSON:      "trusted": [
+// JSON-NEXT:   {
+// JSON-NEXT:     "check": "outside-link-unit",
+// JSON-NEXT:     "column": 6,
+// JSON-NEXT:     "credit": "2000",
+// JSON-NEXT:     "file": "{{.*}}ext.h",
+// JSON-NEXT:     "kind": "noescape",
+// JSON-NEXT:     "line": 1,
+// JSON-NEXT:     "name": "ext",
+// JSON-NEXT:     "obligations": "2"
+// JSON-NEXT:   },
+// JSON:      "unchecked_annotation": "7000"
+
+//--- ext.h
+void ext(__attribute__((noescape)) int *p);
+int *_Nonnull make(void);
+extern void (*fp)(__attribute__((noescape)) int *);
+extern int *_Nonnull (*makeFp)(void);
+struct B { virtual void v(__attribute__((noescape)) int *); };
+
+//--- use.cpp
+#include "ext.h"
+void use() {
+  int x;
+  ext(&x);
+  ext(&x);
+  fp(&x);
+  int y = *make() + *makeFp();
+  (void)y;
+}
+void callV(B &b) { int x; b.v(&x); }
+void viaBlock(void (^b)(__attribute__((noescape)) int *)) { int x; b(&x); }
+
+//--- defined.cpp
+#include "ext.h"
+void sink(int *);
+void ext(__attribute__((noescape)) int *p) { sink(p); }
+int *_Nonnull make(void) { static int z; return &z; }
+
+//--- renamed-use.cpp
+void g(__attribute__((noescape)) int *) __asm__("_esc2");
+int *_Nonnull mk(void) __asm__("_mk2");
+int use() { int x; g(&x); return *mk(); }
+
+//--- renamed-def.cpp
+extern "C" {
+int *gk;
+void esc2(int *p) { gk = p; }
+}
+
+//--- config.yaml
+version: 1

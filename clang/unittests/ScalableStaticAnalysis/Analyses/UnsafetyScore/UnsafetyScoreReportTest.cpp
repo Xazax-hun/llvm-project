@@ -448,6 +448,7 @@ protected:
   static constexpr auto Null = ObligationCategory::Null;
   static constexpr auto Lifetime = ObligationCategory::Lifetime;
   static constexpr auto Bounds = ObligationCategory::Bounds;
+  static constexpr auto Escape = ObligationCategory::Escape;
 };
 
 TEST_F(UnsafetyScoreReportFixture, WeighsVerdicts) {
@@ -861,7 +862,8 @@ TEST_F(UnsafetyScoreReportFixture, ComparesWithABaselineOfAnOlderAnalysis) {
   std::string Text;
   llvm::raw_string_ostream OS(Text);
   printText(OS, Rep);
-  EXPECT_NE(Text.find("the analysis changed (version 1 -> 10)"),
+  EXPECT_NE(Text.find("the analysis changed (version 1 -> " +
+                      std::to_string(UnsafetyScoreAnalysisVersion) + ")"),
             std::string::npos);
 
   // Any other missing category is an error.
@@ -1134,6 +1136,87 @@ exclude: [ "third_party/**" ]
                               "fired\n"
                               "  noescape store param 2 at a.cpp:5:12: "
                               "disabled\n"));
+}
+
+TEST_F(UnsafetyScoreReportFixture, ListsAnnotationsOutsideTheLinkUnit) {
+  // A function outside the link unit, declared in two places that the
+  // analysis located once, and what holds a pointer to a function.
+  auto Declared = [&](llvm::StringRef Name, llvm::StringRef File, unsigned Line,
+                      bool Holder) {
+    EntityId Id = entity(Name, File);
+    for (ChargedEntity &E : R.Entities)
+      if (E.Id == Id) {
+        E.TrustedAt = DeclarationLocation{file(File), Line, 6, 0};
+        E.TrustedHolder = Holder;
+      }
+    return Id;
+  };
+  EntityId Ext = Declared("ext", "/p/ext.h", 2, /*Holder=*/false);
+  EntityId Fp = Declared("S::fp", "/p/s.h", 7, /*Holder=*/true);
+  EntityId Use = entity("use");
+  auto Trusting = [&](llvm::StringRef File, ObligationCategory Cat,
+                      EntityId Decl) {
+    body(File, Cat, {Use}, Mechanism::UncheckedAnnotation).Trusts = Decl;
+  };
+  Trusting("/p/a.cpp", Escape, Ext);
+  Trusting("/p/a.cpp", Escape, Ext);
+  Trusting("/p/a.cpp", Null, Ext);
+  Trusting("/p/a.cpp", Escape, Fp);
+  // What excluded files have is not credited.
+  Trusting("/p/third_party/x.cpp", Escape, Fp);
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+root: /p
+exclude: [ "third_party/**" ]
+weights: { categories: { escape: 2000 } }
+)");
+  EXPECT_EQ(Rep.Total.Penalty, 0u);
+  EXPECT_EQ(cell(Rep.Total, "escape", "discharged:unchecked-annotation").Credit,
+            6000u);
+  // Per declaration and kind, by place.
+  ASSERT_EQ(Rep.Annotations.size(), 3u);
+  const UnsafetyScoreReport::Annotation &N = Rep.Annotations[0];
+  EXPECT_EQ(N.Kind, "noescape");
+  EXPECT_EQ(N.Name, "ext");
+  EXPECT_EQ(N.File, "ext.h");
+  EXPECT_EQ(N.Line, 2u);
+  EXPECT_FALSE(N.Param);
+  EXPECT_TRUE(N.Trusted);
+  EXPECT_EQ(N.Check, "outside-link-unit");
+  EXPECT_EQ(N.Obligations, 2u);
+  EXPECT_EQ(N.Credit, 4000u);
+  EXPECT_EQ(Rep.Annotations[1].Kind, "nonnull");
+  EXPECT_EQ(Rep.Annotations[1].Credit, 1000u);
+  EXPECT_EQ(Rep.Annotations[2].Name, "S::fp");
+  EXPECT_EQ(Rep.Annotations[2].Check, "callee-unknown");
+  EXPECT_EQ(Rep.Annotations[2].Obligations, 1u);
+
+  llvm::json::Value J = toJSON(Rep);
+  EXPECT_EQ(
+      J.getAsObject()->getObject("credits")->getString("unchecked_annotation"),
+      "7000");
+  const llvm::json::Array *Trusted =
+      J.getAsObject()->getObject("annotations")->getArray("trusted");
+  ASSERT_TRUE(Trusted && Trusted->size() == 3);
+  EXPECT_EQ((*Trusted)[0].getAsObject()->getString("check"),
+            "outside-link-unit");
+  EXPECT_EQ((*Trusted)[0].getAsObject()->getString("obligations"), "2");
+  EXPECT_EQ((*Trusted)[0].getAsObject()->getString("credit"), "4000");
+  EXPECT_EQ((*Trusted)[2].getAsObject()->getString("check"), "callee-unknown");
+
+  std::string Text;
+  llvm::raw_string_ostream OS(Text);
+  printText(OS, Rep);
+  EXPECT_THAT(Text, HasSubstr("Trusted annotations\n"
+                              "  noescape ext at ext.h:2:6: unchecked "
+                              "(outside the link unit), 4.000 points (2 "
+                              "obligations)\n"
+                              "  nonnull ext at ext.h:2:6: unchecked "
+                              "(outside the link unit), 1.000 points (1 "
+                              "obligation)\n"
+                              "  noescape S::fp at s.h:7:6: unchecked "
+                              "(callee unknown), 2.000 points (1 "
+                              "obligation)\n"));
 }
 
 TEST_F(UnsafetyScoreReportFixture, PartiallyOpenApi) {

@@ -43,6 +43,14 @@ protected:
     if (R.Entities.empty())
       R.Entities = {{F, "f", 0, false},
                     {G, "ns::(anonymous namespace)::g", 1, true}};
+    // Charges trusting a declaration trust g, holding a pointer declared at
+    // b.h:6:3.
+    for (ChargedObligation &C : R.Charges)
+      if (C.Trusts) {
+        C.Trusts = G;
+        R.Entities[1].TrustedAt = DeclarationLocation{1, 6, 3, 0};
+        R.Entities[1].TrustedHolder = true;
+      }
     // Sources: sorted by location, a count above 2^53 written as a string.
     if (R.Sources.empty())
       R.Sources = {{{{0, 2, 3, 0, 0}, ExportCounts::LifetimeArgument, F, 2},
@@ -178,6 +186,28 @@ TEST_F(UnsafetyScoreFormatTest, RoundTripsAnnotations) {
   // Sorted by function and key.
   std::swap(R.Annotations[0], R.Annotations[1]);
   EXPECT_THAT_EXPECTED(roundTrip(R), llvm::Failed());
+}
+
+TEST_F(UnsafetyScoreFormatTest, RoundTripsTrustedDeclarations) {
+  UnsafetyScoreResult R = sample();
+  ChargedObligation Trusting;
+  Trusting.At = {0, 8, 1, 0, 0};
+  Trusting.Category = ObligationCategory::Escape;
+  Trusting.By = Mechanism::UncheckedAnnotation;
+  Trusting.Owners = 0;
+  // roundTrip makes it trust g, holding a pointer declared at b.h:6:3.
+  EntityIdTable Placeholders;
+  Trusting.Trusts = Placeholders.getId(EntityName("c:@F@x", "", {}));
+  R.Charges.insert(R.Charges.begin() + 1, Trusting);
+  auto Round = roundTrip(R);
+  ASSERT_THAT_EXPECTED(Round, llvm::Succeeded());
+  auto Got = Round->get<UnsafetyScoreResult>();
+  ASSERT_THAT_EXPECTED(Got, llvm::Succeeded());
+  EXPECT_EQ(Got->Charges[1].By, Mechanism::UncheckedAnnotation);
+  EXPECT_EQ(Got->Charges[1].Trusts, Got->Entities[1].Id);
+  EXPECT_EQ(Got->Entities[1].TrustedAt, (DeclarationLocation{1, 6, 3, 0}));
+  EXPECT_TRUE(Got->Entities[1].TrustedHolder);
+  EXPECT_FALSE(Got->Entities[1].OwnerInvariant);
 }
 
 TEST_F(UnsafetyScoreFormatTest, RejectsUnsortedCharges) {

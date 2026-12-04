@@ -27,6 +27,23 @@
 using namespace clang;
 using namespace ssaf;
 
+/// The checks of the annotations trusted unchecked as code outside the link
+/// unit (Mechanism::UncheckedAnnotation): of a function the link unit does
+/// not define, and of the type of a pointer to a function or block called,
+/// whose callee is not known.
+static constexpr llvm::StringLiteral OutsideLinkUnit = "outside-link-unit";
+static constexpr llvm::StringLiteral CalleeUnknown = "callee-unknown";
+
+/// \returns how text reports say the check \p Check of an annotation trusted
+/// unchecked, if it is one.
+static std::optional<llvm::StringRef> uncheckedLabel(llvm::StringRef Check) {
+  if (Check == OutsideLinkUnit)
+    return "unchecked (outside the link unit)";
+  if (Check == CalleeUnknown)
+    return "unchecked (callee unknown)";
+  return std::nullopt;
+}
+
 //===----------------------------------------------------------------------===//
 // Tallies
 //===----------------------------------------------------------------------===//
@@ -209,8 +226,9 @@ private:
 
   void matchAllowlist();
 
-  /// Lists the annotations of the result outside excluded files, and the
-  /// owner classes \p Out credits, into \p Out.
+  /// Lists the annotations of the result outside excluded files, the owner
+  /// classes \p Out credits and the annotations outside the link unit
+  /// credited (UncheckedCredits), into \p Out.
   void listAnnotations(UnsafetyScoreReport &Out) const {
     // By place, kind, name and parameter: the specializations of a template
     // share them, merged as copies are (mergeAnnotationCheck).
@@ -256,6 +274,8 @@ private:
       A.Check = "unchecked";
       List(std::move(A), AnnotationCheck::Checked);
     }
+    for (const auto &[Key, A] : UncheckedCredits)
+      List(A, AnnotationCheck::Checked);
     for (bool Trusted : {true, false})
       for (auto &[Key, A] : Listed)
         if (A.first.Trusted == Trusted)
@@ -352,6 +372,30 @@ private:
     addTo(It->second.Obligations, N);
     addTo(It->second.Penalty, W);
   }
+  /// Credits the declaration outside the link unit (or holding a pointer to
+  /// a callee not known) \p Id, whose annotation discharges \p N obligations of
+  /// category \p C weighing \p W, together with the declarations of the same
+  /// name, place and kind.
+  void creditUnchecked(EntityId Id, ObligationCategory C, uint64_t N,
+                       uint64_t W) {
+    UnsafetyScoreReport::Annotation Key;
+    Key.Kind = C == ObligationCategory::Escape ? "noescape" : "nonnull";
+    Key.Name = displayName(Id);
+    const ChargedEntity *E = R.getEntity(Id);
+    if (E && E->TrustedAt) {
+      Key.File = Files[E->TrustedAt->File].Rel;
+      Key.Line = E->TrustedAt->Line;
+      Key.Column = E->TrustedAt->Column;
+    }
+    Key.Trusted = true;
+    Key.Check = (E && E->TrustedHolder ? CalleeUnknown : OutsideLinkUnit).str();
+    auto [It, Inserted] = UncheckedCredits.try_emplace(
+        std::tie(Key.File, Key.Line, Key.Column, Key.Kind, Key.Name));
+    if (Inserted)
+      It->second = std::move(Key);
+    addTo(It->second.Obligations, N);
+    addTo(It->second.Credit, W);
+  }
   void warn(llvm::StringRef Kind, std::string Message) {
     size_t &Count = WarningCounts[Kind.str()];
     if (++Count <= MaxWarnings)
@@ -374,6 +418,11 @@ private:
   std::map<std::tuple<std::string, std::string, unsigned, unsigned>,
            UnsafetyScoreReport::OwnerInvariantCredit>
       OwnerCredits;
+  /// By place, kind and name of the declaration.
+  std::map<
+      std::tuple<std::string, unsigned, unsigned, std::string, std::string>,
+      UnsafetyScoreReport::Annotation>
+      UncheckedCredits;
   std::vector<std::string> Warnings;
   std::map<std::string, size_t> WarningCounts;
 };
@@ -520,6 +569,8 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
           {P.Count, 0, WeightOf(P.Count)});
       if (M == Mechanism::OwnerInvariant && Ch.Trusts && !F.Excluded)
         creditOwner(*Ch.Trusts, P.Count, WeightOf(P.Count));
+      if (M == Mechanism::UncheckedAnnotation && Ch.Trusts && !F.Excluded)
+        creditUnchecked(*Ch.Trusts, P.Category, P.Count, WeightOf(P.Count));
       return;
     }
 
@@ -978,11 +1029,17 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
   }
 
   Array Trusted, Untrusted;
+  uint64_t UncheckedCredit = 0;
   for (const UnsafetyScoreReport::Annotation &A : R.Annotations) {
     Object Obj{{"kind", A.Kind}, {"name", A.Name},     {"file", A.File},
                {"line", A.Line}, {"column", A.Column}, {"check", A.Check}};
     if (A.Param)
       Obj["param"] = *A.Param;
+    if (uncheckedLabel(A.Check)) {
+      addTo(UncheckedCredit, A.Credit);
+      Obj["obligations"] = amount(A.Obligations);
+      Obj["credit"] = amount(A.Credit);
+    }
     (A.Trusted ? Trusted : Untrusted).push_back(std::move(Obj));
   }
 
@@ -996,7 +1053,8 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
       {"credits", Object{{"allowlist", amount(allowlistCredit(R))},
                          {"not_counted", amount(R.Total.credit("not-counted"))},
                          {"conditional", amount(conditionalCredit(R.Total))},
-                         {"owner_invariant", amount(OwnerCredit)}}},
+                         {"owner_invariant", amount(OwnerCredit)},
+                         {"unchecked_annotation", amount(UncheckedCredit)}}},
       {"components", std::move(Components)},
       {"top_files", rankedToJSON(R.TopFiles, "file")},
       {"top_functions", rankedToJSON(R.TopFunctions, "function")},
@@ -1501,7 +1559,13 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
          << (A.File.empty() ? std::string("(unknown)")
                             : A.File + ":" + std::to_string(A.Line) + ":" +
                                   std::to_string(A.Column))
-         << ": " << A.Check << "\n";
+         << ": ";
+      if (std::optional<llvm::StringRef> Label = uncheckedLabel(A.Check))
+        OS << *Label << ", " << Points{A.Credit} << " points (" << A.Obligations
+           << (A.Obligations == 1 ? " obligation)" : " obligations)");
+      else
+        OS << A.Check;
+      OS << "\n";
     }
   }
 

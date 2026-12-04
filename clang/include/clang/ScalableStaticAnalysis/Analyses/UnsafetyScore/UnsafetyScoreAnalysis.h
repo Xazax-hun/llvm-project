@@ -160,6 +160,13 @@
 //    reports to list what each such class is credited. Trusting a class no
 //    summary locates (UnsafetyScoreEntitySummary::OwnerInvariant) decides
 //    nothing: the charge is unsafe.
+//  - Likewise, the declaration outside the link unit whose annotation a
+//    body charge decided by Mechanism::UncheckedAnnotation trusts, named and
+//    located by the summaries trusting it (UnsafetyScoreEntitySummary::
+//    TrustedDeclarations, the first by path). Such a charge of an
+//    unresolved call only exists if the call is charged as unresolved: a
+//    call reaching a definition is charged what it exports, and its
+//    annotations are checked ones.
 //
 //===----------------------------------------------------------------------===//
 
@@ -411,10 +418,22 @@ struct ChargedEntity {
   /// UnsafetyScoreEntitySummary::OwnerInvariant, with File an index into
   /// UnsafetyScoreResult::Files: where a class charges trust is defined.
   std::optional<DeclarationLocation> OwnerInvariant = std::nullopt;
+  /// For a declaration whose annotations charges trust unchecked
+  /// (Mechanism::UncheckedAnnotation): where it is declared, the first by
+  /// path of where the contributors trusting it see it
+  /// (UnsafetyScoreEntitySummary::TrustedDeclarations, which also give its
+  /// name), with File an index into UnsafetyScoreResult::Files.
+  std::optional<DeclarationLocation> TrustedAt = std::nullopt;
+  /// With TrustedAt: it holds the pointer to a function or block called,
+  /// whose callee is not known (TrustedDeclaration::Holder), rather than
+  /// being a function outside the link unit.
+  bool TrustedHolder = false;
 
   bool operator==(const ChargedEntity &O) const {
-    return std::tie(Id, Name, File, Internal, OwnerInvariant) ==
-           std::tie(O.Id, O.Name, O.File, O.Internal, O.OwnerInvariant);
+    return std::tie(Id, Name, File, Internal, OwnerInvariant, TrustedAt,
+                    TrustedHolder) == std::tie(O.Id, O.Name, O.File, O.Internal,
+                                               O.OwnerInvariant, O.TrustedAt,
+                                               O.TrustedHolder);
   }
 };
 
@@ -461,7 +480,8 @@ struct UnsafetyScoreResult final : AnalysisResult {
 
   /// The entities that own charges, are their callees, are in their Through
   /// sets, export their Sources, are trusted by them or have Annotations,
-  /// and that have a summary, sorted by id.
+  /// and that have a summary (or, trusted unchecked, a TrustedDeclaration),
+  /// sorted by id.
   std::vector<ChargedEntity> Entities;
 
   /// The sets of sources the charges share (ChargedObligation::Sources),
