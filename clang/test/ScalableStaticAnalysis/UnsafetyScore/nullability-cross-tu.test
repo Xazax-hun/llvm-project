@@ -48,15 +48,17 @@
 
 // use.cpp records how it sees what it uses: `r`, which it defines, and, in
 // `use`, itself, `gp`, `S::m` and `f`; none declares anything non-null, so
-// none is located.
-// SUMMARY:      "views": [
+// none is located, and they are only recorded once, in the marker of the
+// translation unit.
+// SUMMARY-NOT:  "views": [
+// SUMMARY:      "translation_unit": {
+// SUMMARY:        "views": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "decl": {
 // SUMMARY-NEXT:       "@": {{[0-9]+}}
 // SUMMARY-NEXT:     },
 // SUMMARY-NEXT:     "shape": "(*;)"
-// SUMMARY-NEXT:   }
-// SUMMARY-NEXT: ]
+// SUMMARY-NEXT:   },
 // SUMMARY:      "shape": "(;*,&)"
 // SUMMARY:      "shape": "*"
 // SUMMARY:      "shape": "*"

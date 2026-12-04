@@ -39,6 +39,7 @@
 #include "clang/Lex/Lexer.h"
 #include "clang/Lex/Preprocessor.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
+#include "clang/ScalableStaticAnalysis/Core/ASTEntityMapping.h"
 #include "clang/ScalableStaticAnalysis/Core/Model/EntityName.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/ExtractorRegistry.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/TUSummaryExtractor.h"
@@ -5628,28 +5629,65 @@ private:
     SystemCodeScanner System(Roots);
     NullabilityModel Nullability(Ctx, Roots);
     IndirectionCounter Indirection(Ctx);
-    extractAndAddSummaries(
-        *this, SummaryBuilder, Ctx,
-        [&](const std::vector<const NamedDecl *> &Decls) {
-          auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
-          auto AddEntity = [this](const NamedDecl *D) { return addEntity(D); };
-          ObligationCollector Collector(
-              Ctx, Traps, Library, SafeBuffers, Lifetimes, SaferCpp, System,
-              Nullability, Indirection, AddEntity, *Summary);
-          for (const NamedDecl *D : Decls)
-            Collector.collect(D);
-          Collector.finish();
-          return Summary;
-        },
-        UnsafetyScoreEntitySummary::Name,
-        // System code is not the code being scored.
-        /*ExtractFromSystemHeaders=*/false,
-        [&](const Decl *D) { return Roots.isSystem(D); });
+    // As extractAndAddSummaries (SSAFAnalysesCommon.h; keep the two in sync),
+    // but for the views (see TranslationUnitFacts::Views): each summary that
+    // would be added with all of its views gives them to the translation
+    // unit, and keeps those that declare something non-null. A summary left
+    // with nothing (not even a definition) has no entity of its own, yet
+    // still claims its name, as it did with its views. (A hook in
+    // extractAndAddSummaries would have to run after its duplicate check,
+    // which creates the entity.)
+    llvm::MapVector<const NamedDecl *, std::vector<const NamedDecl *>>
+        Contributors;
+    // System code is not the code being scored.
+    findContributors(Ctx, getOptions(), Contributors,
+                     /*ExtractFromSystemHeaders=*/false,
+                     [&](const Decl *D) { return Roots.isSystem(D); });
+    std::set<EntityName> Claimed;
+    std::set<NullabilityView> Views;
+    for (const auto &[Canonical, Decls] : Contributors) {
+      // Templates are skipped, but their instantiations are handled.
+      if (Decls[0]->isTemplated())
+        continue;
+      auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
+      auto AddEntity = [this](const NamedDecl *D) { return addEntity(D); };
+      ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers, Lifetimes,
+                                    SaferCpp, System, Nullability, Indirection,
+                                    AddEntity, *Summary);
+      for (const NamedDecl *D : Decls)
+        Collector.collect(D);
+      Collector.finish();
+      if (Summary->empty())
+        continue;
+      std::optional<EntityName> Name = getEntityName(Decls[0]);
+      if (!Name) {
+        logWarningFromError(makeEntityNameErr(Ctx, Decls[0]));
+        continue;
+      }
+      if (!Claimed.insert(*Name).second) {
+        logWarningFromError(makeErrAtNode(
+            Ctx, Decls[0], "dropping duplicate %s summary for entity %s",
+            UnsafetyScoreEntitySummary::Name.str().c_str(),
+            Decls[0]->getNameAsString().c_str()));
+        continue;
+      }
+      for (const NullabilityView &V : Summary->Views)
+        Views.insert({V.Decl, V.Shape});
+      llvm::erase_if(Summary->Views,
+                     [](const NullabilityView &V) { return !V.At; });
+      // A definition kept for its views still tells the whole-program step
+      // that the link unit defines the function.
+      if (Summary->empty() && !Summary->Definition)
+        continue;
+      if (std::optional<EntityId> Id = addEntity(Decls[0]))
+        SummaryBuilder.addSummary(*Id, std::move(Summary));
+    }
     // What the translation unit records once, even if it has no contributor
     // (all its code may be system code).
     auto Marker = std::make_unique<UnsafetyScoreEntitySummary>();
     Marker->TranslationUnit.emplace();
     llvm::append_range(Marker->TranslationUnit->SystemRoots, Roots.roots());
+    Marker->TranslationUnit->Views.assign(Views.begin(), Views.end());
     SummaryBuilder.addSummary(
         SummaryBuilder.addEntity(EntityName(TranslationUnitMarkerUSR, "", {}),
                                  EntityLinkageType::Internal),

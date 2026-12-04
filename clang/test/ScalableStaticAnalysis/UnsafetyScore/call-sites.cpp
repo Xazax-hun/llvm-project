@@ -68,7 +68,6 @@ int use(int *q) {
 // LU-NEXT: "entity_summary": {
 // LU-NEXT:   "definition": {
 // LU-NEXT:     "column": 5,
-// LU-NEXT:     "file": 0,
 // LU-NEXT:     "line": 2,
 // LU-NEXT:     "visibility": "external"
 // LU-NEXT:   },
@@ -81,7 +80,6 @@ int use(int *q) {
 // LU-NEXT:     {
 // LU-NEXT:       "category": "null",
 // LU-NEXT:       "column": 28,
-// LU-NEXT:       "file": 0,
 // LU-NEXT:       "line": 2
 // LU-NEXT:     },
 // LU-NEXT:     {
@@ -92,7 +90,8 @@ int use(int *q) {
 // known here (whether it is null decides nothing the callee exports), and
 // with its own parameter, to which the obligations are forwarded. tu2 does
 // not define `deref`: it also records what `deref` may do with its argument
-// if the link unit did not define it either (it does: tu1).
+// if the link unit did not define it either (it does: tu1): the lifetime,
+// bounds and escape of its argument's one level, an entry without categories.
 // LU:      "name": "other",
 // LU:      "calls": [
 // LU-NEXT:   {
@@ -100,12 +99,12 @@ int use(int *q) {
 // LU-NEXT:       "@": [[DEREF]]
 // LU-NEXT:     },
 // LU-NEXT:     "column": 10,
-// LU-NEXT:     "file": 0,
 // LU-NEXT:     "if_unresolved": [
 // LU-NEXT:       {
-// LU-NEXT:         "category": "lifetime",
-// LU:          ],
-// LU-NEXT:     "kind": "direct",
+// LU-NEXT:         "column": 16,
+// LU-NEXT:         "line": 7
+// LU-NEXT:       }
+// LU-NEXT:     ],
 // LU-NEXT:     "line": 7
 // LU-NEXT:   },
 // LU-NEXT:   {
@@ -119,7 +118,6 @@ int use(int *q) {
 // LU-NEXT:       "@": [[DEREF]]
 // LU-NEXT:     },
 // LU-NEXT:     "column": 22,
-// LU-NEXT:     "file": 0,
 
 // `pointer` takes its address.
 // LU:      "address_taken": [

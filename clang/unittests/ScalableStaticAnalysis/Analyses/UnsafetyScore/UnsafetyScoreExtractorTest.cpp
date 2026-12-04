@@ -30,8 +30,10 @@
 
 using namespace clang;
 using namespace ssaf;
+using testing::Contains;
 using testing::ElementsAre;
 using testing::IsEmpty;
+using testing::IsSupersetOf;
 using testing::UnorderedElementsAre;
 
 namespace {
@@ -352,8 +354,8 @@ struct UnsafetyScoreExtractorTest : TestFixture {
   }
 
   /// \returns how the entity named \p Name sees declarations
-  /// (UnsafetyScoreEntitySummary::Views), as "declaration=shape", followed
-  /// by "@line:column" where it is declared if that is recorded.
+  /// (UnsafetyScoreEntitySummary::Views: those that declare something
+  /// non-null), as "declaration=shape@line:column" where it is declared.
   std::vector<std::string> viewsOf(StringRef Name) {
     std::vector<std::string> Result;
     if (const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name)))
@@ -363,6 +365,16 @@ struct UnsafetyScoreExtractorTest : TestFixture {
           Str += llvm::formatv("@{0}:{1}", V.At->Line, V.At->Column).str();
         Result.push_back(std::move(Str));
       }
+    return Result;
+  }
+
+  /// \returns how the translation unit sees declarations
+  /// (TranslationUnitFacts::Views), as "declaration=shape".
+  std::vector<std::string> translationUnitViews() {
+    std::vector<std::string> Result;
+    if (const TranslationUnitFacts *TU = translationUnitFacts())
+      for (const NullabilityView &V : TU->Views)
+        Result.push_back(nullabilityDeclOf(V.Decl) + "=" + V.Shape);
     return Result;
   }
 
@@ -3578,14 +3590,22 @@ void use(int *a, S *s) {
   // What relies on a declaration with external linkage says so, and how the
   // translation unit sees each declaration it uses is recorded (where it is
   // declared, if it declares something non-null), with the fields of the
-  // classes it has objects of or pointers to.
+  // classes it has objects of or pointers to: once for the translation unit,
+  // and, where they declare something non-null, by the contributor seeing
+  // them, where it is charged for them.
   EXPECT_THAT(viewsOf("use"),
-              UnorderedElementsAre("f()=(;*!)@2:5", "g()=(;*)", "ug=*",
-                                   "S::nn=*!@5:26", "S::m=*",
-                                   "nret()=(*!;)@6:15", "use()=(;*,*)"));
+              UnorderedElementsAre("f()=(;*!)@2:5", "S::nn=*!@5:26",
+                                   "nret()=(*!;)@6:15"));
+  EXPECT_THAT(
+      translationUnitViews(),
+      IsSupersetOf({"f()=(;*!)", "g()=(;*)", "ug=*", "S::nn=*!", "S::m=*",
+                    "nret()=(*!;)", "use()=(;*,*)", "ret()=(*;*)"}));
   EXPECT_THAT(assumesOf("use"),
               UnorderedElementsAre("14:18 S::nn", "14:27 nret()"));
-  EXPECT_THAT(viewsOf("ret"), ElementsAre("ret()=(*;*)"));
+  EXPECT_THAT(viewsOf("ret"), IsEmpty());
+  // A definition kept for its views still says the link unit defines it.
+  ASSERT_NE(summaryOf(declNamed("ret")), nullptr);
+  EXPECT_TRUE(summaryOf(declNamed("ret"))->Definition);
   // Only its translation unit calls a static function.
   EXPECT_THAT(obligationsOf("sf"), ElementsAre("lifetime@7:41=exported:0"));
 }
@@ -3610,10 +3630,15 @@ int use(S *s) {
   // and result of function pointers, the attributes, and declarations that
   // differ; not what has no pointer.
   EXPECT_THAT(viewsOf("use"),
-              UnorderedElementsAre(
-                  "S::pp=**!@2:27", "S::mp=M*!@2:49", "S::fp=*(;*!,...)@2:59",
-                  "S::r=&", "arr=[*!@3:22", "get()=(**!;*#,)@4:16",
-                  "h()=(*#;*)@5:6", "redecl()=(;*!)|(;*)@6:6", "use()=(;*)"));
+              UnorderedElementsAre("S::pp=**!@2:27", "S::mp=M*!@2:49",
+                                   "S::fp=*(;*!,...)@2:59", "arr=[*!@3:22",
+                                   "get()=(**!;*#,)@4:16", "h()=(*#;*)@5:6",
+                                   "redecl()=(;*!)|(;*)@6:6"));
+  EXPECT_THAT(translationUnitViews(),
+              UnorderedElementsAre("S::pp=**!", "S::mp=M*!", "S::fp=*(;*!,...)",
+                                   "S::r=&", "arr=[*!", "get()=(**!;*#,)",
+                                   "h()=(*#;*)", "redecl()=(;*!)|(;*)",
+                                   "use()=(;*)"));
   // What is read through a pointer relies on the declaration it comes from.
   EXPECT_THAT(assumesOf("use"),
               UnorderedElementsAre("12:16 arr", "12:10 get()", "12:29 h()"));
@@ -3629,8 +3654,9 @@ int use(void) { return f(0) + g(0) + k(0); }
 )c",
           {"-xc", "-Wno-everything"});
   // A call converts none of the arguments of a function without prototype.
-  EXPECT_THAT(viewsOf("use"),
-              UnorderedElementsAre("f()=(;?)", "g()=(;*!)@3:5", "k()=(;?*)"));
+  EXPECT_THAT(viewsOf("use"), ElementsAre("g()=(;*!)@3:5"));
+  EXPECT_THAT(translationUnitViews(),
+              IsSupersetOf({"f()=(;?)", "g()=(;*!)", "k()=(;?*)"}));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NonNullBelowTheTopLevel) {
@@ -3661,8 +3687,8 @@ void wipe(S *s) { memset(s, 0, sizeof *s); }
                                    "lifetime@8:11=exported:0",
                                    "lifetime@8:10=opaque:0"));
   // Code with a pointer to `S` records how it sees its fields.
-  EXPECT_THAT(viewsOf("wipe"),
-              UnorderedElementsAre("S::pp=**!@4:27", "wipe()=(;*)"));
+  EXPECT_THAT(viewsOf("wipe"), ElementsAre("S::pp=**!@4:27"));
+  EXPECT_THAT(translationUnitViews(), Contains("wipe()=(;*)"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, DeclarationsOpenToCodeOutsideTheLinkUnit) {
@@ -3711,8 +3737,9 @@ int both(int *_Nonnull p, int *_Nonnull q) { return *p; }
   EXPECT_THAT(assumesOf("D::f"),
               ElementsAre("4:44 B::f(),B::f(p),D::f(),D::f(p)"));
   EXPECT_THAT(trustedParamsOf("D::f"), ElementsAre(0u));
-  EXPECT_THAT(viewsOf("D::g"),
-              UnorderedElementsAre("B::g()=(*;)", "D::g()=(*;)"));
+  EXPECT_THAT(viewsOf("D::g"), IsEmpty());
+  EXPECT_THAT(translationUnitViews(),
+              IsSupersetOf({"B::g()=(*;)", "D::g()=(*;)"}));
   EXPECT_THAT(trustedParamsOf("both"), ElementsAre(0u));
 }
 

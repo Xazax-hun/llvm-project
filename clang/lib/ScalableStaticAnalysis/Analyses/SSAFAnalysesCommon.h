@@ -122,6 +122,12 @@ void findMatchesIn(
 /// extracted, if not as the SSAFOptions say.
 /// \param IsSystem What a system header is, if not what clang considers one
 /// (see findContributors).
+///
+/// The UnsafetyScore extractor (UnsafetyScoreExtractor.cpp) has its own copy
+/// of this loop, which moves what each accepted summary records for its
+/// translation unit and drops summaries left with nothing before an entity
+/// is created for them (a hook here would have to run after the duplicate
+/// check, which needs the entity): keep the two in sync.
 template <typename ExtractorFnT>
 void extractAndAddSummaries(
     TUSummaryExtractor &Extractor, TUSummaryBuilder &Builder, ASTContext &Ctx,

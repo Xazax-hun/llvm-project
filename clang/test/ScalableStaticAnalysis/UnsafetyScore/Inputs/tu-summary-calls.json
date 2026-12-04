@@ -11,9 +11,16 @@
             "obligations": [
               {
                 "by": "exported",
+                "category": "lifetime",
+                "column": 10,
+                "export": "opaque",
+                "line": 2,
+                "param": 0
+              },
+              {
+                "by": "exported",
                 "category": "cast",
                 "column": 10,
-                "file": 0,
                 "line": 2,
                 "param": 0
               },
@@ -22,7 +29,6 @@
                 "category": "bounds",
                 "column": 12,
                 "export": "contract",
-                "file": 0,
                 "line": 3
               },
               {
@@ -30,16 +36,6 @@
                 "category": "lifetime",
                 "column": 10,
                 "export": "opaque",
-                "file": 0,
-                "line": 2,
-                "param": 0
-              },
-              {
-                "by": "exported",
-                "category": "lifetime",
-                "column": 10,
-                "export": "opaque",
-                "file": 0,
                 "line": 4,
                 "params": [
                   0,
@@ -51,7 +47,6 @@
                 "category": "escape",
                 "column": 7,
                 "export": "into",
-                "file": 0,
                 "line": 5,
                 "param": 4294967295
               }
@@ -92,26 +87,20 @@
                 },
                 "column": 3,
                 "contract": 0,
-                "file": 0,
                 "if_unresolved": [
                   {
                     "category": "lifetime",
                     "column": 5,
-                    "file": 0,
-                    "line": 3,
-                    "ordinal": 1073741824
+                    "line": 3
                   },
                   {
                     "by": "exported",
                     "category": "escape",
                     "column": 5,
-                    "file": 0,
                     "line": 3,
-                    "ordinal": 1073741824,
                     "param": 0
                   }
                 ],
-                "kind": "direct",
                 "line": 6,
                 "ordinal": 1
               },
@@ -120,13 +109,11 @@
                   "@": 0
                 },
                 "column": 5,
-                "file": 0,
                 "kind": "virtual",
                 "line": 7
               },
               {
                 "column": 4,
-                "file": 0,
                 "kind": "indirect",
                 "line": 8
               }
@@ -138,7 +125,6 @@
               {
                 "category": "bounds",
                 "column": 3,
-                "file": 0,
                 "line": 6
               }
             ]

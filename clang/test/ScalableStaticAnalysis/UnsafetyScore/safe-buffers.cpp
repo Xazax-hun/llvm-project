@@ -36,38 +36,33 @@ void f(char *d, const char *s, int i) {
   COPY_IN_REGION(d, s); // expected-warning{{function 'memcpy' is unsafe}}
 }
 
-// The obligations of `f`, in traversal order (after its calls of `memcpy`,
+// The obligations of `f`, sorted by location (after its calls of `memcpy`,
 // which is declared here, not in a system header, and defined nowhere: what
 // it may do with its arguments is recorded for the whole-program step).
 // CHECK:       "obligations": [
 // WARNED:      "by": "safe-buffers-opt-out",
 // CHECK:       "category": "bounds",
 // CHECK-NEXT:  "column": 3,
-// CHECK-NEXT:  "file": 0,
 // CHECK-NEXT:  "line": 30
-// WARNED:      "by": "safe-buffers-opt-out",
-// CHECK:       "category": "bounds",
-// CHECK-NEXT:  "column": 6,
-// CHECK-NEXT:  "file": 0,
-// CHECK-NEXT:  "line": 31
 // CHECK:       "category": "null",
 // CHECK:       "category": "lifetime",
 // WARNED:      "by": "safe-buffers-opt-out",
 // CHECK:       "category": "bounds",
+// CHECK-NEXT:  "column": 6,
+// CHECK-NEXT:  "line": 31
+// WARNED:      "by": "safe-buffers-opt-out",
+// CHECK:       "category": "bounds",
 // CHECK-NEXT:  "column": 3,
 // CHECK-NEXT:  "expansion": "{{[0-9a-f]+}}",
-// CHECK-NEXT:  "file": 0,
 // CHECK-NEXT:  "line": 32
 // CHECK-NOT:   "by"
 // CHECK:       "category": "bounds",
 // CHECK-NEXT:  "column": 3,
-// CHECK-NEXT:  "file": 0,
 // CHECK-NEXT:  "line": 34
 // CHECK-NOT:   "by"
 // CHECK:       "category": "bounds",
 // CHECK-NEXT:  "column": 3,
 // CHECK-NEXT:  "expansion": "{{[0-9a-f]+}}",
-// CHECK-NEXT:  "file": 0,
 // CHECK-NEXT:  "line": 36
 // CHECK-NOT:   "category"
 // CHECK:       "usr": "c:@F@f#*C#*1C#I#"

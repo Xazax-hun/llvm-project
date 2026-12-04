@@ -27,24 +27,20 @@
 // CHECK-NEXT:   "{{.*}}header.h"
 // CHECK:      "category": "null",
 // CHECK-NEXT: "column": 41,
-// CHECK-NEXT: "file": 0,
 // CHECK-NEXT: "line": 1
 // CHECK:      "category": "lifetime",
 // CHECK-NEXT: "column": 41,
-// CHECK-NEXT: "file": 0,
 // CHECK-NEXT: "line": 1
 // CHECK:      "entity_id": 1,
 // CHECK:      "files": [
 // CHECK-NEXT:   "{{.*}}tu1.cpp"
 // CHECK:      "category": "overflow",
 // CHECK-NEXT: "column": 29,
-// CHECK-NEXT: "file": 0,
 // CHECK-NEXT: "line": 2
 // CHECK:      "entity_id": 2,
 // CHECK:      "by": "known-non-null",
 // CHECK-NEXT: "category": "null",
 // CHECK-NEXT: "column": 34,
-// CHECK-NEXT: "file": 0,
 // CHECK-NEXT: "line": 3
 // CHECK:      "id": 0,
 // CHECK-NEXT: "name": {

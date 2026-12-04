@@ -21,11 +21,12 @@
 
 // The translation unit records what the callees it does not define may do,
 // for the whole-program step to charge if the link unit does not define
-// them either.
+// them either: the lifetime, bounds and escape of each level of indirection
+// of an argument, written as one entry without categories.
 // RUN: FileCheck %s --check-prefix=TU --input-file=%t/inline.summary.json
 // TU:      "if_unresolved": [
 // TU-NEXT:   {
-// TU-NEXT:     "category": "lifetime",
+// TU-NEXT:     "column": {{[0-9]+}},
 
 // RUN: clang-ssaf-linker %t/lib.summary.json %t/inline.summary.json \
 // RUN:   -o %t/inline.lu.json

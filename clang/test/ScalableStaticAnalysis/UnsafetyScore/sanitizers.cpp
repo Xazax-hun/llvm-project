@@ -28,8 +28,7 @@
 // TRAP-NEXT: "column": 27,
 // TRAP:      "category": "null",
 // TRAP-NEXT: "column": 32,
-// TRAP-NEXT: "file": 0,
-// TRAP-NEXT: "line": 46
+// TRAP-NEXT: "line": 45
 
 // RECOVER-NOT: "by": "sanitizer"
 

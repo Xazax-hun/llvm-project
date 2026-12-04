@@ -73,15 +73,15 @@ int inArray() { int a[2] = {}; int *p = a; p++; return *p; }
 
 // `p` in `f` only ever holds the address of `x` or `s`, both alive where it
 // is dereferenced.
-// WARNED-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 32{{$}}
-// PLAIN-DAG:  {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 32{{$}}
-// WARNED-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 56,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 69{{$}}
-// PLAIN-DAG:  {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 56,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 69{{$}}
+// WARNED-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"line": 32{{$}}
+// PLAIN-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"line": 32{{$}}
+// WARNED-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 56,{{[[:space:]]+}}"line": 69{{$}}
+// PLAIN-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 56,{{[[:space:]]+}}"line": 69{{$}}
 
 // `q` may hold what `unknown` returns, which the analysis does not track.
-// CHECK-DAG:  {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 8,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 35{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 8,{{[[:space:]]+}}"line": 35{{$}}
 // `r` dangles, as the analysis warns.
-// CHECK-DAG:  {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 14,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 41{{$}}
-// CHECK-DAG:  {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 58{{$}}
-// CHECK-DAG:  {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 47,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 65{{$}}
-// CHECK-DAG:  {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 51,{{[[:space:]]+}}"file": 0,{{[[:space:]]+}}"line": 68{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 14,{{[[:space:]]+}}"line": 41{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"line": 58{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 47,{{[[:space:]]+}}"line": 65{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 51,{{[[:space:]]+}}"line": 68{{$}}

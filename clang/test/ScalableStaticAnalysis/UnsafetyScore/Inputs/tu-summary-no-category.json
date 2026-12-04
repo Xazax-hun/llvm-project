@@ -11,6 +11,7 @@
             "obligations": [
               {
                 "column": 5,
+                "categories": ["escape", "lifetime"],
                 "file": 0,
                 "line": 3
               }

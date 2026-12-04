@@ -24,7 +24,8 @@
                   "kind": "driver",
                   "path": "/usr/include"
                 }
-              ]
+              ],
+              "views": []
             }
           }
         }
