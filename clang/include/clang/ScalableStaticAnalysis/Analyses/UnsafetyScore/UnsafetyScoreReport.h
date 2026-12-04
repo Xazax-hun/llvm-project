@@ -219,7 +219,15 @@ constexpr unsigned NumObligationCategories =
 /// indirect callee, or of a callee the link unit does not define, is not
 /// trusted at all, and the non-null result of such a callee is a Null
 /// obligation of its call.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 7;
+/// Version 8: system functions that hide an unchecked cast are charged it at
+/// their calls (`std::bit_cast`, `std::start_lifetime_as`, the
+/// `shared_ptr` casts but `dynamic_pointer_cast`), and so are byte copies
+/// (`memcpy` and the like, standard algorithms copying into bytes) of
+/// another type, and byte sets to a nonzero value, into an object that may
+/// have a trap representation (now also a dynamic class; an enumeration only
+/// in C++ and without a fixed type); see Casts in the library in
+/// UnsafetyScore.h.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 8;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {

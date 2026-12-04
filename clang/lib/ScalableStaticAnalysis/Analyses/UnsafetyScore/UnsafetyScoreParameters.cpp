@@ -456,6 +456,13 @@ private:
       return true;
     }
 
+    // `__builtin_bit_cast` only reads the object it is given, as
+    // `std::bit_cast` reads what its const reference parameter binds.
+    bool VisitBuiltinBitCastExpr(const BuiltinBitCastExpr *BCE) override {
+      allow(BCE->getSubExpr());
+      return true;
+    }
+
     bool VisitBinaryOperator(const BinaryOperator *BO) override {
       switch (BO->getOpcode()) {
       case BO_Assign:
