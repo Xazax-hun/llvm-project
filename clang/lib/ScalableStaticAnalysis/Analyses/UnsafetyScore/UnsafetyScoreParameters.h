@@ -56,7 +56,13 @@ struct ParameterOrigin {
     /// pointer is null, whether it dangles) holds for the value. For a
     /// reference parameter, which is never rebound, the object it
     /// designates is the one the caller passed. In a method, the implicit
-    /// object parameter (`this`) is numbered after the others.
+    /// object parameter (`this`) is numbered after the others. A pointer
+    /// field of a parameter of class type passed by value that the function
+    /// never changes (`b.p` for `Box b`) is the parameter's: whether it
+    /// dangles is what the caller knows about what it passed for it. With
+    /// Via, the value is what a call of Via returns, taking it to borrow only
+    /// from its arguments for `lifetimebound` parameters, of which this is
+    /// the one (see Via).
     Exact,
     /// Some value is computed from parameters (or, in a lambda, from its
     /// captures) in another way, e.g. loaded through them, or chosen among
@@ -70,10 +76,20 @@ struct ParameterOrigin {
   /// Whether it depends on the captures of the lambda the function is the
   /// call operator of.
   bool Closure = false;
+  /// For an Exact origin, the callee whose `lifetimebound` annotations make
+  /// it so: a value it returns is taken to be its argument for the
+  /// `lifetimebound` parameter (or object, for a method so declared), which
+  /// is exactly the parameter, the other arguments being ignored. An
+  /// exported obligation about it is then an Argument export only if the
+  /// whole-program step trusts the annotations (Obligation::Trusts), and
+  /// Opaque otherwise. A value relying on several callees is Derived.
+  const FunctionDecl *Via = nullptr;
 
-  static ParameterOrigin independent() { return {Independent, {}, false}; }
+  static ParameterOrigin independent() {
+    return {Independent, {}, false, nullptr};
+  }
   static ParameterOrigin exact(unsigned Param, unsigned NumParams);
-  static ParameterOrigin closure() { return {Derived, {}, true}; }
+  static ParameterOrigin closure() { return {Derived, {}, true, nullptr}; }
 
   void join(const ParameterOrigin &Other);
   /// Makes an Exact origin Derived: the value may have changed in a way that
@@ -86,7 +102,8 @@ struct ParameterOrigin {
   bool dependsOnCaller() const { return K == Exact || K == Derived; }
 
   bool operator==(const ParameterOrigin &Other) const {
-    return K == Other.K && Params == Other.Params && Closure == Other.Closure;
+    return K == Other.K && Params == Other.Params && Closure == Other.Closure &&
+           Via == Other.Via;
   }
 };
 

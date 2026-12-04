@@ -210,6 +210,36 @@ TEST_F(UnsafetyScoreFormatTest, RoundTripsTrustedDeclarations) {
   EXPECT_FALSE(Got->Entities[1].OwnerInvariant);
 }
 
+TEST_F(UnsafetyScoreFormatTest, RoundTripsLifetimeBound) {
+  UnsafetyScoreResult R = sample();
+  ChargedObligation Trusting;
+  Trusting.At = {0, 8, 1, 0, 0};
+  Trusting.Category = ObligationCategory::Lifetime;
+  Trusting.By = Mechanism::LifetimeBound;
+  Trusting.Owners = 0;
+  EntityIdTable Placeholders;
+  EntityId Placeholder = Placeholders.getId(EntityName("c:@F@x", "", {}));
+  Trusting.Trusts = Placeholder;
+  R.Charges.insert(R.Charges.begin() + 1, Trusting);
+  CheckedAnnotation OnThis;
+  OnThis.Kind = AnnotationKind::LifetimeBound;
+  OnThis.Param = ImplicitObjectParam;
+  OnThis.At = {1, 2, 12, 0};
+  R.Annotations = {{Placeholder, OnThis}};
+  auto Round = roundTrip(R);
+  ASSERT_THAT_EXPECTED(Round, llvm::Succeeded());
+  auto Got = Round->get<UnsafetyScoreResult>();
+  ASSERT_THAT_EXPECTED(Got, llvm::Succeeded());
+  EXPECT_EQ(Got->Charges[1].By, Mechanism::LifetimeBound);
+  EXPECT_EQ(Got->Charges[1].Trusts, Got->Entities[1].Id);
+  ASSERT_EQ(Got->Annotations.size(), 1u);
+  EXPECT_EQ(Got->Annotations[0].Annotation, OnThis);
+
+  // Only a Lifetime obligation trusts `lifetimebound`.
+  R.Charges[1].Category = ObligationCategory::Null;
+  EXPECT_THAT_EXPECTED(roundTrip(R), llvm::Failed());
+}
+
 TEST_F(UnsafetyScoreFormatTest, RejectsUnsortedCharges) {
   UnsafetyScoreResult R = sample();
   std::swap(R.Charges[0], R.Charges[1]);

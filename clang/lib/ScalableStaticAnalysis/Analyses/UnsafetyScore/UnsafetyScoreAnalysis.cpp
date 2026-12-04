@@ -449,8 +449,16 @@ struct UnsafetyScoreGraphResult final : AnalysisResult {
 
 void mergeBody(ChargedObligation &Into, const ChargedObligation &From) {
   Mechanism IntoBy = Into.By;
+  bool LifetimeBoundConflict = Into.By == Mechanism::LifetimeBound &&
+                               From.By == Mechanism::LifetimeBound &&
+                               Into.Trusts != From.Trusts;
   mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
   Into.Trusts = mergeTrusts(Into.By, IntoBy, Into.Trusts, From.By, From.Trusts);
+  // Copies proven trusting different callees are proven by neither.
+  if (LifetimeBoundConflict) {
+    Into.By = Mechanism::None;
+    Into.Trusts.reset();
+  }
 }
 
 /// Sorts \p Charges by key and merges those with the same key with \p Merge.
@@ -600,6 +608,29 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
   for (const auto &[Id, S] : Summaries)
     if (S->OwnerInvariant)
       OwnerClasses.insert(Id);
+  // The functions the link unit defines, mapped to whether every
+  // `lifetimebound` annotation of their definition is trusted (checked): a
+  // definition without one, or with one not checked, is not trusted.
+  llvm::DenseMap<EntityId, bool> LifetimeBoundChecked;
+  for (const auto &[Id, S] : Summaries)
+    if (S->Definition) {
+      bool Any = false, All = true;
+      for (const CheckedAnnotation &A : S->Definition->Annotations)
+        if (A.Kind == AnnotationKind::LifetimeBound) {
+          Any = true;
+          All &= A.Check == AnnotationCheck::Checked;
+        }
+      LifetimeBoundChecked[Id] = Any && All;
+    }
+  // The `lifetimebound` annotations of a callee the link unit defines are
+  // trusted if checked; those of one it does not define, unchecked, if a
+  // summary locates its declaration.
+  auto TrustsLifetimeBound = [&](EntityId Callee) {
+    if (auto It = LifetimeBoundChecked.find(Callee);
+        It != LifetimeBoundChecked.end())
+      return It->second;
+    return R.Trusted.count(Callee) != 0;
+  };
   for (const auto &[Id, S] : Summaries) {
     FileMap.clear();
     for (EntityId File : S->Files)
@@ -641,18 +672,32 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       if (!Inserted && D < It->second)
         It->second = std::move(D);
     }
-    // Trusting a class or a declaration no summary locates decides nothing.
+    // Trusting a class or a declaration no summary locates decides nothing;
+    // nor do `lifetimebound` annotations that are not trusted.
     auto Untrusted = [&](const Obligation &O) {
       if (!O.Trusts)
         return false;
+      if (O.By == Mechanism::LifetimeBound)
+        return !TrustsLifetimeBound(*O.Trusts);
       return O.By == Mechanism::OwnerInvariant
                  ? !OwnerClasses.contains(*O.Trusts)
                  : !R.Trusted.count(*O.Trusts);
+    };
+    // An Argument export relying on `lifetimebound` annotations that are
+    // not trusted is Opaque: what a call knows about its argument does not
+    // decide it.
+    auto SettleExport = [&](Obligation &O) {
+      if (O.By != Mechanism::Exported || !O.Trusts)
+        return;
+      if (O.Export == ExportKind::Argument && !TrustsLifetimeBound(*O.Trusts))
+        O.Export = ExportKind::Opaque;
+      O.Trusts.reset();
     };
     for (const DeclarationLocation &D : S->OpenNonNull)
       F.OpenNonNull.push_back(
           Locate(D.File, D.Line, D.Column, D.Expansion, /*Ordinal=*/0));
     for (Obligation O : S->Obligations) {
+      SettleExport(O);
       chargeTrustedNoEscape(O, NoEscape);
       std::optional<ExportCounts::Slot> Slot =
           O.By == Mechanism::Exported
@@ -703,6 +748,7 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
                Locate(C.File, C.Line, C.Column, C.Expansion, C.Ordinal),
                C.Arguments});
       for (Obligation O : C.IfUnresolved) {
+        SettleExport(O);
         chargeTrustedNoEscape(O, NoEscape);
         ChargeLocation At =
             Locate(O.File, O.Line, O.Column, O.Expansion, O.Ordinal);
@@ -1366,10 +1412,20 @@ void Charger::run(UnsafetyScoreResult &Out) {
   // The declarations trusted unchecked have no summary of their own, unless
   // they are contributors too (a global variable holding a pointer to a
   // function); those trusting them name and locate them.
+  // So do the callees outside the link unit whose `lifetimebound` charges
+  // trust.
   llvm::DenseSet<EntityId> TrustedUnchecked;
-  for (const ChargedObligation &C : Charges)
-    if (C.By == Mechanism::UncheckedAnnotation && C.Trusts)
+  for (const ChargedObligation &C : Charges) {
+    if (!C.Trusts)
+      continue;
+    if (C.By == Mechanism::UncheckedAnnotation)
       TrustedUnchecked.insert(*C.Trusts);
+    if (C.By == Mechanism::LifetimeBound) {
+      auto It = FunctionIndex.find(*C.Trusts);
+      if (It == FunctionIndex.end() || !Graph.Functions[It->second].Definition)
+        TrustedUnchecked.insert(*C.Trusts);
+    }
+  }
   for (EntityId Id : Referred) {
     std::optional<ChargedEntity> E;
     if (auto It = FunctionIndex.find(Id); It != FunctionIndex.end()) {

@@ -728,6 +728,20 @@ bool passesAddress(QualType T) {
          T->isBlockPointerType();
 }
 
+/// \returns whether a parameter of type \p T is an aggregate of class type
+/// (no base, no constructor) passed by value, whose pointer fields the
+/// function reads as the caller passed them (see ParameterOrigin::Exact):
+/// what a call knows about the pointers it initializes them with (a braced
+/// list) decides what the function exports about them.
+bool passesFields(QualType T) {
+  const auto *RD = T->getAsRecordDecl();
+  if (!RD || RD->isUnion())
+    return false;
+  const auto *CRD = dyn_cast<CXXRecordDecl>(RD);
+  return !CRD || (CRD->hasDefinition() && CRD->isAggregate() &&
+                  CRD->getNumBases() == 0);
+}
+
 /// \returns whether \p FD may export obligations about the object it is
 /// called on (ImplicitObjectParam): it is a method or a constructor, but not
 /// a destructor, whose calls are implicit, nor the call operator of a lambda,
@@ -1165,7 +1179,9 @@ public:
     // The declarations some obligation still trusts.
     llvm::DenseSet<EntityId> Trusted;
     auto Note = [&](const Obligation &O) {
-      if (O.By == Mechanism::UncheckedAnnotation && O.Trusts)
+      if ((O.By == Mechanism::UncheckedAnnotation ||
+           O.By == Mechanism::LifetimeBound || O.By == Mechanism::Exported) &&
+          O.Trusts)
         Trusted.insert(*O.Trusts);
     };
     llvm::for_each(Out.Obligations, Note);
@@ -1307,7 +1323,8 @@ public:
     llvm::SmallVector<std::pair<const Expr *, const Expr *>> Borrows;
     for (const PendingCall &Call : PendingCalls)
       for (const PendingArgument &Arg : Call.Args)
-        if (isPointerLike(Arg.ParamType) && !Call.EmittedElsewhere)
+        if ((isPointerLike(Arg.ParamType) || passesFields(Arg.ParamType)) &&
+            !Call.EmittedElsewhere)
           Borrows.push_back({Call.Call, Arg.Arg});
     for (auto [Site, Pointer, Index] : NullObligations)
       Values.push_back(Pointer);
@@ -1368,9 +1385,21 @@ public:
     for (auto [Site, Pointer, Index] : LifetimeObligations)
       Sites.try_emplace(Site, Pointer);
     const LifetimeProofs &Proven = Lifetimes.findProven(*FD, Sites, Borrows);
-    for (auto [Site, Pointer, Index] : LifetimeObligations)
-      if (Proven.Dereferences.contains(Site))
-        Out.Obligations[Index].By = Mechanism::LifetimeSafety;
+    for (auto [Site, Pointer, Index] : LifetimeObligations) {
+      if (!Proven.Dereferences.contains(Site))
+        continue;
+      Obligation &O = Out.Obligations[Index];
+      // A proof relying on the `lifetimebound` annotations of a callee names
+      // it: the whole-program step decides whether they are trusted.
+      if (const FunctionDecl *Callee = Proven.Trusting.lookup(Site)) {
+        if (std::optional<EntityId> Trusted = trustUncheckedCallee(*Callee)) {
+          O.By = Mechanism::LifetimeBound;
+          O.Trusts = Trusted;
+        }
+        continue;
+      }
+      O.By = Mechanism::LifetimeSafety;
+    }
     // What an indirect call knows about a pointer argument decides the
     // Lifetime obligation of its outer level, as it decides the exports of a
     // known callee.
@@ -4430,9 +4459,17 @@ private:
     // operation counts too, but for the call whose own argument the
     // obligation is about: what the callee does with it once given it is the
     // callee's, as a known callee's own obligations are.
-    std::optional<std::vector<std::pair<const Expr *, llvm::SmallBitVector>>>
-        Endings;
-    auto MayBeEnded = [&](unsigned Param, const Expr *ByCall) {
+    struct Ending {
+      const Expr *Call;
+      llvm::SmallBitVector Params;
+      /// The callee, if it is given the object for a `lifetimebound`
+      /// parameter: it is trusted not to end it, when what the obligation
+      /// is about is its result (ParameterOrigin::Via).
+      const FunctionDecl *SparedBy;
+    };
+    std::optional<std::vector<Ending>> Endings;
+    auto MayBeEnded = [&](unsigned Param, const Expr *ByCall,
+                          const FunctionDecl *Via) {
       if (!Endings) {
         Endings.emplace();
         for (const ObjectEnding &E : findEndings(FD)) {
@@ -4447,11 +4484,20 @@ private:
           for (unsigned I : O.Params.set_bits())
             if (I < Params.size())
               Params.set(I);
-          Endings->push_back({E.Call, std::move(Params)});
+          const FunctionDecl *SparedBy = nullptr;
+          if (E.Call) {
+            lifetimes::FunctionCallInfo Info(E.Call);
+            for (unsigned I = 0; I < Info.Args.size(); ++I)
+              if (Info.Args[I]->IgnoreParens() == E.Object->IgnoreParens() &&
+                  lifetimes::getTrackedArgInfo(Info.FD, Info.Args, I))
+                SparedBy = Info.FD;
+          }
+          Endings->push_back({E.Call, std::move(Params), SparedBy});
         }
       }
-      return llvm::any_of(*Endings, [&](const auto &E) {
-        return (!ByCall || E.first != ByCall) && E.second.test(Param);
+      return llvm::any_of(*Endings, [&](const Ending &E) {
+        return (!ByCall || E.Call != ByCall) && E.Params.test(Param) &&
+               !(Via && E.SparedBy == Via);
       });
     };
     // A coroutine may use its parameters after it first suspends, when the
@@ -4481,13 +4527,23 @@ private:
       // passed by value (an integer, a union) is Opaque.
       O.Export = From.K == ParameterOrigin::Exact && O.Param &&
                          (*O.Param == ImplicitObjectParam ||
-                          passesAddress(FD.getParamDecl(*O.Param)->getType()))
+                          passesAddress(FD.getParamDecl(*O.Param)->getType()) ||
+                          passesFields(FD.getParamDecl(*O.Param)->getType()))
                      ? ExportKind::Argument
                      : ExportKind::Opaque;
       if (O.Category == ObligationCategory::Lifetime &&
           O.Export == ExportKind::Argument &&
-          (Coroutine || MayBeEnded(*O.Param, ByCall)))
+          (Coroutine || MayBeEnded(*O.Param, ByCall, From.Via)))
         O.Export = ExportKind::Opaque;
+      // An Argument export relying on the `lifetimebound` annotations of a
+      // callee names it: the whole-program step makes it Opaque unless it
+      // trusts them.
+      if (O.Export == ExportKind::Argument && From.Via) {
+        if (std::optional<EntityId> Trusted = trustUncheckedCallee(*From.Via))
+          O.Trusts = Trusted;
+        else
+          O.Export = ExportKind::Opaque;
+      }
       // A call forwarding none of the parameters (or captures) it depends on
       // decides it: its caller provides none of them.
       if (!O.Param) {
@@ -4714,7 +4770,9 @@ private:
   /// whole-program step trusts only if checked (see Checked annotations in
   /// UnsafetyScore.h): `noescape` written on the definition (which the
   /// analysis checks) of a parameter some escape depends on, or that a call
-  /// forwards; violated if the score sees it escape for sure. Once its
+  /// forwards; violated if the score sees it escape for sure; and every
+  /// `lifetimebound` of the definition (on a parameter, or on the implicit
+  /// object parameter), which proofs in its callers may rely on. Once its
   /// obligations are exported and its calls recorded.
   void addAnnotations(const FunctionDecl &FD) {
     if (!Out.Definition)
@@ -4741,14 +4799,50 @@ private:
       A.Check = Lifetimes.checkNoEscape(FD, *P);
       if (ViolatedParams.test(I) && A.Check != AnnotationCheck::Fired)
         A.Check = AnnotationCheck::Violated;
-      auto It = llvm::lower_bound(
-          Annotations, A,
-          [](const CheckedAnnotation &L, const CheckedAnnotation &R) {
-            return L.key() < R.key();
-          });
-      if (It == Annotations.end() || It->key() != A.key())
-        Annotations.insert(It, A);
+      insertAnnotation(Annotations, A);
     }
+    // `lifetimebound` on a parameter or on the implicit object parameter,
+    // which the proofs of the callers may rely on (Mechanism::LifetimeBound,
+    // or an Argument export that a call returning one of its parameters
+    // makes).
+    auto AddLifetimeBound = [&](unsigned Param, const Decl &Annotated,
+                                SourceLocation Loc, const Attr &Written) {
+      CheckedAnnotation A;
+      A.Kind = AnnotationKind::LifetimeBound;
+      A.Param = Param;
+      std::optional<FileLocation> At = locate(Loc);
+      if (!At)
+        At = FileLocation{Out.Definition->File, Out.Definition->Line,
+                          Out.Definition->Column, Out.Definition->Expansion};
+      A.At = {At->File, At->Line, At->Column, At->Expansion};
+      A.Check = Lifetimes.checkLifetimeBound(
+          FD, Annotated,
+          Written.isImplicit() ? SourceLocation() : Written.getLocation());
+      insertAnnotation(Annotations, A);
+    };
+    // What a constructor is given for a `lifetimebound` parameter flows into
+    // the object it constructs, which no proof relies on.
+    if (isa<CXXConstructorDecl>(FD))
+      return;
+    for (const ParmVarDecl *P : FD.parameters())
+      if (const auto *Written = P->getAttr<LifetimeBoundAttr>())
+        AddLifetimeBound(P->getFunctionScopeIndex(), *P, P->getLocation(),
+                         *Written);
+    if (const auto *MD = dyn_cast<CXXMethodDecl>(&FD))
+      if (const LifetimeBoundAttr *Written =
+              lifetimes::getImplicitObjectParamLifetimeBoundAttr(MD))
+        AddLifetimeBound(ImplicitObjectParam, *MD, MD->getLocation(), *Written);
+  }
+
+  static void insertAnnotation(std::vector<CheckedAnnotation> &Annotations,
+                               const CheckedAnnotation &A) {
+    auto It = llvm::lower_bound(
+        Annotations, A,
+        [](const CheckedAnnotation &L, const CheckedAnnotation &R) {
+          return L.key() < R.key();
+        });
+    if (It == Annotations.end() || It->key() != A.key())
+      Annotations.insert(It, A);
   }
 
   /// \returns whether \p MD overrides, directly or not, a method declared in
@@ -5249,7 +5343,9 @@ private:
     moveUnresolvedObligations();
     auto Forwarded = [&](const ParameterOrigin &From) {
       std::optional<unsigned> Param;
-      if (FD && From.K == ParameterOrigin::Exact &&
+      // What a callee returns is not forwarded: what the call decides about
+      // it cannot record the trust in its `lifetimebound` annotations.
+      if (FD && From.K == ParameterOrigin::Exact && !From.Via &&
           mayExportFor(*FD, *From.getParam(), std::nullopt))
         Param = getParam(From, *FD);
       return Param;
@@ -5272,6 +5368,8 @@ private:
                    Arg.ParamType->isObjectPointerType())
             SaferCpp.decideArgument(*FD, Call.Call, Arg.Arg, Arg.ParamType,
                                     Call.FullExpression, A);
+        } else if (Proven && passesFields(Arg.ParamType)) {
+          A.Lifetime = decideFields(*Proven, Arg.Arg);
         }
         // An object pointer passed, or an object a reference designates,
         // that outlives any storage decides the callee's escapes of it; a
@@ -5329,6 +5427,27 @@ private:
         Site.Arguments.push_back(std::move(A));
       }
     }
+  }
+
+  /// \returns what decides the Lifetime exports for a by-value argument
+  /// \p Arg of class type, whose pointer fields an Argument export is about:
+  /// LifetimeSafety if every pointer its fields are initialized with (a
+  /// braced list, or a local variable initialized by one) is proven, or is
+  /// null or static storage, and one is proven; StaticStorage if all are
+  /// null or static storage.
+  Mechanism decideFields(const LifetimeProofs &Proven, const Expr *Arg) const {
+    auto It = Proven.Aggregates.find(Arg);
+    if (It == Proven.Aggregates.end())
+      return Mechanism::None;
+    bool AnyProven = false;
+    for (auto [Init, IsProven] : It->second) {
+      if (IsProven)
+        AnyProven = true;
+      else if (!isa<ImplicitValueInitExpr>(Init->IgnoreParenImpCasts()) &&
+               !pointsToStaticStorage(Init))
+        return Mechanism::None;
+    }
+    return AnyProven ? Mechanism::LifetimeSafety : Mechanism::StaticStorage;
   }
 
   /// \returns the origin of what the argument \p Arg passes: the pointer

@@ -101,6 +101,17 @@
 // annotation that is not trusted. Every such annotation is listed
 // (UnsafetyScoreResult::Annotations) for reports.
 //
+// Lifetimebound (see UnsafetyScore.h): a body obligation decided by
+// Mechanism::LifetimeBound trusts the `lifetimebound` annotations of its
+// callee (Obligation::Trusts): if the link unit defines the callee, only if
+// every such annotation of its definition merged to AnnotationCheck::Checked
+// (a definition with none is not trusted); otherwise, unchecked, if a
+// summary locates its declaration (TrustedDeclarations, as for
+// Mechanism::UncheckedAnnotation; the charge's entity then has TrustedAt).
+// An untrusted one is unsafe. An Argument export relying on such
+// annotations is Opaque unless they are trusted, before anything
+// propagates.
+//
 // Virtual calls: a call that may reach the overriders of the method it names
 // charges the sum of what the methods of its override family
 // (VirtualMethodFamilyAnalysisResult::MethodFamilies) that have a definition
@@ -161,7 +172,9 @@
 //    summary locates (UnsafetyScoreEntitySummary::OwnerInvariant) decides
 //    nothing: the charge is unsafe.
 //  - Likewise, the declaration outside the link unit whose annotation a
-//    body charge decided by Mechanism::UncheckedAnnotation trusts, named and
+//    body charge decided by Mechanism::UncheckedAnnotation (or by
+//    Mechanism::LifetimeBound, for a callee the link unit does not define)
+//    trusts, named and
 //    located by the summaries trusting it (UnsafetyScoreEntitySummary::
 //    TrustedDeclarations, the first by path). Such a charge of an
 //    unresolved call only exists if the call is charged as unresolved: a

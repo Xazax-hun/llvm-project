@@ -1138,6 +1138,68 @@ exclude: [ "third_party/**" ]
                               "disabled\n"));
 }
 
+TEST_F(UnsafetyScoreReportFixture, ListsLifetimeBoundCredits) {
+  auto Annotate = [&](EntityId Fn, unsigned Line, unsigned Param,
+                      AnnotationCheck Check) {
+    CheckedAnnotation A;
+    A.Kind = AnnotationKind::LifetimeBound;
+    A.Param = Param;
+    A.At = {file("/p/a.cpp"), Line, 12, 0};
+    A.Check = Check;
+    R.Annotations.push_back({Fn, A});
+  };
+  // `pick` is defined, both annotations checked; `get` defined, one not
+  // checked; `ext` is outside the link unit.
+  EntityId Pick = entity("pick");
+  EntityId Get = entity("S::get");
+  EntityId Ext = entity("ext", "/p/ext.h");
+  for (ChargedEntity &E : R.Entities)
+    if (E.Id == Ext)
+      E.TrustedAt = DeclarationLocation{file("/p/ext.h"), 2, 6, 0};
+  Annotate(Pick, 3, 0, AnnotationCheck::Checked);
+  Annotate(Pick, 3, 1, AnnotationCheck::Checked);
+  Annotate(Get, 5, ImplicitObjectParam, AnnotationCheck::Disabled);
+  EntityId Use = entity("use");
+  for (EntityId Callee : {Pick, Pick, Ext})
+    body("/p/b.cpp", Lifetime, {Use}, Mechanism::LifetimeBound).Trusts = Callee;
+  UnsafetyScoreReport Rep = report("version: 1\nroot: /p\n");
+  EXPECT_EQ(Rep.Total.Penalty, 0u);
+  EXPECT_EQ(cell(Rep.Total, "lifetime", "discharged:lifetimebound").Credit,
+            3000u);
+  // Per declaration: the checked ones with what they discharge, the
+  // unchecked one outside the link unit likewise, the untrusted one.
+  ASSERT_EQ(Rep.Annotations.size(), 3u);
+  EXPECT_EQ(Rep.Annotations[0].Kind, "lifetimebound");
+  EXPECT_EQ(Rep.Annotations[0].Name, "pick");
+  EXPECT_FALSE(Rep.Annotations[0].Param);
+  EXPECT_TRUE(Rep.Annotations[0].Trusted);
+  EXPECT_EQ(Rep.Annotations[0].Check, "checked");
+  EXPECT_EQ(Rep.Annotations[0].Obligations, 2u);
+  EXPECT_EQ(Rep.Annotations[0].Credit, 2000u);
+  EXPECT_EQ(Rep.Annotations[1].Name, "ext");
+  EXPECT_EQ(Rep.Annotations[1].Check, "outside-link-unit");
+  EXPECT_EQ(Rep.Annotations[1].Obligations, 1u);
+  EXPECT_EQ(Rep.Annotations[2].Name, "S::get");
+  EXPECT_FALSE(Rep.Annotations[2].Trusted);
+  EXPECT_EQ(Rep.Annotations[2].Check, "disabled");
+
+  llvm::json::Value J = toJSON(Rep);
+  EXPECT_EQ(J.getAsObject()->getObject("credits")->getString("lifetimebound"),
+            "3000");
+  std::string Text;
+  llvm::raw_string_ostream OS(Text);
+  printText(OS, Rep);
+  EXPECT_THAT(Text, HasSubstr("Trusted annotations\n"
+                              "  lifetimebound pick at a.cpp:3:12: checked, "
+                              "2.000 points (2 obligations)\n"
+                              "  lifetimebound ext at ext.h:2:6: unchecked "
+                              "(outside the link unit), 1.000 points (1 "
+                              "obligation)\n"));
+  EXPECT_THAT(Text, HasSubstr("Untrusted annotations (credit withdrawn)\n"
+                              "  lifetimebound S::get at a.cpp:5:12: "
+                              "disabled\n"));
+}
+
 TEST_F(UnsafetyScoreReportFixture, ListsAnnotationsOutsideTheLinkUnit) {
   // A function outside the link unit, declared in two places that the
   // analysis located once, and what holds a pointer to a function.

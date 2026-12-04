@@ -214,16 +214,16 @@
 // is that function's own escape, exported to the call; through a call of a
 // function the link unit does not define, an escape of what it is given
 // (see Unresolved calls). Returning a pointer is not an escape: the caller
-// receives it and is charged where it uses (a call result is never proven
-// alive) or stores it; but a closure that captures a local by reference
-// (or binds an init-capture by reference to one) is charged one Escape
-// obligation per such capture if the function may return it, as it dangles
-// whoever calls it (the use of a capture in its body is no dereference): the
-// lambdas in a returned value, through what may hold one (`std::function`,
-// a struct, a smart pointer; not what a call computes from a lambda, as an
-// algorithm's result), and those of the local variables it names, through
-// their initializers and what is assigned to them. A store of a pointer
-// computed from what is stored already
+// receives it and is charged where it uses (a call result is only proven
+// alive through `lifetimebound`, see Lifetimebound) or stores it; but a closure
+// that captures a local by reference (or binds an init-capture by reference to
+// one) is charged one Escape obligation per such capture if the function may
+// return it, as it dangles whoever calls it (the use of a capture in its body
+// is no dereference): the lambdas in a returned value, through what may hold
+// one (`std::function`, a struct, a smart pointer; not what a call computes
+// from a lambda, as an algorithm's result), and those of the local variables it
+// names, through their initializers and what is assigned to them. A store of a
+// pointer computed from what is stored already
 // (`g += n`, `g = g + n`) is not seen as one either; an integer a pointer is
 // converted to (`(uintptr_t)p`) is stored as the pointer (converting it back
 // is a Cast obligation).
@@ -370,6 +370,8 @@
 //    escapes as for any parameter; the whole-program step moves them. An
 //    annotation is only recorded for a parameter on which some Escape
 //    obligation depends, or that some call forwards.
+//  - `lifetimebound` on a parameter (or on the implicit object parameter) of
+//    a function definition, see Lifetimebound.
 // Annotations outside the link unit: an annotation of code the link unit
 // does not have cannot be checked, and is trusted, the score being an
 // estimate; what each is credited is listed by reports, for review
@@ -408,8 +410,10 @@
 // `_Nonnull` parameters of such callees still make the callers charged the
 // conversions of their arguments (what the annotation asks of them), and
 // `lifetime_capture_by` asks nothing more of the caller than the Escape
-// obligations an unresolved call charges anyway; `lifetimebound` is not
-// credited here.
+// obligations an unresolved call charges anyway; `lifetimebound` of such a
+// callee (or of a system function, libc++'s `_LIBCPP_LIFETIMEBOUND`, or
+// what clang infers for the standard library) is credited as described in
+// Lifetimebound.
 // Other annotations need no warning:
 //  - `_Nonnull`, `nonnull` and `returns_nonnull` are paid for where values
 //    are converted to what they declare (see UnsafetyScoreNullability.h):
@@ -423,14 +427,66 @@
 //    translation unit of the link unit defines, whose initialization is not
 //    seen; the summaries do not record which translation unit defines a
 //    variable;
-//  - `lifetimebound` and `lifetime_capture_by` decide nothing: the lifetime
-//    analysis credits no value a call returns, the WebKit rules the score
-//    uses do not follow `lifetimebound`, and `lifetime_capture_by` is only
-//    read on system functions (as their model), where it adds escapes;
+//  - `lifetime_capture_by` decides nothing: it is only read on system
+//    functions (as their model), where it adds escapes (the WebKit rules the
+//    score uses do not follow `lifetimebound` either);
 //  - `[[clang::unsafe_buffer_usage]]` moves Bounds obligations to the calls
 //    (ExportKind::Contract), which are charged;
 //  - owner classes (see Owner invariants) are trusted unchecked, as no
 //    warning validates them, and listed by reports for review.
+//
+// Lifetimebound: the score is an estimate, and `lifetimebound` is credited
+// as the lifetime safety analysis uses it. The analysis propagates the
+// borrows of the arguments of a call for `lifetimebound` parameters (or of
+// its object, for a method so declared) into its result; taking the result
+// to borrow only from them (what it may borrow from the other arguments is
+// ignored), a value a call returns is as exact as those arguments, and the
+// call is trusted not to end the object it is given for such a parameter
+// (its result would dangle at once), though it may invalidate what the
+// object owns: every other borrow of the object made before the call (what
+// an earlier call returned, `int *a = grow(v); grow(v); *a`) stops being
+// proven there. So:
+//  - a dereference of the result (`*pickp(&x)`, `*v.data()`), or of a local
+//    copy of it, is proven when the arguments are borrows of local storage
+//    the analysis proves alive there (it warns otherwise), relying on the
+//    callee's annotations (Mechanism::LifetimeBound, naming the callee in
+//    Obligation::Trusts, located by TrustedDeclarations); one relying on
+//    several callees is not, nor is an argument of a call relying on any
+//    (nothing records the trust there);
+//  - a call returning such an argument that is exactly a parameter of the
+//    caller (`as<Foo>(a)->x`, `as` annotated) is an Argument export of that
+//    parameter relying on them (an exported obligation with Trusts), so that
+//    a call decides it as it would the parameter itself: a cast helper
+//    annotated `lifetimebound` costs what the inline cast does. An argument
+//    so computed does not forward the parameter.
+// The whole-program step decides whether the annotations are trusted: those
+// of a callee the link unit defines only if checked there
+// (FunctionDefinition::Annotations, AnnotationKind::LifetimeBound, every one
+// of the definition), by -Wlifetime-safety-lifetimebound-violation (the
+// annotated parameter, or the object, is returned) and
+// -Wlifetime-safety-suggestions (no parameter, nor the object, is returned
+// unannotated), both enabled and silent, together with
+// -Wlifetime-safety-return-stack-addr (no local storage is returned): no
+// warning checks that the result borrows only from the annotated
+// parameters, but those check what the analysis can see (not what it does
+// not model: a global, what a parameter points to, the result of an
+// unannotated call; nor a function returning the annotated parameter on
+// some paths and a global, a `new` allocation or an unannotated field on
+// others, which no warning reports). A proof whose call is given an
+// argument whose use the analysis reports is not credited. Those of a callee
+// the link unit does not define, or of system code, are trusted unchecked, as
+// annotations outside the link unit. An untrusted proof is unsafe; an untrusted
+// Argument export is Opaque. Reports list every annotated declaration with what
+// it discharges.
+//
+// Fields of by-value aggregates: a pointer field of a parameter of
+// aggregate class type passed by value that the function never changes
+// (`*b.p` for `Box b`) is the parameter's (ParameterOrigin::Exact): an
+// Argument export, which a call decides for its argument when every pointer
+// the argument's fields are initialized with (a braced list, `Box{&x}`, or a
+// local variable initialized by one and only copied, `Box b{&x}; f(b);`) is
+// proven alive, null or static storage (CallArgument::Lifetime), as the
+// pointer passed itself would be (`f(&x)`).
 //
 //===----------------------------------------------------------------------===//
 
@@ -599,6 +655,21 @@ enum class Mechanism : uint8_t {
   /// the summary locates (UnsafetyScoreEntitySummary::TrustedDeclarations),
   /// so that reports list what each is credited.
   UncheckedAnnotation,
+  /// As LifetimeSafety, the analysis relying on the `lifetimebound`
+  /// annotations of one callee (Obligation::Trusts): the pointer holds what
+  /// a call of it returns, which only borrows from its arguments for
+  /// `lifetimebound` parameters (or its object, for a method declared
+  /// `lifetimebound`), so it is alive while they are; or what the analysis
+  /// proved alive was given to such a parameter, which the call is then
+  /// trusted not to end. Only decides Lifetime obligations of dereferences.
+  /// The whole-program step decides whether the annotations are trusted: if
+  /// the link unit defines the callee, only if a warning checks them there
+  /// (FunctionDefinition::Annotations, AnnotationKind::LifetimeBound);
+  /// otherwise (a function the link unit does not define, or system code),
+  /// unchecked, as an annotation outside the link unit (located by
+  /// UnsafetyScoreEntitySummary::TrustedDeclarations). An untrusted one
+  /// decides nothing. See Lifetimebound in the file comment.
+  LifetimeBound,
   /// The obligation is charged at the calls of the function instead, as its
   /// Obligation::Export says. It is charged in the body instead when the
   /// callers of the function cannot all be known.
@@ -745,11 +816,14 @@ struct Obligation {
   /// (see NullabilityView); otherwise the obligation is unsafe.
   std::vector<EntityId> Assumes = {};
   /// For an obligation decided by trusting what an annotation says (\c By is
-  /// OwnerInvariant or UncheckedAnnotation, trustsAnnotation), the entity
-  /// annotated: the owner class; the function not defined in the link unit,
-  /// or the variable, parameter or field holding the pointer to a function
-  /// or block called. Reports list what each such entity is credited, for
-  /// reviewers to audit.
+  /// OwnerInvariant, UncheckedAnnotation or LifetimeBound, trustsAnnotation),
+  /// the entity annotated: the owner class; the function not defined in the
+  /// link unit, or the variable, parameter or field holding the pointer to a
+  /// function or block called; the callee whose `lifetimebound` annotations
+  /// a proof relies on. For an Argument export, the callee whose
+  /// `lifetimebound` annotations make it one (see Lifetimebound): Opaque if
+  /// they are not trusted. Reports list what each such entity is credited,
+  /// for reviewers to audit.
   std::optional<EntityId> Trusts = std::nullopt;
 
   /// \returns the verdict when no conditional mechanism is in force.
@@ -969,6 +1043,11 @@ enum class AnnotationKind : uint8_t {
   /// `noescape` (`[[clang::noescape]]`, `__attribute__((noescape))`) on a
   /// parameter, checked by -Wlifetime-safety-noescape.
   NoEscape,
+  /// `lifetimebound` on a parameter, or on the implicit object parameter
+  /// (CheckedAnnotation::Param is ImplicitObjectParam then), checked by
+  /// -Wlifetime-safety-lifetimebound-violation and
+  /// -Wlifetime-safety-suggestions (see Lifetimebound in the file comment).
+  LifetimeBound,
 };
 
 llvm::StringRef toString(AnnotationKind K);
@@ -1407,7 +1486,10 @@ void mergeVerdict(Mechanism &By, std::vector<ConditionalVerdict> &Conditional,
 /// by \p IntoBy and \p From by \p FromBy: nothing unless \p By trusts an
 /// annotation (trustsAnnotation), otherwise what a copy so decided trusts,
 /// the smaller if both are (the copies of a template's code trust its
-/// specializations).
+/// specializations). Copies decided by LifetimeBound trusting different
+/// callees are proven by neither: the callers of mergeTrusts (mergeSummaries,
+/// the whole-program step) make them unsafe, and Argument exports relying on
+/// different callees Opaque.
 std::optional<EntityId> mergeTrusts(Mechanism By, Mechanism IntoBy,
                                     std::optional<EntityId> Into,
                                     Mechanism FromBy,

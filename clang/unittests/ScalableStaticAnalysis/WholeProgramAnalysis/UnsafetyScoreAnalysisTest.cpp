@@ -738,6 +738,55 @@ TEST_F(UnsafetyScoreAnalysisTest,
   EXPECT_FALSE(R.getEntity(entity("nowhere")));
 }
 
+TEST_F(UnsafetyScoreAnalysisTest, LifetimeBoundIsTrustedIfChecked) {
+  auto Annotate = [&](llvm::StringRef Fn, AnnotationCheck Check) {
+    CheckedAnnotation A;
+    A.Kind = AnnotationKind::LifetimeBound;
+    A.Param = 0;
+    A.At = {0, summary(Fn).Definition->Line, 10, 0};
+    A.Check = Check;
+    summary(Fn).Definition->Annotations.push_back(A);
+  };
+  auto Trusting = [&](llvm::StringRef Fn, unsigned Line,
+                      llvm::StringRef Callee) {
+    body(Fn, Lifetime, Line, Mechanism::LifetimeBound).Trusts = entity(Callee);
+    summary(Fn).TrustedDeclarations.push_back(
+        {entity(Callee), Callee.str(), false, {0, Line + 100, 6, 0}});
+  };
+  // `checked` is defined, its annotation checked; `unchecked` defined, not
+  // checked; `plain` defined without any; `ext` is not defined.
+  Annotate("checked", AnnotationCheck::Checked);
+  Annotate("unchecked", AnnotationCheck::Disabled);
+  summary("plain");
+  Trusting("user", 10, "checked");
+  Trusting("user", 20, "unchecked");
+  Trusting("user", 30, "plain");
+  Trusting("user", 40, "ext");
+  // An argument export relying on the annotations is opaque unless they are
+  // trusted: only what is trusted decides it at the call.
+  exported("viaChecked", Lifetime, 50, 0);
+  summary("viaChecked").Obligations.back().Trusts = entity("checked");
+  exported("viaUnchecked", Lifetime, 60, 0);
+  summary("viaUnchecked").Obligations.back().Trusts = entity("unchecked");
+  call("user", "viaChecked", 70, {known(0, Mechanism::LifetimeSafety)});
+  call("user", "viaUnchecked", 80, {known(0, Mechanism::LifetimeSafety)});
+  EXPECT_EQ(
+      charges(),
+      (Charges{"body:lifetime@10=lifetimebound", "body:lifetime@20",
+               "body:lifetime@30", "body:lifetime@40=lifetimebound",
+               "call@70#0 [lifetime=1] lifetime=lifetime-safety",
+               "call@80#0 [lifetime-opaque=1] lifetime=lifetime-safety"}));
+  // A callee defined in the link unit is not trusted unchecked; one outside
+  // it is, located where the summaries trusting it see it.
+  const ChargedEntity *Checked = R.getEntity(entity("checked"));
+  ASSERT_TRUE(Checked);
+  EXPECT_FALSE(Checked->TrustedAt);
+  const ChargedEntity *Ext = R.getEntity(entity("ext"));
+  ASSERT_TRUE(Ext);
+  ASSERT_TRUE(Ext->TrustedAt);
+  EXPECT_EQ(Ext->TrustedAt->Line, 140u);
+}
+
 TEST_F(UnsafetyScoreAnalysisTest, MemberPointerTakesTheFamily) {
   virtualMethod("B::get");
   virtualMethod("D::get", {"B::get"});
