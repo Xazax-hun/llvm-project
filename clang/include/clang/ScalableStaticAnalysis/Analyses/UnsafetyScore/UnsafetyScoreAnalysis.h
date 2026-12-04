@@ -113,12 +113,36 @@
 // propagates.
 //
 // Virtual calls: a call that may reach the overriders of the method it names
-// charges the sum of what the methods of its override family
-// (VirtualMethodFamilyAnalysisResult::MethodFamilies) that have a definition
-// export, as if every one of them were inlined, and is a call of each of
-// them. This assumes the link unit has every overrider. A virtual call whose
-// callee has no family, or whose family has no definition, is charged as an
-// indirect call.
+// charges what the worst method of its override family
+// (VirtualMethodFamilyAnalysisResult::MethodFamilies) that has a definition
+// exports, as if that one were inlined, and is a call of it (Override). The
+// worst is the one bringing the most obligations, those the arguments of
+// the call discharge or trap not counted, charged at the call or forwarded
+// to the caller alike. Obligations are counted, not weighed: the weights are
+// a report's, and what the choice brings propagates through the forwarding
+// chains of the callers. The method must stay the worst whatever may still
+// decide what it brings: the callers of the caller, of the Lifetime and
+// Escape Argument and Into exports forwarded to them (each parameter of the
+// caller reaching its callers by its own chains, maybe none), and the
+// conditional mechanisms, of the Lifetime exports the call charges. If no
+// method brings at least as much as each other in every such case, every
+// method is charged, so that a chain of forwarding calls is never charged
+// less than the same code inlined. Ties go to the method defined first by
+// path, line and column, then by name, then by what it brings; only methods
+// alike in all of these (specializations of a template) may be chosen by
+// link order, which changes the attribution only. What each method brings
+// counts its own virtual calls as charged: a method choosing its own worst
+// override is costed after it, so the choices are recomputed until none
+// changes, which ends because a choice only depends on the methods its call
+// reaches (and is bounded by the number of functions). A virtual call that
+// may reach its caller again (some method of the family is in the caller's
+// component of the call graph, every virtual call reaching every method) is
+// charged every method too, as the component is one inlined body: a
+// recursion may dispatch to a different overrider each time. An allowlist
+// covers a virtual call only if it covers every method of the family
+// (Through). This assumes the link unit has every overrider. A virtual call
+// whose callee has no family, or whose family has no definition, is charged
+// as an indirect call.
 //
 // Indirect calls charge an IndirectCall record, which the report weighs as
 // one call whose callee is not known; what the callee may do with its
@@ -146,7 +170,8 @@
 //  - The charges of exported obligations (calls, fallbacks) record which of
 //    their counts the callee exports itself (Own) and the functions the rest
 //    come from or passes through (Through): those that the parameter is
-//    forwarded to, transitively, and the methods of an override family. A
+//    forwarded to, transitively, and the methods of an override family a
+//    virtual call is charged (the worst, or every one). A
 //    report may then trust what a trusted callee exports without trusting
 //    what an untrusted function it forwards its parameter to exports. The
 //    set is bounded (MaxThrough); a charge whose set is larger only has
@@ -325,6 +350,10 @@ struct ChargedObligation {
   /// the declaration of an OpenNonNull charge, the variable or class). Left
   /// out when copies of the charge disagree.
   std::optional<EntityId> Callee;
+  /// Call: for a virtual call charged what one method of the override family
+  /// exports, that method, the worst. Left out when copies of the charge
+  /// disagree.
+  std::optional<EntityId> Override;
   /// Call and the fallbacks: the parameter the counts are for; none for the
   /// exports that depend on no single parameter (and Contract exports).
   std::optional<unsigned> Param;
@@ -373,12 +402,13 @@ struct ChargedObligation {
 
   bool operator==(const ChargedObligation &O) const {
     return std::tie(Origin, At, Category, By, Conditional, Trusts, Callee,
-                    Param, Counts, LifetimeBy, EscapeBy, IntoBy, Forwards,
-                    Owners, Own, Through, ThroughTruncated, Sources) ==
+                    Override, Param, Counts, LifetimeBy, EscapeBy, IntoBy,
+                    Forwards, Owners, Own, Through, ThroughTruncated,
+                    Sources) ==
            std::tie(O.Origin, O.At, O.Category, O.By, O.Conditional, O.Trusts,
-                    O.Callee, O.Param, O.Counts, O.LifetimeBy, O.EscapeBy,
-                    O.IntoBy, O.Forwards, O.Owners, O.Own, O.Through,
-                    O.ThroughTruncated, O.Sources);
+                    O.Callee, O.Override, O.Param, O.Counts, O.LifetimeBy,
+                    O.EscapeBy, O.IntoBy, O.Forwards, O.Owners, O.Own,
+                    O.Through, O.ThroughTruncated, O.Sources);
   }
 };
 

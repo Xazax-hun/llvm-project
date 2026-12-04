@@ -1606,8 +1606,8 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 //      {"origin": "call", "file": 0, "line": 4, "column": 3, "ordinal": 1,
 //       "callee": <entity id>, "param": 0, "counts": 0,
 //       "lifetime": "lifetime-safety", "if": {...},
-//       "escape": "static-storage", "forwards": 1, "owners": 1,
-//       "sources": 0},
+//       "escape": "static-storage", "forwards": 1, "override": <entity id>,
+//       "owners": 1, "sources": 0},
 //      {"origin": "body-fallback", "file": 0, "line": 1, "column": 5,
 //       "callee": <entity id>, "param": 0, "counts": 0, "own": 1,
 //       "through": 1},
@@ -1625,7 +1625,9 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // name of each slot of ExportCounts to its count, omitted when 0: a number,
 // or a string of decimal digits above 2^53, which JSON numbers do not
 // represent exactly everywhere. A call has what its argument knows as an
-// argument of a summary does. The charges in code have the index of the set
+// argument of a summary does, and, for a virtual call charged one method of
+// the family, that method as "override" (one of "entities"). The charges in
+// code have the index of the set
 // of their owners in "owners"; the calls and fallbacks the row of what their
 // callee exports itself as "own" (when not all of "counts"), and the set of
 // the functions the rest comes from as "through" in "owners", or
@@ -1707,6 +1709,8 @@ static Object serializeResult(const UnsafetyScoreResult &R,
         Obj["into"] = toString(C.IntoBy);
       if (C.Forwards)
         Obj["forwards"] = *C.Forwards;
+      if (C.Override)
+        Obj["override"] = ToJSON(*C.Override);
       [[fallthrough]];
     case ChargeOrigin::BodyFallback:
     case ChargeOrigin::ApiFallback:
@@ -1945,7 +1949,8 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     break;
   }
   case ChargeOrigin::Call: {
-    Allowed.append({"lifetime", "if", "escape", "into", "forwards", "owners"});
+    Allowed.append(
+        {"lifetime", "if", "escape", "into", "forwards", "override", "owners"});
     CallArgument A{0};
     if (llvm::Error Err = readMechanism(
             *Obj, "lifetime",
@@ -1967,6 +1972,16 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     C.IntoBy = A.Into;
     C.Conditional = std::move(A.Conditional);
     C.Forwards = A.Forwards;
+    if (const llvm::json::Value *Override = Obj->get("override")) {
+      const Object *IdObj = Override->getAsObject();
+      if (!IdObj)
+        return makeSawButExpectedError(*Override,
+                                       "an entity id at key 'override'");
+      llvm::Expected<EntityId> Id = FromJSON(*IdObj);
+      if (!Id)
+        return Id.takeError();
+      C.Override = *Id;
+    }
     [[fallthrough]];
   }
   case ChargeOrigin::BodyFallback:
@@ -2178,6 +2193,9 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
             V, "a charge trusting one of 'entities' with a key '%s'",
             Owner ? "owner_invariant" : "trusted_at");
     }
+    if (C->Override && !Result->getEntity(*C->Override))
+      return makeSawButExpectedError(
+          V, "a charge whose 'override' is one of 'entities'");
     if (!Result->Charges.empty() && !(Result->Charges.back().key() < C->key()))
       return makeSawButExpectedError(V, "charges sorted by key and unique");
     Result->Charges.push_back(std::move(*C));
