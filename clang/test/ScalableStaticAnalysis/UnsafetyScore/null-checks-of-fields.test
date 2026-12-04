@@ -14,6 +14,7 @@
 // RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
 // RUN: clang-ssaf-format --encoding --pretty %t/a.json -o %t/a.pretty.json
 // RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.pretty.json
+// RUN: FileCheck %s --check-prefix=PLAIN --input-file=%t/a.pretty.json
 // RUN: clang-ssaf-linker %t/a.json -o %t/a.lu.json
 // RUN: clang-ssaf-analyzer %t/a.lu.json --pretty -o %t/a.wpa.json \
 // RUN:   -a UnsafetyScoreResult
@@ -70,14 +71,24 @@
 // SUMMARY-NEXT:     "column": 43,
 // SUMMARY-NEXT:     "line": 9
 
-// Resetting the smart pointer forgets the check.
-// SUMMARY:      "name": "Holder::reset",
+// An owner class is not trusted for a field its member function may make
+// null, wherever it does (here, after the check).
+// SUMMARY:      "name": "Holder::resetOwned",
 // SUMMARY-NEXT: "name_file": 0,
 // SUMMARY-NEXT: "obligations": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "category": "null",
-// SUMMARY-NEXT:     "column": 54,
+// SUMMARY-NEXT:     "column": 59,
 // SUMMARY-NEXT:     "line": 10
+
+// Resetting the smart pointer forgets the check.
+// PLAIN:      "name": "Plain::reset",
+// PLAIN-NEXT: "name_file": 0,
+// PLAIN-NEXT: "obligations": [
+// PLAIN-NEXT:   {
+// PLAIN-NEXT:     "category": "null",
+// PLAIN-NEXT:     "column": 54,
+// PLAIN-NEXT:     "line": 23
 
 // SUMMARY:      "name": "fields",
 // SUMMARY-NEXT: "name_file": 0,
@@ -121,10 +132,10 @@
 // SUMMARY-NEXT:     "column": 28,
 // SUMMARY-NEXT:     "line": 20
 
-// TEXT:      null 4.000 (4 unsafe)
+// TEXT:      null 5.000 (5 unsafe)
 // TEXT-NEXT:   discharged:known-non-null 8 credit 8.000
 // TEXT-NEXT:   discharged:owner-invariant 1 credit 1.000
-// TEXT-NEXT:   unsafe 4
+// TEXT-NEXT:   unsafe 5
 
 //--- sys/memory.h
 namespace std {
@@ -147,7 +158,7 @@ struct [[gsl::Owner]] Holder {
   int checked() { return m ? m->v : 0; }
   int called() { if (!m) return 0; touch(); return m->v; }
   int smart() { if (!u) return 0; return u->v; }
-  int reset() { if (!u) return 0; u.reset(); return u->v; }
+  int resetOwned() { if (!u) return 0; u.reset(); return u->v; }
   std::unique_ptr<Node> u;
 };
 int fields(Node *p, Node &r, Node **alias) {
@@ -158,6 +169,10 @@ int fields(Node *p, Node &r, Node **alias) {
   return x;
 }
 int global() { return g ? g->v : 0; }
+struct Plain {
+  std::unique_ptr<Node> u;
+  int reset() { if (!u) return 0; u.reset(); return u->v; }
+};
 
 //--- b.cpp
 struct Node { int v; Node *next; };

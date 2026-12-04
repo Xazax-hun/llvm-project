@@ -182,7 +182,9 @@ give the conditions.
 | `safe-buffers-opt-out` | suppressed | bounds |
 
 - `known-non-null`: the pointer is non-null on every path to the use, for
-  example after a check or after an earlier dereference, and nothing between
+  example after a check, after an earlier dereference, or after assigning a
+  non-null value (`p = new T` without `std::nothrow`,
+  `p = std::make_unique<T>()`, `p.reset(new T)`), and nothing between
   may have changed it. A check is `if (p)`, `if (!p) return;`,
   `p != nullptr`, or, for a `std::unique_ptr` or `std::shared_ptr`, `if (p)`
   or `if (p.get())`. These pointers are followed:
@@ -236,7 +238,8 @@ give the conditions.
 - `static-storage`: the pointer only points to static storage, or is null.
 - `own-storage`: the object of a call is a local variable or a temporary of
   the caller.
-- `owner-invariant`: the pointer is a field of `this` in an owner class (see
+- `owner-invariant`: the pointer (or standard smart pointer) is a field of
+  `this` in an owner class (see
   [Owner invariants](#owner-invariants)). The class is trusted, and the report
   lists it.
 - `unchecked-annotation`: an annotation of code outside the link unit, which
@@ -649,17 +652,36 @@ proven.
 A class annotated `[[gsl::Owner]]` or `SWIFT_SELF_CONTAINED` (on the class
 itself, or on the template it instantiates) is trusted to keep its own pointer
 fields valid. In its non-static member functions, the Null and Lifetime
-obligations of `this->p` (`*p`, `p->m`, `p->*m`, `p->f()`) are discharged. The
-following are excluded:
+obligations of `this->p` (`*p`, `p->m`, `p->*m`, `p->f()`) are discharged.
+The Null obligation of dereferencing the class's own `std::unique_ptr` or
+`std::shared_ptr` field `m` (`*m`, `m->f()`, `m.operator*()`, and `m[i]` of a
+smart pointer to an array) is discharged too, and so are the Null and Lifetime
+obligations of `m.get()->f()` and `*m.get()`. A smart pointer's dereference has
+no Lifetime obligation, and the Bounds obligation of `m[i]` stays. Library
+hardening that traps a null smart pointer is preferred, and so is a null check.
+A `std::unique_ptr` whose deleter names a fancy `pointer` type is not credited.
+The following are excluded:
 
 - constructors, destructors, coroutines, lambdas and blocks;
-- derived classes, and fields of other objects;
-- `p[i]` and `*(p + 1)`;
-- classes in system code.
+- derived classes (also through a using-declaration), and fields of other
+  objects;
+- `p[i]` and `*(p + 1)` of raw pointer fields, elements of arrays of smart
+  pointers (`a[0]->f()`), and fields of anonymous struct or union members;
+- classes in system code;
+- a field that the member function may make null or release, anywhere in its
+  body (including its lambdas and blocks, in any order): `p = nullptr`,
+  `m = {}`, `delete p`, `free(p)`, an explicit destructor call, `m.reset()`,
+  `m.release()`, `swap`, `std::move(m)`, or `std::exchange(m, ...)`. What other
+  functions do to the field is not seen.
+
+A non-null value assigned in the same function, such as
+`m = std::make_unique<T>()`, `m.reset(new T)` or `p = new T`, is proven by
+`known-non-null` instead, until something might change the field again.
 
 The report lists every owner class with its credit. A Null obligation that a
-null check discharges (`known-non-null`, as in `p ? *p : 0`) does not credit
-the class; the class still discharges the Lifetime obligation.
+null check discharges (`known-non-null`, as in `p ? *p : 0` or `if (m) m->f()`)
+does not credit the class; for a raw pointer field, the class still discharges
+the Lifetime obligation.
 
 ### Deduplication
 

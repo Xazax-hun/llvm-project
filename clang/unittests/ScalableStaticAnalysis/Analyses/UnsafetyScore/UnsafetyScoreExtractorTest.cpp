@@ -2188,7 +2188,7 @@ constexpr StringRef StdLibHeader = R"cpp(
 #pragma clang system_header
 [[noreturn]] void __verbose_abort(const char *);
 void __log(const char *);
-#if defined(CHECKED)
+#if defined(CHECKED) || defined(CHECKED_SMART)
 #define ASSERT(c) \
   (__builtin_expect(static_cast<bool>(c), 1) ? (void)0 : __verbose_abort(""))
 #elif defined(OBSERVE)
@@ -2198,6 +2198,12 @@ void __log(const char *);
   do { if (__builtin_is_constant_evaluated()) if (!(c)) __verbose_abort(""); } while (0)
 #else
 #define ASSERT(c) ((void)0)
+#endif
+// Smart pointers that check for null.
+#if defined(CHECKED_SMART)
+#define SMART_ASSERT(c) ASSERT(c)
+#else
+#define SMART_ASSERT(c) ((void)0)
 #endif
 namespace std {
 inline namespace __1 {
@@ -2226,7 +2232,7 @@ template <typename T> struct optional {
 };
 template <typename T> struct unique_ptr {
   T *p_;
-  T &operator*() const { return *p_; }
+  T &operator*() const { SMART_ASSERT(p_); return *p_; }
   T *operator->() const { return p_; }
 };
 } // namespace __1
@@ -2246,13 +2252,16 @@ unsigned library(std::vector<unsigned> &v, std::array<unsigned, 3> &a,
 )cpp";
 
 struct UnsafetyScoreLibraryTest : UnsafetyScoreExtractorTest {
-  /// Extracts StdLibUse with the library configured by \p Define.
-  std::vector<std::string> library(StringRef Define = "") {
+  /// Extracts \p Use with the library configured by \p Define, and
+  /// \returns the obligations of \p Function.
+  std::vector<std::string> library(StringRef Define = "",
+                                   StringRef Use = StdLibUse,
+                                   StringRef Function = "library") {
     std::vector<std::string> Args = {"-std=c++20", "-I/sys"};
     if (!Define.empty())
       Args.push_back(("-D" + Define).str());
     AST = tooling::buildASTFromCodeWithArgs(
-        StdLibUse, Args, "input.cc", "clang-tool",
+        Use, Args, "input.cc", "clang-tool",
         std::make_shared<PCHContainerOperations>(),
         tooling::getClangStripDependencyFileAdjuster(),
         {{"/sys/std.h", StdLibHeader.str()}});
@@ -2263,9 +2272,33 @@ struct UnsafetyScoreLibraryTest : UnsafetyScoreExtractorTest {
     auto Extractor =
         makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
     Extractor->HandleTranslationUnit(AST->getASTContext());
-    return obligationsOf("library");
+    return obligationsOf(Function);
   }
 };
+
+constexpr StringRef OwnerUse = R"cpp(
+#include "std.h"
+struct S { unsigned m; };
+struct [[gsl::Owner]] Box {
+  std::unique_ptr<S> u;
+  unsigned get() { return (*u).m; }
+};
+)cpp";
+
+TEST_F(UnsafetyScoreLibraryTest, OwnerInvariantOfUncheckedSmartPointer) {
+  EXPECT_THAT(library("", OwnerUse, "Box::get"),
+              ElementsAre("null@6:28=owner-invariant"));
+}
+
+TEST_F(UnsafetyScoreLibraryTest, HardeningWinsOverOwnerInvariant) {
+  // A library that checks for null traps it, and the class is not trusted.
+  EXPECT_THAT(library("CHECKED_SMART", OwnerUse, "Box::get"),
+              ElementsAre("null@6:28=hardening"));
+  const UnsafetyScoreEntitySummary *Get = summaryOf(declNamed("Box::get"));
+  ASSERT_TRUE(Get);
+  for (const Obligation &O : Get->Obligations)
+    EXPECT_FALSE(O.Trusts);
+}
 
 TEST_F(UnsafetyScoreLibraryTest, UncheckedLibrary) {
   // `at` throws instead. Only the constant index into `std::array` is known
@@ -4584,8 +4617,8 @@ struct H { int *p; };
 void take(int *_Nonnull);
 extern int w __attribute__((weak));
 void field(H h, int x) {
-  h.p = &x;
-  take(h.p);
+  h.p = &x; H k = h;
+  take(k.p);
 }
 void loop(H h, int x, int n) {
   h.p = &x;
@@ -4601,8 +4634,9 @@ void untrusted(H h, Box<int *_Nonnull> &b) {
   take(h.p);
 }
 )cpp");
-  // Only the dataflow model follows the field; it does not analyze loops,
-  // nor functions where it would trust more than the score does.
+  // Only the dataflow model follows the field through the copy; it does not
+  // analyze loops, nor functions where it would trust more than the score
+  // does.
   EXPECT_THAT(obligationsOf("field"),
               ElementsAre("null@10:8=flow-nullability"));
   EXPECT_THAT(obligationsOf("loop"),
@@ -7697,6 +7731,219 @@ int Sys::get() { return *p; }
   EXPECT_THAT(ownerInvariantObligations(), testing::IsEmpty());
   EXPECT_THAT(withoutLocations(obligationsOf("Sys::get")),
               UnorderedElementsAre("null", "lifetime"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantOfOwnSmartPointerFields) {
+  extract((SmartPointers + R"cpp(
+namespace std {
+template <class T> struct unique_ptr<T[]> {
+  T *p;
+  T &operator[](decltype(sizeof 0) i) const;
+  explicit operator bool() const;
+};
+} // namespace std
+struct S { int v; void f(); };
+struct [[gsl::Owner]] Box {
+  std::unique_ptr<S> u;
+  std::shared_ptr<S> s;
+  std::unique_ptr<int[]> a;
+  std::unique_ptr<S> &r;
+  Box *other;
+  int deref() const { return (*u).v; }
+  void call() { u->f(); s->f(); }
+  int index(int i) { return a[i]; }
+  int viaThis() { return (*this).u->v + this->s->v; }
+  int checked() { return u ? u->v : 0; }
+  int ofOther(const Box &b) { return b.u->v; }
+  int ofOtherField() { return other->u->v; }
+  int ofReference() { return r->v; }
+  static int ofStatic(Box &b) { return b.u->v; }
+  int lambda() { return [this] { return u->v; }(); }
+  Box(std::unique_ptr<S> &q) : r(q) { u->f(); }
+  ~Box() { u->f(); }
+};
+struct [[gsl::Owner]] Derived : Box {
+  int get() { return u->v; }
+};
+struct Plain {
+  std::unique_ptr<S> u;
+  int get() { return u->v; }
+};
+)cpp")
+              .str());
+  // Only Null obligations: a smart pointer's dereference has no Lifetime
+  // obligation of its own.
+  EXPECT_THAT(ownerInvariantObligations(),
+              UnorderedElementsAre(
+                  // deref, call, index, viaThis; not lambda.
+                  "null@36:31 Box", "null@37:18 Box", "null@37:26 Box",
+                  "null@38:32 Box", "null@39:35 Box", "null@39:48 Box",
+                  // `other->`, not what `other->u` points to.
+                  "null@42:36 Box", "lifetime@42:36 Box"));
+  // Indexing keeps its Bounds obligation.
+  EXPECT_THAT(
+      obligationsOf("Box::index"),
+      UnorderedElementsAre("bounds@38:32", "null@38:32=owner-invariant"));
+  // A check wins over the owner invariant, and trusts nothing.
+  EXPECT_THAT(obligationsOf("Box::checked"),
+              UnorderedElementsAre("null@40:31=known-non-null"));
+  const UnsafetyScoreEntitySummary *Checked =
+      summaryOf(declNamed("Box::checked"));
+  ASSERT_TRUE(Checked);
+  for (const Obligation &O : Checked->Obligations)
+    EXPECT_FALSE(O.Trusts);
+  // Not other objects, smart pointers a reference field designates, static
+  // member functions, constructors, destructors, the fields of a base, or
+  // classes that do not say they own them.
+  for (StringRef F : {"Box::ofOther", "Box::ofReference", "Box::ofStatic",
+                      "Box::Box", "Box::~Box", "Derived::get", "Plain::get"})
+    EXPECT_THAT(nullObligations(obligationsOf(F)),
+                ElementsAre(testing::Not(testing::HasSubstr("="))))
+        << F;
+}
+
+// A smart pointer with what makes it null, and what makes one non-null.
+constexpr StringRef NullingSmartPointers = R"cpp(
+namespace std {
+struct nothrow_t {};
+extern const nothrow_t nothrow;
+template <class T> struct unique_ptr {
+  T *p;
+  unique_ptr();
+  unique_ptr(decltype(nullptr));
+  explicit unique_ptr(T *);
+  unique_ptr(unique_ptr &&);
+  ~unique_ptr();
+  unique_ptr &operator=(unique_ptr &&);
+  unique_ptr &operator=(decltype(nullptr));
+  T &operator*() const;
+  T *operator->() const;
+  T *get() const;
+  T *release();
+  void reset(T *q = nullptr);
+  void swap(unique_ptr &);
+  explicit operator bool() const;
+};
+template <class T> unique_ptr<T> make_unique();
+template <class T> T &&move(T &t) { return static_cast<T &&>(t); }
+template <class T, class U> T exchange(T &, U &&);
+} // namespace std
+void *operator new(decltype(sizeof 0), const std::nothrow_t &) noexcept;
+void free(void *);
+void touch();
+struct S { int v; };
+)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantNotForFieldsMadeNull) {
+  extract((NullingSmartPointers + R"cpp(
+struct [[gsl::Owner]] Box {
+  std::unique_ptr<S> u;
+  S *p;
+  int reset() { u.reset(); return u->v; }
+  int resetNull() { u.reset(nullptr); return u->v; }
+  int release() { delete u.release(); return u->v; }
+  int assignNull() { u = nullptr; return u->v; }
+  int assignEmpty() { u = {}; return u->v; }
+  int moved() { std::unique_ptr<S> t = std::move(u); return u->v; }
+  int exchanged() { std::exchange(u, nullptr); return u->v; }
+  int swapped(std::unique_ptr<S> &o) { u.swap(o); return u->v; }
+  int swappedInto(std::unique_ptr<S> &o) { o.swap(u); return u->v; }
+  int before() { int v = u->v; u.reset(); return v; }
+  int inLambda() { [this] { u.reset(); }(); return u->v; }
+  int deleted() { delete p; return p->v; }
+  int deletedGet() { delete u.get(); return u->v; }
+  int assignedNull() { p = nullptr; return p->v; }
+  int assignedZero() { p = 0; return p->v; }
+  int freed() { free(p); return p->v; }
+  int destroyed() { p->~S(); return p->v; }
+  int other() { u.reset(); return p->v; }
+};
+)cpp")
+              .str());
+  // Wherever the function makes a field null, the class is not trusted for
+  // it there, whether it is a raw pointer (neither for Null nor Lifetime)
+  // or a smart pointer.
+  for (StringRef F :
+       {"Box::reset", "Box::resetNull", "Box::release", "Box::assignNull",
+        "Box::assignEmpty", "Box::moved", "Box::exchanged", "Box::swapped",
+        "Box::swappedInto", "Box::before", "Box::inLambda", "Box::deleted",
+        "Box::deletedGet", "Box::assignedNull", "Box::assignedZero",
+        "Box::freed", "Box::destroyed"}) {
+    std::vector<std::string> Obligations = obligationsOf(F);
+    EXPECT_THAT(Obligations, testing::Contains(testing::StartsWith("null")))
+        << F;
+    for (const std::string &O : Obligations)
+      EXPECT_THAT(O, testing::Not(testing::HasSubstr("owner-invariant"))) << F;
+  }
+  // Other fields are still trusted.
+  EXPECT_THAT(obligationsOf("Box::other"),
+              testing::Contains(testing::EndsWith("=owner-invariant")));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullChecksFollowNonNullAssignments) {
+  extract((NullingSmartPointers + R"cpp(
+struct H {
+  std::unique_ptr<S> u;
+  S *p;
+  int made() { u = std::make_unique<S>(); return u->v; }
+  int resetNew() { u.reset(new S); return u->v; }
+  int adopted() { u = std::unique_ptr<S>(new S); return u->v; }
+  int rawNew() { p = new S; return p->v; }
+  int nothrow() { p = new (std::nothrow) S; return p->v; }
+  int resetMaybe(S *q) { u.reset(q); return u->v; }
+  int madeThenCall() { u = std::make_unique<S>(); touch(); return u->v; }
+};
+int locals() {
+  auto t = std::make_unique<S>();
+  std::unique_ptr<S> w;
+  w = std::make_unique<S>();
+  return t->v + w->v;
+}
+)cpp")
+              .str());
+  // `new` throws rather than return null, unless it is `std::nothrow`;
+  // `std::make_unique` never returns null; a call may change a field.
+  for (StringRef F : {"H::made", "H::resetNew", "H::adopted", "H::rawNew"})
+    EXPECT_THAT(nullObligations(obligationsOf(F)),
+                ElementsAre(testing::EndsWith("=known-non-null")))
+        << F;
+  for (StringRef F : {"H::nothrow", "H::resetMaybe", "H::madeThenCall"})
+    EXPECT_THAT(nullObligations(obligationsOf(F)),
+                ElementsAre(testing::Not(testing::HasSubstr("="))))
+        << F;
+  EXPECT_THAT(nullObligations(obligationsOf("locals")),
+              ElementsAre(testing::EndsWith("=known-non-null"),
+                          testing::EndsWith("=known-non-null")));
+}
+
+TEST_F(UnsafetyScoreExtractorTest,
+       OwnerInvariantOfSmartPointerFieldsOtherwise) {
+  extract((SmartPointers + R"cpp(
+struct S { int v; };
+struct [[gsl::Owner]] Box {
+  std::unique_ptr<S> u;
+  int get() { return u.get()->v; }
+  int star() { return u.operator*().v; }
+  int arrow() { return u.operator->()->v; }
+  int checked() { return u ? u.operator*().v : 0; }
+};
+)cpp")
+              .str());
+  // `u.get()->` dereferences the pointer the field holds; an explicit call
+  // of the operator dereferences the smart pointer (and `u.operator->()->`
+  // both).
+  EXPECT_THAT(obligationsOf("Box::get"),
+              UnorderedElementsAre("null@25:29=owner-invariant",
+                                   "lifetime@25:29=owner-invariant"));
+  EXPECT_THAT(obligationsOf("Box::star"),
+              UnorderedElementsAre("null@26:25=owner-invariant"));
+  EXPECT_THAT(obligationsOf("Box::arrow"),
+              UnorderedElementsAre("null@27:26=owner-invariant",
+                                   "null@27:38=owner-invariant",
+                                   "lifetime@27:38=owner-invariant"));
+  // A check discharges an explicit call too.
+  EXPECT_THAT(obligationsOf("Box::checked"),
+              UnorderedElementsAre("null@28:32=known-non-null"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, FilesAreEntities) {

@@ -327,9 +327,27 @@
 //    Bounds obligations nor the Null and Lifetime obligations of
 //    dereferencing the result are discharged; Cast and Union obligations
 //    never are.
-// What a class does with its pointers (a moved-from object holding null, a
-// pointer assigned from anything) is part of what it is trusted for; what
-// proves an obligation otherwise (a null check, the lifetime analysis) is
+// Likewise, the Null obligation of dereferencing a standard smart pointer
+// field the class itself declares (a `std::unique_ptr` or `std::shared_ptr`
+// holding a raw pointer, as the known-non-null analysis tracks them): `*m`,
+// `m->f()`, `m.operator*()`, and, for a smart pointer to an array, `m[i]`,
+// whose Bounds obligation stays; and the Null and Lifetime obligations of
+// dereferencing the pointer it holds (`m.get()->f()`, `*m.get()`). A smart
+// pointer's dereference has no Lifetime obligation of its own, and the
+// library's hardening, where it checks, is preferred. Not credited: an
+// element of an array of smart pointers (`a[0]->f()`), a field of an
+// anonymous struct or union member, one of a base class even if named by a
+// using-declaration, and one reached through a copy of `this`.
+// What a class does with its pointers between calls (a moved-from object
+// holding null, a pointer assigned from anything) is part of what it is
+// trusted for; what a member function does to them is not: it is not
+// trusted, anywhere in it (its lambdas and blocks included, regardless of
+// order), for a field it may make null or release: assigning null
+// (`p = nullptr`, `m = {}`), `delete p`, `free(p)`, destroying it,
+// `m.reset()`, `m.release()`, swapping, moving from (`std::move(m)`, a cast
+// to an rvalue reference) or exchanging it (`std::exchange(m, ...)`). What
+// other functions it calls do is not seen. What proves an obligation
+// otherwise (a null check, the lifetime analysis) is
 // preferred. A Null obligation decided by what declarations say
 // (DeclaredNonNull, relying on Obligation::Assumes) keeps no owner invariant
 // to fall back on: if translation units see those declarations differently,
@@ -628,7 +646,8 @@ enum class Mechanism : uint8_t {
   /// names it, Obligation::Trusts). Only the Null and Lifetime obligations of
   /// dereferencing `this->p` itself, for a field p the class itself
   /// declares, in its own non-static member functions other than its
-  /// constructors and destructor, are so decided (see the file comment).
+  /// constructors and destructor, are so decided, and the Null obligation
+  /// of dereferencing a standard smart pointer field (see the file comment).
   OwnerInvariant,
   /// The pointer only holds addresses of objects of static storage duration
   /// (string literals, variables that are not thread-local, functions), or
