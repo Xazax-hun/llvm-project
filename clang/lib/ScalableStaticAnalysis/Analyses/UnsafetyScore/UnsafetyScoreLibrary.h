@@ -25,8 +25,10 @@
 
 namespace clang {
 class ASTContext;
+class CallExpr;
 class CXXRecordDecl;
 class Expr;
+class QualType;
 class FunctionDecl;
 class Stmt;
 
@@ -49,6 +51,30 @@ struct LibraryPrecondition {
 /// standard library operation that has some, e.g. `std::vector::operator[]`,
 /// or an iterator's `operator*`.
 llvm::SmallVector<LibraryPrecondition, 2> getLibraryPrecondition(const Expr *E);
+
+/// \returns the object of \p Call if it accesses an element through it, a
+/// view (a class annotated `[[gsl::Pointer]]`, as clang infers for
+/// `std::span`, `std::basic_string_view` and the iterators of the standard
+/// containers): its `operator*`, `operator[]`, its `operator->` if the
+/// library charges its precondition (otherwise the member access
+/// dereferences the pointer it returns, see getLibraryPrecondition), or the
+/// `front`, `back` or `at` of `std::span` and `std::basic_string_view`. The
+/// object is a pointer to the view for `p->front()`.
+const Expr *getAccessedView(const CallExpr *Call);
+
+/// \returns whether a value of type \p T is a view: a class annotated
+/// `[[gsl::Pointer]]` (as clang infers for `std::span`,
+/// `std::basic_string_view` and the iterators of the standard containers),
+/// not a reference to one. A view refers to elements it does not own, as a
+/// pointer does: accessing them is dereferencing the pointer it holds, and
+/// the lifetime safety analysis gives it the borrows of what it views.
+bool isViewType(QualType T);
+
+/// \returns whether a view of type \p T (a class annotated `[[gsl::Pointer]]`)
+/// only views elements it cannot change: a `std::basic_string_view`, or a
+/// `std::span` of const elements. Like a pointer to const, it cannot end
+/// what it views.
+bool viewsConstElements(QualType T);
 
 /// \returns the name of the standard library class \p RD, or an empty string
 /// if it is not one.

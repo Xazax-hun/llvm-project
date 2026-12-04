@@ -23,6 +23,7 @@ namespace clang {
 class ASTContext;
 class Expr;
 class FunctionDecl;
+class QualType;
 
 namespace ssaf {
 

@@ -122,6 +122,25 @@ namespace ssaf {
 /// argument (there is no way to record the trust there), so an argument
 /// relying on one is not proven.
 ///
+/// Views: the analysis gives a view (a class annotated `[[gsl::Pointer]]`)
+/// the borrows of what it views. An access through a view (see
+/// getAccessedView in UnsafetyScoreLibrary.h) is proven as a dereference is,
+/// where the access uses the view, when it is a local view variable that is
+/// only copied or given to const member functions of the library (which
+/// change nothing and end nothing), a temporary, or what a call returns. The
+/// access of a range-based for over a view is proven when what the view
+/// borrows where the loop reads it is alive at each iteration (the loop's
+/// own variables and the iterators of the library end nothing); a
+/// view argument (or the object of an accessor of a view of the scored code)
+/// is proven as a pointer argument is. Only copies, braced lists of one
+/// pointer and the constructors of the views of the library are taken to
+/// view exactly what they are given; a view built by a constructor of the
+/// scored code is not proven. A view of elements it cannot change
+/// (`std::string_view`, `std::span<const T>`) given by value ends nothing, as
+/// a pointer to const, and neither does a function of the library given one
+/// of its views (`it != end`). A pointer bound to a const reference argument
+/// stays unaliased.
+///
 /// Known gaps: an address escaping into an aggregate (but by-value
 /// arguments as above) or an integer, or a const object ended through a
 /// const pointer (destructors may be called on const objects), is not seen.

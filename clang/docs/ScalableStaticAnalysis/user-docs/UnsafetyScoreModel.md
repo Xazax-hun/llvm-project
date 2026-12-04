@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 12 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 17 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -24,7 +24,7 @@ expressions or lines.
 | Category | Created by | Charged |
 |---|---|---|
 | `null` | Dereferencing a raw pointer (`*p`, `p->m`, `p[i]`, `p->*m`). Dereferencing a `std::unique_ptr` or `std::shared_ptr`. A conversion to a pointer declared non-null (see [Nullability](#nullability)). | callee-checkable |
-| `lifetime` | Dereferencing a raw pointer. One per level of indirection of each argument of an indirect or unresolved call. | caller-only |
+| `lifetime` | Dereferencing a raw pointer. Accessing an element through a view (`s[i]`, `s.front()`, `*it`; see [Views](#views)). One per level of indirection of each argument of an indirect or unresolved call. | caller-only |
 | `bounds` | Raw pointer arithmetic or indexing, unless the index is a constant inside the array. Element access of standard containers (`operator[]`, `front`, `back`, `pop_back`, `subspan`, ...). Arithmetic and dereference of standard library iterators. Operations that `-Wunsafe-buffer-usage` reports (`memcpy`, ...). Calls of `[[clang::unsafe_buffer_usage]]` functions. One per level of each argument of an indirect or unresolved call. | caller-only |
 | `cast` | A cast that the type system does not check (see [Casts](#casts)). | caller-only |
 | `union` | Reading or taking a reference or address of a union member that may not be active. In C, only members of a type that [may hold invalid values](#types-that-may-hold-invalid-values) count. | caller-only |
@@ -227,15 +227,17 @@ give the conditions.
   it is charged, and every translation unit sees the declaration the same way.
 - `constant-index`: a constant index inside a known array bound.
 - `lifetime-safety`: `-Wlifetime-safety` is enabled where the operation is,
-  and the analysis proves that the pointer holds only live local storage. If
-  the warning is disabled, this mechanism gives no credit.
+  and the analysis proves that the pointer (or the view) holds only live
+  local storage. If the warning is disabled, this mechanism gives no credit.
 - `lifetimebound`: as `lifetime-safety`, where the pointer is (or was copied
   from) the result of a call whose `lifetimebound` parameters, or object, the
   analysis takes it to borrow from, or where a call was given the storage for
   such a parameter (see [Lifetimebound](#lifetimebound)). The callee's
   annotations must be trusted, and the report lists the callee with its
   credit.
-- `static-storage`: the pointer only points to static storage, or is null.
+- `static-storage`: the pointer only points to static storage, or is null;
+  or the view, passed to a call, views only static storage (a string literal,
+  a global array).
 - `own-storage`: the object of a call is a local variable or a temporary of
   the caller.
 - `owner-invariant`: the pointer (or standard smart pointer) is a field of
@@ -307,7 +309,7 @@ a pointer. Obligations that depend only on other parameters (`bool`, `int`,
 
 | Kind | What it is |
 |---|---|
-| `argument` | The operand is exactly the parameter's value: possibly copied, offset, or chosen by `?:`; a pointer field of a by-value aggregate parameter that the function does not change; or what a call returns for a `lifetimebound` parameter given exactly the parameter (see [Lifetimebound](#lifetimebound)). |
+| `argument` | The operand is exactly the parameter's value: possibly copied, offset, or chosen by `?:`; a pointer field of a by-value aggregate parameter that the function does not change; a view parameter, or a copy of it (see [Views](#views)); or what a call returns for a `lifetimebound` parameter given exactly the parameter (see [Lifetimebound](#lifetimebound)). |
 | `opaque` | The operand is computed from the parameter in some other way. |
 | `contract` | A Bounds obligation inside a `[[clang::unsafe_buffer_usage]]` function. |
 | `into` | A store into `this` (fields, or what fields hold by value), from setters and member initializers. |
@@ -316,7 +318,7 @@ What a call can decide about each kind:
 
 - `argument`: a Lifetime obligation is decided if the argument is proven alive
   (`lifetime-safety`, `static-storage`, or the WebKit rules where they are in
-  force). For a by-value aggregate (`f(Box{&x})`, or a local `Box b{&x}` that
+  force), or, for a view, if what it views is. For a by-value aggregate (`f(Box{&x})`, or a local `Box b{&x}` that
   is only copied, `f(b)`), every pointer its fields are initialized with must
   be proven alive, null or static storage. An Escape obligation is decided if
   the argument points to static storage or is null. Nothing decides Bounds,
@@ -340,7 +342,9 @@ obligations, as `*p + *p` would.
 
 For `this`, only Cast, Union and Into obligations are exported. The lifetime of
 `this` is charged where the call names the object (the dereference in
-`p->f()`).
+`p->f()`). The exception is a view of the scored code: its const member
+functions export the Lifetime obligations of what they dereference through
+the view's pointer fields (see [Views](#views)).
 
 ### Calls whose callers are not all known (fallbacks)
 
@@ -631,6 +635,103 @@ untrusted `argument` export is `opaque`. The credit of an `argument` export
 that the callers decide is reported where it is decided (`lifetime-safety`
 at the call), not with the annotation.
 
+### Views
+
+A *view* is a class annotated `[[gsl::Pointer]]`. Clang infers the
+annotation for `std::span`, `std::basic_string_view` and the iterators of the
+standard containers. A view refers to elements it does not own, as a pointer
+does, so accessing an element through a view has the Lifetime obligation that
+dereferencing a pointer has. Replacing `p[i]` by `s[i]` changes the Bounds
+obligation (which libc++ hardening may trap), not the Lifetime obligation.
+
+These are accesses through a view of the system library:
+
+- `operator*` and `operator[]` of a view, and its `operator->` when its
+  precondition is charged (that of a library iterator; otherwise the member
+  access dereferences the pointer it returns, and is charged as such);
+- `front`, `back` and `at` of `std::span` and `std::basic_string_view`
+  (`at` checks the bounds, not the lifetime).
+
+A range-based `for` over a view (`for (int x : s)`, of any
+`[[gsl::Pointer]]` type, a parameter too) is one access through the view,
+charged at the `:`, as the `s[i]` written in an index loop is. A range-based `for` over an owner (an array, a
+`std::vector`, a `std::string`) accesses the owner's own elements and is not
+charged.
+
+`data()`, `begin()` and the like are not accesses: they return a pointer or
+an iterator, and dereferencing that is. An access has no Null obligation: an
+empty view may hold a null pointer, and the Bounds obligation of accessing
+an empty view covers it.
+
+The Lifetime obligation is decided as for a pointer dereference:
+
+- `lifetime-safety`: the analysis proves the view where the access uses it.
+  The view is a local variable that is only copied, or that only const member
+  functions of the library are called on (which neither change it nor end
+  what it views), a temporary, or what a call returns. The view must be built
+  by a copy or by a constructor of the library view (`std::span<int> s = a;`,
+  `std::span<int> s = v;` for a local array or container), or be a braced
+  list of one pointer: those view exactly what they are given. A view
+  assigned to is not proven. The access of a range-based `for` is proven
+  when what the view borrows where the loop reads it is alive at every
+  iteration: iterating with the library's iterators ends nothing, but a call
+  in the loop given an element (or the container) may end it.
+- `lifetimebound`: the view is (or was copied from) what a call returns for
+  `lifetimebound` arguments, as a `std::string_view` converted from a
+  `std::string` (libc++'s conversion is `lifetimebound`), or what `begin()`
+  returns.
+- exported: a view parameter (passed by value) that is only copied or given
+  to const member functions is the parameter's, as a pointer parameter is: an
+  `argument` export. So is a library view constructed from a pointer
+  parameter (`std::span<int> s(p, n)`). A call decides it by what it passes:
+  `lifetime-safety` for a view of a live local array or container,
+  `static-storage` for a view of a string literal or a global array
+  (`at(G, 1)`, `first("abc")`). As for a pointer dereference, there is no
+  static-storage credit at the access itself. A view that is an aggregate
+  (a project struct of pointers annotated `[[gsl::Pointer]]`) is also decided
+  as an aggregate is (see
+  [Fields of by-value aggregates](#fields-of-by-value-aggregates)): every
+  pointer of the braced list is proven, null or static storage.
+- A call given a view of elements it may change by value (`std::span<int>`)
+  may end what the view views, as a call given a pointer to non-const may.
+  One given a `std::string_view` or a `std::span<const T>` ends nothing, as a
+  pointer to const.
+
+A view of the scored code (a class of the project annotated
+`[[gsl::Pointer]]`) is scored in its member functions. In a const member
+function, a dereference of a pointer field the class declares (`p[i]` in
+`int &operator[](size_t i) const { return p[i]; }`), or an access through a
+view field, is about what the view views where the function is called: its
+Lifetime obligation is an `argument` export for the object. Each call is
+charged it unless it proves the view, or forwards a view parameter whose
+const member functions alone are called. A non-const member function may
+change the view first: its dereferences are charged once, in its body. The
+limits:
+
+- Such a view is proven at a call given it by value when it is a braced list
+  of one pointer (`twice(View{a})` for a local array `a`), or a copy of a
+  proven view. One built by a constructor of the project is not proven: the
+  analysis does not know what such a constructor makes it view. Nor is a
+  local variable of such a view at the calls of its member functions, which
+  may end what it views.
+- A const member function calling another one on the same object
+  (`(*this)[0]`) is charged what the callee exports at that call, once,
+  rather than exporting it to its own callers.
+- A const member function is trusted not to change the view unless the
+  class has a mutable field.
+
+What is not charged, or not proven:
+
+- `std::ranges` views (`std::views::take`, `std::ranges::subrange`...) and
+  `std::mdspan` are not `[[gsl::Pointer]]`: accessing through them is not
+  charged.
+- A local variable of a view of the project is never proven.
+- A view assigned to is never proven, even from itself
+  (`s = s.subspan(1); s[0]`).
+- A view passed by `const` reference (`const std::span<int> &`) is charged
+  at the callers even for a live local: only views passed by value are
+  decided at calls.
+
 ### Fields of by-value aggregates
 
 A pointer field read from a parameter of aggregate type passed by value (a
@@ -773,6 +874,9 @@ exceptions for caller-only categories are:
 - Blocks are not functions of their own. Their obligations are charged to the
   enclosing contributor, without flow-sensitive credits, and they export
   nothing. Lambdas are functions of their own and follow the rules above.
+- A const member function of a view of the project that calls another one on
+  the same object is charged the callee's accesses at that call, once, not at
+  each of its own calls (see [Views](#views)).
 - A byte-copy helper whose destination parameter is `void *`
   (`void cp(void *d, const void *s, size_t n) { memcpy(d, s, n); }`) hides the
   destination's type: `cp(&p, &l, sizeof p)` costs no Cast, while
@@ -808,7 +912,7 @@ exceptions for caller-only categories are:
 | `std::unique_ptr` / `std::shared_ptr` instead of raw owning pointers | A dereference is a Null precondition with no Lifetime obligation. It is trapped where the library's implementation checks it. |
 | Typed APIs instead of `void *` (templates, typed callbacks, `dynamic_cast`, `std::variant`) | They remove Cast and Union obligations. These are never discharged at calls, so typing the code is the only way to remove them without an allowlist entry. |
 | Hardening, bounded iterators, trapping UBSan, `-ftrapv` | Undefined behavior becomes a crash (trapped). |
-| Safe Buffers adoption (`std::span`, hardened containers instead of pointer arithmetic) | Raw Bounds obligations become hardened preconditions (trapped). The opt-out pragma does not help: it is reported as suppressed. |
+| Safe Buffers adoption (`std::span`, hardened containers instead of pointer arithmetic) | Raw Bounds obligations become hardened preconditions (trapped). The Lifetime obligations stay: an access through a view has one, as a dereference has. The opt-out pragma does not help: it is reported as suppressed. |
 | `-Wlifetime-safety` enabled, and checked `noescape` | Proven-alive local pointers are discharged. Checked `noescape` keeps escapes in the body instead of at every caller. |
 | Checked `lifetimebound` on helpers that return what they are given | What they return is proven alive where what it borrows is, and the helper costs what the inline code does. |
 | WebKit SaferCpp rules (`RefPtr`/`Ref` guardians, `CheckedPtr`) with the checkers running | Lifetime is discharged (ref-counted) or trapped (checked), where the family is in force. |
@@ -890,6 +994,10 @@ instead of estimated.
   credits (lifetime safety, `noescape` checks) are withheld.
 - A byte copy from a derived object into its base, or from `const T *` into
   `T *`, counts as a copy between different types.
+- A view built by a constructor of the project, a local variable of a view of
+  the project, and a view assigned to are never proven, nor is an access
+  through a pointer to a view (`p->front()`). A view parameter assigned to,
+  or given to a non-const member function, makes its exports opaque.
 
 ### Under-charges and trust assumptions
 
@@ -904,7 +1012,11 @@ instead of estimated.
   link unit.
 - **System code** is trusted, including its nullability declarations, which
   are not compared across translation units, and what values its
-  constructors build.
+  constructors build. The views of the standard library are trusted to view
+  exactly what they are constructed from, and their const member functions
+  to change nothing and end nothing.
+- **Views**: a const member function of a view of the project is trusted not
+  to change the view unless the class has a mutable field.
 - **Objective-C**: message sends are not calls, methods export nothing, values
   read through Objective-C method parameters are not trusted non-null,
   Objective-C object pointer casts are not Cast obligations, and an

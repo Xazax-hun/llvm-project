@@ -19,6 +19,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "UnsafetyScoreParameters.h"
+#include "UnsafetyScoreLibrary.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DynamicRecursiveASTVisitor.h"
@@ -154,6 +155,26 @@ bool isPointerLike(QualType T) {
   if (const auto *Ref = T->getAs<ReferenceType>())
     T = Ref->getPointeeType();
   return T->isObjectPointerType();
+}
+
+/// \returns whether \p RD (or a base of it) declares a mutable field, which
+/// its const member functions may change.
+bool hasMutableFields(const CXXRecordDecl *RD) {
+  RD = RD ? RD->getDefinition() : nullptr;
+  if (!RD)
+    return true;
+  auto Mutable = [](const CXXRecordDecl *C) {
+    return llvm::any_of(C->fields(),
+                        [](const FieldDecl *F) { return F->isMutable(); });
+  };
+  if (Mutable(RD))
+    return true;
+  bool Found = false;
+  RD->forallBases([&](const CXXRecordDecl *Base) {
+    Found = Found || Mutable(Base);
+    return true;
+  });
+  return Found;
 }
 
 /// \returns the function whose code \p V is a variable of, looking through
@@ -367,13 +388,63 @@ private:
     if (isa<CXXNullPtrLiteralExpr, GNUNullExpr, IntegerLiteral,
             CXXDefaultArgExpr, StringLiteral>(E))
       return ParameterOrigin::independent();
-    if (const auto *ME = dyn_cast<MemberExpr>(E))
+    if (const auto *ME = dyn_cast<MemberExpr>(E)) {
       if (std::optional<ParameterOrigin> O = traceParameterField(ME))
         return *O;
+      if (readsViewField(ME))
+        return traceThis();
+    }
     if (isa<CallExpr>(E))
       if (std::optional<ParameterOrigin> O = traceLifetimeBound(E))
         return *O;
+    if (const Expr *Viewed = getViewed(E))
+      return traceValue(Viewed);
     return mentions(E);
+  }
+
+  /// \returns what the view \p E is a copy of, or the pointer a view of the
+  /// standard library is constructed from (which it views), if it is one.
+  static const Expr *getViewed(const Expr *E) {
+    if (const auto *Cast = dyn_cast<ImplicitCastExpr>(E);
+        Cast && Cast->getCastKind() == CK_ConstructorConversion)
+      E = stripValuePreserving(Cast->getSubExpr());
+    const auto *Construct = dyn_cast<CXXConstructExpr>(E);
+    if (!Construct || Construct->getNumArgs() == 0 ||
+        !isViewType(Construct->getType()))
+      return nullptr;
+    const CXXConstructorDecl *Ctor = Construct->getConstructor();
+    const Expr *Arg = Construct->getArg(0);
+    if (Construct->getNumArgs() == 1 && Ctor->isCopyOrMoveConstructor() &&
+        (Ctor->isDefaulted() || Ctor->getParent()->isInStdNamespace()))
+      return Arg;
+    if (Ctor->getParent()->isInStdNamespace() &&
+        Arg->getType()->isPointerType())
+      return Arg;
+    return nullptr;
+  }
+
+  /// \returns whether \p ME reads a pointer (or view) field that the class
+  /// of the function declares, of `this`, in a const member function of a
+  /// view: what the view holds where it is called (see isViewType), which the
+  /// function does not change.
+  bool readsViewField(const MemberExpr *ME) const {
+    const auto *MD = dyn_cast_or_null<CXXMethodDecl>(FD);
+    const auto *Field = dyn_cast<FieldDecl>(ME->getMemberDecl());
+    if (!HasThis || !MD->isConst() || !Field || Field->isMutable() ||
+        Field->getParent()->getCanonicalDecl() !=
+            MD->getParent()->getCanonicalDecl() ||
+        !isViewType(MD->getFunctionObjectParameterType()) ||
+        !(Field->getType()->isObjectPointerType() ||
+          isViewType(Field->getType())))
+      return false;
+    // `this->p`, or `(*this).p`.
+    const Expr *Base = ME->getBase()->IgnoreParenImpCasts();
+    if (const auto *UO = dyn_cast<UnaryOperator>(Base);
+        !ME->isArrow() && UO && UO->getOpcode() == UO_Deref)
+      Base = UO->getSubExpr()->IgnoreParenImpCasts();
+    else if (!ME->isArrow())
+      return false;
+    return isa<CXXThisExpr>(Base);
   }
 
   /// \returns the origin of the field \p ME reads of a parameter of class
@@ -399,14 +470,16 @@ private:
     return O;
   }
 
-  /// \returns the origin of the result of the call \p E if the lifetime
-  /// safety analysis propagates the borrows of its arguments for
-  /// `lifetimebound` parameters (or of its object) into it, and that of
-  /// those arguments is one Exact parameter: then it is that parameter's,
-  /// relying on the annotations of the callee (ParameterOrigin::Via).
+  /// \returns the origin of the result of the call \p E (a pointer, or a
+  /// view) if the lifetime safety analysis propagates the borrows of its
+  /// arguments for `lifetimebound` parameters (or of its object) into it, and
+  /// that of those arguments is one Exact parameter: then it is that
+  /// parameter's, relying on the annotations of the callee
+  /// (ParameterOrigin::Via).
   std::optional<ParameterOrigin> traceLifetimeBound(const Expr *E) const {
     lifetimes::FunctionCallInfo Info(E);
-    if (!Info.FD || !E->getType()->isPointerType())
+    if (!Info.FD ||
+        !(E->getType()->isPointerType() || isViewType(E->getType())))
       return std::nullopt;
     std::optional<ParameterOrigin> Result;
     for (unsigned I = 0; I < Info.Args.size(); ++I) {
@@ -515,7 +588,8 @@ private:
     bool VisitVarDecl(const VarDecl *V) override {
       if (!I.isOwn(V) || isa<ParmVarDecl>(V) || !V->getInit())
         return true;
-      I.info(V).Sources.push_back({V->getInit(), isPointerLike(V->getType())});
+      I.info(V).Sources.push_back({V->getInit(), isPointerLike(V->getType()) ||
+                                                     isViewType(V->getType())});
       // Binding a const reference to a pointer does not let it change.
       if (const auto *Ref = V->getType()->getAs<ReferenceType>();
           Ref && Ref->getPointeeType().isConstQualified())
@@ -589,6 +663,32 @@ private:
           Allowed.contains(Call))
         allow(Call->getArg(0));
       allowConstReferenceArguments(Call, Call->getDirectCallee());
+      // A const member function of a view does not change what it views,
+      // unless it may change a mutable field.
+      if (const auto *MD =
+              dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee());
+          MD && MD->isConst() && MD->isImplicitObjectMemberFunction() &&
+          isViewType(MD->getFunctionObjectParameterType()) &&
+          !hasMutableFields(MD->getParent())) {
+        const Expr *Object = nullptr;
+        if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(Call))
+          Object = MCE->getImplicitObjectArgument();
+        else if (isa<CXXOperatorCallExpr>(Call) && Call->getNumArgs())
+          Object = Call->getArg(0);
+        if (Object && !Object->getType()->isPointerType())
+          allow(Object);
+      }
+      return true;
+    }
+
+    // A range-based for over a view of the library only calls its const
+    // `begin()` and `end()`.
+    bool VisitCXXForRangeStmt(const CXXForRangeStmt *S) override {
+      const Expr *Range = S->getRangeInit();
+      if (Range && isViewType(Range->getType()))
+        if (const CXXRecordDecl *RD = Range->getType()->getAsCXXRecordDecl();
+            RD && RD->isInStdNamespace())
+          allow(Range);
       return true;
     }
 
