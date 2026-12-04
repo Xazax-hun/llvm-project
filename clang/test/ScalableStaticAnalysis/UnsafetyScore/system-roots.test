@@ -178,10 +178,10 @@
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=vfs \
 // RUN:   --ssaf-tu-summary-file=%t/vfs.summary.json
 // RUN: clang-ssaf-format --encoding --pretty %t/vfs.summary.json -o %t/vfs.summary.pretty.json
-// RUN: FileCheck %s --check-prefix=VFS --input-file=%t/vfs.summary.pretty.json
-// VFS:     "{{.*}}proj/same.h"
-// VFS:     "name": "viaSame"
-// VFS-NOT: usr/include/same.h
+// RUN: FileCheck %s --check-prefix=VFS --input-file=%t/vfs.summary.pretty.json \
+// RUN:   --implicit-check-not=usr/include/same.h
+// VFS-DAG: "path": "{{.*}}proj/same.h"
+// VFS-DAG: "name": "viaSame"
 
 // What clang's own analyses do not analyze or warn about in what clang
 // calls a system header is not credited there: in a header of the project

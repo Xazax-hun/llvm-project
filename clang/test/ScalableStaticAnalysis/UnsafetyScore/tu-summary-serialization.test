@@ -4,7 +4,10 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary.json --pretty -o %t/tu-summary.json
 // RUN: diff %S/Inputs/tu-summary.json %t/tu-summary.json
 
-// Exported obligations, calls and functions whose address is taken.
+// Exported obligations, calls and functions whose address is taken; the
+// arguments of a call (the parameter of one at its position omitted, the
+// implicit object's at key "this") and the implicit object parameter
+// ("this"); the summary of the file entity they refer to.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-calls.json --pretty -o %t/tu-summary-calls.json
 // RUN: diff %S/Inputs/tu-summary-calls.json %t/tu-summary-calls.json
 
@@ -159,7 +162,7 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-trusted-params-unsorted.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-TRUSTED-PARAMS-UNSORTED
-// CHECK-TRUSTED-PARAMS-UNSORTED: saw 0 but expected an unsigned integer greater than the previous one
+// CHECK-TRUSTED-PARAMS-UNSORTED: saw 0 but expected a parameter index greater than the previous one, or "this"
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-files.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NO-FILES
@@ -167,7 +170,7 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-file.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-BAD-FILE
-// CHECK-BAD-FILE: saw 7 but expected a string
+// CHECK-BAD-FILE: saw 7 but expected the entity id of a file
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-obligations.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NO-OBLIGATIONS
@@ -356,3 +359,61 @@
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-indirect-args.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-INDIRECT-ARGS
 // CHECK-INDIRECT-ARGS: but expected no key 'args' in an indirect call
+
+// The summary of a file entity has nothing but a non-empty path; the other
+// summaries refer to file entities, once each (paths are an older format).
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-file-extra-key.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-FILE-SUMMARY
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-file-empty-path.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-FILE-SUMMARY
+// CHECK-FILE-SUMMARY: but expected a file summary with nothing but a non-empty string at key 'path'
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-files-duplicate.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-FILES-DUPLICATE
+// CHECK-FILES-DUPLICATE: but expected the entity ids of files, unique
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-files-paths.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-FILES-PATHS
+// CHECK-FILES-PATHS: saw "/src/a.cpp" but expected the entity id of a file
+
+// Two translation units whose file entities (named by the hash of the path)
+// have different paths: a hash collision, which linking reports.
+// RUN: not clang-ssaf-linker %S/Inputs/tu-summary-collision-a.json \
+// RUN:   %S/Inputs/tu-summary-collision-b.json -o %t/collision.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-COLLISION
+// CHECK-COLLISION: UnsafetyScore: one file entity has the paths '/src/a.cpp' and '/src/other.cpp' (a hash collision)
+
+// An argument at key 'args' has its parameter only where it is not its
+// position, and never the implicit object, which is the argument at key
+// 'this' (without a parameter, and not in an indirect call); elsewhere the
+// implicit object parameter is "this".
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-param-at-position.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-PARAM -DSAW=0
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-param-implicit-object.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-PARAM -DSAW=4294967295
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-this-with-param.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-PARAM -DSAW=1
+// CHECK-ARG-PARAM: saw [[SAW]] but expected a parameter index other than the position of the argument at key 'param', in an argument at key 'args'
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-indirect-this.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-INDIRECT-THIS
+// CHECK-INDIRECT-THIS: but expected no key 'this' in an indirect call
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-param-numeric-this.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-PARAM-NUMERIC-THIS
+// CHECK-PARAM-NUMERIC-THIS: saw 4294967295 but expected a parameter index or "this" at key 'param'
+
+// A call records only the arguments it knows something about.
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-knows-nothing.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-KNOWS-NOTHING
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-this-knows-nothing.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-KNOWS-NOTHING
+// CHECK-KNOWS-NOTHING: saw {} but expected an argument with a key 'lifetime', 'if', 'escape', 'into' or 'forwards'
+
+// Where merged copies of an entity are named, defined, declare an annotated
+// parameter or define an owner class in other files: the candidates the
+// whole-program step chooses from by path, one per other file.
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-elsewhere.json --pretty -o %t/tu-summary-elsewhere.json
+// RUN: diff %S/Inputs/tu-summary-elsewhere.json %t/tu-summary-elsewhere.json
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-elsewhere-same-file.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ELSEWHERE-SAME-FILE
+// CHECK-ELSEWHERE-SAME-FILE: but expected locations in other files than the first, one per file, sorted by file
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-name-files-elsewhere-same.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-NAME-FILES-ELSEWHERE
+// CHECK-NAME-FILES-ELSEWHERE: saw 0 but expected file indices less than 2, increasing, other than 'name_file'

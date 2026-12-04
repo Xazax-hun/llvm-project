@@ -234,7 +234,14 @@ constexpr unsigned NumObligationCategories =
 /// omitted, and the nullability views of a translation unit once, in its
 /// marker, rather than with each contributor seeing them. Summaries of
 /// earlier versions are rejected.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 9;
+/// Version 10: the score is the same as in version 9; only the summaries
+/// changed: each file is an entity named by the hash of its path, whose
+/// summary has the path, and the other summaries refer to it by entity id;
+/// the argument of a call for the implicit object is its key "this", a
+/// parameter that is the implicit object is "this", and an argument's
+/// parameter is omitted when it is its position. Summaries of earlier
+/// versions are rejected.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 10;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {

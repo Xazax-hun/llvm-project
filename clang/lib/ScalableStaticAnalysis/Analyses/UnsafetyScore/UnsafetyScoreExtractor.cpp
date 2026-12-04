@@ -48,11 +48,13 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/xxhash.h"
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <set>
 #include <tuple>
@@ -1164,6 +1166,10 @@ public:
       if (std::optional<FileLocation> L = locate(NameDecl->getLocation()))
         Out.NameFile = L->File;
   }
+
+  /// \returns the paths of the files the summary refers to by index, whose
+  /// entities its Files are to be.
+  llvm::ArrayRef<std::string> getFiles() const { return Files; }
 
   void collect(const NamedDecl *Contributor) {
     // The standard library and other system code are not the code being
@@ -5440,7 +5446,7 @@ private:
     return true;
   }
 
-  /// \returns the index of the file \p FID in Out.Files. A file included
+  /// \returns the index of the file \p FID in getFiles(). A file included
   /// more than once has a single index, so its obligations are numbered by
   /// one ordinal sequence and stay distinct.
   unsigned fileIndex(FileID FID) {
@@ -5448,9 +5454,9 @@ private:
     if (!Inserted)
       return It->second;
     llvm::StringRef Path = getPath(FID);
-    auto [PathIt, NewPath] = PathIndices.try_emplace(Path, Out.Files.size());
+    auto [PathIt, NewPath] = PathIndices.try_emplace(Path, Files.size());
     if (NewPath)
-      Out.Files.push_back(Path.str());
+      Files.push_back(Path.str());
     return It->second = PathIt->second;
   }
 
@@ -5589,6 +5595,9 @@ private:
   unsigned EmittedElsewhere = 0;
   const NamedDecl *NameDecl = nullptr;
   llvm::DenseMap<FileID, unsigned> FileIndices;
+  /// The paths of the files the file indices of Out refer to (the entities
+  /// of Out.Files once it is added).
+  std::vector<std::string> Files;
   llvm::DenseMap<FileID, std::string> Paths;
   llvm::DenseMap<SourceLocation::UIntTy, uint64_t> ExpansionKeys;
   llvm::StringMap<unsigned> PathIndices;
@@ -5679,8 +5688,11 @@ private:
       // that the link unit defines the function.
       if (Summary->empty() && !Summary->Definition)
         continue;
-      if (std::optional<EntityId> Id = addEntity(Decls[0]))
+      if (std::optional<EntityId> Id = addEntity(Decls[0])) {
+        for (const std::string &Path : Collector.getFiles())
+          Summary->Files.push_back(addFileEntity(Path));
         SummaryBuilder.addSummary(*Id, std::move(Summary));
+      }
     }
     // What the translation unit records once, even if it has no contributor
     // (all its code may be system code).
@@ -5693,6 +5705,26 @@ private:
                                  EntityLinkageType::Internal),
         std::move(Marker));
   }
+
+  /// \returns the entity of the file \p Path (FileEntityUSRPrefix), adding
+  /// it with its summary the first time.
+  EntityId addFileEntity(const std::string &Path) {
+    if (auto It = FileEntities.find(Path); It != FileEntities.end())
+      return It->second;
+    EntityId Id =
+        SummaryBuilder.addEntity(EntityName(getFileEntityUSR(Path), "", {}),
+                                 EntityLinkageType::External);
+    FileEntities.emplace(Path, Id);
+    auto File = std::make_unique<UnsafetyScoreEntitySummary>();
+    File->FilePath = Path;
+    // Another path with the same hash already has the entity.
+    if (!SummaryBuilder.addSummary(Id, std::move(File)).second)
+      llvm::reportFatalUsageError(llvm::Twine("UnsafetyScore: the files '") +
+                                  Path + "' and another have the same hash");
+    return Id;
+  }
+
+  std::map<std::string, EntityId> FileEntities;
 };
 
 } // namespace

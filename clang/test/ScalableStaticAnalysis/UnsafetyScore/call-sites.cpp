@@ -73,7 +73,9 @@ int use(int *q) {
 // LU-NEXT:     "visibility": "external"
 // LU-NEXT:   },
 // LU-NEXT:   "files": [
-// LU-NEXT:     "{{.*}}tu1.cpp"
+// LU-NEXT:     {
+// LU-NEXT:       "@": [[TU1:[0-9]+]]
+// LU-NEXT:     }
 // LU-NEXT:   ],
 // LU-NEXT:   "name": "deref",
 // LU-NEXT:   "name_file": 0,
@@ -89,7 +91,8 @@ int use(int *q) {
 
 // `use` calls it twice: with the address of a local, about which nothing is
 // known here (whether it is null decides nothing the callee exports), and
-// with its own parameter, to which the obligations are forwarded. tu2 does
+// with its own parameter, to which the obligations are forwarded (the
+// argument of the first parameter, "param" 0, omits it). tu2 does
 // not define `deref`: it also records what `deref` may do with its argument
 // if the link unit did not define it either (it does: tu1): the lifetime,
 // bounds and escape of its argument's one level, an entry without categories.
@@ -111,8 +114,7 @@ int use(int *q) {
 // LU-NEXT:   {
 // LU-NEXT:     "args": [
 // LU-NEXT:       {
-// LU-NEXT:         "forwards": 0,
-// LU-NEXT:         "param": 0
+// LU-NEXT:         "forwards": 0
 // LU-NEXT:       }
 // LU-NEXT:     ],
 // LU-NEXT:     "callee": {
@@ -127,8 +129,11 @@ int use(int *q) {
 // LU-NEXT:   }
 // LU-NEXT: ],
 
-// The ids are those of the entities.
+// The ids are those of the entities; the file is one too.
 // LU:      "id_table": [
+// LU:        "id": [[TU1]],
+// LU-NEXT:   "name": {
+// LU:          "usr": "@ssaf@unsafety-score@file@{{[0-9a-f]+}}"
 // LU:        "id": [[DEREF]],
 // LU-NEXT:   "name": {
 // LU:          "usr": "c:@F@deref#*I#"

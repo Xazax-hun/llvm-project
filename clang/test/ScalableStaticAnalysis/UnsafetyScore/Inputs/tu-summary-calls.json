@@ -6,7 +6,9 @@
           "entity_id": 0,
           "entity_summary": {
             "files": [
-              "/src/a.cpp"
+              {
+                "@": 2
+              }
             ],
             "obligations": [
               {
@@ -39,7 +41,7 @@
                 "line": 4,
                 "params": [
                   0,
-                  4294967295
+                  "this"
                 ]
               },
               {
@@ -48,7 +50,7 @@
                 "column": 7,
                 "export": "into",
                 "line": 5,
-                "param": 4294967295
+                "param": "this"
               }
             ]
           }
@@ -67,8 +69,7 @@
                   {
                     "escape": "static-storage",
                     "forwards": 1,
-                    "lifetime": "lifetime-safety",
-                    "param": 0
+                    "lifetime": "lifetime-safety"
                   },
                   {
                     "if": {
@@ -102,7 +103,11 @@
                   }
                 ],
                 "line": 6,
-                "ordinal": 1
+                "ordinal": 1,
+                "this": {
+                  "forwards": "this",
+                  "lifetime": "lifetime-safety"
+                }
               },
               {
                 "callee": {
@@ -119,7 +124,9 @@
               }
             ],
             "files": [
-              "/src/a.cpp"
+              {
+                "@": 2
+              }
             ],
             "obligations": [
               {
@@ -129,12 +136,25 @@
               }
             ]
           }
+        },
+        {
+          "entity_id": 2,
+          "entity_summary": {
+            "path": "/src/a.cpp"
+          }
         }
       ],
       "summary_name": "UnsafetyScore"
     }
   ],
   "id_table": [
+    {
+      "id": 2,
+      "name": {
+        "suffix": "",
+        "usr": "@ssaf@unsafety-score@file@a127165e4506bde40b3ff822db1265f8"
+      }
+    },
     {
       "id": 1,
       "name": {
@@ -159,6 +179,12 @@
     },
     {
       "id": 1,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 2,
       "linkage": {
         "type": "External"
       }

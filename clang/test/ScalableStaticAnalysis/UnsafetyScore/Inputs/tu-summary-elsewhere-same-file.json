@@ -1,0 +1,110 @@
+{
+  "data": [
+    {
+      "summary_data": [
+        {
+          "entity_id": 0,
+          "entity_summary": {
+            "definition": {
+              "column": 5,
+              "elsewhere": [
+                {
+                  "column": 9,
+                  "line": 3
+                }
+              ],
+              "line": 1
+            },
+            "files": [
+              {
+                "@": 1
+              },
+              {
+                "@": 2
+              }
+            ],
+            "name": "f",
+            "name_file": 0,
+            "name_files_elsewhere": [
+              1
+            ],
+            "obligations": [],
+            "owner_invariant": {
+              "column": 8,
+              "elsewhere": [
+                {
+                  "column": 8,
+                  "file": 1,
+                  "line": 2
+                }
+              ],
+              "line": 2
+            }
+          }
+        },
+        {
+          "entity_id": 1,
+          "entity_summary": {
+            "path": "/x/h.h"
+          }
+        },
+        {
+          "entity_id": 2,
+          "entity_summary": {
+            "path": "/y/h.h"
+          }
+        }
+      ],
+      "summary_name": "UnsafetyScore"
+    }
+  ],
+  "id_table": [
+    {
+      "id": 1,
+      "name": {
+        "suffix": "",
+        "usr": "@ssaf@unsafety-score@file@1e682bfe46dc030f7eacbf0b5cdcfaab"
+      }
+    },
+    {
+      "id": 2,
+      "name": {
+        "suffix": "",
+        "usr": "@ssaf@unsafety-score@file@db7e8d373f9332877073a2a60d2e76f6"
+      }
+    },
+    {
+      "id": 0,
+      "name": {
+        "suffix": "",
+        "usr": "c:@F@f#"
+      }
+    }
+  ],
+  "linkage_table": [
+    {
+      "id": 0,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 1,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 2,
+      "linkage": {
+        "type": "External"
+      }
+    }
+  ],
+  "target_triple": "arm64-apple-macosx",
+  "tu_namespace": {
+    "kind": "CompilationUnit",
+    "name": "tu"
+  },
+  "type": "TUSummary"
+}

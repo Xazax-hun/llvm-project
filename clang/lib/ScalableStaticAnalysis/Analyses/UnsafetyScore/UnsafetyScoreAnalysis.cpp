@@ -509,6 +509,19 @@ void chargeTrustedNoEscape(Obligation &O, llvm::ArrayRef<unsigned> NoEscape) {
   O.Param = std::nullopt;
 }
 
+/// \returns the first by file, line, column and expansion of the location
+/// \p L and its candidates in other files \p Elsewhere, their files rewritten
+/// with \p FileMap.
+DeclarationLocation firstByPath(const DeclarationLocation &L,
+                                llvm::ArrayRef<DeclarationLocation> Elsewhere,
+                                llvm::ArrayRef<unsigned> FileMap) {
+  DeclarationLocation First{FileMap[L.File], L.Line, L.Column, L.Expansion};
+  for (const DeclarationLocation &E : Elsewhere)
+    First = std::min(First, DeclarationLocation{FileMap[E.File], E.Line,
+                                                E.Column, E.Expansion});
+  return First;
+}
+
 class UnsafetyScoreGraphAnalysis final
     : public SummaryAnalysis<UnsafetyScoreGraphResult,
                              UnsafetyScoreEntitySummary> {
@@ -516,9 +529,11 @@ public:
   llvm::Error add(EntityId Id,
                   const UnsafetyScoreEntitySummary &Summary) override {
     // The marker of a translation unit is not a contributor: no call, charge
-    // or entity refers to it.
+    // or entity refers to it. Nor is a file, which only has its path.
     if (Summary.TranslationUnit)
       TranslationUnits.push_back(&*Summary.TranslationUnit);
+    else if (Summary.FilePath)
+      FilePaths.try_emplace(Id, *Summary.FilePath);
     else
       Summaries.emplace_back(Id, &Summary);
     return llvm::Error::success();
@@ -531,6 +546,7 @@ private:
   std::vector<std::pair<EntityId, const UnsafetyScoreEntitySummary *>>
       Summaries;
   std::vector<const TranslationUnitFacts *> TranslationUnits;
+  llvm::DenseMap<EntityId, llvm::StringRef> FilePaths;
 };
 
 llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
@@ -539,8 +555,14 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
 
   std::map<llvm::StringRef, unsigned> Paths;
   for (const auto &[Id, S] : Summaries)
-    for (const std::string &Path : S->Files)
-      Paths.try_emplace(Path, 0);
+    for (EntityId File : S->Files) {
+      auto It = FilePaths.find(File);
+      if (It == FilePaths.end())
+        return llvm::createStringError(
+            "an UnsafetyScore summary refers to a file whose entity has no "
+            "path");
+      Paths.try_emplace(It->second, 0);
+    }
   for (auto &[Path, Index] : Paths) {
     Index = R.Files.size();
     R.Files.push_back(Path.str());
@@ -576,8 +598,8 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       OwnerClasses.insert(Id);
   for (const auto &[Id, S] : Summaries) {
     FileMap.clear();
-    for (const std::string &Path : S->Files)
-      FileMap.push_back(Paths.at(Path));
+    for (EntityId File : S->Files)
+      FileMap.push_back(Paths.at(FilePaths.at(File)));
     auto Locate = [&](unsigned File, unsigned Line, unsigned Column,
                       uint64_t Expansion, unsigned Ordinal) {
       return ChargeLocation{FileMap[File], Line, Column, Expansion, Ordinal};
@@ -587,16 +609,26 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
     Function &F = R.Functions.emplace_back(Id);
     R.Owners.push_back({Id});
     F.Name = S->ReadableName;
-    if (S->NameFile)
+    // Where copies in several files are located, the first by path (the
+    // files of the result are sorted by path), as the copies were merged
+    // before files were entities (see mergeSummaries).
+    if (S->NameFile) {
       F.NameFile = FileMap[*S->NameFile];
+      for (unsigned File : S->NameFilesElsewhere)
+        F.NameFile = std::min(*F.NameFile, FileMap[File]);
+    }
     F.Internal = S->Internal;
     if (const std::optional<DeclarationLocation> &D = S->OwnerInvariant)
-      F.OwnerInvariant = {FileMap[D->File], D->Line, D->Column, D->Expansion};
+      F.OwnerInvariant = firstByPath(*D, S->OwnerInvariantElsewhere, FileMap);
     if (S->Definition) {
       F.Definition = *S->Definition;
-      F.Definition->File = FileMap[F.Definition->File];
-      for (CheckedAnnotation &A : F.Definition->Annotations)
-        A.At.File = FileMap[A.At.File];
+      F.Definition->setLocation(firstByPath(S->Definition->getLocation(),
+                                            S->Definition->Elsewhere, FileMap));
+      F.Definition->Elsewhere.clear();
+      for (CheckedAnnotation &A : F.Definition->Annotations) {
+        A.At = firstByPath(A.At, A.AtElsewhere, FileMap);
+        A.AtElsewhere.clear();
+      }
     }
     llvm::SmallVector<unsigned, 2> NoEscape = getTrustedNoEscape(F.Definition);
     for (const DeclarationLocation &D : S->OpenNonNull)

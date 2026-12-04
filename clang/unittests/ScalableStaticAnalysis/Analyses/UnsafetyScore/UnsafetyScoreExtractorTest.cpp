@@ -818,7 +818,7 @@ extern "C" int cfun(int *p) { return *p; }
   for (const auto &[Id, S] :
        getData(Summary)[UnsafetyScoreEntitySummary::summaryName()]) {
     const auto &U = static_cast<const UnsafetyScoreEntitySummary &>(*S);
-    if (U.TranslationUnit)
+    if (U.TranslationUnit || U.FilePath)
       continue;
     std::string &Info = Names[U.ReadableName];
     Info = U.Internal ? "internal" : "external";
@@ -4526,6 +4526,82 @@ CallArgument known(unsigned Param, Mechanism Escape,
   return A;
 }
 
+/// The entity of the file \p Path, numbered in the order of the paths: the
+/// merged files are sorted by entity.
+EntityId fileEntity(llvm::StringRef Path) {
+  static EntityIdTable Ids;
+  Ids.getId(EntityName("a.cpp", "", {}));
+  return Ids.getId(EntityName(Path.str(), "", {}));
+}
+
+TEST(UnsafetyScoreSummaryMergeDeathTest, FileEntitiesWithDifferentPaths) {
+  UnsafetyScoreEntitySummary A, B;
+  A.FilePath = "/a.cpp";
+  B.FilePath = "/b.cpp";
+  EXPECT_DEATH(mergeSummaries(A, B),
+               "one file entity has the paths '/a.cpp' and '/b.cpp' \\(a "
+               "hash collision\\)");
+  UnsafetyScoreEntitySummary C = A;
+  mergeSummaries(C, A);
+  EXPECT_EQ(C, A);
+}
+
+TEST(UnsafetyScoreSummaryMergeTest, CopiesInSeveralFilesKeepEveryCandidate) {
+  // The copies of an inline function from x.h (defined on line 1) and y.h
+  // (line 3, an ODR violation), whose file entities the linker numbers in
+  // the order it sees them: x first, or y first. Whatever the numbering and
+  // the order of the merges, the merged summary keeps where each copy is,
+  // for the whole-program step to take the first by path.
+  for (bool XFirst : {true, false}) {
+    EntityIdTable Ids;
+    EntityId First = Ids.getId(EntityName("first", "", {}));
+    EntityId Second = Ids.getId(EntityName("second", "", {}));
+    EntityId X = XFirst ? First : Second, Y = XFirst ? Second : First;
+    auto Copy = [](EntityId File, unsigned Line) {
+      UnsafetyScoreEntitySummary S;
+      S.Files = {File};
+      S.NameFile = 0;
+      S.Definition = FunctionDefinition();
+      S.Definition->setLocation({0, Line, 5, 0});
+      CheckedAnnotation A;
+      A.At = {0, Line, 12, 0};
+      S.Definition->Annotations = {A};
+      S.OwnerInvariant = DeclarationLocation{0, Line, 8, 0};
+      return S;
+    };
+    UnsafetyScoreEntitySummary A = Copy(X, 1), B = Copy(Y, 3);
+    UnsafetyScoreEntitySummary AB = A, BA = B;
+    mergeSummaries(AB, B);
+    mergeSummaries(BA, A);
+    EXPECT_EQ(AB, BA);
+    // The first file by entity, the other one as a candidate.
+    ASSERT_EQ(AB.Files,
+              (std::vector<EntityId>{std::min(X, Y), std::max(X, Y)}));
+    unsigned XIndex = X < Y ? 0 : 1;
+    std::map<unsigned, unsigned> LineOf{{XIndex, 1}, {1 - XIndex, 3}};
+    ASSERT_TRUE(AB.NameFile);
+    EXPECT_EQ(*AB.NameFile, 0u);
+    EXPECT_EQ(AB.NameFilesElsewhere, (std::vector<unsigned>{1}));
+    EXPECT_EQ(AB.Definition->getLocation(),
+              (DeclarationLocation{0, LineOf[0], 5, 0}));
+    EXPECT_EQ(AB.Definition->Elsewhere,
+              (std::vector<DeclarationLocation>{{1, LineOf[1], 5, 0}}));
+    EXPECT_EQ(AB.Definition->Annotations[0].AtElsewhere,
+              (std::vector<DeclarationLocation>{{1, LineOf[1], 12, 0}}));
+    EXPECT_EQ(AB.OwnerInvariantElsewhere,
+              (std::vector<DeclarationLocation>{{1, LineOf[1], 8, 0}}));
+    // Merging a copy again changes nothing; an earlier copy in a file the
+    // summary has replaces the location in that file.
+    UnsafetyScoreEntitySummary Again = AB;
+    mergeSummaries(Again, A);
+    EXPECT_EQ(Again, AB);
+    mergeSummaries(Again, Copy(X, 0));
+    EXPECT_EQ(XIndex == 0 ? Again.Definition->getLocation()
+                          : Again.Definition->Elsewhere[0],
+              (DeclarationLocation{XIndex, 0, 5, 0}));
+  }
+}
+
 CallArgument forwards(unsigned Param, unsigned From) {
   CallArgument A{Param};
   A.Forwards = From;
@@ -4539,13 +4615,13 @@ TEST(UnsafetyScoreSummaryMergeTest, UnionWithTheWorseCopy) {
   EntityId G = Ids.getId(EntityName("g", "", {}));
   EntityId H = Ids.getId(EntityName("h", "", {}));
   UnsafetyScoreEntitySummary A, B;
-  A.Files = {"b.h", "a.cpp"};
-  B.Files = {"a.cpp"};
+  A.Files = {fileEntity("b.h"), fileEntity("a.cpp")};
+  B.Files = {fileEntity("a.cpp")};
   // Trapped in A only.
   A.Obligations.push_back({Null, 0, 3, 5});
   A.Obligations.back().By = Mechanism::Sanitizer;
   B.Obligations.push_back({Null, 1, 3, 5});
-  B.Files = {"a.cpp", "b.h"};
+  B.Files = {fileEntity("a.cpp"), fileEntity("b.h")};
   // In A only, in another file.
   A.Obligations.push_back({Overflow, 1, 7, 1});
   // The same call, knowing less in B; a call only B makes.
@@ -4567,7 +4643,8 @@ TEST(UnsafetyScoreSummaryMergeTest, UnionWithTheWorseCopy) {
   // The result does not depend on the order.
   EXPECT_EQ(AB, BA);
 
-  EXPECT_EQ(AB.Files, (std::vector<std::string>{"a.cpp", "b.h"}));
+  EXPECT_EQ(AB.Files,
+            (std::vector<EntityId>{fileEntity("a.cpp"), fileEntity("b.h")}));
   ASSERT_EQ(AB.Obligations.size(), 2u);
   EXPECT_EQ(AB.Obligations[0].Category, Overflow);
   EXPECT_EQ(AB.Obligations[0].File, 0u);
@@ -4591,8 +4668,8 @@ TEST(UnsafetyScoreSummaryMergeTest, NullabilityAssumptionsAndViews) {
   EntityId P = Ids.getId(EntityName("f", "1", {}));
   EntityId G = Ids.getId(EntityName("g", "", {}));
   UnsafetyScoreEntitySummary A, B;
-  A.Files = {"a.cpp"};
-  B.Files = {"b.h", "a.cpp"};
+  A.Files = {fileEntity("a.cpp")};
+  B.Files = {fileEntity("b.h"), fileEntity("a.cpp")};
   // Decided by what declarations say in both copies, relying on different
   // ones: the merged copy relies on both. Unsafe in one copy: on none.
   // Trapped in one copy that relies on nothing, discharged in the other: on
@@ -4625,7 +4702,8 @@ TEST(UnsafetyScoreSummaryMergeTest, NullabilityAssumptionsAndViews) {
   mergeSummaries(AB, B);
   mergeSummaries(BA, A);
   EXPECT_EQ(AB, BA);
-  ASSERT_EQ(AB.Files, (std::vector<std::string>{"a.cpp", "b.h"}));
+  ASSERT_EQ(AB.Files,
+            (std::vector<EntityId>{fileEntity("a.cpp"), fileEntity("b.h")}));
   ASSERT_EQ(AB.Obligations.size(), 3u);
   EXPECT_EQ(AB.Obligations[0].By, Mechanism::KnownNonNull);
   EXPECT_EQ(AB.Obligations[0].Assumes,
@@ -4650,7 +4728,7 @@ TEST(UnsafetyScoreSummaryMergeTest, NullabilityAssumptionsAndViews) {
 TEST(UnsafetyScoreSummaryMergeTest, ExportedCopies) {
   constexpr auto Lifetime = ObligationCategory::Lifetime;
   UnsafetyScoreEntitySummary A, B;
-  A.Files = B.Files = {"a.cpp"};
+  A.Files = B.Files = {fileEntity("a.cpp")};
   Obligation O{Lifetime, 0, 2, 1};
   O.By = Mechanism::Exported;
   O.Param = 0;
@@ -4668,7 +4746,7 @@ TEST(UnsafetyScoreSummaryMergeTest, ExportedIntoTrapped) {
   // another: the export, with its parameter, in either order.
   constexpr auto Lifetime = ObligationCategory::Lifetime;
   UnsafetyScoreEntitySummary A, B;
-  A.Files = B.Files = {"a.cpp"};
+  A.Files = B.Files = {fileEntity("a.cpp")};
   Obligation O{Lifetime, 0, 2, 1};
   O.By = Mechanism::Sanitizer;
   A.Obligations.push_back(O);
@@ -4688,7 +4766,7 @@ TEST(UnsafetyScoreSummaryMergeTest, CallsMergeCommutatively) {
   EntityIdTable Ids;
   EntityId G = Ids.getId(EntityName("g", "", {}));
   UnsafetyScoreEntitySummary A, B;
-  A.Files = B.Files = {"a.cpp"};
+  A.Files = B.Files = {fileEntity("a.cpp")};
   CallSite Call{CallKind::Direct, G, 0, 4, 2};
   Call.ContractOrdinal = 1;
   Call.Arguments = {known(0, Mechanism::StaticStorage)};
@@ -4713,7 +4791,7 @@ TEST(UnsafetyScoreSummaryMergeTest, VirtualKnowsLessThanOperator) {
   EntityIdTable Ids;
   EntityId G = Ids.getId(EntityName("g", "", {}));
   UnsafetyScoreEntitySummary A, B;
-  A.Files = B.Files = {"a.cpp"};
+  A.Files = B.Files = {fileEntity("a.cpp")};
   A.Calls.push_back({CallKind::Operator, G, 0, 4, 2});
   B.Calls.push_back({CallKind::Virtual, G, 0, 4, 2});
   UnsafetyScoreEntitySummary AB = A, BA = B;
@@ -4727,7 +4805,7 @@ TEST(UnsafetyScoreSummaryMergeTest, VirtualKnowsLessThanOperator) {
 TEST(UnsafetyScoreSummaryMergeTest, OpaqueCopiesDependOnEitherParameters) {
   constexpr auto Lifetime = ObligationCategory::Lifetime;
   UnsafetyScoreEntitySummary A, B;
-  A.Files = B.Files = {"a.cpp"};
+  A.Files = B.Files = {fileEntity("a.cpp")};
   Obligation O{Lifetime, 0, 2, 1};
   O.By = Mechanism::Exported;
   O.Param = 2;
@@ -6300,7 +6378,7 @@ int *use(WTF::RefPtr<int> r) { return r; }
   for (const auto &[Id, S] :
        getData(Summary)[UnsafetyScoreEntitySummary::summaryName()]) {
     const auto &U = static_cast<const UnsafetyScoreEntitySummary &>(*S);
-    if (!U.TranslationUnit)
+    if (!U.TranslationUnit && !U.FilePath)
       Names[U.ReadableName] = U.Internal ? "internal" : "external";
   }
   // A function of a type of the translation unit is local to it; the type
@@ -6907,6 +6985,40 @@ int Sys::get() { return *p; }
   EXPECT_THAT(ownerInvariantObligations(), testing::IsEmpty());
   EXPECT_THAT(withoutLocations(obligationsOf("Sys::get")),
               UnorderedElementsAre("null", "lifetime"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, FilesAreEntities) {
+  // Each file is an entity named by the hash of its path, with external
+  // linkage, whose summary has nothing but the path.
+  extract(R"cpp(
+void f(int *p) { *p = 1; }
+void g(int *p) { *p = 2; }
+)cpp");
+  const UnsafetyScoreEntitySummary *F = summaryOf(declNamed("f"));
+  const UnsafetyScoreEntitySummary *G = summaryOf(declNamed("g"));
+  ASSERT_TRUE(F && G);
+  ASSERT_EQ(F->Files.size(), 1u);
+  EXPECT_EQ(F->Files, G->Files);
+  auto &Data = getData(Summary)[UnsafetyScoreEntitySummary::summaryName()];
+  auto It = Data.find(F->Files[0]);
+  ASSERT_NE(It, Data.end());
+  const auto &File =
+      static_cast<const UnsafetyScoreEntitySummary &>(*It->second);
+  ASSERT_TRUE(File.FilePath);
+  EXPECT_TRUE(StringRef(*File.FilePath).ends_with("input.cc"));
+  UnsafetyScoreEntitySummary Expected;
+  Expected.FilePath = File.FilePath;
+  EXPECT_EQ(File, Expected);
+  std::string USR = getFileEntityUSR(*File.FilePath);
+  EXPECT_TRUE(StringRef(USR).starts_with("@ssaf@unsafety-score@file@"));
+  EXPECT_EQ(USR.size(), FileEntityUSRPrefix.size() + 32);
+  // The first 128 bits of the SHA-256 of the path.
+  EXPECT_EQ(getFileEntityUSR(""),
+            "@ssaf@unsafety-score@file@e3b0c44298fc1c149afbf4c8996fb924");
+  EXPECT_EQ(getEntities(getIdTable(Summary)).at(EntityName(USR, "", {})),
+            F->Files[0]);
+  EXPECT_EQ(getLinkageTable(Summary).at(F->Files[0]).getLinkage(),
+            EntityLinkageType::External);
 }
 
 TEST_F(UnsafetyScoreExtractorTest, SystemCodeIsCodeUnderTheRoots) {
