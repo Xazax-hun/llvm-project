@@ -10,15 +10,15 @@
 // RUN: %clang_cc1 -fsyntax-only -std=c++20 -Wunsafe-buffer-usage -verify %s \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=cu \
 // RUN:   --ssaf-tu-summary-file=%t/warned.json
-// RUN: FileCheck %s --check-prefixes=CHECK,WARNED --input-file=%t/warned.json
-
+// RUN: clang-ssaf-format --encoding --pretty %t/warned.json -o %t/warned.pretty.json
+// RUN: FileCheck %s --check-prefixes=CHECK,WARNED --input-file=%t/warned.pretty.json
 // Without the warning, nothing is suppressed.
 // RUN: %clang_cc1 -fsyntax-only -std=c++20 %s \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=cu \
 // RUN:   --ssaf-tu-summary-file=%t/plain.json
-// RUN: FileCheck %s --check-prefixes=CHECK --input-file=%t/plain.json
-// RUN: not grep '"by": "safe-buffers-opt-out"' %t/plain.json
-
+// RUN: clang-ssaf-format --encoding --pretty %t/plain.json -o %t/plain.pretty.json
+// RUN: FileCheck %s --check-prefixes=CHECK --input-file=%t/plain.pretty.json
+// RUN: not grep '"by": "safe-buffers-opt-out"' %t/plain.pretty.json
 void *memcpy(void *, const void *, unsigned long);
 #define COPY(d, s) memcpy(d, s, 1)
 #pragma clang unsafe_buffer_usage begin

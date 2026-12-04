@@ -18,17 +18,18 @@
 // RUN:   --ssaf-extract-summaries=UnsafetyScore \
 // RUN:   --ssaf-compilation-unit-id=tu2 \
 // RUN:   --ssaf-tu-summary-file=%t/tu2.summary.json
-// RUN: FileCheck %s --check-prefix=TU2 --input-file=%t/tu2.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/tu2.summary.json -o %t/tu2.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=TU2 --input-file=%t/tu2.summary.pretty.json
 
 // The summaries survive a round trip through the JSON format.
 // RUN: clang-ssaf-format --type tu %t/tu2.summary.json -o %t/tu2.roundtrip.json
 // RUN: diff %t/tu2.summary.json %t/tu2.roundtrip.json
 
-// RUN: clang-ssaf-linker %t/tu1.summary.json %t/tu2.summary.json -o %t/lu.json
+// RUN: clang-ssaf-linker %t/tu1.summary.json %t/tu2.summary.json --pretty -o %t/lu.json
 // RUN: FileCheck %s --check-prefix=LU --input-file=%t/lu.json
 
 // The linked summaries, with their rewritten ids, survive a round trip too.
-// RUN: clang-ssaf-format --type lu %t/lu.json -o %t/lu.roundtrip.json
+// RUN: clang-ssaf-format --type lu %t/lu.json --pretty -o %t/lu.roundtrip.json
 // RUN: diff %t/lu.json %t/lu.roundtrip.json
 
 //--- header.h

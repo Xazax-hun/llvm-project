@@ -20,9 +20,9 @@
 // RUN:   --ssaf-tu-summary-file=%t/helper.summary.json
 // RUN: clang-ssaf-linker %t/inline.summary.json -o %t/inline.lu.json
 // RUN: clang-ssaf-linker %t/helper.summary.json -o %t/helper.lu.json
-// RUN: clang-ssaf-analyzer %t/inline.lu.json -o %t/inline.wpa.json \
+// RUN: clang-ssaf-analyzer %t/inline.lu.json --pretty -o %t/inline.wpa.json \
 // RUN:   -a UnsafetyScoreResult
-// RUN: clang-ssaf-analyzer %t/helper.lu.json -o %t/helper.wpa.json \
+// RUN: clang-ssaf-analyzer %t/helper.lu.json --pretty -o %t/helper.wpa.json \
 // RUN:   -a UnsafetyScoreResult
 // RUN: FileCheck %s --check-prefixes=SAME,INLINE --input-file=%t/inline.wpa.json
 // RUN: FileCheck %s --check-prefixes=SAME,HELPER --input-file=%t/helper.wpa.json
@@ -126,7 +126,7 @@ int use() { return g(unknown(), unknown()); }
 // RUN:   --ssaf-tu-summary-file=%t/tu3.summary.json
 // RUN: clang-ssaf-linker %t/tu1.summary.json %t/tu2.summary.json \
 // RUN:   %t/tu3.summary.json -o %t/lu.json
-// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-analyzer %t/lu.json --pretty -o %t/wpa.json -a UnsafetyScoreResult
 // RUN: FileCheck %s --check-prefix=LU --input-file=%t/wpa.json
 // RUN: FileCheck %s --check-prefix=LU-ARG --input-file=%t/wpa.json
 // The call of sderef in scall, whose copies in each translation unit call
@@ -135,7 +135,7 @@ int use() { return g(unknown(), unknown()); }
 // SINGLE: {{^}}1{{$}}
 
 // The result can be read back.
-// RUN: clang-ssaf-format --type wpa %t/wpa.json -o %t/wpa.roundtrip.json
+// RUN: clang-ssaf-format --type wpa %t/wpa.json --pretty -o %t/wpa.roundtrip.json
 // RUN: diff %t/wpa.json %t/wpa.roundtrip.json
 
 //--- shared.h
@@ -277,9 +277,9 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // RUN:   -o %t/trap12.lu.json
 // RUN: clang-ssaf-linker %t/trap2.summary.json %t/trap1.summary.json \
 // RUN:   -o %t/trap21.lu.json
-// RUN: clang-ssaf-analyzer %t/trap12.lu.json -o %t/trap12.wpa.json \
+// RUN: clang-ssaf-analyzer %t/trap12.lu.json --pretty -o %t/trap12.wpa.json \
 // RUN:   -a UnsafetyScoreResult
-// RUN: clang-ssaf-analyzer %t/trap21.lu.json -o %t/trap21.wpa.json \
+// RUN: clang-ssaf-analyzer %t/trap21.lu.json --pretty -o %t/trap21.wpa.json \
 // RUN:   -a UnsafetyScoreResult
 // RUN: FileCheck %s --check-prefix=TRAP --input-file=%t/trap12.wpa.json
 // RUN: FileCheck %s --check-prefix=TRAP --input-file=%t/trap21.wpa.json
@@ -309,7 +309,7 @@ int b() { return rd(); }
 // RUN:   -o %t/macro.roundtrip.json
 // RUN: diff %t/macro.summary.json %t/macro.roundtrip.json
 // RUN: clang-ssaf-linker %t/macro.summary.json -o %t/macro.lu.json
-// RUN: clang-ssaf-analyzer %t/macro.lu.json -o %t/macro.wpa.json \
+// RUN: clang-ssaf-analyzer %t/macro.lu.json --pretty -o %t/macro.wpa.json \
 // RUN:   -a UnsafetyScoreResult
 // RUN: grep -c '"category": "null"' %t/macro.wpa.json \
 // RUN:   | FileCheck %s --check-prefix=FOUR
@@ -324,7 +324,7 @@ FOR_EACH(DEFINE)
 // A result written before charges had owners and entities names is read as
 // having none.
 // RUN: clang-ssaf-format --type wpa %S/Inputs/wpa-without-owners.json \
-// RUN:   -o %t/old.roundtrip.json
+// RUN:   --pretty -o %t/old.roundtrip.json
 // RUN: FileCheck %s --check-prefix=OLD --input-file=%t/old.roundtrip.json
 // OLD:      "entities": [],
 // OLD:      "owners": []

@@ -16,6 +16,7 @@
 // RUN:   --ssaf-tu-summary-file=%t/lib.summary.json
 // RUN: %{extract} %t/inline.cpp --ssaf-compilation-unit-id=inline \
 // RUN:   --ssaf-tu-summary-file=%t/inline.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/inline.summary.json -o %t/inline.summary.pretty.json
 // RUN: %{extract} %t/helper.cpp --ssaf-compilation-unit-id=helper \
 // RUN:   --ssaf-tu-summary-file=%t/helper.summary.json
 
@@ -23,7 +24,7 @@
 // for the whole-program step to charge if the link unit does not define
 // them either: the lifetime, bounds and escape of each level of indirection
 // of an argument, written as one entry without categories.
-// RUN: FileCheck %s --check-prefix=TU --input-file=%t/inline.summary.json
+// RUN: FileCheck %s --check-prefix=TU --input-file=%t/inline.summary.pretty.json
 // TU:      "if_unresolved": [
 // TU-NEXT:   {
 // TU-NEXT:     "column": {{[0-9]+}},

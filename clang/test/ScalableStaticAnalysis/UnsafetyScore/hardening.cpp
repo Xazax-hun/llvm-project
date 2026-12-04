@@ -11,13 +11,15 @@
 // RUN:   -DCHECKED \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=cu \
 // RUN:   --ssaf-tu-summary-file=%t/hardened.json
-// RUN: FileCheck %s --check-prefix=HARDENED --input-file=%t/hardened.json
+// RUN: clang-ssaf-format --encoding --pretty %t/hardened.json -o %t/hardened.pretty.json
+// RUN: FileCheck %s --check-prefix=HARDENED --input-file=%t/hardened.pretty.json
 
 // RUN: %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/include %t/use.cpp \
 // RUN:   --ssaf-unsafety-system-root=%t/include \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=cu \
 // RUN:   --ssaf-tu-summary-file=%t/plain.json
-// RUN: FileCheck %s --check-prefix=PLAIN --input-file=%t/plain.json
+// RUN: clang-ssaf-format --encoding --pretty %t/plain.json -o %t/plain.pretty.json
+// RUN: FileCheck %s --check-prefix=PLAIN --input-file=%t/plain.pretty.json
 
 // The library's own code is not scored, so the summary only has `get`.
 // HARDENED:      "by": "hardening",

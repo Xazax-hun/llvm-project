@@ -10,20 +10,20 @@
 // RUN:   -fsanitize-trap=nullability-arg,nullability-assign,nullability-return,nonnull-attribute,returns-nonnull-attribute \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=cu \
 // RUN:   --ssaf-tu-summary-file=%t/trap.json
-// RUN: FileCheck %s --check-prefix=TRAP --input-file=%t/trap.json
-
+// RUN: clang-ssaf-format --encoding --pretty %t/trap.json -o %t/trap.pretty.json
+// RUN: FileCheck %s --check-prefix=TRAP --input-file=%t/trap.pretty.json
 // RUN: %clang_cc1 -fsyntax-only %s \
 // RUN:   -fsanitize=nullability-arg,nullability-assign,nullability-return,nonnull-attribute,returns-nonnull-attribute \
 // RUN:   -fsanitize-recover=nullability-arg,nullability-assign,nullability-return,nonnull-attribute,returns-nonnull-attribute \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=cu \
 // RUN:   --ssaf-tu-summary-file=%t/recover.json
-// RUN: FileCheck %s --check-prefix=RECOVER --input-file=%t/recover.json
-
+// RUN: clang-ssaf-format --encoding --pretty %t/recover.json -o %t/recover.pretty.json
+// RUN: FileCheck %s --check-prefix=RECOVER --input-file=%t/recover.pretty.json
 // RUN: %clang_cc1 -fsyntax-only %s \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=cu \
 // RUN:   --ssaf-tu-summary-file=%t/none.json
-// RUN: FileCheck %s --check-prefix=NONE --input-file=%t/none.json
-
+// RUN: clang-ssaf-format --encoding --pretty %t/none.json -o %t/none.pretty.json
+// RUN: FileCheck %s --check-prefix=NONE --input-file=%t/none.pretty.json
 // Code generation emits the checks reported as trapped.
 // RUN: %clang_cc1 -emit-llvm -o - %s \
 // RUN:   -fsanitize=nullability-arg,nullability-assign,nullability-return,nonnull-attribute,returns-nonnull-attribute \

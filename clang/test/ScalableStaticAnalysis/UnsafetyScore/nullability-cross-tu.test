@@ -24,7 +24,8 @@
 // RUN: %{extract}
 // REDEFINE: %{tu} = agree
 // RUN: %{extract}
-// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/use.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/use.summary.json -o %t/use.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/use.summary.pretty.json
 
 // DEFINE: %{lu} = mismatch
 // DEFINE: %{config} = closed

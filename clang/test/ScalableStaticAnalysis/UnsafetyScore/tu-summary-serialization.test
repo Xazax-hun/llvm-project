@@ -1,31 +1,31 @@
 // RUN: rm -rf %t
 // RUN: mkdir -p %t
 
-// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary.json -o %t/tu-summary.json
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary.json --pretty -o %t/tu-summary.json
 // RUN: diff %S/Inputs/tu-summary.json %t/tu-summary.json
 
 // Exported obligations, calls and functions whose address is taken.
-// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-calls.json -o %t/tu-summary-calls.json
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-calls.json --pretty -o %t/tu-summary-calls.json
 // RUN: diff %S/Inputs/tu-summary-calls.json %t/tu-summary-calls.json
 
 // What relies on declarations being non-null, how declarations are seen,
 // the declarations open to code outside the link unit, and the parameters a
 // definition relies on.
-// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-nullability.json -o %t/tu-summary-nullability.json
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-nullability.json --pretty -o %t/tu-summary-nullability.json
 // RUN: diff %S/Inputs/tu-summary-nullability.json %t/tu-summary-nullability.json
 
 // What trusts an owner class, and where the class is.
-// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-owner-invariant.json -o %t/tu-summary-owner-invariant.json
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-owner-invariant.json --pretty -o %t/tu-summary-owner-invariant.json
 // RUN: diff %S/Inputs/tu-summary-owner-invariant.json %t/tu-summary-owner-invariant.json
 
 // What a translation unit records once, in the summary of its marker: its
 // system roots and how it sees declarations.
-// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit.json -o %t/tu-summary-translation-unit.json
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit.json --pretty -o %t/tu-summary-translation-unit.json
 // RUN: diff %S/Inputs/tu-summary-translation-unit.json %t/tu-summary-translation-unit.json
 
 // The annotations of a definition whose credit depends on a warning, and how
 // it fared.
-// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-annotations.json -o %t/tu-summary-annotations.json
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-annotations.json --pretty -o %t/tu-summary-annotations.json
 // RUN: diff %S/Inputs/tu-summary-annotations.json %t/tu-summary-annotations.json
 
 // Obligations are written as runs, whatever their order: those of each
@@ -34,9 +34,9 @@
 // the same ordinals, lifetime, bounds and escape by default; the ordinals of
 // unresolved calls relative to their base. Duplicates stay apart. Writing
 // what is read gives the same.
-// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-runs.json -o %t/tu-summary-runs.json
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-runs.json --pretty -o %t/tu-summary-runs.json
 // RUN: FileCheck %s --check-prefix=RUNS --input-file=%t/tu-summary-runs.json
-// RUN: clang-ssaf-format --type tu %t/tu-summary-runs.json -o %t/tu-summary-runs.2.json
+// RUN: clang-ssaf-format --type tu %t/tu-summary-runs.json --pretty -o %t/tu-summary-runs.2.json
 // RUN: diff %t/tu-summary-runs.json %t/tu-summary-runs.2.json
 // RUNS:      "if_unresolved": [
 // RUNS-NEXT:   {

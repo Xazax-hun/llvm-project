@@ -8,14 +8,14 @@
 // RUN:   -fsanitize-trap=signed-integer-overflow,null \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=cu \
 // RUN:   --ssaf-tu-summary-file=%t/trap.json
-// RUN: FileCheck %s --check-prefix=TRAP --input-file=%t/trap.json
-
+// RUN: clang-ssaf-format --encoding --pretty %t/trap.json -o %t/trap.pretty.json
+// RUN: FileCheck %s --check-prefix=TRAP --input-file=%t/trap.pretty.json
 // RUN: %clang_cc1 -fsyntax-only %s -fsanitize=signed-integer-overflow,null \
 // RUN:   -fsanitize-recover=signed-integer-overflow,null \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=cu \
 // RUN:   --ssaf-tu-summary-file=%t/recover.json
-// RUN: FileCheck %s --check-prefix=RECOVER --input-file=%t/recover.json
-
+// RUN: clang-ssaf-format --encoding --pretty %t/recover.json -o %t/recover.pretty.json
+// RUN: FileCheck %s --check-prefix=RECOVER --input-file=%t/recover.pretty.json
 // Code generation emits the checks reported as trapped, and only those.
 // RUN: %clang_cc1 -emit-llvm -o - %s -fsanitize=signed-integer-overflow,null \
 // RUN:   -fsanitize-trap=signed-integer-overflow,null | FileCheck %s --check-prefix=IR
