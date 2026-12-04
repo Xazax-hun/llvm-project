@@ -9,7 +9,7 @@
 
 // RUN: clang-ssaf-linker %t/tu.summary.json -o %t/lu.json
 
-// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json \
+// RUN: clang-ssaf-analyzer %t/lu.json --pretty -o %t/wpa.json \
 // RUN:   -a TypeConstrainedPointersAnalysisResult
 
 // RUN: FileCheck %s --input-file=%t/wpa.json

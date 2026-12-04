@@ -6,13 +6,15 @@
 // RUN:   --ssaf-extract-summaries=CallGraph \
 // RUN:   --ssaf-compilation-unit-id=test-cu-caller \
 // RUN:   --ssaf-tu-summary-file=%t/caller.summary.json
-// RUN: FileCheck --match-full-lines --check-prefix=CALLER %t/caller.cpp --input-file=%t/caller.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/caller.summary.json -o %t/caller.summary.pretty.json
+// RUN: FileCheck --match-full-lines --check-prefix=CALLER %t/caller.cpp --input-file=%t/caller.summary.pretty.json
 
 // RUN: %clang_cc1 -fsyntax-only %t/polymorphic.cpp \
 // RUN:   --ssaf-extract-summaries=CallGraph \
 // RUN:   --ssaf-compilation-unit-id=test-cu-polymorphic \
 // RUN:   --ssaf-tu-summary-file=%t/polymorphic.summary.json
-// RUN: FileCheck --match-full-lines --check-prefix=POLYMORPHIC %t/polymorphic.cpp --input-file=%t/polymorphic.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/polymorphic.summary.json -o %t/polymorphic.summary.pretty.json
+// RUN: FileCheck --match-full-lines --check-prefix=POLYMORPHIC %t/polymorphic.cpp --input-file=%t/polymorphic.summary.pretty.json
 
 //--- caller.cpp
 // polymorphic() has a virtual callee and no direct callees.

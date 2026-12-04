@@ -164,7 +164,12 @@ JSONFormat::readLUSummaryEncodingFromObject(const Object &RootObject) {
 llvm::Error
 JSONFormat::writeLUSummaryEncoding(const LUSummaryEncoding &SummaryEncoding,
                                    llvm::StringRef Path) {
-  if (auto Error = writeJSON(luSummaryEncodingToJSON(SummaryEncoding), Path)) {
+  auto Emit = [&](OStream &J) {
+    luSummaryEncodingToJSON(J, SummaryEncoding);
+    return llvm::Error::success();
+  };
+
+  if (auto Error = writeJSON(Path, PrettyPrint, Emit)) {
     return ErrorBuilder::wrap(std::move(Error))
         .context(ErrorMessages::WritingToFile, "LUSummary", Path)
         .build();
@@ -173,26 +178,29 @@ JSONFormat::writeLUSummaryEncoding(const LUSummaryEncoding &SummaryEncoding,
   return llvm::Error::success();
 }
 
-Object JSONFormat::luSummaryEncodingToJSON(
-    const LUSummaryEncoding &SummaryEncoding) const {
-  Object RootObject;
+void JSONFormat::luSummaryEncodingToJSON(
+    OStream &J, const LUSummaryEncoding &SummaryEncoding) const {
+  J.object([&] {
+    J.attributeBegin("data");
+    encodingSummaryDataMapToJSON(J, getData(SummaryEncoding));
+    J.attributeEnd();
 
-  RootObject[JSONTypeKey] = JSONTypeValueLUSummary;
+    J.attributeBegin("id_table");
+    luEntityIdTableToJSON(J, getIdTable(SummaryEncoding));
+    J.attributeEnd();
 
-  RootObject["target_triple"] =
-      llvm::Triple::normalize(getTargetTriple(SummaryEncoding).str());
+    J.attributeBegin("linkage_table");
+    linkageTableToJSON(J, getLinkageTable(SummaryEncoding));
+    J.attributeEnd();
 
-  RootObject["lu_namespace"] =
-      nestedBuildNamespaceToJSON(getLUNamespace(SummaryEncoding));
+    J.attribute("lu_namespace",
+                nestedBuildNamespaceToJSON(getLUNamespace(SummaryEncoding)));
 
-  RootObject["id_table"] = luEntityIdTableToJSON(getIdTable(SummaryEncoding));
+    J.attribute("target_triple", llvm::Triple::normalize(
+                                     getTargetTriple(SummaryEncoding).str()));
 
-  RootObject["linkage_table"] =
-      linkageTableToJSON(getLinkageTable(SummaryEncoding));
-
-  RootObject["data"] = encodingSummaryDataMapToJSON(getData(SummaryEncoding));
-
-  return RootObject;
+    J.attribute(JSONTypeKey, JSONTypeValueLUSummary);
+  });
 }
 
 } // namespace clang::ssaf

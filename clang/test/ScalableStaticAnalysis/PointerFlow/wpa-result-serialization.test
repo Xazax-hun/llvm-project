@@ -3,10 +3,10 @@
 
 // Round-trip tests:
 
-// RUN: clang-ssaf-format --type wpa %S/Inputs/wpa-result.json -o %t/wpa-result.json
+// RUN: clang-ssaf-format --type wpa %S/Inputs/wpa-result.json --pretty -o %t/wpa-result.json
 // RUN: diff %S/Inputs/wpa-result.json %t/wpa-result.json
 
-// RUN: clang-ssaf-format --type wpa %S/Inputs/wpa-result-empty.json -o %t/wpa-result-empty.json
+// RUN: clang-ssaf-format --type wpa %S/Inputs/wpa-result-empty.json --pretty -o %t/wpa-result-empty.json
 // RUN: diff %S/Inputs/wpa-result-empty.json %t/wpa-result-empty.json
 
 // Negative tests:

@@ -24,6 +24,7 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/WithColor.h"
 #include "llvm/TargetParser/Triple.h"
+#include <memory>
 #include <string>
 
 namespace clang::ssaf {
@@ -98,6 +99,12 @@ struct FormatFile {
   std::string Path;
   SerializationFormat *Format = nullptr;
 
+  /// Owns \c Format for output files. Input files share one cached format
+  /// instance per extension; every output file gets its own instance, so
+  /// settings that only concern one output (such as pretty printing) never
+  /// affect the formats used for other files.
+  std::shared_ptr<SerializationFormat> OwnedFormat;
+
   /// Validates an input path and returns a FormatFile.
   ///
   /// Checks that the path exists and is a regular file, then resolves the
@@ -111,11 +118,14 @@ struct FormatFile {
   /// Validates an output path and returns a FormatFile.
   ///
   /// Checks that the output file does not already exist, that the parent
-  /// directory exists and is writable, then resolves the serialization format
-  /// from the file extension.
+  /// directory exists and is writable, then creates a serialization format
+  /// instance for the file extension, owned by the returned FormatFile. If
+  /// \p PrettyPrint is set, the format writes human-readable output (see
+  /// SerializationFormat::setPrettyPrint).
   ///
   /// Calls fail() and exits on any validation error.
-  static FormatFile fromOutputPath(llvm::StringRef Path);
+  static FormatFile fromOutputPath(llvm::StringRef Path,
+                                   bool PrettyPrint = false);
 };
 
 } // namespace clang::ssaf

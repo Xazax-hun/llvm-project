@@ -90,6 +90,11 @@ cl::opt<bool> UseEncoding("encoding",
                                    "than decoded summaries"),
                           cl::cat(SsafFormatCategory));
 
+cl::opt<bool> Pretty("pretty",
+                     cl::desc("Write indented, human-readable output instead "
+                              "of compact output"),
+                     cl::init(false), cl::cat(SsafFormatCategory));
+
 cl::opt<bool> ListFormats("list",
                           cl::desc("List registered serialization formats and "
                                    "analyses, then exit"),
@@ -249,7 +254,7 @@ FormatInput validateInput() {
 
   // Validate the output path.
   if (!OutputPath.empty()) {
-    FI.OutputFile = FormatFile::fromOutputPath(OutputPath);
+    FI.OutputFile = FormatFile::fromOutputPath(OutputPath, Pretty);
   }
 
   return FI;

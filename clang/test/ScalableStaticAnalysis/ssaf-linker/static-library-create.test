@@ -13,7 +13,7 @@
 // The single-input case produces a StaticLibrary whose namespace name is
 // derived from the output file stem (`libempty`), whose target triple is
 // inferred from the input, and whose single member is the input TU.
-// RUN: clang-ssaf-linker static-library create %S/Inputs/tu-empty.json -o %t/libempty.json
+// RUN: clang-ssaf-linker static-library create %S/Inputs/tu-empty.json --pretty -o %t/libempty.json
 // RUN: diff %S/Outputs/libempty.json %t/libempty.json
 
 // ============================================================================
@@ -22,14 +22,14 @@
 
 // Multiple inputs are bundled together; every member's target triple must
 // match, and every member's TUNamespace must be unique.
-// RUN: clang-ssaf-linker static-library create %S/Inputs/tu-1.json %S/Inputs/tu-2.json -o %t/libtwo.json
+// RUN: clang-ssaf-linker static-library create %S/Inputs/tu-1.json %S/Inputs/tu-2.json --pretty -o %t/libtwo.json
 // RUN: diff %S/Outputs/libtwo.json %t/libtwo.json
 
 // ============================================================================
 // Explicit --namespace overrides the output-stem default
 // ============================================================================
 
-// RUN: clang-ssaf-linker static-library create %S/Inputs/tu-empty.json --namespace my-static-lib -o %t/lib-namespace-override.json
+// RUN: clang-ssaf-linker static-library create %S/Inputs/tu-empty.json --namespace my-static-lib --pretty -o %t/lib-namespace-override.json
 // RUN: diff %S/Outputs/lib-namespace-override.json %t/lib-namespace-override.json
 
 // ============================================================================
@@ -38,7 +38,7 @@
 
 // When explicit and matching, the flag is accepted and the produced
 // StaticLibrary is identical to the inferred-triple case.
-// RUN: clang-ssaf-linker static-library create %S/Inputs/tu-empty.json --target-triple arm64-apple-macosx -o %t/lib-explicit-triple.json
+// RUN: clang-ssaf-linker static-library create %S/Inputs/tu-empty.json --target-triple arm64-apple-macosx --pretty -o %t/lib-explicit-triple.json
 // RUN: diff %S/Outputs/lib-explicit-triple.json %t/lib-explicit-triple.json
 
 // ============================================================================
@@ -99,8 +99,8 @@
 // clang-ssaf-format can read back and write out byte-identical (its own
 // reader-writer round-trip). This ties the linker to the same on-disk
 // invariants the format tool enforces.
-// RUN: clang-ssaf-linker static-library create %S/Inputs/tu-1.json %S/Inputs/tu-2.json -o %t/librt.json
-// RUN: clang-ssaf-format --type static-library %t/librt.json -o %t/librt-roundtrip.json
+// RUN: clang-ssaf-linker static-library create %S/Inputs/tu-1.json %S/Inputs/tu-2.json --pretty -o %t/librt.json
+// RUN: clang-ssaf-format --type static-library %t/librt.json --pretty -o %t/librt-roundtrip.json
 // RUN: diff %t/librt.json %t/librt-roundtrip.json
 
 // ============================================================================
@@ -110,5 +110,5 @@
 // Existing invocations that don't name a subcommand fall back to the linker
 // pipeline unchanged.
 // RUN: mkdir -p %t/default-cmd
-// RUN: clang-ssaf-linker %S/Inputs/tu-empty.json -o %t/default-cmd/lu-empty.json
+// RUN: clang-ssaf-linker %S/Inputs/tu-empty.json --pretty -o %t/default-cmd/lu-empty.json
 // RUN: diff %S/Outputs/lu-empty.json %t/default-cmd/lu-empty.json

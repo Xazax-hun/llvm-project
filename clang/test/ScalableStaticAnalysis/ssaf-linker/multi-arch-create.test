@@ -13,7 +13,7 @@
 // identity is inferred from the inputs' own namespace
 // ============================================================================
 
-// RUN: clang-ssaf-linker multi-arch create %S/Inputs/lib-arm64.json %S/Inputs/lib-x86_64.json -o %t/libmulti-2arch.json
+// RUN: clang-ssaf-linker multi-arch create %S/Inputs/lib-arm64.json %S/Inputs/lib-x86_64.json --pretty -o %t/libmulti-2arch.json
 // RUN: diff %S/Outputs/libmulti-2arch.json %t/libmulti-2arch.json
 
 // ============================================================================
@@ -21,7 +21,7 @@
 // one-slice MultiArchStaticLibrary
 // ============================================================================
 
-// RUN: clang-ssaf-linker multi-arch create %S/Inputs/lib-arm64.json -o %t/libmulti-1arch.json
+// RUN: clang-ssaf-linker multi-arch create %S/Inputs/lib-arm64.json --pretty -o %t/libmulti-1arch.json
 // RUN: diff %S/Outputs/libmulti-1arch.json %t/libmulti-1arch.json
 
 // ============================================================================
@@ -29,7 +29,7 @@
 // input of a new triple, re-bundling into a 3-member MultiArchStaticLibrary
 // ============================================================================
 
-// RUN: clang-ssaf-linker multi-arch create %t/libmulti-2arch.json %S/Inputs/lib-ios.json -o %t/libmulti-3arch.json
+// RUN: clang-ssaf-linker multi-arch create %t/libmulti-2arch.json %S/Inputs/lib-ios.json --pretty -o %t/libmulti-3arch.json
 // RUN: diff %S/Outputs/libmulti-3arch.json %t/libmulti-3arch.json
 
 // ============================================================================
@@ -37,7 +37,7 @@
 // the same bundle as building it up two at a time
 // ============================================================================
 
-// RUN: clang-ssaf-linker multi-arch create %S/Inputs/lib-arm64.json %S/Inputs/lib-x86_64.json %S/Inputs/lib-ios.json -o %t/libmulti-3bare.json
+// RUN: clang-ssaf-linker multi-arch create %S/Inputs/lib-arm64.json %S/Inputs/lib-x86_64.json %S/Inputs/lib-ios.json --pretty -o %t/libmulti-3bare.json
 // RUN: diff %S/Outputs/libmulti-3arch.json %t/libmulti-3bare.json
 
 // ============================================================================
@@ -46,10 +46,10 @@
 // named rather than one of its own
 // ============================================================================
 
-// RUN: clang-ssaf-linker multi-arch create %S/Inputs/libmulti-empty-wrapper.json %S/Inputs/lib-arm64.json -o %t/libmulti-from-wrapper.json
+// RUN: clang-ssaf-linker multi-arch create %S/Inputs/libmulti-empty-wrapper.json %S/Inputs/lib-arm64.json --pretty -o %t/libmulti-from-wrapper.json
 // RUN: diff %S/Outputs/libmulti-1arch.json %t/libmulti-from-wrapper.json
 
-// RUN: clang-ssaf-linker multi-arch create %S/Inputs/libshared-empty-wrapper.json %S/Inputs/lu-arm64.json -o %t/libshared-from-wrapper.json
+// RUN: clang-ssaf-linker multi-arch create %S/Inputs/libshared-empty-wrapper.json %S/Inputs/lu-arm64.json --pretty -o %t/libshared-from-wrapper.json
 // RUN: diff %S/Outputs/libshared-1arch.json %t/libshared-from-wrapper.json
 
 // An identity established by an empty wrapper is enforced on later inputs just
@@ -68,7 +68,7 @@
 
 // Like the static family, a shared-family bundle's identity is inferred from
 // its members' own namespace.
-// RUN: clang-ssaf-linker multi-arch create %S/Inputs/lu-arm64.json %S/Inputs/lu-x86_64.json -o %t/libshared-2arch.json
+// RUN: clang-ssaf-linker multi-arch create %S/Inputs/lu-arm64.json %S/Inputs/lu-x86_64.json --pretty -o %t/libshared-2arch.json
 // RUN: diff %S/Outputs/libshared-2arch.json %t/libshared-2arch.json
 
 // ============================================================================
@@ -76,7 +76,7 @@
 // a one-slice MultiArchSharedLibrary
 // ============================================================================
 
-// RUN: clang-ssaf-linker multi-arch create %S/Inputs/lu-arm64.json -o %t/libshared-1arch.json
+// RUN: clang-ssaf-linker multi-arch create %S/Inputs/lu-arm64.json --pretty -o %t/libshared-1arch.json
 // RUN: diff %S/Outputs/libshared-1arch.json %t/libshared-1arch.json
 
 // ============================================================================
@@ -84,7 +84,7 @@
 // input of a new triple, re-bundling into a 3-member MultiArchSharedLibrary
 // ============================================================================
 
-// RUN: clang-ssaf-linker multi-arch create %S/Inputs/libfoo-2arch.json %S/Inputs/lu-ios-libfoo.json -o %t/libfoo-3arch.json
+// RUN: clang-ssaf-linker multi-arch create %S/Inputs/libfoo-2arch.json %S/Inputs/lu-ios-libfoo.json --pretty -o %t/libfoo-3arch.json
 // RUN: diff %S/Outputs/libfoo-3arch.json %t/libfoo-3arch.json
 
 // ============================================================================
@@ -279,18 +279,18 @@
 // byte-identical however the inputs are ordered on the command line
 // ============================================================================
 
-// RUN: clang-ssaf-linker multi-arch create %S/Inputs/lib-x86_64.json %S/Inputs/lib-arm64.json -o %t/libmulti-reversed.json
+// RUN: clang-ssaf-linker multi-arch create %S/Inputs/lib-x86_64.json %S/Inputs/lib-arm64.json --pretty -o %t/libmulti-reversed.json
 // RUN: diff %S/Outputs/libmulti-2arch.json %t/libmulti-reversed.json
 
-// RUN: clang-ssaf-linker multi-arch create %S/Inputs/lu-x86_64.json %S/Inputs/lu-arm64.json -o %t/libshared-reversed.json
+// RUN: clang-ssaf-linker multi-arch create %S/Inputs/lu-x86_64.json %S/Inputs/lu-arm64.json --pretty -o %t/libshared-reversed.json
 // RUN: diff %S/Outputs/libshared-2arch.json %t/libshared-reversed.json
 
 // ============================================================================
 // Round-trip: produced bundles parse cleanly with clang-ssaf-format
 // ============================================================================
 
-// RUN: clang-ssaf-format --type multi-arch-static-library %t/libmulti-3arch.json -o %t/libmulti-3arch-roundtrip.json
+// RUN: clang-ssaf-format --type multi-arch-static-library %t/libmulti-3arch.json --pretty -o %t/libmulti-3arch-roundtrip.json
 // RUN: diff %t/libmulti-3arch.json %t/libmulti-3arch-roundtrip.json
 
-// RUN: clang-ssaf-format --type multi-arch-shared-library %t/libfoo-3arch.json -o %t/libfoo-3arch-roundtrip.json
+// RUN: clang-ssaf-format --type multi-arch-shared-library %t/libfoo-3arch.json --pretty -o %t/libfoo-3arch-roundtrip.json
 // RUN: diff %t/libfoo-3arch.json %t/libfoo-3arch-roundtrip.json

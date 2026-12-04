@@ -66,7 +66,9 @@ llvm::Expected<Value> readJSON(llvm::StringRef Path) {
   return llvm::json::parse(BufferOrError.get()->getBuffer());
 }
 
-llvm::Error writeJSON(Value &&V, llvm::StringRef Path) {
+llvm::Error
+writeJSON(llvm::StringRef Path, bool Pretty,
+          llvm::function_ref<llvm::Error(llvm::json::OStream &)> Emit) {
   if (llvm::sys::fs::exists(Path)) {
     return ErrorBuilder::create(std::errc::file_exists,
                                 ErrorMessages::FailedToWriteFile, Path,
@@ -99,16 +101,29 @@ llvm::Error writeJSON(Value &&V, llvm::StringRef Path) {
         .build();
   }
 
-  OutStream << llvm::formatv("{0:2}\n", V);
-  OutStream.flush();
+  llvm::Error EmitError = [&] {
+    llvm::json::OStream J(OutStream, Pretty ? 2 : 0);
+    return Emit(J);
+  }();
+  OutStream << '\n';
+  OutStream.close();
 
   // This path handles post-write stream errors (e.g. ENOSPC after buffered
   // writes). It is difficult to exercise in unit tests so it is intentionally
   // left without test coverage.
   if (OutStream.has_error()) {
-    return ErrorBuilder::create(OutStream.error(),
-                                ErrorMessages::FailedToWriteFile, Path,
-                                OutStream.error().message())
+    EC = OutStream.error();
+    OutStream.clear_error();
+  }
+
+  if (EmitError || EC) {
+    // Do not leave a truncated document behind.
+    llvm::sys::fs::remove(Path);
+    if (EmitError) {
+      return EmitError;
+    }
+    return ErrorBuilder::create(EC, ErrorMessages::FailedToWriteFile, Path,
+                                EC.message())
         .build();
   }
 
@@ -652,17 +667,13 @@ JSONFormat::tuEntityIdTableFromJSON(const Array &EntityIdTableArray) const {
       });
 }
 
-Array JSONFormat::tuEntityIdTableToJSON(const EntityIdTable &IdTable) const {
-  Array EntityIdTableArray;
-  const auto &Entities = getEntities(IdTable);
-  EntityIdTableArray.reserve(Entities.size());
-
-  for (const auto &[EntityName, EntityId] : Entities) {
-    EntityIdTableArray.push_back(
-        tuEntityIdTableEntryToJSON(EntityName, EntityId));
-  }
-
-  return EntityIdTableArray;
+void JSONFormat::tuEntityIdTableToJSON(OStream &J,
+                                       const EntityIdTable &IdTable) const {
+  J.array([&] {
+    for (const auto &[EntityName, EntityId] : getEntities(IdTable)) {
+      J.value(tuEntityIdTableEntryToJSON(EntityName, EntityId));
+    }
+  });
 }
 
 llvm::Expected<EntityIdTable>
@@ -675,17 +686,13 @@ JSONFormat::luEntityIdTableFromJSON(const Array &EntityIdTableArray) const {
       });
 }
 
-Array JSONFormat::luEntityIdTableToJSON(const EntityIdTable &IdTable) const {
-  Array EntityIdTableArray;
-  const auto &Entities = getEntities(IdTable);
-  EntityIdTableArray.reserve(Entities.size());
-
-  for (const auto &[EntityName, EntityId] : Entities) {
-    EntityIdTableArray.push_back(
-        luEntityIdTableEntryToJSON(EntityName, EntityId));
-  }
-
-  return EntityIdTableArray;
+void JSONFormat::luEntityIdTableToJSON(OStream &J,
+                                       const EntityIdTable &IdTable) const {
+  J.array([&] {
+    for (const auto &[EntityName, EntityId] : getEntities(IdTable)) {
+      J.value(luEntityIdTableEntryToJSON(EntityName, EntityId));
+    }
+  });
 }
 
 //----------------------------------------------------------------------------
@@ -806,16 +813,13 @@ JSONFormat::linkageTableFromJSON(const Array &LinkageTableArray,
   return LinkageTable;
 }
 
-Array JSONFormat::linkageTableToJSON(
-    const std::map<EntityId, EntityLinkage> &LinkageTable) const {
-  Array Result;
-  Result.reserve(LinkageTable.size());
-
-  for (const auto &[EI, EL] : LinkageTable) {
-    Result.push_back(linkageTableEntryToJSON(EI, EL));
-  }
-
-  return Result;
+void JSONFormat::linkageTableToJSON(
+    OStream &J, const std::map<EntityId, EntityLinkage> &LinkageTable) const {
+  J.array([&] {
+    for (const auto &[EI, EL] : LinkageTable) {
+      J.value(linkageTableEntryToJSON(EI, EL));
+    }
+  });
 }
 
 //----------------------------------------------------------------------------
@@ -1001,30 +1005,32 @@ JSONFormat::entityDataMapFromJSON(const SummaryName &SN,
   return std::move(EntityDataMap);
 }
 
-llvm::Expected<Array> JSONFormat::entityDataMapToJSON(
-    const SummaryName &SN,
+llvm::Error JSONFormat::entityDataMapToJSON(
+    OStream &J, const SummaryName &SN,
     const std::map<EntityId, std::unique_ptr<EntitySummary>> &EntityDataMap)
     const {
-  Array Result;
-  Result.reserve(EntityDataMap.size());
+  J.arrayBegin();
 
   for (const auto &[Index, EntityDataMapEntry] :
        llvm::enumerate(EntityDataMap)) {
     const auto &[EntityId, EntitySummary] = EntityDataMapEntry;
 
+    // Only one entry is held as a JSON value at a time.
     auto ExpectedEntityDataMapEntryObject =
         entityDataMapEntryToJSON(EntityId, EntitySummary, SN);
 
     if (!ExpectedEntityDataMapEntryObject) {
+      J.arrayEnd();
       return ErrorBuilder::wrap(ExpectedEntityDataMapEntryObject.takeError())
           .context(ErrorMessages::WritingToIndex, "EntitySummary entry", Index)
           .build();
     }
 
-    Result.push_back(std::move(*ExpectedEntityDataMapEntryObject));
+    J.value(std::move(*ExpectedEntityDataMapEntryObject));
   }
 
-  return Result;
+  J.arrayEnd();
+  return llvm::Error::success();
 }
 
 //----------------------------------------------------------------------------
@@ -1069,24 +1075,26 @@ JSONFormat::summaryDataMapEntryFromJSON(const Object &SummaryDataMapEntryObject,
   return std::make_pair(std::move(SN), std::move(*ExpectedEntityDataMap));
 }
 
-llvm::Expected<Object> JSONFormat::summaryDataMapEntryToJSON(
-    const SummaryName &SN,
+llvm::Error JSONFormat::summaryDataMapEntryToJSON(
+    OStream &J, const SummaryName &SN,
     const std::map<EntityId, std::unique_ptr<EntitySummary>> &SD) const {
-  Object Result;
+  J.objectBegin();
 
-  Result["summary_name"] = summaryNameToJSON(SN);
-
-  auto ExpectedSummaryDataArray = entityDataMapToJSON(SN, SD);
-  if (!ExpectedSummaryDataArray) {
-    return ErrorBuilder::wrap(ExpectedSummaryDataArray.takeError())
+  J.attributeBegin("summary_data");
+  llvm::Error Err = entityDataMapToJSON(J, SN, SD);
+  J.attributeEnd();
+  if (Err) {
+    J.objectEnd();
+    return ErrorBuilder::wrap(std::move(Err))
         .context(ErrorMessages::WritingToField, "EntitySummary entries",
                  "summary_data")
         .build();
   }
 
-  Result["summary_data"] = std::move(*ExpectedSummaryDataArray);
+  J.attribute("summary_name", summaryNameToJSON(SN));
 
-  return Result;
+  J.objectEnd();
+  return llvm::Error::success();
 }
 
 //----------------------------------------------------------------------------
@@ -1132,29 +1140,27 @@ JSONFormat::summaryDataMapFromJSON(const Array &SummaryDataArray,
   return std::move(SummaryDataMap);
 }
 
-llvm::Expected<Array> JSONFormat::summaryDataMapToJSON(
+llvm::Error JSONFormat::summaryDataMapToJSON(
+    OStream &J,
     const std::map<SummaryName,
                    std::map<EntityId, std::unique_ptr<EntitySummary>>>
         &SummaryDataMap) const {
-  Array Result;
-  Result.reserve(SummaryDataMap.size());
+  J.arrayBegin();
 
   for (const auto &[Index, SummaryDataMapEntry] :
        llvm::enumerate(SummaryDataMap)) {
     const auto &[SummaryName, DataMap] = SummaryDataMapEntry;
 
-    auto ExpectedSummaryDataMapObject =
-        summaryDataMapEntryToJSON(SummaryName, DataMap);
-    if (!ExpectedSummaryDataMapObject) {
-      return ErrorBuilder::wrap(ExpectedSummaryDataMapObject.takeError())
+    if (auto Err = summaryDataMapEntryToJSON(J, SummaryName, DataMap)) {
+      J.arrayEnd();
+      return ErrorBuilder::wrap(std::move(Err))
           .context(ErrorMessages::WritingToIndex, "SummaryData entry", Index)
           .build();
     }
-
-    Result.push_back(std::move(*ExpectedSummaryDataMapObject));
   }
 
-  return std::move(Result);
+  J.arrayEnd();
+  return llvm::Error::success();
 }
 
 //----------------------------------------------------------------------------
@@ -1200,19 +1206,19 @@ JSONFormat::encodingDataMapEntryFromJSON(
   return std::make_pair(std::move(EI), std::move(Encoding));
 }
 
-Object JSONFormat::encodingDataMapEntryToJSON(
-    EntityId EI, const std::unique_ptr<EntitySummaryEncoding> &Encoding) const {
-  Object Entry;
-  Entry["entity_id"] = entityIdToJSON(EI);
-
+void JSONFormat::encodingDataMapEntryToJSON(
+    OStream &J, EntityId EI,
+    const std::unique_ptr<EntitySummaryEncoding> &Encoding) const {
   // All EntitySummaryEncoding objects stored in a TUSummaryEncoding or
   // LUSummaryEncoding read by JSONFormat are JSONEntitySummaryEncoding
   // instances, since encodingDataMapEntryFromJSON is the only place that
   // creates them.
   auto *JSONEncoding = static_cast<JSONEntitySummaryEncoding *>(Encoding.get());
-  Entry["entity_summary"] = JSONEncoding->Data;
 
-  return Entry;
+  J.object([&] {
+    J.attribute("entity_id", entityIdToJSON(EI));
+    J.attribute("entity_summary", JSONEncoding->Data);
+  });
 }
 
 //----------------------------------------------------------------------------
@@ -1256,17 +1262,14 @@ JSONFormat::encodingDataMapFromJSON(const Array &EntityDataArray) const {
   return std::move(EncodingDataMap);
 }
 
-Array JSONFormat::encodingDataMapToJSON(
-    const std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>
-        &EncodingDataMap) const {
-  Array Result;
-  Result.reserve(EncodingDataMap.size());
-
-  for (const auto &[EI, Encoding] : EncodingDataMap) {
-    Result.push_back(encodingDataMapEntryToJSON(EI, Encoding));
-  }
-
-  return Result;
+void JSONFormat::encodingDataMapToJSON(
+    OStream &J, const std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>
+                    &EncodingDataMap) const {
+  J.array([&] {
+    for (const auto &[EI, Encoding] : EncodingDataMap) {
+      encodingDataMapEntryToJSON(J, EI, Encoding);
+    }
+  });
 }
 
 //----------------------------------------------------------------------------
@@ -1309,16 +1312,16 @@ JSONFormat::encodingSummaryDataMapEntryFromJSON(
   return std::make_pair(std::move(SN), std::move(*ExpectedEncodingDataMap));
 }
 
-Object JSONFormat::encodingSummaryDataMapEntryToJSON(
-    const SummaryName &SN,
+void JSONFormat::encodingSummaryDataMapEntryToJSON(
+    OStream &J, const SummaryName &SN,
     const std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>
         &EncodingMap) const {
-  Object Result;
-
-  Result["summary_name"] = summaryNameToJSON(SN);
-  Result["summary_data"] = encodingDataMapToJSON(EncodingMap);
-
-  return Result;
+  J.object([&] {
+    J.attributeBegin("summary_data");
+    encodingDataMapToJSON(J, EncodingMap);
+    J.attributeEnd();
+    J.attribute("summary_name", summaryNameToJSON(SN));
+  });
 }
 
 //----------------------------------------------------------------------------
@@ -1365,18 +1368,16 @@ JSONFormat::encodingSummaryDataMapFromJSON(
   return std::move(EncodingSummaryDataMap);
 }
 
-Array JSONFormat::encodingSummaryDataMapToJSON(
+void JSONFormat::encodingSummaryDataMapToJSON(
+    OStream &J,
     const std::map<SummaryName,
                    std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>>
         &EncodingSummaryDataMap) const {
-  Array Result;
-  Result.reserve(EncodingSummaryDataMap.size());
-
-  for (const auto &[SN, EncodingMap] : EncodingSummaryDataMap) {
-    Result.push_back(encodingSummaryDataMapEntryToJSON(SN, EncodingMap));
-  }
-
-  return Result;
+  J.array([&] {
+    for (const auto &[SN, EncodingMap] : EncodingSummaryDataMap) {
+      encodingSummaryDataMapEntryToJSON(J, SN, EncodingMap);
+    }
+  });
 }
 
 } // namespace clang::ssaf

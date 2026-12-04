@@ -21,6 +21,7 @@
 // CHECK-NEXT:   --help-list              - Display list of available options (--help-list-hidden for more)
 // CHECK-NEXT:   --help-list-hidden       - Display list of all available options
 // CHECK-NEXT:   -o <path>                - Output file path
+// CHECK-NEXT:   --pretty                 - Write indented, human-readable output instead of compact output
 // CHECK-NEXT:   --print-all-options      - Print all option values after command line parsing
 // CHECK-NEXT:   --print-options          - Print non-default options after command line parsing
 // CHECK-NEXT:   --target-triple=<triple> - Target triple of the link unit (defaults to the first input's; required when the first input is a multi-arch static library with several members)

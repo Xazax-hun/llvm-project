@@ -39,7 +39,7 @@ public:
   /// Orchestrates validation, construction, and serialization of the MultiArch
   /// artifact.
   void run(llvm::TimerGroup &TG, llvm::ArrayRef<std::string> InputPaths,
-           llvm::StringRef OutputPath, bool Verbose, bool Time);
+           llvm::StringRef OutputPath, bool Verbose, bool Time, bool Pretty);
 
 private:
   /// Validates the output path and every input path.
@@ -94,6 +94,7 @@ private:
   llvm::StringRef OutputPath;
   bool Verbose = false;
   bool Time = false;
+  bool Pretty = false;
 
   // State populated during validate() and consumed by later phases.
   FormatFile OutputFile;

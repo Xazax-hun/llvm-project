@@ -19,7 +19,7 @@
 // RUN:   -o %t/lu.json
 
 // Run UnsafeBufferReachableAnalysis on the linked LU summary.
-// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json \
+// RUN: clang-ssaf-analyzer %t/lu.json --pretty -o %t/wpa.json \
 // RUN:   -a UnsafeBufferReachableAnalysisResult
 
 // RUN: FileCheck %s --input-file=%t/wpa.json

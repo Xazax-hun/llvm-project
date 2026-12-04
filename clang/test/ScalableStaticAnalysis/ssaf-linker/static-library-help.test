@@ -17,6 +17,7 @@
 // CHECK-NEXT:   --help-list-hidden       - Display list of all available options
 // CHECK-NEXT:   --namespace=<name>       - Namespace name for the StaticLibrary (defaults to output file stem)
 // CHECK-NEXT:   -o <path>                - Output file path
+// CHECK-NEXT:   --pretty                 - Write indented, human-readable output instead of compact output
 // CHECK-NEXT:   --print-all-options      - Print all option values after command line parsing
 // CHECK-NEXT:   --print-options          - Print non-default options after command line parsing
 // CHECK-NEXT:   --target-triple=<triple> - Target triple (defaults to inputs' triple; must match all inputs when set)

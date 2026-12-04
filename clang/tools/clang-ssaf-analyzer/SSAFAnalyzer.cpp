@@ -56,6 +56,11 @@ cl::list<std::string> LoadPlugins("load",
 cl::alias LoadPluginsAlias("l", cl::aliasopt(LoadPlugins),
                            cl::desc("Alias for --load"));
 
+cl::opt<bool> Pretty("pretty",
+                     cl::desc("Write indented, human-readable output instead "
+                              "of compact output"),
+                     cl::init(false), cl::cat(SsafAnalyzerCategory));
+
 //===----------------------------------------------------------------------===//
 // Input Validation
 //===----------------------------------------------------------------------===//
@@ -73,7 +78,7 @@ AnalyzerInput validate() {
   AI.InputFile = FormatFile::fromInputPath(InputPath);
 
   // Validate the output path.
-  AI.OutputFile = FormatFile::fromOutputPath(OutputPath);
+  AI.OutputFile = FormatFile::fromOutputPath(OutputPath, Pretty);
 
   // Build and validate analysis names.
   for (const auto &Name : AnalysisNames) {

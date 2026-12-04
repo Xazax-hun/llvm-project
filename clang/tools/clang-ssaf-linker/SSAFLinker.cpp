@@ -63,7 +63,7 @@ cl::opt<std::string> TargetTriple(
         "several members)"),
     cl::value_desc("triple"), cl::cat(SsafLinkerCategory));
 
-// --verbose and --time apply to every subcommand.
+// --verbose, --time and --pretty apply to every subcommand.
 cl::opt<bool> Verbose("verbose", cl::desc("Enable verbose output"),
                       cl::init(false), cl::cat(SsafLinkerCategory),
                       cl::sub(cl::SubCommand::getTopLevel()),
@@ -73,6 +73,13 @@ cl::opt<bool> Time("time", cl::desc("Enable timing"), cl::init(false),
                    cl::cat(SsafLinkerCategory),
                    cl::sub(cl::SubCommand::getTopLevel()),
                    cl::sub(StaticLibraryCmd), cl::sub(MultiArchCmd));
+
+cl::opt<bool> Pretty("pretty",
+                     cl::desc("Write indented, human-readable output instead "
+                              "of compact output"),
+                     cl::init(false), cl::cat(SsafLinkerCategory),
+                     cl::sub(cl::SubCommand::getTopLevel()),
+                     cl::sub(StaticLibraryCmd), cl::sub(MultiArchCmd));
 
 // The `static-library` subcommand's verb positional. Declared BEFORE
 // StaticLibraryInputs so cl-lib binds argv[0] under the subcommand to the
@@ -163,7 +170,7 @@ constexpr const char *UnknownMultiArchVerb =
 
 void runLink(llvm::TimerGroup &TG) {
   LinkCLI LC;
-  LC.run(TG, InputPaths, OutputPath, TargetTriple, Verbose, Time);
+  LC.run(TG, InputPaths, OutputPath, TargetTriple, Verbose, Time, Pretty);
 }
 
 //===----------------------------------------------------------------------===//
@@ -179,6 +186,7 @@ void runStaticLibrary(llvm::TimerGroup &TG) {
     Cfg.TargetTriple = StaticLibraryTriple;
     Cfg.Verbose = Verbose;
     Cfg.Time = Time;
+    Cfg.Pretty = Pretty;
 
     StaticLibraryCreateCLI SLC;
     SLC.run(TG, Cfg);
@@ -195,7 +203,7 @@ void runStaticLibrary(llvm::TimerGroup &TG) {
 void runMultiArch(llvm::TimerGroup &TG) {
   if (MultiArchVerb == MultiArchCreateVerb) {
     MultiArchCreateCLI MAC;
-    MAC.run(TG, MultiArchInputs, MultiArchOutput, Verbose, Time);
+    MAC.run(TG, MultiArchInputs, MultiArchOutput, Verbose, Time, Pretty);
     return;
   }
   fail(LocalErrorMessages::UnknownMultiArchVerb, MultiArchVerb.getValue());

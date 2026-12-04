@@ -32,6 +32,7 @@ class JSONFormat final : public SerializationFormat {
   using Array = llvm::json::Array;
   using Object = llvm::json::Object;
   using Value = llvm::json::Value;
+  using OStream = llvm::json::OStream;
 
   friend class JSONEntitySummaryEncoding;
 
@@ -95,6 +96,8 @@ public:
       llvm::function_ref<void(llvm::StringRef Name, llvm::StringRef Desc)>
           Callback) const override;
 
+  void setPrettyPrint(bool Enable) override { PrettyPrint = Enable; }
+
   using EntityIdToJSONFn = llvm::function_ref<Object(EntityId)>;
   using EntityIdFromJSONFn =
       llvm::function_ref<llvm::Expected<EntityId>(const Object &)>;
@@ -120,6 +123,9 @@ public:
 private:
   static std::map<SummaryName, FormatInfo> initFormatInfos();
   const std::map<SummaryName, FormatInfo> FormatInfos = initFormatInfos();
+
+  /// Whether writes indent the output; they write compact JSON otherwise.
+  bool PrettyPrint = false;
 
   /// Parses a TUSummary from an already-validated root JSON object. The
   /// caller is responsible for verifying the self-describing type field
@@ -154,20 +160,26 @@ private:
   llvm::Expected<MultiArchSharedLibrary>
   readMultiArchSharedLibraryFromObject(const Object &Root);
 
-  /// Serializes a TUSummaryEncoding to a JSON object including its
+  // The writers below stream a document to an OStream piece by piece instead
+  // of building it as one JSON value first. Each writes exactly one complete
+  // JSON value, even when it returns an error, and writes object keys in
+  // sorted order, as printing a JSON value does. That order is maintained by
+  // hand in each writer; OutputLayoutTest checks it for every artifact.
+
+  /// Writes a TUSummaryEncoding as a JSON object including its
   /// self-describing \c type field. Used both by \c writeTUSummaryEncoding
   /// and by the StaticLibrary writer to emit member entries.
-  Object tuSummaryEncodingToJSON(const TUSummaryEncoding &SE) const;
+  void tuSummaryEncodingToJSON(OStream &J, const TUSummaryEncoding &SE) const;
 
-  /// Serializes a StaticLibrary to a JSON object including its
+  /// Writes a StaticLibrary as a JSON object including its
   /// self-describing \c type field. Used both by \c writeStaticLibrary
   /// and by the MultiArchStaticLibrary writer to emit per-arch slices.
-  Object staticLibraryToJSON(const StaticLibrary &S) const;
+  void staticLibraryToJSON(OStream &J, const StaticLibrary &S) const;
 
-  /// Serializes an LUSummaryEncoding to a JSON object including its
+  /// Writes an LUSummaryEncoding as a JSON object including its
   /// self-describing \c type field. Used both by \c writeLUSummaryEncoding
   /// and by the MultiArchSharedLibrary writer to emit per-arch slices.
-  Object luSummaryEncodingToJSON(const LUSummaryEncoding &E) const;
+  void luSummaryEncodingToJSON(OStream &J, const LUSummaryEncoding &E) const;
 
   /// Parses a WPASuite from an already-validated root JSON object. See
   /// \c readTUSummaryFromObject for caller responsibilities.
@@ -205,14 +217,14 @@ private:
   llvm::Expected<EntityIdTable>
   tuEntityIdTableFromJSON(const Array &EntityIdTableArray) const;
   Object tuEntityIdTableEntryToJSON(const EntityName &EN, EntityId EI) const;
-  Array tuEntityIdTableToJSON(const EntityIdTable &IdTable) const;
+  void tuEntityIdTableToJSON(OStream &J, const EntityIdTable &IdTable) const;
 
   llvm::Expected<std::pair<EntityName, EntityId>>
   luEntityIdTableEntryFromJSON(const Object &EntityIdTableEntryObject) const;
   llvm::Expected<EntityIdTable>
   luEntityIdTableFromJSON(const Array &EntityIdTableArray) const;
   Object luEntityIdTableEntryToJSON(const EntityName &EN, EntityId EI) const;
-  Array luEntityIdTableToJSON(const EntityIdTable &IdTable) const;
+  void luEntityIdTableToJSON(OStream &J, const EntityIdTable &IdTable) const;
 
   llvm::Expected<std::pair<EntityId, EntityLinkage>>
   linkageTableEntryFromJSON(const Object &LinkageTableEntryObject) const;
@@ -221,8 +233,8 @@ private:
   llvm::Expected<std::map<EntityId, EntityLinkage>>
   linkageTableFromJSON(const Array &LinkageTableArray,
                        std::set<EntityId> ExpectedIds) const;
-  Array linkageTableToJSON(
-      const std::map<EntityId, EntityLinkage> &LinkageTable) const;
+  void linkageTableToJSON(
+      OStream &J, const std::map<EntityId, EntityLinkage> &LinkageTable) const;
 
   llvm::Expected<std::unique_ptr<EntitySummary>>
   entitySummaryFromJSON(const SummaryName &SN,
@@ -242,8 +254,8 @@ private:
   llvm::Expected<std::map<EntityId, std::unique_ptr<EntitySummary>>>
   entityDataMapFromJSON(const SummaryName &SN, const Array &EntityDataArray,
                         EntityIdTable &IdTable) const;
-  llvm::Expected<Array>
-  entityDataMapToJSON(const SummaryName &SN,
+  llvm::Error
+  entityDataMapToJSON(OStream &J, const SummaryName &SN,
                       const std::map<EntityId, std::unique_ptr<EntitySummary>>
                           &EntityDataMap) const;
 
@@ -251,28 +263,30 @@ private:
                            std::map<EntityId, std::unique_ptr<EntitySummary>>>>
   summaryDataMapEntryFromJSON(const Object &SummaryDataObject,
                               EntityIdTable &IdTable) const;
-  llvm::Expected<Object> summaryDataMapEntryToJSON(
-      const SummaryName &SN,
+  llvm::Error summaryDataMapEntryToJSON(
+      OStream &J, const SummaryName &SN,
       const std::map<EntityId, std::unique_ptr<EntitySummary>> &SD) const;
 
   llvm::Expected<
       std::map<SummaryName, std::map<EntityId, std::unique_ptr<EntitySummary>>>>
   summaryDataMapFromJSON(const Array &SummaryDataArray,
                          EntityIdTable &IdTable) const;
-  llvm::Expected<Array> summaryDataMapToJSON(
+  llvm::Error summaryDataMapToJSON(
+      OStream &J,
       const std::map<SummaryName,
                      std::map<EntityId, std::unique_ptr<EntitySummary>>>
           &SummaryDataMap) const;
 
   llvm::Expected<std::pair<EntityId, std::unique_ptr<EntitySummaryEncoding>>>
   encodingDataMapEntryFromJSON(const Object &EntityDataMapEntryObject) const;
-  Object encodingDataMapEntryToJSON(
-      EntityId EI,
+  void encodingDataMapEntryToJSON(
+      OStream &J, EntityId EI,
       const std::unique_ptr<EntitySummaryEncoding> &Encoding) const;
 
   llvm::Expected<std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>>
   encodingDataMapFromJSON(const Array &EntityDataArray) const;
-  Array encodingDataMapToJSON(
+  void encodingDataMapToJSON(
+      OStream &J,
       const std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>
           &EncodingDataMap) const;
 
@@ -280,15 +294,16 @@ private:
       SummaryName, std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>>>
   encodingSummaryDataMapEntryFromJSON(
       const Object &SummaryDataMapEntryObject) const;
-  Object encodingSummaryDataMapEntryToJSON(
-      const SummaryName &SN,
+  void encodingSummaryDataMapEntryToJSON(
+      OStream &J, const SummaryName &SN,
       const std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>
           &EncodingMap) const;
 
   llvm::Expected<std::map<
       SummaryName, std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>>>
   encodingSummaryDataMapFromJSON(const Array &SummaryDataArray) const;
-  Array encodingSummaryDataMapToJSON(
+  void encodingSummaryDataMapToJSON(
+      OStream &J,
       const std::map<SummaryName,
                      std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>>
           &EncodingSummaryDataMap) const;
@@ -301,7 +316,8 @@ private:
 
   llvm::Expected<std::map<AnalysisName, std::unique_ptr<AnalysisResult>>>
   analysisResultMapFromJSON(const Array &ResultsArray) const;
-  llvm::Expected<Array> analysisResultMapToJSON(
+  llvm::Error analysisResultMapToJSON(
+      OStream &J,
       const std::map<AnalysisName, std::unique_ptr<AnalysisResult>> &Data)
       const;
 };

@@ -149,20 +149,22 @@ JSONFormat::readMultiArchStaticLibraryFromObject(const Object &RootObject) {
 llvm::Error
 JSONFormat::writeMultiArchStaticLibrary(const MultiArchStaticLibrary &M,
                                         llvm::StringRef Path) {
-  Object RootObject;
+  auto Emit = [&](OStream &J) {
+    J.object([&] {
+      J.attributeArray("members", [&] {
+        for (const auto &Member : getMembers(M)) {
+          staticLibraryToJSON(J, *Member);
+        }
+      });
 
-  RootObject[JSONTypeKey] = JSONTypeValueMultiArchStaticLibrary;
+      J.attribute("namespace", buildNamespaceToJSON(getNamespace(M)));
 
-  RootObject["namespace"] = buildNamespaceToJSON(getNamespace(M));
+      J.attribute(JSONTypeKey, JSONTypeValueMultiArchStaticLibrary);
+    });
+    return llvm::Error::success();
+  };
 
-  Array MembersArray;
-  MembersArray.reserve(getMembers(M).size());
-  for (const auto &Member : getMembers(M)) {
-    MembersArray.push_back(staticLibraryToJSON(*Member));
-  }
-  RootObject["members"] = std::move(MembersArray);
-
-  if (auto Error = writeJSON(std::move(RootObject), Path)) {
+  if (auto Error = writeJSON(Path, PrettyPrint, Emit)) {
     return ErrorBuilder::wrap(std::move(Error))
         .context(ErrorMessages::WritingToFile, "MultiArchStaticLibrary", Path)
         .build();

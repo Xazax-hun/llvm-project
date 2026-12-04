@@ -135,6 +135,12 @@ public:
       llvm::function_ref<void(llvm::StringRef Name, llvm::StringRef Desc)>
           Callback) const = 0;
 
+  /// Selects between compact output (the default) and output laid out for
+  /// people to read, for all subsequent writes through this instance. Formats
+  /// without a distinct human-readable layout ignore it. Callers that write
+  /// different files with different layouts use one instance per layout.
+  virtual void setPrettyPrint(bool Enable) {}
+
 protected:
   // Helpers providing access to implementation details of basic data structures
   // for efficient serialization/deserialization.

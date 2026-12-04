@@ -138,20 +138,22 @@ JSONFormat::readMultiArchSharedLibraryFromObject(const Object &RootObject) {
 llvm::Error
 JSONFormat::writeMultiArchSharedLibrary(const MultiArchSharedLibrary &M,
                                         llvm::StringRef Path) {
-  Object RootObject;
+  auto Emit = [&](OStream &J) {
+    J.object([&] {
+      J.attributeArray("members", [&] {
+        for (const auto &Member : getMembers(M)) {
+          luSummaryEncodingToJSON(J, *Member);
+        }
+      });
 
-  RootObject[JSONTypeKey] = JSONTypeValueMultiArchSharedLibrary;
+      J.attribute("namespace", nestedBuildNamespaceToJSON(getNamespace(M)));
 
-  RootObject["namespace"] = nestedBuildNamespaceToJSON(getNamespace(M));
+      J.attribute(JSONTypeKey, JSONTypeValueMultiArchSharedLibrary);
+    });
+    return llvm::Error::success();
+  };
 
-  Array MembersArray;
-  MembersArray.reserve(getMembers(M).size());
-  for (const auto &Member : getMembers(M)) {
-    MembersArray.push_back(luSummaryEncodingToJSON(*Member));
-  }
-  RootObject["members"] = std::move(MembersArray);
-
-  if (auto Error = writeJSON(std::move(RootObject), Path)) {
+  if (auto Error = writeJSON(Path, PrettyPrint, Emit)) {
     return ErrorBuilder::wrap(std::move(Error))
         .context(ErrorMessages::WritingToFile, "MultiArchSharedLibrary", Path)
         .build();

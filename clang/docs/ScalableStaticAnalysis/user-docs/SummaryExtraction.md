@@ -25,6 +25,15 @@ clang --ssaf-extract-summaries=MyAwesomeAnalysis \
 clang --ssaf-list-extractors --ssaf-list-formats
 ```
 
+Summaries are written compactly, without indentation or line breaks. To get a
+copy laid out for reading, convert it with `clang-ssaf-format --pretty`:
+
+```bash
+clang-ssaf-format --encoding --pretty my-tu-summary.json -o my-tu-summary.pretty.json
+```
+
+`clang-ssaf-linker` and `clang-ssaf-analyzer` accept `--pretty` as well.
+
 ## Diagnostics
 
 In case the `--ssaf-*` flags are used incorrectly, or some extractor fails to implement the desired serialization format
