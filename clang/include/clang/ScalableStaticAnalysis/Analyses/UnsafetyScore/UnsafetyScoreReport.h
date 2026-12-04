@@ -278,7 +278,13 @@ constexpr unsigned NumObligationCategories =
 /// (`std::unique_ptr`, `std::shared_ptr`) discharge the Null obligations of
 /// the dereferences they protect (Mechanism::KnownNonNull), if nothing that
 /// may change the pointer (a call, an overlapping store) comes between.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 13;
+/// Version 14: a virtual call that may not reach its caller again is
+/// charged what the worst method of the override family exports (by count
+/// of obligations), not the sum of what every method exports, and records
+/// that method (ChargedObligation::Override), if it stays the worst whatever
+/// the callers of the caller and the conditional mechanisms decide; an
+/// allowlist covers such a call only if it covers every method.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 14;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {

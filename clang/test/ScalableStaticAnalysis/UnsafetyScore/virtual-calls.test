@@ -1,0 +1,156 @@
+// A virtual call is charged what the worst method of the override family
+// exports, by count of obligations, as if only that one were inlined; the
+// charge records it ("override") and the heat map traces the charge to it.
+// Ties go to the method defined first by path, line and column, whatever
+// the link order.
+
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t/src \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+// DEFINE: %{lu} =
+// DEFINE: %{inputs} =
+// DEFINE: %{link} = clang-ssaf-linker %{inputs} -o %t/%{lu}.lu.json && \
+// DEFINE:   clang-ssaf-analyzer %t/%{lu}.lu.json -a UnsafetyScoreResult \
+// DEFINE:     -o %t/%{lu}.wpa.json && \
+// DEFINE:   clang-ssaf-unsafety-report %t/%{lu}.wpa.json \
+// DEFINE:     --config %t/config.yaml --text -o %t/%{lu}.txt \
+// DEFINE:     --heatmap=%t/%{lu}.heat
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %{extract} %t/src/use.cpp --ssaf-compilation-unit-id=use \
+// RUN:   --ssaf-tu-summary-file=%t/use.json
+// RUN: %{extract} %t/src/shape.cpp --ssaf-compilation-unit-id=shape \
+// RUN:   --ssaf-tu-summary-file=%t/shape.json
+// RUN: %{extract} %t/src/square.cpp --ssaf-compilation-unit-id=square \
+// RUN:   --ssaf-tu-summary-file=%t/square.json
+// RUN: %{extract} %t/src/circle.cpp --ssaf-compilation-unit-id=circle \
+// RUN:   --ssaf-tu-summary-file=%t/circle.json
+
+// REDEFINE: %{lu} = forward
+// REDEFINE: %{inputs} = %t/use.json %t/shape.json %t/square.json %t/circle.json
+// RUN: %{link}
+// REDEFINE: %{lu} = backward
+// REDEFINE: %{inputs} = %t/circle.json %t/square.json %t/shape.json %t/use.json
+// RUN: %{link}
+// RUN: diff %t/forward.txt %t/backward.txt
+// RUN: diff %t/forward.heat/paid.info %t/backward.heat/paid.info
+// RUN: diff %t/forward.heat/comes-from.info %t/backward.heat/comes-from.info
+// RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/forward.txt
+// RUN: FileCheck %s --check-prefix=PAID \
+// RUN:   --input-file=%t/forward.heat/paid.info
+// RUN: FileCheck %s --check-prefix=FROM \
+// RUN:   --input-file=%t/forward.heat/comes-from.info
+// RUN: FileCheck %s --check-prefix=WPA --input-file=%t/forward.wpa.json
+
+// The call of area is charged Circle::area's two Lifetime and two Bounds
+// obligations, not those of every method (one more Lifetime obligation, of
+// Square::area); the call of same one Lifetime obligation, not three.
+// TEXT:      Unsafety score: 11.000 points
+// TEXT:      by origin:
+// TEXT:        call 5.000 (5 obligations)
+// PAID:      SF:use.cpp
+// PAID-NEXT: DA:2,4
+// PAID-NEXT: DA:3,1
+
+// All the methods of same tie: the call is charged that of circle.cpp, the
+// first by path, whose dereference has the call's Lifetime obligation on top
+// of its own Null obligation; the others only their own.
+// FROM:      SF:circle.cpp
+// FROM-NEXT: DA:2,6
+// FROM-NEXT: DA:3,2
+// FROM:      SF:shape.cpp
+// FROM-NEXT: DA:3,1
+// FROM:      SF:square.cpp
+// FROM-NEXT: DA:2,1
+// FROM-NEXT: DA:3,1
+
+// Both calls record their method.
+// WPA-COUNT-2: "override":
+// WPA-NOT:     "override":
+
+// The reader of results checks that the method is named.
+// RUN: not clang-ssaf-format --type wpa %S/Inputs/wpa-override-unnamed.json \
+// RUN:   2>&1 | FileCheck %s --check-prefix=UNNAMED
+// UNNAMED: but expected a charge whose 'override' is one of 'entities'
+
+// A caller of a function forwarding its parameter to a virtual call may
+// decide what made a method the worst: E::f's escapes of what is passed
+// are decided by the static storage `outer` passes, N::f's index is not.
+// The chain is charged as the same code inlined, so every method.
+// RUN: %{extract} %t/src/chain.cpp --ssaf-compilation-unit-id=chain \
+// RUN:   --ssaf-tu-summary-file=%t/chain.json
+// RUN: %{extract} %t/src/inline.cpp --ssaf-compilation-unit-id=inline \
+// RUN:   --ssaf-tu-summary-file=%t/inline.json
+// REDEFINE: %{lu} = chain
+// REDEFINE: %{inputs} = %t/chain.json
+// RUN: %{link}
+// REDEFINE: %{lu} = inline
+// REDEFINE: %{inputs} = %t/inline.json
+// RUN: %{link}
+// RUN: FileCheck %s --check-prefix=SAME --input-file=%t/chain.txt
+// RUN: FileCheck %s --check-prefix=SAME --input-file=%t/inline.txt
+// SAME:      Unsafety score: 3.000 points
+// SAME:      bounds {{.*}}1.000  (1 unsafe)
+// SAME:      escape {{.*}}0.000  (0 unsafe)
+// RUN: FileCheck %s --check-prefix=CHAIN-WPA --input-file=%t/chain.wpa.json
+// CHAIN-WPA-NOT: "override":
+
+//--- config.yaml
+version: 1
+root: src
+
+//--- src/shapes.h
+struct Shape {
+  virtual int area(int *p);
+  virtual int same(int *p);
+};
+struct Square : Shape {
+  int area(int *p) override;
+  int same(int *p) override;
+};
+struct Circle : Shape {
+  int area(int *p) override;
+  int same(int *p) override;
+};
+int *unknown();
+
+//--- src/use.cpp
+#include "shapes.h"
+int useArea(Shape &s) { return s.area(unknown()); }
+int useSame(Shape &s) { return s.same(unknown()); }
+
+//--- src/shape.cpp
+#include "shapes.h"
+int Shape::area(int *p) { return 0; }
+int Shape::same(int *p) { return *p; }
+
+//--- src/square.cpp
+#include "shapes.h"
+int Square::area(int *p) { return *p; }
+int Square::same(int *p) { return *p; }
+
+//--- src/circle.cpp
+#include "shapes.h"
+int Circle::area(int *p) { return p[1] + p[2]; }
+int Circle::same(int *p) { return *p; }
+
+//--- src/chain.cpp
+struct B { virtual void f(int *p); };
+struct E : B { void f(int *p) override; };
+struct N : B { void f(int *p) override; };
+void B::f(int *p) {}
+void E::f(int *p) { static int *g; g = p; static int *h; h = p; }
+void N::f(int *p) { p[1] = 0; }
+void fwd(B *b, int *p) { b->f(p); }
+static int G[4];
+void outer(B *b) { fwd(b, G); }
+
+//--- src/inline.cpp
+struct B { virtual void f(int *p); };
+struct E : B { void f(int *p) override; };
+struct N : B { void f(int *p) override; };
+void B::f(int *p) {}
+void E::f(int *p) { static int *g; g = p; static int *h; h = p; }
+void N::f(int *p) { p[1] = 0; }
+static int G[4];
+void outer(B *b) { b->f(G); }

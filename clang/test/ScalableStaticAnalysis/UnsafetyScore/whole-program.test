@@ -209,13 +209,16 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "sources": [[#]],
 // LU-NEXT:     "through": [[#]]
 
-// The virtual call is charged what the methods of the family of Base::get
-// export.
+// The virtual call is charged what the worst method of the family of
+// Base::get exports, Derived::get's dereference, and records that method.
 // LU:          "column": 31,
 // LU-NEXT:     "counts": [[ROW1]],
 // LU-NEXT:     "file": 3,
 // LU-NEXT:     "line": 5,
 // LU-NEXT:     "origin": "call",
+// LU-NEXT:     "override": {
+// LU-NEXT:       "@": [[DERIVED:[0-9]+]]
+// LU-NEXT:     },
 // LU-NEXT:     "own": [[#]],
 // LU-NEXT:     "owners": [[#]],
 // LU-NEXT:     "param": 0,
@@ -247,6 +250,11 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // static function is dead: nothing refers to its line.
 // LU:        "counts": [
 // LU:          "lifetime": [[#]]
+// The method the virtual call is charged is named.
+// LU:        "entities": [
+// LU:            "@": [[DERIVED]]
+// LU-NEXT:     },
+// LU-NEXT:     "name": "Derived::get"
 // LU:        "files": [
 // LU-NEXT:     "{{.*}}shared.h",
 // LU-NEXT:     "{{.*}}tu1.cpp",

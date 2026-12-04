@@ -34,6 +34,10 @@ protected:
     for (ChargedObligation &C : R.Charges)
       if (C.Origin != ChargeOrigin::Body)
         C.Callee = F;
+    // Virtual calls charged one method are charged g.
+    for (ChargedObligation &C : R.Charges)
+      if (C.Override)
+        C.Override = G;
     // Annotations are of g.
     for (AnnotationRecord &A : R.Annotations)
       A.Function = G;
@@ -238,6 +242,19 @@ TEST_F(UnsafetyScoreFormatTest, RoundTripsLifetimeBound) {
   // Only a Lifetime obligation trusts `lifetimebound`.
   R.Charges[1].Category = ObligationCategory::Null;
   EXPECT_THAT_EXPECTED(roundTrip(R), llvm::Failed());
+}
+
+TEST_F(UnsafetyScoreFormatTest, RoundTripsOverrides) {
+  UnsafetyScoreResult R = sample();
+  // roundTrip makes the call charged g.
+  EntityIdTable Placeholders;
+  R.Charges[1].Override = Placeholders.getId(EntityName("c:@F@x", "", {}));
+  auto Round = roundTrip(R);
+  ASSERT_THAT_EXPECTED(Round, llvm::Succeeded());
+  auto Got = Round->get<UnsafetyScoreResult>();
+  ASSERT_THAT_EXPECTED(Got, llvm::Succeeded());
+  EXPECT_EQ(Got->Charges[1].Override, Got->Entities[1].Id);
+  EXPECT_FALSE(Got->Charges[2].Override);
 }
 
 TEST_F(UnsafetyScoreFormatTest, RejectsUnsortedCharges) {

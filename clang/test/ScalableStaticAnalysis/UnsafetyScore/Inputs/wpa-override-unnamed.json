@@ -1,0 +1,83 @@
+{
+  "id_table": [
+    {
+      "id": 0,
+      "name": {
+        "namespace": [
+          {
+            "kind": "LinkUnit",
+            "name": "lu"
+          }
+        ],
+        "suffix": "",
+        "usr": "c:@S@Derived@F@get#"
+      }
+    },
+    {
+      "id": 1,
+      "name": {
+        "namespace": [
+          {
+            "kind": "LinkUnit",
+            "name": "lu"
+          }
+        ],
+        "suffix": "",
+        "usr": "c:@F@use#"
+      }
+    }
+  ],
+  "results": [
+    {
+      "analysis_name": "UnsafetyScoreResult",
+      "result": {
+        "charges": [
+          {
+            "column": 5,
+            "counts": 0,
+            "file": 0,
+            "line": 3,
+            "origin": "call",
+            "override": {
+              "@": 0
+            },
+            "owners": 0,
+            "param": 0
+          }
+        ],
+        "counts": [
+          {
+            "lifetime": 1
+          }
+        ],
+        "entities": [
+          {
+            "file": 0,
+            "id": {
+              "@": 1
+            },
+            "name": "use"
+          }
+        ],
+        "files": [
+          "/src/use.cpp"
+        ],
+        "owners": [
+          [
+            {
+              "@": 1
+            }
+          ]
+        ],
+        "sources": []
+      }
+    },
+    {
+      "analysis_name": "VirtualMethodFamilyAnalysisResult",
+      "result": {
+        "families": []
+      }
+    }
+  ],
+  "type": "WPASuite"
+}

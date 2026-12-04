@@ -24,11 +24,16 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
+#include <chrono>
 #include <map>
+#include <set>
 #include <utility>
+
+#define DEBUG_TYPE "unsafety-score"
 
 using namespace clang;
 using namespace ssaf;
@@ -839,25 +844,27 @@ void addOrigins(Origins &Into, const Origins &From,
     addOrigin(Into, Key, Row, Slots);
 }
 
+/// \returns how many obligations \p Row counts, saturating.
+uint64_t totalOf(const ExportCounts &Row) {
+  uint64_t N = 0;
+  for (uint64_t C : Row.Counts)
+    N = llvm::SaturatingAdd(N, C);
+  return N;
+}
+
 /// Keeps the MaxThrough origins with the largest counts (the first by key
 /// on a tie), and the unknown one, which takes the counts of the others.
 void capOrigins(Origins &O) {
   const OriginKey Unknown{UnknownOrigin, std::nullopt, {}};
   if (O.size() - O.count(Unknown) <= UnsafetyScoreResult::MaxThrough)
     return;
-  auto Total = [](const ExportCounts &Row) {
-    uint64_t N = 0;
-    for (uint64_t C : Row.Counts)
-      N = llvm::SaturatingAdd(N, C);
-    return N;
-  };
   std::vector<Origins::iterator> Known;
   for (auto It = O.begin(); It != O.end(); ++It)
     if (It->first.Fn != UnknownOrigin)
       Known.push_back(It);
   // Stable: the map is in key order.
   llvm::stable_sort(Known, [&](Origins::iterator L, Origins::iterator R) {
-    return Total(L->second) > Total(R->second);
+    return totalOf(L->second) > totalOf(R->second);
   });
   ExportCounts Rest;
   for (Origins::iterator It :
@@ -894,7 +901,8 @@ private:
     /// The callee is not known: the call is indirect, or virtual without a
     /// known override family that has a definition.
     bool Indirect = false;
-    /// The functions with a summary it may call.
+    /// The functions with a summary it is charged: those it may call, or,
+    /// for a virtual call charged the worst override, that one.
     llvm::SmallVector<unsigned, 1> Functions;
     /// For a virtual call, the override family.
     std::optional<EntityId> Family;
@@ -920,6 +928,39 @@ private:
   void resolveCalls();
   void addUnresolvedCalls();
   void findFallbacks();
+  /// Computes what each parameter exports and brings, for the calls as
+  /// Targets charges them.
+  void computeExports();
+  /// Charges each virtual call that may not reach its caller again the
+  /// worst method of its family, as computeExports last costed them, if it
+  /// stays the worst whatever the callers of the caller decide; every
+  /// method otherwise. \returns whether some call is charged other methods
+  /// than before.
+  bool chooseOverrides();
+  /// How many obligations a call would bring if it were charged a method.
+  struct OverrideCost {
+    /// Charged at the call: whatever the configuration, and, by parameter of
+    /// the callee, what a conditional mechanism in force decides.
+    uint64_t AtCall = 0;
+    std::map<unsigned, uint64_t> AtCallIf;
+    /// The caller's, by the parameters of the caller they depend on: what
+    /// nothing decides, and, by slot, what the callers of the caller may
+    /// decide (the Lifetime and Escape Argument and Into exports).
+    std::map<ParamSet, uint64_t> Brought;
+    std::map<std::pair<ParamSet, ExportCounts::Slot>, uint64_t> BroughtIf;
+
+    uint64_t total() const;
+    /// \returns whether it brings at least as much as \p O whatever is
+    /// decided of what it may be decided of, and in every caller of the
+    /// caller.
+    bool dominates(const OverrideCost &O) const;
+    auto asTuple() const {
+      return std::tie(AtCall, AtCallIf, Brought, BroughtIf);
+    }
+  };
+  /// \returns what the call \p C of the function \p Fn would bring if it
+  /// were charged the method \p Method.
+  OverrideCost overrideCost(unsigned Fn, const Call &C, unsigned Method) const;
   void buildParameterGraph();
   void propagate();
   void findThrough();
@@ -971,7 +1012,8 @@ private:
   }
 
   /// \returns the node of the parameter \p Param of the methods of
-  /// \p Family, which sums theirs.
+  /// \p Family, which sums theirs: that of a virtual call charged every
+  /// method.
   unsigned familyNode(EntityId Family, unsigned Param);
 
   /// \returns the node of the parameter \p Param of what \p T calls, if any.
@@ -1031,6 +1073,9 @@ private:
                                        : It->second;
   }
   std::vector<Fallback> Fallbacks;
+  /// The component of each function in the graph of the calls, each
+  /// virtual call reaching every method of its family.
+  std::vector<unsigned> CallComponent;
   /// The methods of each override family that have a summary.
   std::map<EntityId, llvm::SmallVector<unsigned, 2>> Members;
 
@@ -1085,7 +1130,7 @@ unsigned Charger::familyNode(EntityId Family, unsigned Param) {
 }
 
 std::optional<unsigned> Charger::calleeNode(const Target &T, unsigned Param) {
-  if (T.Family) {
+  if (T.Functions.size() > 1) {
     if (auto It = FamilyNodes.find({*T.Family, Param}); It != FamilyNodes.end())
       return It->second;
     return std::nullopt;
@@ -1113,6 +1158,8 @@ void Charger::mergeCharge(ChargedObligation &Into,
   // which copy is first depends on the link order.
   if (Into.Callee != From.Callee)
     Into.Callee = std::nullopt;
+  if (Into.Override != From.Override)
+    Into.Override = std::nullopt;
   switch (Into.Origin) {
   case ChargeOrigin::Body:
     mergeBody(Into, From);
@@ -1301,10 +1348,36 @@ void Charger::run(UnsafetyScoreResult &Out) {
   resolveCalls();
   addUnresolvedCalls();
   findFallbacks();
-  buildParameterGraph();
-  propagate();
-  findThrough();
-  propagateNoParam();
+  // A choice only depends on what the callees of its caller bring, so the
+  // choices settle from the callees up, one level of the graph of the calls
+  // a round; past that bound, which they cannot reach, every method of every
+  // family is charged.
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point Start = Clock::now();
+  computeExports();
+  [[maybe_unused]] Clock::time_point First = Clock::now();
+  unsigned Rounds = 1;
+  while (chooseOverrides()) {
+    if (++Rounds > Graph.Functions.size() + 1) {
+      assert(false && "the choices of overrides do not settle");
+      for (std::vector<Target> &Calls : Targets)
+        for (Target &T : Calls)
+          if (T.Family)
+            T.Functions.assign(Members.at(*T.Family).begin(),
+                               Members.at(*T.Family).end());
+      computeExports();
+      break;
+    }
+    computeExports();
+  }
+  LLVM_DEBUG({
+    auto Seconds = [](Clock::duration D) {
+      return std::chrono::duration<double>(D).count();
+    };
+    llvm::dbgs() << "UnsafetyScore: " << Rounds
+                 << " rounds of exports: the first " << Seconds(First - Start)
+                 << "s, all " << Seconds(Clock::now() - Start) << "s\n";
+  });
 
   Charges = Graph.Body;
   llvm::append_range(Charges, UnresolvedBody);
@@ -1397,7 +1470,7 @@ void Charger::run(UnsafetyScoreResult &Out) {
     for (const ChargeSource &S : Set)
       Referred.insert(S.Function);
   for (const ChargedObligation &C : Charges)
-    for (std::optional<EntityId> Id : {C.Callee, C.Trusts})
+    for (std::optional<EntityId> Id : {C.Callee, C.Override, C.Trusts})
       if (Id)
         Referred.insert(*Id);
   // The annotations whose credit depends on a warning, trusted or not, and
@@ -1739,6 +1812,204 @@ void Charger::findFallbacks() {
     else if (!Entered[Of[Fn]])
       Fallbacks[Fn] = Fallback::Dead;
   }
+  CallComponent = std::move(Of);
+}
+
+void Charger::computeExports() {
+  Own.clear();
+  Edges.clear();
+  NodeParam.clear();
+  ParamNodes.clear();
+  FamilyNodes.clear();
+  ThroughSets.clear();
+  buildParameterGraph();
+  propagate();
+  findThrough();
+  propagateNoParam();
+}
+
+Charger::OverrideCost Charger::overrideCost(unsigned Fn, const Call &C,
+                                            unsigned Method) const {
+  auto Decides = [](Mechanism M) {
+    Verdict V = getVerdict(M);
+    return V == Verdict::Discharged || V == Verdict::Trapped;
+  };
+  auto Add = [](uint64_t &Into, uint64_t N) {
+    Into = llvm::SaturatingAdd(Into, N);
+  };
+  OverrideCost Cost;
+  for (auto It = ParamNodes.lower_bound({Method, 0});
+       It != ParamNodes.end() && It->first.first == Method; ++It) {
+    unsigned Param = It->first.second;
+    const ExportCounts &Row = Rows[It->second];
+    auto Arg = llvm::find_if(
+        C.Arguments, [&](const CallArgument &A) { return A.Param == Param; });
+    const CallArgument *A = Arg == C.Arguments.end() ? nullptr : &*Arg;
+    for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
+      auto S = static_cast<ExportCounts::Slot>(I);
+      uint64_t N = Row[S];
+      if (!N || S == ExportCounts::BoundsContract)
+        continue;
+      Mechanism By = Mechanism::None;
+      bool Decidable = true;
+      if (S == ExportCounts::LifetimeArgument)
+        By = A ? A->Lifetime : Mechanism::None;
+      else if (S == ExportCounts::EscapeArgument)
+        By = A ? A->Escape : Mechanism::None;
+      else if (S == ExportCounts::EscapeInto)
+        By = A ? A->Into : Mechanism::None;
+      else
+        Decidable = false;
+      // What the argument decides is charged at the call (see paysSlot).
+      if (By != Mechanism::None) {
+        if (!Decides(By))
+          Add(Cost.AtCall, N);
+        continue;
+      }
+      // The rest of what a forwarding argument passes is the caller's (see
+      // chargeCalls), but what the caller's `this` does not take, and the
+      // escapes its trusted `noescape` parameter keeps.
+      if (A && A->Forwards &&
+          !(*A->Forwards == ImplicitObjectParam &&
+            !ExportCounts::isForObject(S)) &&
+          !(S == ExportCounts::EscapeArgument &&
+            keepsEscapes(Fn, *A->Forwards))) {
+        ParamSet Group = {*A->Forwards};
+        if (Decidable)
+          Add(Cost.BroughtIf[{Group, S}], N);
+        else
+          Add(Cost.Brought[Group], N);
+        continue;
+      }
+      // A conditional mechanism in force may decide the Lifetime exports.
+      if (S == ExportCounts::LifetimeArgument && A && !A->Conditional.empty())
+        Add(Cost.AtCallIf[Param], N);
+      else
+        Add(Cost.AtCall, N);
+    }
+  }
+  // What depends on no single parameter: charged at the call but Contract
+  // exports, or the caller's (see chargeCalls and propagateNoParam).
+  Origins Charged;
+  NoParamOrigins Moved;
+  splitNoParam(C.Arguments, NoParamRows[Method], Charged, &Moved);
+  ExportCounts AtCall = sumOrigins(Charged);
+  AtCall[ExportCounts::BoundsContract] = 0;
+  Add(Cost.AtCall, totalOf(AtCall));
+  for (const auto &[Params, From] : Moved)
+    Add(Cost.Brought[Params], totalOf(sumOrigins(From)));
+  return Cost;
+}
+
+uint64_t Charger::OverrideCost::total() const {
+  uint64_t N = AtCall;
+  for (const auto &[K, V] : AtCallIf)
+    N = llvm::SaturatingAdd(N, V);
+  for (const auto &[K, V] : Brought)
+    N = llvm::SaturatingAdd(N, V);
+  for (const auto &[K, V] : BroughtIf)
+    N = llvm::SaturatingAdd(N, V);
+  return N;
+}
+
+bool Charger::OverrideCost::dominates(const OverrideCost &O) const {
+  // With the parts in Ifs decided or not, independently: Base + the
+  // undecided parts of Ifs >= O's, in every case, iff Base + the smaller of
+  // each part >= O.Base + all of O's parts.
+  auto Holds = [](uint64_t Base, uint64_t OBase, auto MineIfs, auto TheirIfs) {
+    uint64_t Mine = Base, Theirs = OBase;
+    for (const auto &[K, V] : TheirIfs) {
+      auto It = MineIfs.find(K);
+      uint64_t M = It == MineIfs.end() ? 0 : It->second;
+      Mine = llvm::SaturatingAdd(Mine, std::min(M, V));
+      Theirs = llvm::SaturatingAdd(Theirs, V);
+    }
+    return Mine >= Theirs;
+  };
+  if (!Holds(AtCall, O.AtCall, AtCallIf, O.AtCallIf))
+    return false;
+  // Each group of parameters of the caller reaches its own callers, as many
+  // times as there are chains of calls to them, maybe none.
+  std::set<ParamSet> Groups;
+  for (const auto &[G, V] : Brought)
+    Groups.insert(G);
+  for (const auto &[G, V] : O.Brought)
+    Groups.insert(G);
+  for (const auto &[K, V] : O.BroughtIf)
+    Groups.insert(K.first);
+  for (const ParamSet &G : Groups) {
+    auto Of = [&](const std::map<ParamSet, uint64_t> &M) {
+      auto It = M.find(G);
+      return It == M.end() ? 0 : It->second;
+    };
+    auto IfsOf = [&](const auto &M) {
+      std::map<ExportCounts::Slot, uint64_t> Out;
+      for (const auto &[K, V] : M)
+        if (K.first == G)
+          Out[K.second] = V;
+      return Out;
+    };
+    if (!Holds(Of(Brought), Of(O.Brought), IfsOf(BroughtIf),
+               IfsOf(O.BroughtIf)))
+      return false;
+  }
+  return true;
+}
+
+bool Charger::chooseOverrides() {
+  // Whatever the link order: by what the method brings, then where it is
+  // defined (the files are sorted by path), then its name, then the counts.
+  using Candidate = std::pair<unsigned, OverrideCost>;
+  auto Worse = [&](const Candidate &L, const Candidate &R) {
+    if (L.second.total() != R.second.total())
+      return L.second.total() > R.second.total();
+    const Function &LF = Graph.Functions[L.first],
+                   &RF = Graph.Functions[R.first];
+    auto At = [](const FunctionDefinition &D) {
+      return std::tie(D.File, D.Line, D.Column, D.Expansion);
+    };
+    if (At(*LF.Definition) != At(*RF.Definition))
+      return At(*LF.Definition) < At(*RF.Definition);
+    if (LF.Name != RF.Name)
+      return LF.Name < RF.Name;
+    return R.second.asTuple() < L.second.asTuple();
+  };
+  bool Changed = false;
+  for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
+    for (auto [C, T] : llvm::zip_equal(F.Calls, Targets[Fn])) {
+      if (!T.Family)
+        continue;
+      const llvm::SmallVector<unsigned, 2> &Methods = Members.at(*T.Family);
+      llvm::SmallVector<unsigned, 2> Charged(Methods);
+      // A call that may reach its caller again may dispatch to another
+      // method each time: the component is one inlined body, as with every
+      // method inlined.
+      if (llvm::none_of(Methods, [&, Fn = Fn](unsigned Method) {
+            return CallComponent[Method] == CallComponent[Fn];
+          })) {
+        std::vector<Candidate> Candidates;
+        for (unsigned Method : Methods)
+          if (Graph.Functions[Method].Definition)
+            Candidates.emplace_back(Method, overrideCost(Fn, C, Method));
+        llvm::sort(Candidates, Worse);
+        // The worst here must stay the worst whatever the callers of the
+        // caller decide of what it brings them; if none does, every method
+        // is charged.
+        for (const Candidate &Best : Candidates)
+          if (llvm::all_of(Candidates, [&](const Candidate &Other) {
+                return Best.second.dominates(Other.second);
+              })) {
+            Charged.assign({Best.first});
+            break;
+          }
+      }
+      if (!llvm::equal(T.Functions, Charged)) {
+        T.Functions.assign(Charged.begin(), Charged.end());
+        Changed = true;
+      }
+    }
+  }
+  return Changed;
 }
 
 void Charger::buildParameterGraph() {
@@ -1759,10 +2030,11 @@ void Charger::buildParameterGraph() {
           for (unsigned Callee : T.Functions)
             paramNode(Callee, A.Param);
         }
-  // Every parameter node exists, so the family nodes sum all of them.
+  // Every parameter node exists, so the family nodes of the virtual calls
+  // charged every method sum all of them.
   for (auto [Fn, F] : llvm::enumerate(Graph.Functions))
     for (const Target &T : Targets[Fn])
-      if (T.Family)
+      if (T.Functions.size() > 1)
         for (unsigned Param : calleeParams(T))
           familyNode(*T.Family, Param);
   for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
@@ -1866,6 +2138,11 @@ void Charger::chargeCalls() {
       if (T.Functions.empty())
         continue;
 
+      // A virtual call charged one method records it.
+      std::optional<EntityId> Override;
+      if (T.Family && T.Functions.size() == 1)
+        Override = Graph.Functions[T.Functions.front()].Id;
+
       // What depends on no single parameter of the callee is the caller's
       // when the call forwards some parameter it depends on (see
       // propagateNoParam). Within a component of that graph, nothing is,
@@ -1895,13 +2172,15 @@ void Charger::chargeCalls() {
         Charge.Origin = ChargeOrigin::Call;
         Charge.At = C.At;
         Charge.Callee = C.Callee;
+        Charge.Override = Override;
         Charge.Owners = Fn;
         Charge.Counts = addRow(NoParam);
-        // The methods of a family are not the callee the call names.
+        // The methods of a family are not the callee the call names; an
+        // allowlist covers the call only if it covers every one of them.
         ExportCounts OwnNoParam = sumOrigins(OwnFrom);
         if (T.Family) {
           OwnNoParam = ExportCounts();
-          llvm::append_range(Through, T.Functions);
+          llvm::append_range(Through, Members.at(*T.Family));
         }
         llvm::sort(Through);
         Through.erase(llvm::unique(Through), Through.end());
@@ -1918,6 +2197,7 @@ void Charger::chargeCalls() {
         Charge.Origin = ChargeOrigin::Call;
         Charge.At = C.At;
         Charge.Callee = C.Callee;
+        Charge.Override = Override;
         Charge.Owners = Fn;
         Charge.Param = Param;
         Charge.Counts = *Node;
@@ -1972,7 +2252,18 @@ void Charger::chargeCalls() {
           continue;
         }
         const ThroughSet &Through = ThroughSets[NodeThrough[*Node]];
-        attribute(Charge, OwnRow, Through.Functions, Through.Truncated);
+        if (Override) {
+          // The override is not the callee the call names, and an allowlist
+          // covers the call only if it covers every method of the family,
+          // as with the family node of the other virtual calls.
+          std::vector<unsigned> Functions = Through.Functions;
+          llvm::append_range(Functions, Members.at(*T.Family));
+          llvm::sort(Functions);
+          Functions.erase(llvm::unique(Functions), Functions.end());
+          attribute(Charge, ExportCounts(), Functions, Through.Truncated);
+        } else {
+          attribute(Charge, OwnRow, Through.Functions, Through.Truncated);
+        }
         Charge.Sources =
             Charge.Counts == *Node
                 ? nodeSources(*Node)
