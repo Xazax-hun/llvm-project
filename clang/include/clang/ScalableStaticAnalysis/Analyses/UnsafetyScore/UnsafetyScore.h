@@ -73,9 +73,10 @@
 // pointers and references nest, a cycle counts as one more), and what a
 // conversion to `void *` hides. For each, a Lifetime obligation (the callee
 // may dereference it), a Bounds obligation (it may index it) and an Escape
-// obligation (it may store it), even for a parameter the type of the callee
-// declares `noescape`, which no warning checks against the functions the
-// call may reach (see Checked annotations), and only the Escape obligation for
+// obligation (it may store it), but for the outer level of a parameter the
+// type of the callee declares `noescape`, whose annotation is trusted
+// unchecked when the call names what holds the pointer (see Annotations
+// outside the link unit), and only the Escape obligation for
 // the object a reference designates (a body is charged neither a
 // dereference nor indexing of a reference parameter). A null pointer
 // constant passes nothing; a `void *`, or an owner that is not a template
@@ -102,12 +103,13 @@
 // constructs, of which only the escape: the call is charged the
 // dereference, `p->f()`), decided the same way
 // (static storage, null, what the lifetime analysis or WebKit's rules prove
-// about the outer level; not `noescape`, which nothing in the link unit
-// checks then) and exported the same way
+// about the outer level; `noescape` on the parameter of the declaration the
+// call names, trusted unchecked, see Annotations outside the link unit) and
+// exported the same way
 // (a helper calling such a function costs as much as the call inline). The
 // result of such a call that its declaration says is non-null (`_Nonnull`,
-// `returns_nonnull`) is one Null obligation of the call: no return of the
-// callee converting to it is charged. Only
+// `returns_nonnull`) is one Null obligation of the call, which no return of
+// the callee converting to it pays for: trusted unchecked likewise. Only
 // the whole-program step knows what the link unit defines, so a translation
 // unit records them with each call of a function it does not define itself
 // (CallSite::IfUnresolved), and the whole-program step charges them only if
@@ -333,8 +335,9 @@
 // to fall back on: if translation units see those declarations differently,
 // it is unsafe rather than trusting the class.
 //
-// Checked annotations: an annotation that changes what is charged is only
-// trusted where the warning that validates it checked it: the warning is
+// Checked annotations: an annotation of code in the link unit that changes
+// what is charged is only trusted where the warning that validates it
+// checked it: the warning is
 // enabled at the annotated declaration (DiagnosticsEngine::isIgnored, so
 // `-Wno-...`, `#pragma clang diagnostic ignored` and clang's suppression of
 // warnings in what it calls system headers all disable it), the analysis
@@ -367,21 +370,59 @@
 //    escapes as for any parameter; the whole-program step moves them. An
 //    annotation is only recorded for a parameter on which some Escape
 //    obligation depends, or that some call forwards.
-// Annotations that nothing in the link unit can check are not trusted at
-// all: `noescape` in the type of the callee of an indirect call, and on a
-// parameter of a function the link unit does not define.
+// Annotations outside the link unit: an annotation of code the link unit
+// does not have cannot be checked, and is trusted, the score being an
+// estimate; what each is credited is listed by reports, for review
+// (Mechanism::UncheckedAnnotation, naming the declaration trusted,
+// Obligation::Trusts, located by UnsafetyScoreEntitySummary::
+// TrustedDeclarations). Code the link unit does not have is that of a
+// function it does not define (the declaration a call names, recorded with
+// the call, CallSite::IfUnresolved, and only charged, so only credited, if
+// the whole-program step finds no definition: one it finds is charged what
+// it exports, its own `noescape` gated as above), of a virtual call none of
+// whose overriders it defines, and of what a pointer to a function, a member
+// function or a block may point to. The annotation of the type of such a
+// pointer is credited where the call names what holds it (a variable, a
+// parameter or a field, through `*` and `.*`), which is the declaration
+// trusted; a call through any other expression (a call result, an array
+// element) is credited nothing. Reports say "callee unknown" for those, and
+// "outside the link unit" for functions. Trusting the type of such a pointer
+// still leaves every target charged: a function converts to a pointer whose
+// type declares a parameter `noescape` only if its own type does too (the
+// types must match; a cast forcing it is a Cast obligation), and a function
+// whose address is taken is charged its own escapes (its body fallback, or
+// its body if its checked `noescape` keeps them there); a function converts
+// to a pointer whose result is `_Nonnull` only if it declares it too (and
+// then its returns are converted) or the conversion, once, is a Null
+// obligation. A declaration of a callee that names another symbol
+// (`__asm__("name")`, `alias`, `weakref`, `ifunc`) gets no credit: the code
+// it reaches may be a definition of the link unit under another name, which
+// the whole-program step does not match with it. Credited:
+//  - `noescape` on a parameter: the Escape obligation of the outer level of
+//    the argument (the pointer itself, or the object a reference
+//    designates, not what it points to), unless what it is decides it
+//    (static storage);
+//  - `_Nonnull` or `returns_nonnull` on the result: the Null obligation of
+//    the call (dereferences of the result trust the declaration, as for any
+//    call).
+// `_Nonnull` parameters of such callees still make the callers charged the
+// conversions of their arguments (what the annotation asks of them), and
+// `lifetime_capture_by` asks nothing more of the caller than the Escape
+// obligations an unresolved call charges anyway; `lifetimebound` is not
+// credited here.
 // Other annotations need no warning:
 //  - `_Nonnull`, `nonnull` and `returns_nonnull` are paid for where values
 //    are converted to what they declare (see UnsafetyScoreNullability.h):
 //    the conversions are charged whether or not a warning checks them. The
-//    result a callee declares non-null is charged at the call where no
-//    return converting it is: one Null obligation at an indirect call whose
-//    function type declares it, and at the call of a function the link unit
-//    does not define (or a virtual call none of whose overriders it
-//    defines; see Unresolved calls). Not paid: a variable declared
-//    `_Nonnull` (`extern int *_Nonnull g;`) that no translation unit of the
-//    link unit defines, whose initialization is not seen; the summaries do
-//    not record which translation unit defines a variable;
+//    result a callee declares non-null that no return converting it pays
+//    for (an indirect call whose function type declares it, or the call of
+//    a function the link unit does not define, see Unresolved calls) is
+//    trusted as an annotation outside the link unit (see above), and charged
+//    if an indirect call names nothing holding the pointer. Not paid: a
+//    variable declared `_Nonnull` (`extern int *_Nonnull g;`) that no
+//    translation unit of the link unit defines, whose initialization is not
+//    seen; the summaries do not record which translation unit defines a
+//    variable;
 //  - `lifetimebound` and `lifetime_capture_by` decide nothing: the lifetime
 //    analysis credits no value a call returns, the WebKit rules the score
 //    uses do not follow `lifetimebound`, and `lifetime_capture_by` is only
@@ -548,6 +589,16 @@ enum class Mechanism : uint8_t {
   /// initializer is constant, which only stores what points to static
   /// storage.) Only decides Into exports at calls (ExportKind::Into).
   OwnStorage,
+  /// An annotation of code outside the link unit, which nothing can check,
+  /// is trusted (see Annotations outside the link unit in the file comment):
+  /// the Escape obligation of the outer level of an argument of a parameter
+  /// declared `noescape`, and the Null obligation of a result declared
+  /// non-null, at a call of a function the link unit does not define (in
+  /// CallSite::IfUnresolved) or through a pointer to a function or a block.
+  /// The obligation names the declaration trusted (Obligation::Trusts), which
+  /// the summary locates (UnsafetyScoreEntitySummary::TrustedDeclarations),
+  /// so that reports list what each is credited.
+  UncheckedAnnotation,
   /// The obligation is charged at the calls of the function instead, as its
   /// Obligation::Export says. It is charged in the body instead when the
   /// callers of the function cannot all be known.
@@ -609,6 +660,11 @@ Verdict getVerdict(Mechanism M);
 /// The conditional mechanisms: their checkers run in a separate build.
 inline constexpr Mechanism ConditionalMechanisms[] = {
     Mechanism::WebKitRefCounted, Mechanism::WebKitChecked};
+
+/// \returns whether \p M decides by trusting what an annotation says, so that
+/// the obligations it decides name what they trust (Obligation::Trusts):
+/// OwnerInvariant and UncheckedAnnotation.
+bool trustsAnnotation(Mechanism M);
 
 /// \returns whether \p M is conditional: whether it is in force cannot be
 /// known when the summary is extracted, e.g. because it is a checker that runs
@@ -689,9 +745,11 @@ struct Obligation {
   /// (see NullabilityView); otherwise the obligation is unsafe.
   std::vector<EntityId> Assumes = {};
   /// For an obligation decided by trusting what an annotation says (\c By is
-  /// OwnerInvariant), the entity annotated: the owner class. Reports list
-  /// what each such entity is credited, for reviewers to audit, and may
-  /// later withdraw the credit of those whose annotation nothing checks.
+  /// OwnerInvariant or UncheckedAnnotation, trustsAnnotation), the entity
+  /// annotated: the owner class; the function not defined in the link unit,
+  /// or the variable, parameter or field holding the pointer to a function
+  /// or block called. Reports list what each such entity is credited, for
+  /// reviewers to audit.
   std::optional<EntityId> Trusts = std::nullopt;
 
   /// \returns the verdict when no conditional mechanism is in force.
@@ -1016,6 +1074,32 @@ struct FunctionDefinition {
   }
 };
 
+/// A declaration outside what the link unit can check, whose annotations
+/// obligations of a contributor trust (Mechanism::UncheckedAnnotation,
+/// Obligation::Trusts), as the contributor sees it: for reports to name and
+/// locate what they credit it.
+struct TrustedDeclaration {
+  EntityId Decl;
+  /// Its readable name, as UnsafetyScoreEntitySummary::ReadableName.
+  std::string Name;
+  /// As UnsafetyScoreEntitySummary::Internal.
+  bool Internal = false;
+  /// Where the contributor sees it declared, as for Obligation.
+  DeclarationLocation At;
+  /// Whether it holds the pointer to a function or block called (a
+  /// variable, a parameter or a field), whose callee is not known, rather
+  /// than being a function the link unit does not define.
+  bool Holder = false;
+
+  auto asTuple() const { return std::tie(Decl, At, Name, Internal, Holder); }
+  bool operator==(const TrustedDeclaration &O) const {
+    return asTuple() == O.asTuple();
+  }
+  bool operator<(const TrustedDeclaration &O) const {
+    return asTuple() < O.asTuple();
+  }
+};
+
 /// How a translation unit sees a declaration with external linkage, as far
 /// as `_Nonnull` goes: a function (its result and parameters), a variable or
 /// a field. What one translation unit trusts to be non-null because a
@@ -1174,8 +1258,9 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// The calls the contributor makes, in traversal order: only those whose
   /// callee may export obligations, or that are virtual or indirect. A
   /// callee may export obligations if it has a parameter that may carry
-  /// what a caller-only obligation depends on (a pointer, a reference, a
-  /// class or union, a member pointer, or an integer as wide as a pointer),
+  /// what a caller-only obligation depends on (a pointer of any kind, a
+  /// reference, a class or union, or an integer or enumeration as wide as a
+  /// pointer),
   /// is a method or constructor (about the object, ImplicitObjectParam), is
   /// annotated `[[clang::unsafe_buffer_usage]]`, or is the call operator of
   /// a lambda.
@@ -1231,6 +1316,14 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// of OwnerInvariant. The whole-program step takes the first by path.
   std::vector<DeclarationLocation> OwnerInvariantElsewhere;
 
+  /// The declarations whose annotations its obligations trust unchecked
+  /// (Mechanism::UncheckedAnnotation), each where the contributor sees it.
+  /// Unique, sorted when extracted or merged (linking rewrites the entity
+  /// ids in place); the copies of a contributor may see one declaration in
+  /// several places, of which the whole-program step takes the first by
+  /// path, line, column and expansion.
+  std::vector<TrustedDeclaration> TrustedDeclarations;
+
   /// For a contributor that is a function with a body.
   std::optional<FunctionDefinition> Definition;
 
@@ -1266,6 +1359,7 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   bool empty() const {
     return Obligations.empty() && Calls.empty() && AddressTaken.empty() &&
            Views.empty() && OpenNonNull.empty() && !OwnerInvariant &&
+           TrustedDeclarations.empty() &&
            !(Definition &&
              (Definition->Virtual || !Definition->Annotations.empty())) &&
            !TranslationUnit && !FilePath;
@@ -1273,13 +1367,14 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
 
   bool operator==(const UnsafetyScoreEntitySummary &Other) const {
     return std::tie(Files, Obligations, Calls, AddressTaken, Views, OpenNonNull,
-                    OwnerInvariant, OwnerInvariantElsewhere, Definition,
-                    ReadableName, NameFile, NameFilesElsewhere, Internal,
-                    TranslationUnit, FilePath) ==
+                    OwnerInvariant, OwnerInvariantElsewhere,
+                    TrustedDeclarations, Definition, ReadableName, NameFile,
+                    NameFilesElsewhere, Internal, TranslationUnit, FilePath) ==
            std::tie(Other.Files, Other.Obligations, Other.Calls,
                     Other.AddressTaken, Other.Views, Other.OpenNonNull,
                     Other.OwnerInvariant, Other.OwnerInvariantElsewhere,
-                    Other.Definition, Other.ReadableName, Other.NameFile,
+                    Other.TrustedDeclarations, Other.Definition,
+                    Other.ReadableName, Other.NameFile,
                     Other.NameFilesElsewhere, Other.Internal,
                     Other.TranslationUnit, Other.FilePath);
   }
@@ -1309,9 +1404,10 @@ void mergeVerdict(Mechanism &By, std::vector<ConditionalVerdict> &Conditional,
 
 /// \returns what the merged verdict \p By of two copies of an obligation
 /// trusts (Obligation::Trusts), given those of the copies, \p Into decided
-/// by \p IntoBy and \p From by \p FromBy: nothing unless \p By is
-/// OwnerInvariant, otherwise what a copy so decided trusts, the smaller if
-/// both are (the copies of a template's code trust its specializations).
+/// by \p IntoBy and \p From by \p FromBy: nothing unless \p By trusts an
+/// annotation (trustsAnnotation), otherwise what a copy so decided trusts,
+/// the smaller if both are (the copies of a template's code trust its
+/// specializations).
 std::optional<EntityId> mergeTrusts(Mechanism By, Mechanism IntoBy,
                                     std::optional<EntityId> Into,
                                     Mechanism FromBy,
@@ -1325,20 +1421,22 @@ std::optional<EntityId> mergeTrusts(Mechanism By, Mechanism IntoBy,
 /// obligation relies on what the copy whose verdict it keeps relies on, on
 /// what either does if they have the same, Obligation::Assumes), and of the
 /// functions whose address they take, their views of declarations, the
-/// declarations open to code outside the link unit and the parameters their
-/// definitions rely on, and the annotations of their definitions, each with
-/// the checks of the copies merged (mergeAnnotationCheck). The result is
-/// sorted, so it does not depend on the order of the merges. Files are
-/// ordered by their entities, whose ids depend on the order of linking, so
-/// where the copies of an entity are located in different files (the file
-/// it is named in, its definition, an annotated parameter, an owner class;
-/// only for the file it is named in or with an ODR violation), the merged
-/// summary keeps the first location in each file (by line, column and
-/// expansion) as a candidate (NameFilesElsewhere, FunctionDefinition::
-/// Elsewhere, CheckedAnnotation::AtElsewhere, OwnerInvariantElsewhere), and
-/// the whole-program step, which knows the paths, takes the first by path,
-/// line, column and expansion. Summaries of a file entity must have the
-/// same path: different paths are a hash collision, a fatal error.
+/// declarations open to code outside the link unit, the declarations they
+/// trust unchecked (TrustedDeclarations, each where each copy sees it) and
+/// the parameters their definitions rely on, and the annotations of their
+/// definitions, each with the checks of the copies merged
+/// (mergeAnnotationCheck). The result is sorted, so it does not depend on the
+/// order of the merges. Files are ordered by their entities, whose ids depend
+/// on the order of linking, so where the copies of an entity are located in
+/// different files (the file it is named in, its definition, an annotated
+/// parameter, an owner class; only for the file it is named in or with an ODR
+/// violation), the merged summary keeps the first location in each file (by
+/// line, column and expansion) as a candidate (NameFilesElsewhere,
+/// FunctionDefinition:: Elsewhere, CheckedAnnotation::AtElsewhere,
+/// OwnerInvariantElsewhere), and the whole-program step, which knows the paths,
+/// takes the first by path, line, column and expansion. Summaries of a file
+/// entity must have the same path: different paths are a hash collision, a
+/// fatal error.
 void mergeSummaries(UnsafetyScoreEntitySummary &Into,
                     const UnsafetyScoreEntitySummary &From);
 

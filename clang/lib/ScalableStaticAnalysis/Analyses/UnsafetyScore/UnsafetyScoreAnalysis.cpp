@@ -441,6 +441,10 @@ struct UnsafetyScoreGraphResult final : AnalysisResult {
   /// The sets of system roots of the translation units, as
   /// UnsafetyScoreResult::SystemRoots.
   std::vector<SystemRootSet> SystemRoots;
+  /// The declarations charges trust unchecked, each the first by path where
+  /// a contributor sees it (UnsafetyScoreEntitySummary::TrustedDeclarations),
+  /// with At.File an index into Files.
+  std::map<EntityId, TrustedDeclaration> Trusted;
 };
 
 void mergeBody(ChargedObligation &Into, const ChargedObligation &From) {
@@ -631,6 +635,20 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       }
     }
     llvm::SmallVector<unsigned, 2> NoEscape = getTrustedNoEscape(F.Definition);
+    for (TrustedDeclaration D : S->TrustedDeclarations) {
+      D.At.File = FileMap[D.At.File];
+      auto [It, Inserted] = R.Trusted.try_emplace(D.Decl, D);
+      if (!Inserted && D < It->second)
+        It->second = std::move(D);
+    }
+    // Trusting a class or a declaration no summary locates decides nothing.
+    auto Untrusted = [&](const Obligation &O) {
+      if (!O.Trusts)
+        return false;
+      return O.By == Mechanism::OwnerInvariant
+                 ? !OwnerClasses.contains(*O.Trusts)
+                 : !R.Trusted.count(*O.Trusts);
+    };
     for (const DeclarationLocation &D : S->OpenNonNull)
       F.OpenNonNull.push_back(
           Locate(D.File, D.Line, D.Column, D.Expansion, /*Ordinal=*/0));
@@ -659,7 +677,7 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       C.Trusts = O.Trusts;
       if (llvm::any_of(O.Assumes,
                        [&](EntityId D) { return Inconsistent.contains(D); }) ||
-          (O.Trusts && !OwnerClasses.contains(*O.Trusts))) {
+          Untrusted(O)) {
         C.By = Mechanism::None;
         C.Conditional.clear();
         C.Trusts.reset();
@@ -700,6 +718,11 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
         Charge.Category = O.Category;
         Charge.By = O.By;
         Charge.Conditional = O.Conditional;
+        Charge.Trusts = O.Trusts;
+        if (Untrusted(O)) {
+          Charge.By = Mechanism::None;
+          Charge.Trusts.reset();
+        }
         Charge.Owners = Owner;
         Made.UnresolvedBody.push_back(std::move(Charge));
       }
@@ -1340,13 +1363,28 @@ void Charger::run(UnsafetyScoreResult &Out) {
     for (const CheckedAnnotation &A : F.Definition->Annotations)
       Out.Annotations.push_back({F.Id, A});
   }
+  // The declarations trusted unchecked have no summary of their own, unless
+  // they are contributors too (a global variable holding a pointer to a
+  // function); those trusting them name and locate them.
+  llvm::DenseSet<EntityId> TrustedUnchecked;
+  for (const ChargedObligation &C : Charges)
+    if (C.By == Mechanism::UncheckedAnnotation && C.Trusts)
+      TrustedUnchecked.insert(*C.Trusts);
   for (EntityId Id : Referred) {
-    auto It = FunctionIndex.find(Id);
-    if (It == FunctionIndex.end())
-      continue;
-    const Function &F = Graph.Functions[It->second];
-    Out.Entities.push_back(
-        {Id, F.Name, F.NameFile, F.Internal, F.OwnerInvariant});
+    std::optional<ChargedEntity> E;
+    if (auto It = FunctionIndex.find(Id); It != FunctionIndex.end()) {
+      const Function &F = Graph.Functions[It->second];
+      E = ChargedEntity{Id, F.Name, F.NameFile, F.Internal, F.OwnerInvariant};
+    }
+    if (TrustedUnchecked.contains(Id)) {
+      const TrustedDeclaration &D = Graph.Trusted.at(Id);
+      if (!E)
+        E = ChargedEntity{Id, D.Name, D.At.File, D.Internal};
+      E->TrustedAt = D.At;
+      E->TrustedHolder = D.Holder;
+    }
+    if (E)
+      Out.Entities.push_back(std::move(*E));
   }
   llvm::sort(Out.Entities, [](const ChargedEntity &L, const ChargedEntity &R) {
     return L.Id < R.Id;

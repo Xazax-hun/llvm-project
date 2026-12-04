@@ -131,7 +131,14 @@
 // was it checked: "disabled", the warning was disabled at the declaration,
 // "not-analyzed", its analysis did not run). What an untrusted one would
 // have discharged is charged. The owner classes are listed among the trusted
-// ones, as "unchecked": no warning validates them.
+// ones, as "unchecked": no warning validates them. So are the annotations of
+// code outside the link unit (Mechanism::UncheckedAnnotation), as
+// "outside-link-unit" ("unchecked (outside the link unit)" in text) for a
+// function the call names, or "callee-unknown" ("unchecked (callee
+// unknown)") for what holds the pointer to a function or block called (see
+// ChargedEntity::TrustedAt): for each declaration trusted and
+// kind ("noescape", "nonnull"), how many obligations outside excluded files
+// it discharges and what they would cost.
 //
 // Allowlist entries match the readable names the summaries record for
 // entities (UnsafetyScoreEntitySummary::ReadableName): qualified names
@@ -241,7 +248,15 @@ constexpr unsigned NumObligationCategories =
 /// parameter that is the implicit object is "this", and an argument's
 /// parameter is omitted when it is its position. Summaries of earlier
 /// versions are rejected.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 10;
+/// Version 11: annotations of code outside the link unit are trusted
+/// unchecked and listed by reports: `noescape` on a parameter of a callee
+/// the link unit does not define (or of the method a virtual call none of
+/// whose overriders it defines names), or in the type of a pointer to a
+/// function or block a call names the holder of, discharges the Escape
+/// obligation of the outer level of the argument, and the non-null result
+/// of such a callee is no Null obligation of the call any more
+/// (Mechanism::UncheckedAnnotation).
+constexpr unsigned UnsafetyScoreAnalysisVersion = 11;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {
@@ -464,16 +479,20 @@ struct UnsafetyScoreReport {
     uint64_t Obligations = 0;
     uint64_t Penalty = 0;
   };
-  /// An annotation the analysis trusts only if a warning checks it, or an
-  /// owner class, trusted unchecked (see Checked annotations in
-  /// UnsafetyScore.h).
+  /// An annotation the analysis trusts only if a warning checks it, an
+  /// owner class, trusted unchecked, or an annotation of code outside the
+  /// link unit, trusted unchecked (see Checked annotations and Annotations
+  /// outside the link unit in UnsafetyScore.h).
   struct Annotation {
-    /// "noescape", or "owner" for an owner class.
+    /// "noescape", "nonnull" (`_Nonnull` or `returns_nonnull` on a result,
+    /// outside the link unit only), or "owner" for an owner class.
     std::string Kind;
     /// The readable name of the function (with its file if it has internal
-    /// linkage) or of the owner class.
+    /// linkage), of the owner class, or of the declaration outside the link
+    /// unit trusted (a function, or what holds a pointer to a function).
     std::string Name;
-    /// The parameter annotated, if any.
+    /// The parameter annotated, if any (not for a declaration outside the
+    /// link unit, whose parameters are credited together).
     std::optional<unsigned> Param;
     /// Where it is declared (relative to the root).
     std::string File;
@@ -481,9 +500,15 @@ struct UnsafetyScoreReport {
     unsigned Column = 0;
     /// Whether its credit is given.
     bool Trusted = false;
-    /// How the warning fared (toString(AnnotationCheck)), or "unchecked" for
-    /// an owner class.
+    /// How the warning fared (toString(AnnotationCheck)), "unchecked" for
+    /// an owner class, or, for an annotation of code outside the link unit,
+    /// "outside-link-unit" (a function the link unit does not define) or
+    /// "callee-unknown" (the type of a pointer to a function or block).
     std::string Check;
+    /// For an annotation outside the link unit: the obligations outside
+    /// excluded files it discharges, and what they would cost otherwise.
+    uint64_t Obligations = 0;
+    uint64_t Credit = 0;
   };
   struct Change {
     uint64_t Before = 0;

@@ -27,8 +27,9 @@
 
 // The indirect call passing a struct with two pointer fields: two Lifetime,
 // two Bounds and two Escape obligations; the one through a `noescape`
-// parameter: one Lifetime, one Bounds and one Escape obligation (nothing
-// checks `noescape` in the type of a callee). Storing an unknown
+// parameter: one Lifetime and one Bounds obligation, its Escape obligation
+// trusting the type of `keep` (an annotation outside the link unit, listed).
+// Storing an unknown
 // pointer in a global, and a closure capturing one in a global
 // `std::function`: one Escape obligation each. Storing the address of a
 // static variable is discharged; returning a pointer is no escape. Storing
@@ -38,13 +39,16 @@
 // SAME:      by category (penalty, and obligations by outcome):
 // SAME-NEXT:   bounds                                          3.000  (3 unsafe)
 // SAME-NEXT:     unsafe                                  3
-// SAME-NEXT:   escape                                          6.000  (6 unsafe)
+// SAME-NEXT:   escape                                          5.000  (5 unsafe)
 // SAME-NEXT:     discharged:{{own|static}}-storage{{ +}}1  credit 1.000
-// SAME:          unsafe                                  6
+// SAME:          discharged:unchecked-annotation{{ +}}1  credit 1.000
+// SAME:          unsafe                                  5
 // SAME-NEXT:   lifetime                                        4.000  (4 unsafe)
 // SAME-NEXT:     unsafe                                  4
 // SAME-NEXT:   null                                            1.000  (1 unsafe)
 // SAME-NEXT:     unsafe                                  1
+// SAME:      Trusted annotations
+// SAME-NEXT:   noescape keep at {{.*}}decls.h:5:15: unchecked (callee unknown), 1.000 points (1 obligation)
 
 //--- sys/functional
 namespace std {

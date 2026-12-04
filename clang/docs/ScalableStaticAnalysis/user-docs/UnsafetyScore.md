@@ -154,6 +154,8 @@ the report fails: the `prefix` is probably wrong.
   function itself. `--top` sets how many files and functions are ranked.
 - **Allowlist**, **Owner invariants (trusted)**, **Trusted annotations** and
   **Untrusted annotations (credit withdrawn)**: the review surface for trust.
+  Annotations of code outside the link unit, trusted unchecked, are listed
+  among the trusted ones with what they discharge.
 - **Excluded**: what `exclude` removed.
 - **Warnings**: configuration patterns that match nothing, differing system
   root sets, unexpected roots, and deprecated configuration keys.

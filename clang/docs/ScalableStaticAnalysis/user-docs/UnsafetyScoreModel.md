@@ -172,6 +172,7 @@ give the conditions.
 | `static-storage` | discharged | lifetime and escape (outer level) |
 | `own-storage` | discharged | `into` exports |
 | `owner-invariant` | discharged | null and lifetime |
+| `unchecked-annotation` | discharged | escape (outer level of an argument) and null (a call's result) |
 | `webkit-ref-counted` | discharged, conditional | lifetime |
 | `webkit-checked` | trapped, conditional | lifetime |
 | `sanitizer` | trapped | null, bounds, overflow, div-by-zero, shift, conversion, nullability conversions |
@@ -195,6 +196,9 @@ give the conditions.
 - `owner-invariant`: the pointer is a field of `this` in an owner class (see
   [Owner invariants](#owner-invariants)). The class is trusted, and the report
   lists it.
+- `unchecked-annotation`: an annotation of code outside the link unit, which
+  nothing can check, is trusted (see [Annotations](#annotations)). The report
+  lists each declaration trusted with its credit.
 - `webkit-ref-counted` and `webkit-checked`: the WebKit SaferCpp rules for
   ref-counted objects and for `CheckedPtr`-capable objects. They count only
   where the configuration puts the family in force.
@@ -247,10 +251,11 @@ moving code into a helper does not hide it.
   call of the function is charged instead, unless the call decides it for its
   argument. When the analysis is unsure, it exports rather than charging once.
 
-A function exports an obligation only for a parameter that can carry it: an
-object pointer, a reference, a class or union, a member pointer, or an integer
-at least as wide as a pointer. Obligations that depend only on other
-parameters (`bool`, `int`, `double`, function pointers) stay in the body.
+A function exports an obligation only for a parameter that can carry it: a
+pointer of any kind (to an object, a function or a member, or a block), a
+reference, a class or union, or an integer or enumeration at least as wide as
+a pointer. Obligations that depend only on other parameters (`bool`, `int`,
+`double`, `float`) stay in the body.
 
 ### Export kinds
 
@@ -325,16 +330,26 @@ calls.
   the Escape obligation. A null pointer constant passes nothing. These are
   ordinary obligations: the outer level can be decided (static storage, the
   lifetime analysis, WebKit rules), and they are exported if the argument
-  depends on a parameter. A `noescape` in the callee's prototype is **not**
-  trusted.
+  depends on a parameter. A `noescape` in the callee's type decides the Escape
+  obligation of the outer level of its argument (`unchecked-annotation`) when
+  the call names the variable, parameter or field holding the pointer
+  (through `*` and `.*`); a call through another expression (a call result,
+  an array element) gets no credit.
 - **Unresolved calls** are direct calls of a non-system function that the link
   unit does not define, and virtual calls whose family has no definition.
   They are charged like indirect calls, without the base weight for direct
-  calls. The translation unit records these obligations conditionally
+  calls. A `noescape` on a parameter of the declaration the call names decides
+  the Escape obligation of the outer level of its argument. The translation
+  unit records these obligations conditionally
   (`if_unresolved`). The whole-program step charges them only if no reachable
-  function is defined in the link unit; otherwise the callee's exports apply.
+  function is defined in the link unit; otherwise the callee's exports apply,
+  and its own `noescape` gives credit only if checked (see
+  [Annotations](#annotations)).
   A `_Nonnull` or `returns_nonnull` result of such a callee (or of an indirect
-  call whose function type declares it) is one Null obligation at the call.
+  call whose function type declares it) is one Null obligation at the call,
+  since no return of the callee converting to it is charged. It is decided by
+  trusting the declaration (`unchecked-annotation`), except for an indirect
+  call that names nothing holding the pointer.
 - A cast or union read inside an unknown callee belongs to the callee. It is
   not charged at the call.
 
@@ -403,8 +418,8 @@ conditionally (`if_unresolved`), so they are never charged twice.
 
 ### Annotations
 
-- **Checked annotations.** `noescape` on a parameter of a definition gives
-  credit only if all of the following hold:
+- **Checked annotations.** `noescape` on a parameter of a definition in the
+  link unit gives credit only if all of the following hold:
   - `-Wlifetime-safety-noescape` is enabled at the declaration;
   - the analysis ran on the definition and reported nothing;
   - the score itself sees no definite escape of the parameter.
@@ -415,9 +430,50 @@ conditionally (`if_unresolved`), so they are never charged twice.
   that forward it) instead of at its callers. Unchecked or violated
   annotations are listed as untrusted (`fired`, `violated`, `disabled`,
   `not-analyzed`), and their escapes stay exported.
+- **Outside the link unit.** An annotation of code that the link unit does not
+  have cannot be checked. Since the score is an estimate, it is trusted, and
+  every such annotation is listed as trusted, with the declaration, its
+  location, the annotation kind and the obligations and points it discharges,
+  aggregated per declaration and kind. Code outside the link unit is a
+  function the link unit
+  does not define (the declaration the call names), a virtual call none of
+  whose overriders it defines (the method the call names), and what a pointer
+  to a function, a member function or a block may point to (the variable,
+  parameter or field holding the pointer that the call names; there is no
+  credit for a call through any other expression). Functions are listed as
+  `outside-link-unit` ("unchecked (outside the link unit)" in text), what
+  holds a pointer as `callee-unknown` ("unchecked (callee unknown)"). The
+  credit:
+  - `noescape` on a parameter: the Escape obligation of the outer level of the
+    argument (the pointer itself, or the object a reference designates, not
+    what it points to), unless static storage already decides it;
+  - `_Nonnull` or `returns_nonnull` on the result: the Null obligation of the
+    call.
+
+  The credit of an unresolved call applies only if the whole-program step
+  finds no definition: once the link unit defines the function, its own
+  annotations are checked annotations. `_Nonnull` parameters of such callees
+  still charge the callers' conversions, which is what they ask of callers.
+  A declaration that names another symbol (`__asm__("name")`, `alias`,
+  `weakref`, `ifunc`) gets no credit: it may reach a definition of the link
+  unit under another name, which the analysis does not match with it.
+
+  Trusting the type of a pointer to a function still leaves every function it
+  may point to charged:
+  - A function converts to a pointer whose type declares a parameter
+    `noescape` only if its own type declares it too: the types must match,
+    and an explicit cast that forces it is a Cast obligation.
+  - A function whose address is taken is charged its own escapes, at its
+    definition (its body fallback, or its body if a checked `noescape` keeps
+    them there).
+  - A function converts to a pointer whose result is `_Nonnull` only if it
+    declares the result non-null too, and then each of its returns is a
+    conversion that is charged; otherwise the conversion is one Null
+    obligation, charged once.
 - **No credit.** `lifetimebound` gives no credit. `lifetime_capture_by` is read
-  only on system functions, where it adds escapes. `noescape` gives no credit
-  in indirect-call prototypes or on functions the link unit does not define.
+  only on system functions, where it adds escapes; on a function outside the
+  link unit it would ask nothing more of the caller than the Escape
+  obligations an unresolved call already charges.
 - **Paid by conversions.** `_Nonnull`, `nonnull` and `returns_nonnull` (see
   [Nullability](#nullability)).
 - **Owner classes.** Trusted without a check, and listed in the report (see
@@ -576,6 +632,7 @@ delta against a baseline (see
 | Weights lowered | "the weights changed", attribution "weights" |
 | Owner annotations added | "Owner invariants (trusted)", "Trusted annotations" |
 | `noescape` annotations | "Trusted annotations" or "Untrusted annotations (credit withdrawn)" |
+| `noescape`, `_Nonnull` or `returns_nonnull` on declarations outside the link unit (undefined functions, function pointer types) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit; the `unchecked_annotation` credit in JSON |
 | System roots | The `system roots` line, warnings, attribution "environment" |
 | Analysis version | "the analysis changed (version N)", attribution "analysis" |
 | `#pragma clang unsafe_buffer_usage`, other warning suppressions | `suppressed:<mechanism>`: they do **not** reduce the score |
@@ -589,6 +646,12 @@ Notes:
 - **Owner annotations** (`[[gsl::Owner]]`, `SWIFT_SELF_CONTAINED`) appear in
   "Trusted annotations" as `owner ... unchecked`. The delta does not attribute
   owner credit separately: it counts as code.
+- **Annotations outside the link unit** are trusted without any check: anyone
+  can declare an external function or a function pointer type `noescape` or
+  `_Nonnull`. Each is listed per declaration, with what it discharges. The
+  delta does not attribute their credit separately: it counts as code. Defining
+  the function in the link unit replaces the trust by the checked annotation
+  of its definition.
 - **System roots** (`--ssaf-unsafety-system-root=`, a different `-isysroot` or
   resource directory). The report shows one line per distinct set of roots,
   warns about differing sets and about unexpected roots (a sysroot without
@@ -656,10 +719,12 @@ instead of estimated.
 - **Escapes** are recognized syntactically. Escapes through unions, byte
   copies in loops, and storing `Derived *` into `vector<Base *>` through
   `emplace` may be missed.
-- **Trusted without a check**: owner classes, WebKit conditional mechanisms
-  (they assume the checker run is clean outside the expectations files), and
-  hardening (decided from the system library's source as configured in that
-  translation unit).
+- **Trusted without a check**: owner classes, annotations of code outside the
+  link unit (`noescape`, and `_Nonnull` and `returns_nonnull` results, of
+  undefined functions and of function and block pointer types), WebKit
+  conditional mechanisms (they assume the checker run is clean outside the
+  expectations files), and hardening (decided from the system library's source
+  as configured in that translation unit).
 - **Not modeled at all**: iterator and reference invalidation,
   exclusivity and reentrancy, data races, and undefined behavior outside the
   categories above (for example, side-effect-free infinite loops).

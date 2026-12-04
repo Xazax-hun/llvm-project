@@ -1162,6 +1162,18 @@ public:
     Out.AddressTaken.assign(AddressTaken.begin(), AddressTaken.end());
     Out.Views.assign(Views.begin(), Views.end());
     Out.OpenNonNull.assign(OpenNonNull.begin(), OpenNonNull.end());
+    // The declarations some obligation still trusts.
+    llvm::DenseSet<EntityId> Trusted;
+    auto Note = [&](const Obligation &O) {
+      if (O.By == Mechanism::UncheckedAnnotation && O.Trusts)
+        Trusted.insert(*O.Trusts);
+    };
+    llvm::for_each(Out.Obligations, Note);
+    for (const CallSite &C : Out.Calls)
+      llvm::for_each(C.IfUnresolved, Note);
+    llvm::copy_if(
+        TrustedDeclarations, std::back_inserter(Out.TrustedDeclarations),
+        [&](const TrustedDeclaration &D) { return Trusted.contains(D.Decl); });
     if (!Out.NameFile && NameDecl)
       if (std::optional<FileLocation> L = locate(NameDecl->getLocation()))
         Out.NameFile = L->File;
@@ -1383,9 +1395,9 @@ public:
             {Site, Pointer, FullExpressionOf.lookup(Site), CallOn.lookup(Site)},
             Out.Obligations[Index]);
 
-    // What proves an obligation is preferred to trusting an owner class.
+    // What proves an obligation is preferred to trusting an annotation.
     for (size_t I = FirstObligation; I < Out.Obligations.size(); ++I)
-      if (Out.Obligations[I].By != Mechanism::OwnerInvariant)
+      if (!trustsAnnotation(Out.Obligations[I].By))
         Out.Obligations[I].Trusts.reset();
 
     exportObligations(*FD, Origins, FirstObligation);
@@ -3091,9 +3103,7 @@ private:
   /// it is the object of a member function (whose outer level, `this`, the
   /// callee neither dereferences nor indexes: as in the body of a known
   /// method, the call is charged the dereference, `p->f()`, and its bounds
-  /// are those of its type). A parameter declared `noescape` is no
-  /// different: nothing in the link unit checks the annotation of a callee
-  /// that is not known (see Checked annotations in UnsafetyScore.h).
+  /// are those of its type).
   struct ChargedArgument {
     const Expr *Arg;
     QualType ParamType;
@@ -3101,6 +3111,11 @@ private:
     /// Whether only the outer level is charged: the object a constructor
     /// constructs, whose fields hold nothing yet.
     bool OnlyOuter = false;
+    /// If the parameter is declared `noescape` by code the link unit does
+    /// not have, the declaration trusted (see Annotations outside the link
+    /// unit in UnsafetyScore.h): the escape of the outer level is decided
+    /// by it.
+    std::optional<EntityId> NoEscape = std::nullopt;
   };
 
   /// \returns how many levels of indirection the callee may reach through
@@ -3124,7 +3139,9 @@ private:
   /// callee is charged neither for its reference parameters): it may only
   /// escape. What the call knows about a pointer argument decides the
   /// Lifetime obligation of its outer level (see collect), as whether it only
-  /// points to static storage decides it and its Escape obligation.
+  /// points to static storage decides it and its Escape obligation. A
+  /// parameter declared `noescape` (ChargedArgument::NoEscape) decides the
+  /// Escape obligation of the outer level otherwise.
   void addArgumentObligations(const Expr *Call,
                               llvm::ArrayRef<ChargedArgument> Args) {
     for (const ChargedArgument &A : Args) {
@@ -3153,21 +3170,28 @@ private:
           addValueObligation(ObligationCategory::Bounds, Loc, Arg, Level,
                              Mechanism::None, /*IntoThis=*/false, Call);
         }
-        addValueObligation(ObligationCategory::Escape, Loc, Arg, Level,
-                           outlivesAnyStorage(Arg, Level)
-                               ? Mechanism::StaticStorage
-                               : Mechanism::None,
-                           /*IntoThis=*/false, Call);
+        Mechanism EscapeBy =
+            outlivesAnyStorage(Arg, Level) ? Mechanism::StaticStorage
+            : L == 0 && A.NoEscape         ? Mechanism::UncheckedAnnotation
+                                           : Mechanism::None;
+        if (addValueObligation(ObligationCategory::Escape, Loc, Arg, Level,
+                               EscapeBy, /*IntoThis=*/false, Call) &&
+            EscapeBy == Mechanism::UncheckedAnnotation)
+          Out.Obligations.back().Trusts = A.NoEscape;
       }
     }
   }
 
   /// \returns the arguments of the indirect call \p Call, whose callee may
   /// be any function, matched with the parameters of its type \p Args, and
-  /// the object of a call through a member pointer (`o` in `(o.*f)(x)`).
+  /// the object of a call through a member pointer (`o` in `(o.*f)(x)`). If
+  /// \p Proto, the type of the callee, declares a parameter `noescape`, its
+  /// annotation is trusted, as that of the declaration holding the pointer
+  /// (getCalleeHolder), if the call names one.
   llvm::SmallVector<ChargedArgument, 4>
   getIndirectArguments(const CallExpr *Call,
-                       llvm::ArrayRef<PendingArgument> Args) const {
+                       llvm::ArrayRef<PendingArgument> Args,
+                       const FunctionProtoType *Proto) {
     llvm::SmallVector<ChargedArgument, 4> Charged;
     if (const auto *BO =
             dyn_cast<BinaryOperator>(Call->getCallee()->IgnoreParenImpCasts());
@@ -3179,18 +3203,83 @@ private:
                              : Ctx.getLValueReferenceType(Object->getType()),
                          /*IsObject=*/true});
     }
-    for (const PendingArgument &Arg : Args)
-      Charged.push_back({Arg.Arg, Arg.ParamType});
+    for (const PendingArgument &Arg : Args) {
+      ChargedArgument &A = Charged.emplace_back();
+      A.Arg = Arg.Arg;
+      A.ParamType = Arg.ParamType;
+      if (Proto && Arg.Param < Proto->getNumParams() &&
+          Proto->getExtParameterInfo(Arg.Param).isNoEscape())
+        if (const DeclaratorDecl *Holder = getCalleeHolder(Call))
+          A.NoEscape = trustUnchecked(Holder, /*Holder=*/true);
+    }
     return Charged;
+  }
+
+  /// \returns the declaration holding the pointer to a function, member
+  /// function or block that the indirect call \p Call calls, if the call
+  /// names it (through `*` and `.*`): a variable, a parameter or a field.
+  static const DeclaratorDecl *getCalleeHolder(const CallExpr *Call) {
+    const Expr *E = Call->getCallee();
+    while (true) {
+      E = E->IgnoreParenImpCasts();
+      if (const auto *UO = dyn_cast<UnaryOperator>(E);
+          UO && UO->getOpcode() == UO_Deref)
+        E = UO->getSubExpr();
+      else if (const auto *BO = dyn_cast<BinaryOperator>(E);
+               BO && BO->isPtrMemOp())
+        E = BO->getRHS();
+      else
+        break;
+    }
+    const ValueDecl *D = nullptr;
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(E))
+      D = DRE->getDecl();
+    else if (const auto *ME = dyn_cast<MemberExpr>(E))
+      D = ME->getMemberDecl();
+    return isa_and_nonnull<VarDecl, FieldDecl>(D) ? cast<DeclaratorDecl>(D)
+                                                  : nullptr;
+  }
+
+  /// \returns the entity of \p D, a declaration whose annotations an
+  /// obligation trusts unchecked (Mechanism::UncheckedAnnotation), recording
+  /// where the contributor sees it (UnsafetyScoreEntitySummary::
+  /// TrustedDeclarations); none if it has no entity or no location, and then
+  /// nothing is trusted. \p Holder if \p D holds the pointer called, whose
+  /// callee is not known (TrustedDeclaration::Holder).
+  std::optional<EntityId> trustUnchecked(const NamedDecl *D, bool Holder) {
+    std::optional<FileLocation> L = locate(D->getLocation());
+    std::optional<EntityId> Id = L ? AddEntity(D) : std::nullopt;
+    if (Id)
+      TrustedDeclarations.insert(
+          {*Id, getReadableName(D), hasInternalLinkage(D),
+           DeclarationLocation{L->File, L->Line, L->Column, L->Expansion},
+           Holder});
+    return Id;
+  }
+
+  /// \returns the entity of the callee \p FD the link unit may not define,
+  /// whose annotations are trusted unchecked (trustUnchecked); none if a
+  /// declaration of it names another symbol (`__asm__("name")`, an alias, a
+  /// weak reference, an ifunc), as the code it reaches may be a definition of
+  /// the link unit under another name, which the whole-program step does not
+  /// match with it.
+  std::optional<EntityId> trustUncheckedCallee(const FunctionDecl &FD) {
+    for (const FunctionDecl *D : FD.redecls())
+      if (D->hasAttr<AsmLabelAttr>() || D->hasAttr<AliasAttr>() ||
+          D->hasAttr<WeakRefAttr>() || D->hasAttr<IFuncAttr>())
+        return std::nullopt;
+    return trustUnchecked(&FD, /*Holder=*/false);
   }
 
   /// \returns the arguments of the call or construction \p Call of
   /// \p Callee, matched with its parameters (variadic arguments with their
   /// own type), and the object of a member function, or the one a
   /// constructor constructs (whose outer level only, as its fields hold
-  /// nothing yet).
+  /// nothing yet). A parameter \p Callee declares `noescape` is trusted
+  /// unchecked (trustUncheckedCallee): the call is only charged if the link
+  /// unit does not define the callee.
   llvm::SmallVector<ChargedArgument, 4>
-  getUnresolvedArguments(const Expr *Call, const FunctionDecl &Callee) const {
+  getUnresolvedArguments(const Expr *Call, const FunctionDecl &Callee) {
     llvm::SmallVector<ChargedArgument, 4> Charged;
     if (isa<CXXConstructExpr>(Call))
       Charged.push_back({Call, Ctx.getLValueReferenceType(Call->getType()),
@@ -3207,10 +3296,12 @@ private:
                            /*IsObject=*/true});
         continue;
       }
-      if (const ParmVarDecl *Param = lifetimes::getParamForArg(Callee, I))
-        Charged.push_back({Arg, Param->getType()});
-      else
-        Charged.push_back({Arg, Arg->getType()});
+      const ParmVarDecl *Param = lifetimes::getParamForArg(Callee, I);
+      ChargedArgument &A = Charged.emplace_back();
+      A.Arg = Arg;
+      A.ParamType = Param ? Param->getType() : Arg->getType();
+      if (Param && Param->hasAttr<NoEscapeAttr>())
+        A.NoEscape = trustUncheckedCallee(Callee);
     }
     return Charged;
   }
@@ -4845,23 +4936,34 @@ private:
     }
 
     llvm::SmallVector<ChargedArgument, 4> Charged;
-    bool NonNullResult = false;
+    // The declaration of a callee the link unit may not define whose result
+    // it declares non-null.
+    const FunctionDecl *NonNullResult = nullptr;
     if (Kind == CallKind::Indirect) {
       if (!isa<BlockExpr>(
               Call->getCallee()->IgnoreParenImpCasts()->IgnoreImplicit())) {
-        Charged = getIndirectArguments(
-            Call, Signature ? getArguments(Call, *Signature)
-                            : getPendingIndirectArguments(Call));
+        Charged =
+            Signature
+                ? getIndirectArguments(Call, getArguments(Call, *Signature),
+                                       nullptr)
+                : getIndirectArguments(Call, getPendingIndirectArguments(Call),
+                                       getCalleePrototype(Call));
         // No return of the callee converts to the non-null result its type
-        // declares: the call is charged it. (A type-erased callable's result
-        // is only `_Nonnull` by instantiating a system template, which is
-        // not trusted.)
-        if (!Signature && declaresNonNullResult(Call))
-          add(ObligationCategory::Null, Loc);
+        // declares: the call is charged it, unless it names the declaration
+        // holding the pointer, whose annotation is then trusted. (A
+        // type-erased callable's result is only `_Nonnull` by instantiating
+        // a system template, which is not trusted.)
+        if (!Signature && declaresNonNullResult(Call)) {
+          const DeclaratorDecl *Holder = getCalleeHolder(Call);
+          addTrustedNonNullResult(
+              Loc,
+              Holder ? trustUnchecked(Holder, /*Holder=*/true) : std::nullopt);
+        }
       }
     } else if (!IsSystem && mayBeUnresolved(*Callee)) {
       Charged = getUnresolvedArguments(Call, *Signature);
-      NonNullResult = declaresNonNullResult(Call, Signature);
+      if (declaresNonNullResult(Call, Signature))
+        NonNullResult = Signature;
     }
     // A call of a function that exports nothing, and may do nothing with its
     // arguments that is charged, does not matter.
@@ -4885,6 +4987,17 @@ private:
     }
     addCallSiteWithArguments(Kind, Callee, Loc, Contract, std::move(Pending),
                              Charged, Library, NonNullResult);
+  }
+
+  /// Adds the Null obligation, at \p Loc, of the result of a call that a
+  /// declaration of code the link unit does not have says is non-null:
+  /// decided by trusting it if it is \p Trusted (see Annotations outside the
+  /// link unit in UnsafetyScore.h), unsafe otherwise.
+  void addTrustedNonNullResult(SourceLocation Loc,
+                               std::optional<EntityId> Trusted) {
+    if (add(ObligationCategory::Null, Loc,
+            Trusted ? Mechanism::UncheckedAnnotation : Mechanism::None))
+      Out.Obligations.back().Trusts = Trusted;
   }
 
   /// \returns whether the type of what \p Call calls, or its declaration
@@ -4921,16 +5034,17 @@ private:
   /// \p Library the model of the library charged at the call of a system
   /// function the link unit may define (see addCall). Unless the call is
   /// recorded, those stay the contributor's. If \p NonNullResult, the
-  /// result of the call, which its declaration says is non-null, is also
-  /// one Null obligation charged only if no definition converting what it
-  /// returns is in the link unit.
+  /// declaration of the callee says that the result of the call is
+  /// non-null: one Null obligation, which only applies if no definition
+  /// converting what it returns is in the link unit, trusting the
+  /// declaration (addTrustedNonNullResult).
   void addCallSiteWithArguments(CallKind Kind, const FunctionDecl *Callee,
                                 SourceLocation Loc,
                                 std::optional<unsigned> Contract,
                                 PendingCall Pending,
                                 llvm::ArrayRef<ChargedArgument> Charged,
                                 std::pair<size_t, size_t> Library = {0, 0},
-                                bool NonNullResult = false) {
+                                const FunctionDecl *NonNullResult = nullptr) {
     assert((Charged.empty() || Library.first == Library.second) &&
            "a system function is charged what the library model says");
     const Expr *Call = Pending.Call;
@@ -4952,7 +5066,7 @@ private:
     InUnresolved = true;
     addArgumentObligations(Call, Charged);
     if (NonNullResult)
-      add(ObligationCategory::Null, Loc);
+      addTrustedNonNullResult(Loc, trustUncheckedCallee(*NonNullResult));
     InUnresolved = Saved;
     Recorded.UnresolvedEnd = Out.Obligations.size();
   }
@@ -5502,6 +5616,9 @@ private:
   std::set<NullabilityView> Views;
   /// See UnsafetyScoreEntitySummary::OpenNonNull.
   std::set<DeclarationLocation> OpenNonNull;
+  /// See UnsafetyScoreEntitySummary::TrustedDeclarations: those trusted,
+  /// some of which no obligation kept may trust (see finish).
+  std::set<TrustedDeclaration> TrustedDeclarations;
   /// The declarations (canonical) whose view noteView recorded.
   llvm::DenseSet<const NamedDecl *> Viewed;
   /// The classes whose fields noteRecordViews recorded.

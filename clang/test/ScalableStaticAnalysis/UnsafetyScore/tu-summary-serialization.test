@@ -31,6 +31,11 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-annotations.json --pretty -o %t/tu-summary-annotations.json
 // RUN: diff %S/Inputs/tu-summary-annotations.json %t/tu-summary-annotations.json
 
+// An obligation trusting an annotation outside the link unit, and the
+// declaration it trusts.
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-trusted-declarations.json --pretty -o %t/tu-summary-trusted-declarations.json
+// RUN: diff %S/Inputs/tu-summary-trusted-declarations.json %t/tu-summary-trusted-declarations.json
+
 // Obligations are written as runs, whatever their order: those of each
 // category at one location with consecutive ordinals and the same verdict
 // (the levels of indirection of an argument), joined across categories with
@@ -138,7 +143,11 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-trusts-without-owner-invariant.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-TRUSTS-WITHOUT-OWNER
-// CHECK-TRUSTS-WITHOUT-OWNER: but expected an entity id at key 'trusts', with 'by' being 'owner-invariant'
+// CHECK-TRUSTS-WITHOUT-OWNER: but expected an entity id at key 'trusts', with 'by' being 'owner-invariant' or 'unchecked-annotation'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-unchecked-annotation-lifetime.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-UNCHECKED-LIFETIME
+// CHECK-UNCHECKED-LIFETIME: but expected a null or escape obligation with a key 'trusts', with 'by' being 'unchecked-annotation'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-view-empty-shape.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-VIEW-EMPTY-SHAPE
