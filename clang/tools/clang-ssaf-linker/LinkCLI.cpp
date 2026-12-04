@@ -94,12 +94,13 @@ namespace clang::ssaf {
 
 void LinkCLI::run(llvm::TimerGroup &TG, llvm::ArrayRef<std::string> InputPaths,
                   llvm::StringRef OutputPath, llvm::StringRef TargetTriple,
-                  bool Verbose, bool Time) {
+                  bool Verbose, bool Time, bool Pretty) {
   this->InputPaths = InputPaths;
   this->OutputPath = OutputPath;
   this->TargetTriple = TargetTriple;
   this->Verbose = Verbose;
   this->Time = Time;
+  this->Pretty = Pretty;
 
   llvm::Timer TValidate("validate", "Validate Input", TG);
   llvm::Timer TRead("read", "Read Artifacts", TG);
@@ -129,7 +130,7 @@ void LinkCLI::validate(unsigned Level, llvm::Timer &TValidate) {
 
   llvm::TimeRegion _(Time ? &TValidate : nullptr);
 
-  OutputFile = FormatFile::fromOutputPath(OutputPath);
+  OutputFile = FormatFile::fromOutputPath(OutputPath, Pretty);
   LinkUnitName = path::stem(OutputFile.Path).str();
   info(Verbose, Level + 1, "Validated output path '{0}'.", OutputFile.Path);
 

@@ -120,7 +120,7 @@ FormatFile fromPath(llvm::StringRef Path) {
     fail(ErrorMessages::CannotValidatePath, Path, BadExtension);
   }
 
-  return {Path.str(), Format};
+  return {Path.str(), Format, nullptr};
 }
 
 } // namespace
@@ -205,7 +205,8 @@ clang::ssaf::FormatFile::fromInputPath(llvm::StringRef Path) {
 }
 
 clang::ssaf::FormatFile
-clang::ssaf::FormatFile::fromOutputPath(llvm::StringRef Path) {
+clang::ssaf::FormatFile::fromOutputPath(llvm::StringRef Path,
+                                        bool PrettyPrint) {
   if (fs::exists(Path)) {
     fail(ErrorMessages::CannotValidatePath, Path,
          ErrorMessages::FileAlreadyExists);
@@ -224,5 +225,12 @@ clang::ssaf::FormatFile::fromOutputPath(llvm::StringRef Path) {
          ErrorMessages::OutputDirectoryNotWritable);
   }
 
-  return fromPath(Path);
+  // fromPath validates the extension; the output gets its own instance.
+  FormatFile Output = fromPath(Path);
+  Output.OwnedFormat = makeFormat(path::extension(Path).drop_front());
+  assert(Output.OwnedFormat &&
+         "makeFormat must return non-null for a registered extension");
+  Output.OwnedFormat->setPrettyPrint(PrettyPrint);
+  Output.Format = Output.OwnedFormat.get();
+  return Output;
 }

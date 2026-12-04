@@ -49,6 +49,7 @@ public:
     llvm::StringRef TargetTriple;
     bool Verbose = false;
     bool Time = false;
+    bool Pretty = false;
   };
 
   /// Orchestrator: validate → bundle → write. Non-recoverable errors call

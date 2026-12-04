@@ -121,12 +121,12 @@
 // Round-trip tests
 // ============================================================================
 
-// RUN: %clang-ssaf-format-with-plugin --type wpa %S/Inputs/rt-empty.json -o %t/rt-empty.json
+// RUN: %clang-ssaf-format-with-plugin --type wpa %S/Inputs/rt-empty.json --pretty -o %t/rt-empty.json
 // RUN: diff %S/Inputs/rt-empty.json %t/rt-empty.json
 
-// RUN: %clang-ssaf-format-with-plugin --type wpa %S/Inputs/rt-multiple-results.json -o %t/rt-multiple-results.json
+// RUN: %clang-ssaf-format-with-plugin --type wpa %S/Inputs/rt-multiple-results.json --pretty -o %t/rt-multiple-results.json
 // RUN: diff %S/Inputs/rt-multiple-results.json %t/rt-multiple-results.json
 
 // All three analysis result types with multiple entity IDs.
-// RUN: %clang-ssaf-format-with-plugin --type wpa %S/Inputs/rt-all-results.json -o %t/rt-all-results.json
+// RUN: %clang-ssaf-format-with-plugin --type wpa %S/Inputs/rt-all-results.json --pretty -o %t/rt-all-results.json
 // RUN: diff %S/Inputs/rt-all-results.json %t/rt-all-results.json

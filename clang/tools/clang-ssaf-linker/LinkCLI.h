@@ -42,7 +42,7 @@ public:
   /// process.
   void run(llvm::TimerGroup &TG, llvm::ArrayRef<std::string> InputPaths,
            llvm::StringRef OutputPath, llvm::StringRef TargetTriple,
-           bool Verbose, bool Time);
+           bool Verbose, bool Time, bool Pretty);
 
 private:
   /// Validates the output path and every input path, derives the link unit
@@ -95,6 +95,7 @@ private:
   llvm::StringRef TargetTriple;
   bool Verbose = false;
   bool Time = false;
+  bool Pretty = false;
 
   // State populated during validate() and consumed by later phases.
   FormatFile OutputFile;

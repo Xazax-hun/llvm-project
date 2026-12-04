@@ -7,32 +7,36 @@
 //  RUN:   --ssaf-extract-summaries=PointerFlow \
 //  RUN:   --ssaf-compilation-unit-id=test-cu \
 //  RUN:   --ssaf-tu-summary-file=%t/pf.default.json
+//  RUN: clang-ssaf-format --encoding --pretty %t/pf.default.json -o %t/pf.default.pretty.json
 //  RUN: %clang_cc1 -fsyntax-only %t/local.cpp \
 //  RUN:   --ssaf-extract-summaries=PointerFlow \
 //  RUN:   --ssaf-include-local-entities \
 //  RUN:   --ssaf-compilation-unit-id=test-cu \
 //  RUN:   --ssaf-tu-summary-file=%t/pf.with_locals.json
+//  RUN: clang-ssaf-format --encoding --pretty %t/pf.with_locals.json -o %t/pf.with_locals.pretty.json
 
 // With the flag, summary_data must gain one additional entity_id entry for
 // the local pointer.
-// RUN: cat %t/pf.default.json     | grep '"entity_id":' | count 2
-// RUN: cat %t/pf.with_locals.json | grep '"entity_id":' | count 3
+// RUN: cat %t/pf.default.pretty.json     | grep '"entity_id":' | count 2
+// RUN: cat %t/pf.with_locals.pretty.json | grep '"entity_id":' | count 3
 
 // UnsafeBufferUsage:
 //  RUN: %clang_cc1 -fsyntax-only %t/local.cpp \
 //  RUN:   --ssaf-extract-summaries=UnsafeBufferUsage \
 //  RUN:   --ssaf-compilation-unit-id=test-cu \
 //  RUN:   --ssaf-tu-summary-file=%t/ubu.default.json
+//  RUN: clang-ssaf-format --encoding --pretty %t/ubu.default.json -o %t/ubu.default.pretty.json
 //  RUN: %clang_cc1 -fsyntax-only %t/local.cpp \
 //  RUN:   --ssaf-extract-summaries=UnsafeBufferUsage \
 //  RUN:   --ssaf-include-local-entities \
 //  RUN:   --ssaf-compilation-unit-id=test-cu \
 //  RUN:   --ssaf-tu-summary-file=%t/ubu.with_locals.json
+//  RUN: clang-ssaf-format --encoding --pretty %t/ubu.with_locals.json -o %t/ubu.with_locals.pretty.json
 
 // The unsafe subscript happens inside the local var's initializer scope so its
 // own summary is emitted under the flag.
-// RUN: cat %t/ubu.default.json     | grep '"entity_id":' | count 1
-// RUN: cat %t/ubu.with_locals.json | grep '"entity_id":' | count 2
+// RUN: cat %t/ubu.default.pretty.json     | grep '"entity_id":' | count 1
+// RUN: cat %t/ubu.with_locals.pretty.json | grep '"entity_id":' | count 2
 
 //--- local.cpp
 // Two externally visible entities: 'g_in', 'g_arr'.

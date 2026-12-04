@@ -162,29 +162,37 @@ JSONFormat::readLUSummaryFromObject(const Object &RootObject) {
 
 llvm::Error JSONFormat::writeLUSummary(const LUSummary &S,
                                        llvm::StringRef Path) {
-  Object RootObject;
+  auto Emit = [&](OStream &J) -> llvm::Error {
+    J.objectBegin();
 
-  RootObject[JSONTypeKey] = JSONTypeValueLUSummary;
+    J.attributeBegin("data");
+    llvm::Error Err = summaryDataMapToJSON(J, getData(S));
+    J.attributeEnd();
+    if (Err) {
+      J.objectEnd();
+      return Err;
+    }
 
-  RootObject["target_triple"] =
-      llvm::Triple::normalize(getTargetTriple(S).str());
+    J.attributeBegin("id_table");
+    luEntityIdTableToJSON(J, getIdTable(S));
+    J.attributeEnd();
 
-  RootObject["lu_namespace"] = nestedBuildNamespaceToJSON(getLUNamespace(S));
+    J.attributeBegin("linkage_table");
+    linkageTableToJSON(J, getLinkageTable(S));
+    J.attributeEnd();
 
-  RootObject["id_table"] = luEntityIdTableToJSON(getIdTable(S));
+    J.attribute("lu_namespace", nestedBuildNamespaceToJSON(getLUNamespace(S)));
 
-  RootObject["linkage_table"] = linkageTableToJSON(getLinkageTable(S));
+    J.attribute("target_triple",
+                llvm::Triple::normalize(getTargetTriple(S).str()));
 
-  auto ExpectedDataObject = summaryDataMapToJSON(getData(S));
-  if (!ExpectedDataObject) {
-    return ErrorBuilder::wrap(ExpectedDataObject.takeError())
-        .context(ErrorMessages::WritingToFile, "LUSummary", Path)
-        .build();
-  }
+    J.attribute(JSONTypeKey, JSONTypeValueLUSummary);
 
-  RootObject["data"] = std::move(*ExpectedDataObject);
+    J.objectEnd();
+    return llvm::Error::success();
+  };
 
-  if (auto Error = writeJSON(std::move(RootObject), Path)) {
+  if (auto Error = writeJSON(Path, PrettyPrint, Emit)) {
     return ErrorBuilder::wrap(std::move(Error))
         .context(ErrorMessages::WritingToFile, "LUSummary", Path)
         .build();

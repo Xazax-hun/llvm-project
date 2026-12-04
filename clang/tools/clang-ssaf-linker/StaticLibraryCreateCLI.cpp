@@ -80,7 +80,7 @@ void StaticLibraryCreateCLI::validate(llvm::TimerGroup &TG) {
   llvm::Timer TValidate("validate", "Validate Input", TG);
   llvm::TimeRegion _(Cfg.Time ? &TValidate : nullptr);
 
-  OutputFile = FormatFile::fromOutputPath(Cfg.OutputPath);
+  OutputFile = FormatFile::fromOutputPath(Cfg.OutputPath, Cfg.Pretty);
   info(2, "Validated output path '{0}'.", OutputFile.Path);
 
   if (Cfg.InputPaths.empty()) {

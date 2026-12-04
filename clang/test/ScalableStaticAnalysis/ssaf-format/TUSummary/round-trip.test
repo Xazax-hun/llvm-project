@@ -10,42 +10,58 @@
 // Round-Trip Tests
 // ============================================================================
 
-// RUN: clang-ssaf-format --type tu %S/Inputs/rt-empty.json -o %t/rt-empty.json
+// RUN: clang-ssaf-format --type tu %S/Inputs/rt-empty.json --pretty -o %t/rt-empty.json
 // RUN: diff %S/Inputs/rt-empty.json %t/rt-empty.json
-// RUN: clang-ssaf-format --type tu --encoding %S/Inputs/rt-empty.json -o %t/rt-empty-enc.json
+// RUN: clang-ssaf-format --type tu --encoding %S/Inputs/rt-empty.json --pretty -o %t/rt-empty-enc.json
 // RUN: diff %S/Inputs/rt-empty.json %t/rt-empty-enc.json
 
-// RUN: %clang-ssaf-format-with-plugin --type tu %S/Inputs/rt-two-summary-types.json -o %t/rt-two-summary-types.json
+// RUN: %clang-ssaf-format-with-plugin --type tu %S/Inputs/rt-two-summary-types.json --pretty -o %t/rt-two-summary-types.json
 // RUN: diff %S/Inputs/rt-two-summary-types.json %t/rt-two-summary-types.json
-// RUN: %clang-ssaf-format-with-plugin --type tu --encoding %S/Inputs/rt-two-summary-types.json -o %t/rt-two-summary-types-enc.json
+// RUN: %clang-ssaf-format-with-plugin --type tu --encoding %S/Inputs/rt-two-summary-types.json --pretty -o %t/rt-two-summary-types-enc.json
 // RUN: diff %S/Inputs/rt-two-summary-types.json %t/rt-two-summary-types-enc.json
 
-// RUN: clang-ssaf-format --type tu %S/Inputs/rt-link-unit.json -o %t/rt-link-unit.json
+// RUN: clang-ssaf-format --type tu %S/Inputs/rt-link-unit.json --pretty -o %t/rt-link-unit.json
 // RUN: diff %S/Inputs/rt-link-unit.json %t/rt-link-unit.json
-// RUN: clang-ssaf-format --type tu --encoding %S/Inputs/rt-link-unit.json -o %t/rt-link-unit-enc.json
+// RUN: clang-ssaf-format --type tu --encoding %S/Inputs/rt-link-unit.json --pretty -o %t/rt-link-unit-enc.json
 // RUN: diff %S/Inputs/rt-link-unit.json %t/rt-link-unit-enc.json
 
-// RUN: %clang-ssaf-format-with-plugin --type tu %S/Inputs/rt-empty-data-entry.json -o %t/rt-empty-data-entry.json
+// RUN: %clang-ssaf-format-with-plugin --type tu %S/Inputs/rt-empty-data-entry.json --pretty -o %t/rt-empty-data-entry.json
 // RUN: diff %S/Inputs/rt-empty-data-entry.json %t/rt-empty-data-entry.json
-// RUN: %clang-ssaf-format-with-plugin --type tu --encoding %S/Inputs/rt-empty-data-entry.json -o %t/rt-empty-data-entry-enc.json
+// RUN: %clang-ssaf-format-with-plugin --type tu --encoding %S/Inputs/rt-empty-data-entry.json --pretty -o %t/rt-empty-data-entry-enc.json
 // RUN: diff %S/Inputs/rt-empty-data-entry.json %t/rt-empty-data-entry-enc.json
 
-// RUN: clang-ssaf-format --type tu %S/Inputs/rt-linkage-none.json -o %t/rt-linkage-none.json
+// RUN: clang-ssaf-format --type tu %S/Inputs/rt-linkage-none.json --pretty -o %t/rt-linkage-none.json
 // RUN: diff %S/Inputs/rt-linkage-none.json %t/rt-linkage-none.json
-// RUN: clang-ssaf-format --type tu --encoding %S/Inputs/rt-linkage-none.json -o %t/rt-linkage-none-enc.json
+// RUN: clang-ssaf-format --type tu --encoding %S/Inputs/rt-linkage-none.json --pretty -o %t/rt-linkage-none-enc.json
 // RUN: diff %S/Inputs/rt-linkage-none.json %t/rt-linkage-none-enc.json
 
-// RUN: clang-ssaf-format --type tu %S/Inputs/rt-linkage-internal.json -o %t/rt-linkage-internal.json
+// RUN: clang-ssaf-format --type tu %S/Inputs/rt-linkage-internal.json --pretty -o %t/rt-linkage-internal.json
 // RUN: diff %S/Inputs/rt-linkage-internal.json %t/rt-linkage-internal.json
-// RUN: clang-ssaf-format --type tu --encoding %S/Inputs/rt-linkage-internal.json -o %t/rt-linkage-internal-enc.json
+// RUN: clang-ssaf-format --type tu --encoding %S/Inputs/rt-linkage-internal.json --pretty -o %t/rt-linkage-internal-enc.json
 // RUN: diff %S/Inputs/rt-linkage-internal.json %t/rt-linkage-internal-enc.json
 
-// RUN: clang-ssaf-format --type tu %S/Inputs/rt-linkage-external.json -o %t/rt-linkage-external.json
+// RUN: clang-ssaf-format --type tu %S/Inputs/rt-linkage-external.json --pretty -o %t/rt-linkage-external.json
 // RUN: diff %S/Inputs/rt-linkage-external.json %t/rt-linkage-external.json
-// RUN: clang-ssaf-format --type tu --encoding %S/Inputs/rt-linkage-external.json -o %t/rt-linkage-external-enc.json
+// RUN: clang-ssaf-format --type tu --encoding %S/Inputs/rt-linkage-external.json --pretty -o %t/rt-linkage-external-enc.json
 // RUN: diff %S/Inputs/rt-linkage-external.json %t/rt-linkage-external-enc.json
 
-// RUN: clang-ssaf-format --type tu %S/Inputs/rt-linkage-multiple.json -o %t/rt-linkage-multiple.json
+// RUN: clang-ssaf-format --type tu %S/Inputs/rt-linkage-multiple.json --pretty -o %t/rt-linkage-multiple.json
 // RUN: diff %S/Inputs/rt-linkage-multiple.json %t/rt-linkage-multiple.json
-// RUN: clang-ssaf-format --type tu --encoding %S/Inputs/rt-linkage-multiple.json -o %t/rt-linkage-multiple-enc.json
+// RUN: clang-ssaf-format --type tu --encoding %S/Inputs/rt-linkage-multiple.json --pretty -o %t/rt-linkage-multiple-enc.json
 // RUN: diff %S/Inputs/rt-linkage-multiple.json %t/rt-linkage-multiple-enc.json
+
+// ============================================================================
+// Output Layout
+// ============================================================================
+
+// Without --pretty the output is compact: one line. Formatting the compact
+// file again with --pretty reproduces the indented input.
+// RUN: clang-ssaf-format --type tu %S/Inputs/rt-linkage-multiple.json -o %t/compact.json
+// RUN: count 1 < %t/compact.json
+// RUN: clang-ssaf-format --type tu %t/compact.json --pretty -o %t/compact-pretty.json
+// RUN: diff %S/Inputs/rt-linkage-multiple.json %t/compact-pretty.json
+
+// RUN: %clang-ssaf-format-with-plugin --type tu --encoding %S/Inputs/rt-two-summary-types.json -o %t/compact-enc.json
+// RUN: count 1 < %t/compact-enc.json
+// RUN: %clang-ssaf-format-with-plugin --type tu --encoding %t/compact-enc.json --pretty -o %t/compact-enc-pretty.json
+// RUN: diff %S/Inputs/rt-two-summary-types.json %t/compact-enc-pretty.json

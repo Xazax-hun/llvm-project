@@ -102,17 +102,20 @@ JSONFormat::analysisResultMapFromJSON(const Array &ResultsArray) const {
   return std::move(Results);
 }
 
-llvm::Expected<Array> JSONFormat::analysisResultMapToJSON(
+llvm::Error JSONFormat::analysisResultMapToJSON(
+    OStream &J,
     const std::map<AnalysisName, std::unique_ptr<AnalysisResult>> &Data) const {
-  Array Results;
+  J.arrayBegin();
   for (const auto &[Name, Result] : Data) {
     auto ExpectedEntry = analysisResultMapEntryToJSON(Name, Result);
     if (!ExpectedEntry) {
+      J.arrayEnd();
       return ExpectedEntry.takeError();
     }
-    Results.push_back(std::move(*ExpectedEntry));
+    J.value(std::move(*ExpectedEntry));
   }
-  return Results;
+  J.arrayEnd();
+  return llvm::Error::success();
 }
 
 //----------------------------------------------------------------------------
@@ -199,22 +202,28 @@ JSONFormat::readWPASuiteFromObject(const Object &RootObject) {
 
 llvm::Error JSONFormat::writeWPASuite(const WPASuite &Suite,
                                       llvm::StringRef Path) {
-  Object RootObject;
+  auto Emit = [&](OStream &J) -> llvm::Error {
+    J.objectBegin();
 
-  RootObject[JSONTypeKey] = JSONTypeValueWPASuite;
+    J.attributeBegin("id_table");
+    luEntityIdTableToJSON(J, getIdTable(Suite));
+    J.attributeEnd();
 
-  RootObject["id_table"] = luEntityIdTableToJSON(getIdTable(Suite));
+    J.attributeBegin("results");
+    llvm::Error Err = analysisResultMapToJSON(J, getData(Suite));
+    J.attributeEnd();
+    if (Err) {
+      J.objectEnd();
+      return Err;
+    }
 
-  auto ExpectedResults = analysisResultMapToJSON(getData(Suite));
-  if (!ExpectedResults) {
-    return ErrorBuilder::wrap(ExpectedResults.takeError())
-        .context(ErrorMessages::WritingToFile, "WPASuite", Path)
-        .build();
-  }
+    J.attribute(JSONTypeKey, JSONTypeValueWPASuite);
 
-  RootObject["results"] = std::move(*ExpectedResults);
+    J.objectEnd();
+    return llvm::Error::success();
+  };
 
-  if (auto Error = writeJSON(std::move(RootObject), Path)) {
+  if (auto Error = writeJSON(Path, PrettyPrint, Emit)) {
     return ErrorBuilder::wrap(std::move(Error))
         .context(ErrorMessages::WritingToFile, "WPASuite", Path)
         .build();

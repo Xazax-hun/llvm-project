@@ -28,7 +28,7 @@
 // ============================================================================
 
 // RUN: %clang-ssaf-analyzer-with-plugin %S/Inputs/lu.json \
-// RUN:   -o %t/tags.json -a TagsAnalysisResult
+// RUN:   --pretty -o %t/tags.json -a TagsAnalysisResult
 // RUN: diff %S/Outputs/tags.json %t/tags.json
 
 // ============================================================================
@@ -36,7 +36,7 @@
 // ============================================================================
 
 // RUN: %clang-ssaf-analyzer-with-plugin %S/Inputs/lu.json \
-// RUN:   -o %t/pairs.json -a PairsAnalysisResult
+// RUN:   --pretty -o %t/pairs.json -a PairsAnalysisResult
 // RUN: diff %S/Outputs/pairs.json %t/pairs.json
 
 // ============================================================================
@@ -44,7 +44,7 @@
 // ============================================================================
 
 // RUN: %clang-ssaf-analyzer-with-plugin %S/Inputs/lu.json \
-// RUN:   -o %t/both.json -a TagsAnalysisResult -a PairsAnalysisResult
+// RUN:   --pretty -o %t/both.json -a TagsAnalysisResult -a PairsAnalysisResult
 // RUN: diff %S/Outputs/both.json %t/both.json
 
 // ============================================================================
@@ -52,7 +52,7 @@
 // ============================================================================
 
 // RUN: %clang-ssaf-analyzer-with-plugin %S/Inputs/lu.json \
-// RUN:   -o %t/both-rev.json -a PairsAnalysisResult -a TagsAnalysisResult
+// RUN:   --pretty -o %t/both-rev.json -a PairsAnalysisResult -a TagsAnalysisResult
 // RUN: diff %S/Outputs/both.json %t/both-rev.json
 
 // ============================================================================
@@ -60,7 +60,7 @@
 // ============================================================================
 
 // RUN: %clang-ssaf-analyzer-with-plugin %S/Inputs/lu.json \
-// RUN:   -o %t/tags-dup.json -a TagsAnalysisResult -a TagsAnalysisResult
+// RUN:   --pretty -o %t/tags-dup.json -a TagsAnalysisResult -a TagsAnalysisResult
 // RUN: diff %S/Outputs/tags.json %t/tags-dup.json
 
 // ============================================================================
@@ -68,7 +68,7 @@
 // ============================================================================
 
 // RUN: %clang-ssaf-analyzer-with-plugin %S/Inputs/lu.json \
-// RUN:   -o %t/all.json -a TagsPairsAnalysisResult
+// RUN:   --pretty -o %t/all.json -a TagsPairsAnalysisResult
 // RUN: diff %S/Outputs/all.json %t/all.json
 
 // ============================================================================
@@ -76,7 +76,7 @@
 // ============================================================================
 
 // RUN: %clang-ssaf-analyzer-with-plugin %S/Inputs/lu.json \
-// RUN:   -o %t/all-partial-dup.json -a TagsPairsAnalysisResult -a TagsAnalysisResult
+// RUN:   --pretty -o %t/all-partial-dup.json -a TagsPairsAnalysisResult -a TagsAnalysisResult
 // RUN: diff %S/Outputs/all.json %t/all-partial-dup.json
 
 // ============================================================================
@@ -84,7 +84,7 @@
 // ============================================================================
 
 // RUN: %clang-ssaf-analyzer-with-plugin %S/Inputs/lu.json \
-// RUN:   -o %t/all-full-dup.json \
+// RUN:   --pretty -o %t/all-full-dup.json \
 // RUN:   -a TagsPairsAnalysisResult -a TagsAnalysisResult -a PairsAnalysisResult
 // RUN: diff %S/Outputs/all.json %t/all-full-dup.json
 
@@ -93,7 +93,7 @@
 // ============================================================================
 
 // RUN: %clang-ssaf-analyzer-with-plugin %S/Inputs/lu.json \
-// RUN:   -o %t/all-default.json \
+// RUN:   --pretty -o %t/all-default.json \
 // RUN:   -a TagsAnalysisResult -a PairsAnalysisResult -a TagsPairsAnalysisResult
 // RUN: diff %S/Outputs/all.json %t/all-default.json
 
@@ -102,7 +102,7 @@
 // ============================================================================
 
 // RUN: %clang-ssaf-analyzer-with-plugin %S/Inputs/lu.json \
-// RUN:   -o %t/analysis-alias.json --analysis TagsAnalysisResult
+// RUN:   --pretty -o %t/analysis-alias.json --analysis TagsAnalysisResult
 // RUN: diff %S/Outputs/tags.json %t/analysis-alias.json
 
 // ============================================================================
@@ -110,7 +110,7 @@
 // ============================================================================
 
 // RUN: clang-ssaf-analyzer -l %llvmshlibdir/SSAFExamplePlugin%pluginext \
-// RUN:   %S/Inputs/lu.json -o %t/load-alias.json -a PairsAnalysisResult
+// RUN:   %S/Inputs/lu.json --pretty -o %t/load-alias.json -a PairsAnalysisResult
 // RUN: diff %S/Outputs/pairs.json %t/load-alias.json
 
 // ============================================================================
@@ -127,7 +127,7 @@
 // ============================================================================
 
 // RUN: %clang-ssaf-analyzer-with-plugin %S/Inputs/lu.json \
-// RUN:   -o %t/ignored.json -o %t/last-wins.json -a TagsAnalysisResult
+// RUN:   -o %t/ignored.json --pretty -o %t/last-wins.json -a TagsAnalysisResult
 // RUN: diff %S/Outputs/tags.json %t/last-wins.json
 
 // ============================================================================
@@ -137,5 +137,5 @@
 // RUN: %clang-ssaf-analyzer-with-plugin %S/Inputs/lu.json \
 // RUN:   -o %t/roundtrip.json -a TagsPairsAnalysisResult
 // RUN: clang-ssaf-format --type wpa --load %llvmshlibdir/SSAFExamplePlugin%pluginext \
-// RUN:   %t/roundtrip.json -o %t/roundtrip-copy.json
+// RUN:   %t/roundtrip.json --pretty -o %t/roundtrip-copy.json
 // RUN: diff %S/Outputs/all.json %t/roundtrip-copy.json

@@ -88,11 +88,12 @@ namespace clang::ssaf {
 void MultiArchCreateCLI::run(llvm::TimerGroup &TG,
                              llvm::ArrayRef<std::string> InputPaths,
                              llvm::StringRef OutputPath, bool Verbose,
-                             bool Time) {
+                             bool Time, bool Pretty) {
   this->InputPaths = InputPaths;
   this->OutputPath = OutputPath;
   this->Verbose = Verbose;
   this->Time = Time;
+  this->Pretty = Pretty;
 
   llvm::Timer TValidate("validate", "Validate Input", TG);
   llvm::Timer TRead("read", "Read Artifacts", TG);
@@ -122,7 +123,7 @@ void MultiArchCreateCLI::validate(unsigned Level, llvm::Timer &TValidate) {
 
   llvm::TimeRegion _(Time ? &TValidate : nullptr);
 
-  OutputFile = FormatFile::fromOutputPath(OutputPath);
+  OutputFile = FormatFile::fromOutputPath(OutputPath, Pretty);
   info(Verbose, Level + 1, "Validated output path '{0}'.", OutputFile.Path);
 
   if (InputPaths.empty()) {

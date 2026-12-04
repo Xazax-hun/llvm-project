@@ -184,7 +184,15 @@ llvm::Expected<llvm::StringRef> readSummaryType(const Object &RootObject);
 //----------------------------------------------------------------------------
 
 llvm::Expected<Value> readJSON(llvm::StringRef Path);
-llvm::Error writeJSON(Value &&V, llvm::StringRef Path);
+
+/// Creates \p Path and writes to it the JSON value that \p Emit streams,
+/// followed by a newline. The output is indented by two spaces per level if
+/// \p Pretty, and compact otherwise. \p Emit must write exactly one complete
+/// value, even when it returns an error. If \p Emit or writing fails, the file
+/// is removed and the error returned.
+llvm::Error
+writeJSON(llvm::StringRef Path, bool Pretty,
+          llvm::function_ref<llvm::Error(llvm::json::OStream &)> Emit);
 
 //----------------------------------------------------------------------------
 // SummaryName helpers (free functions, anonymous-namespace in .cpp)

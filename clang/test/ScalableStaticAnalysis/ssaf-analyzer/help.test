@@ -18,6 +18,7 @@
 // CHECK-NEXT:   -l                  - Alias for --load
 // CHECK-NEXT:   --load=<path>       - Load a plugin shared library
 // CHECK-NEXT:   -o <path>           - Output file path
+// CHECK-NEXT:   --pretty            - Write indented, human-readable output instead of compact output
 // CHECK-NEXT:   --print-all-options - Print all option values after command line parsing
 // CHECK-NEXT:   --print-options     - Print non-default options after command line parsing
 // CHECK-NEXT:   --version           - Display the version of this program

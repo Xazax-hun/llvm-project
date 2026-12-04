@@ -164,7 +164,12 @@ JSONFormat::readStaticLibraryFromObject(const Object &RootObject) {
 
 llvm::Error JSONFormat::writeStaticLibrary(const StaticLibrary &S,
                                            llvm::StringRef Path) {
-  if (auto Error = writeJSON(staticLibraryToJSON(S), Path)) {
+  auto Emit = [&](OStream &J) {
+    staticLibraryToJSON(J, S);
+    return llvm::Error::success();
+  };
+
+  if (auto Error = writeJSON(Path, PrettyPrint, Emit)) {
     return ErrorBuilder::wrap(std::move(Error))
         .context(ErrorMessages::WritingToFile, "StaticLibrary", Path)
         .build();
@@ -173,24 +178,21 @@ llvm::Error JSONFormat::writeStaticLibrary(const StaticLibrary &S,
   return llvm::Error::success();
 }
 
-Object JSONFormat::staticLibraryToJSON(const StaticLibrary &S) const {
-  Object RootObject;
+void JSONFormat::staticLibraryToJSON(OStream &J, const StaticLibrary &S) const {
+  J.object([&] {
+    J.attributeArray("members", [&] {
+      for (const auto &Member : getMembers(S)) {
+        tuSummaryEncodingToJSON(J, *Member);
+      }
+    });
 
-  RootObject[JSONTypeKey] = JSONTypeValueStaticLibrary;
+    J.attribute("namespace", buildNamespaceToJSON(getNamespace(S)));
 
-  RootObject["target_triple"] =
-      llvm::Triple::normalize(getTargetTriple(S).str());
+    J.attribute("target_triple",
+                llvm::Triple::normalize(getTargetTriple(S).str()));
 
-  RootObject["namespace"] = buildNamespaceToJSON(getNamespace(S));
-
-  Array MembersArray;
-  MembersArray.reserve(getMembers(S).size());
-  for (const auto &Member : getMembers(S)) {
-    MembersArray.push_back(tuSummaryEncodingToJSON(*Member));
-  }
-  RootObject["members"] = std::move(MembersArray);
-
-  return RootObject;
+    J.attribute(JSONTypeKey, JSONTypeValueStaticLibrary);
+  });
 }
 
 } // namespace clang::ssaf

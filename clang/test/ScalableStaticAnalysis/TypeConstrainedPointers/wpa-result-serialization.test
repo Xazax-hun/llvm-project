@@ -10,12 +10,12 @@
 // RUN:   --ssaf-tu-summary-file=%t/tu.summary.json \
 // RUN:   --ssaf-compilation-unit-id="tu-1"
 // RUN: clang-ssaf-linker %t/tu.summary.json -o %t/lu.json
-// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json \
+// RUN: clang-ssaf-analyzer %t/lu.json --pretty -o %t/wpa.json \
 // RUN:   -a TypeConstrainedPointersAnalysisResult
-// RUN: clang-ssaf-format --type wpa %t/wpa.json -o %t/wpa-round-trip.json
+// RUN: clang-ssaf-format --type wpa %t/wpa.json --pretty -o %t/wpa-round-trip.json
 // RUN: diff %t/wpa.json %t/wpa-round-trip.json
 
-// RUN: clang-ssaf-format --type wpa %S/Inputs/wpa-result-empty.json -o %t/wpa-result-empty.json
+// RUN: clang-ssaf-format --type wpa %S/Inputs/wpa-result-empty.json --pretty -o %t/wpa-result-empty.json
 // RUN: diff %S/Inputs/wpa-result-empty.json %t/wpa-result-empty.json
 
 // Negative tests:
