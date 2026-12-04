@@ -93,6 +93,7 @@ Verdict ssaf::getVerdict(Mechanism M) {
   case Mechanism::StaticStorage:
   case Mechanism::OwnStorage:
   case Mechanism::UncheckedAnnotation:
+  case Mechanism::LifetimeBound:
     return Verdict::Discharged;
   case Mechanism::WebKitChecked:
   case Mechanism::Sanitizer:
@@ -108,7 +109,8 @@ Verdict ssaf::getVerdict(Mechanism M) {
 }
 
 bool ssaf::trustsAnnotation(Mechanism M) {
-  return M == Mechanism::OwnerInvariant || M == Mechanism::UncheckedAnnotation;
+  return M == Mechanism::OwnerInvariant ||
+         M == Mechanism::UncheckedAnnotation || M == Mechanism::LifetimeBound;
 }
 
 bool ssaf::isConditional(Mechanism M) {
@@ -213,6 +215,8 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "own-storage";
   case Mechanism::UncheckedAnnotation:
     return "unchecked-annotation";
+  case Mechanism::LifetimeBound:
+    return "lifetimebound";
   case Mechanism::Exported:
     return "exported";
   }
@@ -303,6 +307,7 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("static-storage", Mechanism::StaticStorage)
       .Case("own-storage", Mechanism::OwnStorage)
       .Case("unchecked-annotation", Mechanism::UncheckedAnnotation)
+      .Case("lifetimebound", Mechanism::LifetimeBound)
       .Case("exported", Mechanism::Exported)
       .Default(std::nullopt);
 }
@@ -359,6 +364,8 @@ llvm::StringRef ssaf::toString(AnnotationKind K) {
   switch (K) {
   case AnnotationKind::NoEscape:
     return "noescape";
+  case AnnotationKind::LifetimeBound:
+    return "lifetimebound";
   }
   llvm_unreachable("unknown AnnotationKind");
 }
@@ -367,6 +374,7 @@ std::optional<AnnotationKind>
 ssaf::annotationKindFromString(llvm::StringRef Name) {
   return llvm::StringSwitch<std::optional<AnnotationKind>>(Name)
       .Case("noescape", AnnotationKind::NoEscape)
+      .Case("lifetimebound", AnnotationKind::LifetimeBound)
       .Default(std::nullopt);
 }
 
@@ -472,6 +480,8 @@ std::optional<EntityId> ssaf::mergeTrusts(Mechanism By, Mechanism IntoBy,
                                           std::optional<EntityId> Into,
                                           Mechanism FromBy,
                                           std::optional<EntityId> From) {
+  if (By == Mechanism::Exported)
+    return std::nullopt;
   if (!trustsAnnotation(By))
     return std::nullopt;
   if (IntoBy != By)
@@ -554,7 +564,45 @@ auto callKey(const CallSite &C) {
                          C.Callee);
 }
 
+/// \returns the callee whose `lifetimebound` the Argument export \p O
+/// relies on, if it is one that does.
+std::optional<EntityId> getExportTrusts(const Obligation &O) {
+  if (O.By != Mechanism::Exported || O.Export != ExportKind::Argument)
+    return std::nullopt;
+  return O.Trusts;
+}
+
+void mergeExport(Obligation &Into, const Obligation &From);
+
 void mergeObligation(Obligation &Into, const Obligation &From) {
+  std::optional<EntityId> IntoExportTrusts = getExportTrusts(Into);
+  std::optional<EntityId> FromExportTrusts = getExportTrusts(From);
+  bool LifetimeBoundConflict = Into.By == Mechanism::LifetimeBound &&
+                               From.By == Mechanism::LifetimeBound &&
+                               Into.Trusts != From.Trusts;
+  mergeExport(Into, From);
+  // Copies proven trusting different callees: the merged one would trust
+  // only one of them, so it is proven by neither.
+  if (LifetimeBoundConflict) {
+    Into.By = Mechanism::None;
+    Into.Trusts = std::nullopt;
+  }
+  // An Argument export relying on a callee's `lifetimebound` in either copy
+  // relies on it; on different callees in the copies, it is Opaque, as
+  // trusting one of them does not make it an Argument export.
+  if (Into.By == Mechanism::Exported) {
+    Into.Trusts = std::nullopt;
+    if (Into.Export == ExportKind::Argument) {
+      if (IntoExportTrusts && FromExportTrusts &&
+          *IntoExportTrusts != *FromExportTrusts)
+        Into.Export = ExportKind::Opaque;
+      else
+        Into.Trusts = IntoExportTrusts ? IntoExportTrusts : FromExportTrusts;
+    }
+  }
+}
+
+void mergeExport(Obligation &Into, const Obligation &From) {
   bool IntoExported = Into.By == Mechanism::Exported;
   bool FromExported = From.By == Mechanism::Exported;
   unsigned IntoRank = getMergeRank(Into.By, Into.Conditional);

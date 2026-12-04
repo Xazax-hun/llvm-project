@@ -137,8 +137,13 @@
 // function the call names, or "callee-unknown" ("unchecked (callee
 // unknown)") for what holds the pointer to a function or block called (see
 // ChargedEntity::TrustedAt): for each declaration trusted and
-// kind ("noescape", "nonnull"), how many obligations outside excluded files
-// it discharges and what they would cost.
+// kind ("noescape", "nonnull", "lifetimebound"), how many obligations outside
+// excluded files it discharges and what they would cost. The `lifetimebound`
+// annotations of a function the link unit defines are listed together, as
+// kind "lifetimebound" without a parameter, at the first, trusted if all are
+// checked (the worst check otherwise), with what they discharge
+// (Mechanism::LifetimeBound; what an Argument export relying on them lets a
+// call decide is credited to what decides it at the call).
 //
 // Allowlist entries match the readable names the summaries record for
 // entities (UnsafetyScoreEntitySummary::ReadableName): qualified names
@@ -256,7 +261,19 @@ constexpr unsigned NumObligationCategories =
 /// obligation of the outer level of the argument, and the non-null result
 /// of such a callee is no Null obligation of the call any more
 /// (Mechanism::UncheckedAnnotation).
-constexpr unsigned UnsafetyScoreAnalysisVersion = 11;
+/// Version 12: `lifetimebound` is credited: the lifetime safety analysis
+/// takes the result of a call to borrow only from its arguments for
+/// `lifetimebound` parameters (or its object), so a dereference of it (or of
+/// a local copy) is proven when they are, relying on the annotations of the
+/// callee (Mechanism::LifetimeBound), and a call returning such an argument
+/// that is exactly a parameter is an Argument export of it. Trusted if
+/// checked (-Wlifetime-safety-lifetimebound-violation and
+/// -Wlifetime-safety-suggestions enabled and silent) where the link unit
+/// defines the callee, unchecked otherwise, and listed by reports. A pointer
+/// field of a parameter of class type passed by value is the parameter's
+/// (an Argument export), which a braced list, or a local variable
+/// initialized by one, whose pointers are proven decides at a call.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 12;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {
@@ -485,7 +502,8 @@ struct UnsafetyScoreReport {
   /// outside the link unit in UnsafetyScore.h).
   struct Annotation {
     /// "noescape", "nonnull" (`_Nonnull` or `returns_nonnull` on a result,
-    /// outside the link unit only), or "owner" for an owner class.
+    /// outside the link unit only), "lifetimebound" (those of a function,
+    /// together), or "owner" for an owner class.
     std::string Kind;
     /// The readable name of the function (with its file if it has internal
     /// linkage), of the owner class, or of the declaration outside the link
@@ -505,8 +523,9 @@ struct UnsafetyScoreReport {
     /// "outside-link-unit" (a function the link unit does not define) or
     /// "callee-unknown" (the type of a pointer to a function or block).
     std::string Check;
-    /// For an annotation outside the link unit: the obligations outside
-    /// excluded files it discharges, and what they would cost otherwise.
+    /// For an annotation outside the link unit, or the `lifetimebound`
+    /// annotations of a function: the obligations outside excluded files it
+    /// discharges, and what they would cost otherwise.
     uint64_t Obligations = 0;
     uint64_t Credit = 0;
   };

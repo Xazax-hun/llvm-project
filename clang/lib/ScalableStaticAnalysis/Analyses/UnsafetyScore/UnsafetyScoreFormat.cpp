@@ -102,7 +102,10 @@
 // "known-non-null", "flow-nullability" and "sanitizer". A Null or Lifetime
 // obligation decided by "owner-invariant" names the owner class it trusts
 // as "trusts" (Obligation::Trusts), and a Null or Escape obligation decided
-// by "unchecked-annotation" the declaration it trusts; nothing else has it.
+// by "unchecked-annotation" the declaration it trusts; a Lifetime obligation
+// decided by "lifetimebound" the callee whose `lifetimebound` annotations it
+// trusts, as does an argument export that relies on them; nothing else has
+// it.
 //
 // Everything is located by "file", the index of a file in "files" (omitted
 // when 0), "line" and "column". A call is located as an obligation is. (An
@@ -132,7 +135,9 @@
 // that is not a function with a body. "annotations" (FunctionDefinition::
 // Annotations), omitted when empty, are sorted by kind and parameter, each
 // located where the parameter is declared, with how the warning checking it
-// fared ("checked", "not-analyzed", "disabled", "fired", "violated").
+// fared ("checked", "not-analyzed", "disabled", "fired", "violated"); their
+// kind is "noescape" or "lifetimebound" (whose "param" is 4294967295 for the
+// implicit object parameter).
 //
 // "name" is omitted when empty, "name_file" when unknown and "internal" when
 // false.
@@ -849,21 +854,29 @@ static llvm::Error readParams(const Object &Obj, llvm::StringRef Key,
 }
 
 /// Reads what an obligation (or body charge) of \p Category decided by \p By
-/// trusts, at key "trusts" of \p Obj, into \p Out: what trusting an
-/// annotation decides (trustsAnnotation) names what it trusts, and only
-/// that: an owner class, Null and Lifetime obligations; an annotation outside
-/// the link unit, Null and Escape obligations.
+/// (and exported as \p Export) trusts, at key "trusts" of \p Obj, into
+/// \p Out: what trusting an annotation decides (trustsAnnotation) names what
+/// it trusts, and only that: an owner class, Null and Lifetime obligations;
+/// an annotation outside the link unit, Null and Escape obligations; the
+/// `lifetimebound` annotations of a callee, Lifetime obligations. An
+/// Argument export may name the callee whose `lifetimebound` annotations it
+/// relies on.
 static llvm::Error readTrusts(const Object &Obj, ObligationCategory Category,
-                              Mechanism By,
+                              Mechanism By, ExportKind Export,
                               JSONFormat::EntityIdFromJSONFn FromJSON,
                               std::optional<EntityId> &Out) {
+  bool ExportTrusts =
+      By == Mechanism::Exported && Export == ExportKind::Argument;
   if (const llvm::json::Value *Trusts = Obj.get("trusts")) {
     const Object *IdObj = Trusts->getAsObject();
-    if (!IdObj || !trustsAnnotation(By))
+    if (!IdObj || !(trustsAnnotation(By) || ExportTrusts))
       return makeSawButExpectedError(
-          *Trusts, "an entity id at key 'trusts', with 'by' being '%s' or '%s'",
+          *Trusts,
+          "an entity id at key 'trusts', with 'by' being '%s', '%s' or '%s', "
+          "or an argument export",
           toString(Mechanism::OwnerInvariant).str().c_str(),
-          toString(Mechanism::UncheckedAnnotation).str().c_str());
+          toString(Mechanism::UncheckedAnnotation).str().c_str(),
+          toString(Mechanism::LifetimeBound).str().c_str());
     llvm::Expected<EntityId> Id = FromJSON(*IdObj);
     if (!Id)
       return Id.takeError();
@@ -871,6 +884,14 @@ static llvm::Error readTrusts(const Object &Obj, ObligationCategory Category,
   }
   if (!trustsAnnotation(By))
     return llvm::Error::success();
+  if (By == Mechanism::LifetimeBound) {
+    if (!Out || Category != ObligationCategory::Lifetime)
+      return makeSawButExpectedError(
+          Obj,
+          "a lifetime obligation with a key 'trusts', with 'by' being '%s'",
+          toString(By).str().c_str());
+    return llvm::Error::success();
+  }
   ObligationCategory Other = By == Mechanism::OwnerInvariant
                                  ? ObligationCategory::Lifetime
                                  : ObligationCategory::Escape;
@@ -990,7 +1011,8 @@ readObligation(const Object *Obj, ObligationCategory Category, size_t NumFiles,
                                    "an obligation with a key 'assumes', "
                                    "with 'by' being '%s'",
                                    toString(O.By).str().c_str());
-  if (llvm::Error Err = readTrusts(*Obj, O.Category, O.By, FromJSON, O.Trusts))
+  if (llvm::Error Err =
+          readTrusts(*Obj, O.Category, O.By, O.Export, FromJSON, O.Trusts))
     return std::move(Err);
   return O;
 }
@@ -1596,7 +1618,9 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // they are not 0, and "origin" omitted for "body". A body charge has its
 // "category", and "by", "if" and "trusts" as an obligation (the class it
 // trusts one of "entities" with "owner_invariant", the declaration one with
-// "trusted_at"). The other charges but
+// "trusted_at", the callee whose `lifetimebound` it trusts one of
+// "entities", with "trusted_at" if the link unit does not define it). The
+// other charges but
 // indirect calls have the index of their row of "counts", which maps the
 // name of each slot of ExportCounts to its count, omitted when 0: a number,
 // or a string of decimal digits above 2^53, which JSON numbers do not
@@ -1915,8 +1939,8 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     if (llvm::Error Err =
             readConditional(*Obj, C.By != Mechanism::None, "by", R))
       return std::move(Err);
-    if (llvm::Error Err =
-            readTrusts(*Obj, C.Category, C.By, FromJSON, C.Trusts))
+    if (llvm::Error Err = readTrusts(*Obj, C.Category, C.By, ExportKind::Opaque,
+                                     FromJSON, C.Trusts))
       return std::move(Err);
     break;
   }
@@ -2145,7 +2169,11 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
     if (C->Trusts) {
       const ChargedEntity *E = Result->getEntity(*C->Trusts);
       bool Owner = C->By == Mechanism::OwnerInvariant;
-      if (!E || !(Owner ? E->OwnerInvariant : E->TrustedAt))
+      // A callee whose `lifetimebound` is trusted is defined in the link unit
+      // (its annotations are among "annotations") or declared outside it.
+      if (!E || !(Owner ? E->OwnerInvariant.has_value()
+                        : C->By == Mechanism::LifetimeBound ||
+                              E->TrustedAt.has_value()))
         return makeSawButExpectedError(
             V, "a charge trusting one of 'entities' with a key '%s'",
             Owner ? "owner_invariant" : "trusted_at");

@@ -103,7 +103,7 @@ const FunctionProtoType *ssaf::getCalleePrototype(const CallExpr *Call) {
 }
 
 ParameterOrigin ParameterOrigin::exact(unsigned Param, unsigned NumParams) {
-  ParameterOrigin O{Exact, llvm::SmallBitVector(NumParams), false};
+  ParameterOrigin O{Exact, llvm::SmallBitVector(NumParams), false, nullptr};
   O.Params.set(Param);
   return O;
 }
@@ -117,9 +117,15 @@ void ParameterOrigin::join(const ParameterOrigin &Other) {
   }
   if (K == Independent && Other.K == Independent)
     return;
-  if (K == Exact && Other.K == Exact && Params == Other.Params)
-    return;
+  if (K == Exact && Other.K == Exact && Params == Other.Params) {
+    // Relying on the annotations of one callee, or of none.
+    if (!Via)
+      Via = Other.Via;
+    if (!Other.Via || Via == Other.Via)
+      return;
+  }
   K = Derived;
+  Via = nullptr;
   if (Params.size() < Other.Params.size())
     Params.resize(Other.Params.size());
   llvm::SmallBitVector OtherParams = Other.Params;
@@ -131,6 +137,7 @@ void ParameterOrigin::join(const ParameterOrigin &Other) {
 void ParameterOrigin::downgrade() {
   if (K == Exact)
     K = Derived;
+  Via = nullptr;
 }
 
 std::optional<unsigned> ParameterOrigin::getParam() const {
@@ -360,7 +367,73 @@ private:
     if (isa<CXXNullPtrLiteralExpr, GNUNullExpr, IntegerLiteral,
             CXXDefaultArgExpr, StringLiteral>(E))
       return ParameterOrigin::independent();
+    if (const auto *ME = dyn_cast<MemberExpr>(E))
+      if (std::optional<ParameterOrigin> O = traceParameterField(ME))
+        return *O;
+    if (isa<CallExpr>(E))
+      if (std::optional<ParameterOrigin> O = traceLifetimeBound(E))
+        return *O;
     return mentions(E);
+  }
+
+  /// \returns the origin of the field \p ME reads of a parameter of class
+  /// type passed by value (through the fields of what it holds by value),
+  /// if it reads one: the parameter's, while it is Exact (nothing changes
+  /// it).
+  std::optional<ParameterOrigin>
+  traceParameterField(const MemberExpr *ME) const {
+    const Expr *Base = ME;
+    while (const auto *Member = dyn_cast<MemberExpr>(Base)) {
+      if (Member->isArrow() || !isa<FieldDecl>(Member->getMemberDecl()))
+        return std::nullopt;
+      Base = Member->getBase()->IgnoreParens();
+    }
+    const auto *DRE = dyn_cast<DeclRefExpr>(Base);
+    const auto *P = DRE ? dyn_cast<ParmVarDecl>(DRE->getDecl()) : nullptr;
+    if (!P || !isOwn(P) || !P->getType()->isRecordType() ||
+        (IsLambda && DRE->refersToEnclosingVariableOrCapture()))
+      return std::nullopt;
+    ParameterOrigin O = traceVar(DRE);
+    if (O.K != ParameterOrigin::Exact || O.Via)
+      return std::nullopt;
+    return O;
+  }
+
+  /// \returns the origin of the result of the call \p E if the lifetime
+  /// safety analysis propagates the borrows of its arguments for
+  /// `lifetimebound` parameters (or of its object) into it, and that of
+  /// those arguments is one Exact parameter: then it is that parameter's,
+  /// relying on the annotations of the callee (ParameterOrigin::Via).
+  std::optional<ParameterOrigin> traceLifetimeBound(const Expr *E) const {
+    lifetimes::FunctionCallInfo Info(E);
+    if (!Info.FD || !E->getType()->isPointerType())
+      return std::nullopt;
+    std::optional<ParameterOrigin> Result;
+    for (unsigned I = 0; I < Info.Args.size(); ++I) {
+      if (!lifetimes::getTrackedArgInfo(Info.FD, Info.Args, I))
+        continue;
+      const Expr *Arg = Info.Args[I];
+      // The object of a method is the object an expression designates, or
+      // what the pointer it is called through points to; a pointer or
+      // reference argument is the pointer, or the object it designates.
+      ParameterOrigin O;
+      if (Arg->getType()->isPointerType() && !Arg->isGLValue())
+        O = traceValue(Arg);
+      else if (Arg->isGLValue())
+        O = traceObject(Arg);
+      else
+        return std::nullopt;
+      if (O.K != ParameterOrigin::Exact || O.Via)
+        return std::nullopt;
+      if (!Result)
+        Result = O;
+      else if (!(*Result == O))
+        return std::nullopt;
+    }
+    if (!Result)
+      return std::nullopt;
+    Result->Via = Info.FD;
+    return Result;
   }
 
   ParameterOrigin traceObject(const Expr *E) const {
@@ -451,8 +524,20 @@ private:
     }
 
     bool VisitImplicitCastExpr(const ImplicitCastExpr *ICE) override {
-      if (ICE->getCastKind() == CK_LValueToRValue)
+      if (ICE->getCastKind() == CK_LValueToRValue) {
         allow(ICE->getSubExpr());
+        // Loading a field of a variable of class type reads it.
+        const Expr *E = ICE->getSubExpr()->IgnoreParens();
+        if (isa<MemberExpr>(E)) {
+          while (const auto *ME = dyn_cast<MemberExpr>(E)) {
+            if (ME->isArrow())
+              return true;
+            E = ME->getBase()->IgnoreParens();
+          }
+          if (isa<DeclRefExpr>(E) && E->getType()->isRecordType())
+            Allowed.insert(E);
+        }
+      }
       return true;
     }
 

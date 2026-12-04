@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 9 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 12 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -169,6 +169,7 @@ give the conditions.
 | `declared-non-null` | discharged | null |
 | `constant-index` | discharged | bounds |
 | `lifetime-safety` | discharged | lifetime |
+| `lifetimebound` | discharged | lifetime (dereferences) |
 | `static-storage` | discharged | lifetime and escape (outer level) |
 | `own-storage` | discharged | `into` exports |
 | `owner-invariant` | discharged | null and lifetime |
@@ -190,6 +191,12 @@ give the conditions.
 - `lifetime-safety`: `-Wlifetime-safety` is enabled where the operation is,
   and the analysis proves that the pointer holds only live local storage. If
   the warning is disabled, this mechanism gives no credit.
+- `lifetimebound`: as `lifetime-safety`, where the pointer is (or was copied
+  from) the result of a call whose `lifetimebound` parameters, or object, the
+  analysis takes it to borrow from, or where a call was given the storage for
+  such a parameter (see [Lifetimebound](#lifetimebound)). The callee's
+  annotations must be trusted, and the report lists the callee with its
+  credit.
 - `static-storage`: the pointer only points to static storage, or is null.
 - `own-storage`: the object of a call is a local variable or a temporary of
   the caller.
@@ -261,7 +268,7 @@ a pointer. Obligations that depend only on other parameters (`bool`, `int`,
 
 | Kind | What it is |
 |---|---|
-| `argument` | The operand is exactly the parameter's value: possibly copied, offset, or chosen by `?:`. |
+| `argument` | The operand is exactly the parameter's value: possibly copied, offset, or chosen by `?:`; a pointer field of a by-value aggregate parameter that the function does not change; or what a call returns for a `lifetimebound` parameter given exactly the parameter (see [Lifetimebound](#lifetimebound)). |
 | `opaque` | The operand is computed from the parameter in some other way. |
 | `contract` | A Bounds obligation inside a `[[clang::unsafe_buffer_usage]]` function. |
 | `into` | A store into `this` (fields, or what fields hold by value), from setters and member initializers. |
@@ -270,13 +277,18 @@ What a call can decide about each kind:
 
 - `argument`: a Lifetime obligation is decided if the argument is proven alive
   (`lifetime-safety`, `static-storage`, or the WebKit rules where they are in
-  force). An Escape obligation is decided if the argument points to static
-  storage or is null. Nothing decides Bounds, Cast or Union at a call.
+  force). For a by-value aggregate (`f(Box{&x})`, or a local `Box b{&x}` that
+  is only copied, `f(b)`), every pointer its fields are initialized with must
+  be proven alive, null or static storage. An Escape obligation is decided if
+  the argument points to static storage or is null. Nothing decides Bounds,
+  Cast or Union at a call.
 - `opaque`: nothing. The call is charged unless it forwards a parameter that
   the obligation depends on. Values loaded through a parameter, values that
-  depend on several parameters, and lambda captures are opaque. So is a
+  depend on several parameters, and lambda captures are opaque. So are a
   Lifetime obligation in a coroutine or in a function that may end the object
-  first, and every escape below the outer level.
+  first, every escape below the outer level, what an unannotated call returns,
+  and fields of parameters that are not aggregates, or that the function
+  changes.
 - `contract`: the Safe Buffers Bounds obligation at each call already charges
   for it.
 - `into`: `own-storage`, when the call's object is a local or a temporary.
@@ -470,14 +482,95 @@ conditionally (`if_unresolved`), so they are never charged twice.
     declares the result non-null too, and then each of its returns is a
     conversion that is charged; otherwise the conversion is one Null
     obligation, charged once.
-- **No credit.** `lifetimebound` gives no credit. `lifetime_capture_by` is read
-  only on system functions, where it adds escapes; on a function outside the
-  link unit it would ask nothing more of the caller than the Escape
-  obligations an unresolved call already charges.
+- **`lifetimebound`.** Credited as described in
+  [Lifetimebound](#lifetimebound): checked on definitions in the link unit,
+  trusted unchecked outside it.
+- **No credit.** `lifetime_capture_by` is read only on system functions, where
+  it adds escapes; on a function outside the link unit it would ask nothing
+  more of the caller than the Escape obligations an unresolved call already
+  charges.
 - **Paid by conversions.** `_Nonnull`, `nonnull` and `returns_nonnull` (see
   [Nullability](#nullability)).
 - **Owner classes.** Trusted without a check, and listed in the report (see
   [Owner invariants](#owner-invariants)).
+
+### Lifetimebound
+
+The score is an estimate, and it credits `lifetimebound` as the lifetime
+safety analysis uses it. The analysis propagates the borrows of the arguments
+of a call for `lifetimebound` parameters (or of its object, for a method
+declared `lifetimebound`, including libc++'s `_LIBCPP_LIFETIMEBOUND` and what
+clang infers for the standard library) into the call's result. The score
+takes the result to borrow only from those arguments; what it may borrow from
+the other arguments is ignored. Then:
+
+- A dereference of the result (`*pickp(&x)`, `*v.data()`, `s.c_str()[0]`),
+  or of a local copy of it, is proven when the analysis proves the borrowed
+  local storage alive there. Liveness is the analysis's: it warns when the
+  storage has ended (`r = pickp(&x)` in a scope that ends before `*r`), and
+  then there is no credit. A call is also trusted not to end the object it is
+  given for such a parameter, since its own result would dangle at once. It
+  may still invalidate what the object owns (a container that grows), so
+  every other borrow of the object made before the call stops being proven
+  there: in `int *a = grow(v); grow(v); return *a;` (and in a loop calling
+  `grow(v)` again before using the previous result), `*a` is not credited. A
+  proof relying on the annotations of more than one callee gets no credit,
+  nor does one whose call is given an argument whose use the analysis
+  reports, and nothing relying on the annotations proves an argument of a
+  call.
+- A call that returns such an argument, which is exactly a parameter of the
+  caller, is an `argument` export of that parameter. So a cast helper
+  `template <class T> T *as(void *p [[clang::lifetimebound]])` costs what the
+  inline `static_cast<T *>(p)` costs: `as<Foo>(a)->x` is decided at the call
+  of the caller by what it passes for `a`. Without the annotation, the export
+  is `opaque` and charged at that call. Annotating such helpers gives the
+  credit.
+
+Whether the annotations are trusted:
+
+- For a function the link unit defines: only if they are checked on its
+  definition. No warning checks that the result borrows only from the
+  annotated parameters, so all of these must be enabled at the definition
+  and silent, in some translation unit that defines it:
+  `-Wlifetime-safety-lifetimebound-violation` (the annotated parameter, or
+  the object, is returned), `-Wlifetime-safety-suggestions` (no other
+  parameter, nor the object, is returned without the annotation), and
+  `-Wlifetime-safety-return-stack-addr` (no local storage is returned).
+  `-Wlifetime-safety-all` enables them. They do not see what the analysis
+  does not model: a returned global, what a parameter points to, or the
+  result of an unannotated call. Nor do they see a function that returns the
+  annotated parameter on some paths and a global, a `new` allocation or an
+  unannotated field on others: only returning an unannotated parameter or
+  local storage is reported. Every `lifetimebound` of the definition must
+  be checked; a definition that does not declare it (the annotation is only
+  on a declaration its translation unit does not see) gives no credit.
+- For a function the link unit does not define, and for system code
+  (libc++): trusted unchecked, as other
+  [annotations outside the link unit](#annotations).
+
+The report lists each annotated function once (kind `lifetimebound`, at its
+first annotation): trusted (`checked`, or `unchecked (outside the link unit)`)
+with the obligations its annotations discharge, or untrusted with why
+(`disabled`, `fired`, `not-analyzed`). An untrusted proof is unsafe, and an
+untrusted `argument` export is `opaque`. The credit of an `argument` export
+that the callers decide is reported where it is decided (`lifetime-safety`
+at the call), not with the annotation.
+
+### Fields of by-value aggregates
+
+A pointer field read from a parameter of aggregate type passed by value (a
+struct without bases or constructors), which the function does not change,
+is the parameter's: `int unbox(Box b) { return *b.p; }` exports the Lifetime
+obligation as an `argument` export of `b`. A call decides it when every
+pointer the fields of its argument are initialized with is proven alive
+(or is null or static storage): a braced list (`unbox(Box{&x})`), or a local
+variable initialized by one that is only copied into by-value arguments, or
+has its fields that hold no pointers read (`Box b{&x}; unbox(b);`). So
+`unbox(Box{&x})` costs what `unbox(int *)` with `unbox(&x)` costs. As for a
+pointer argument, a call given such an aggregate may end what its pointers
+point to: a later use of the same local is not proven. Only the call decides:
+a dereference of `b.p` written inline in the function holding `b` is not
+proven.
 
 ### Owner invariants
 
@@ -572,6 +665,15 @@ exceptions for caller-only categories are:
   escape. This is an over-charge.
 - Default arguments are charged once, where they are written, not at each
   call.
+- A helper returning what it is given (`as<T>(p)`) without `lifetimebound`
+  makes what it returns opaque: its dereferences in the caller are charged at
+  the caller's calls even when the inline form is decided there. Annotating
+  the helper (checked) removes the difference.
+- A pointer field of a by-value aggregate is decided at a call
+  (`unbox(Box{&x})`), but a dereference of the field of a local aggregate
+  written inline (`Box b{&x}; *b.p`) is not proven: the outlined form costs
+  less. A proof relying on the `lifetimebound` of two callees
+  (`*pickp(other(&x))`) is not credited, while each alone is.
 - Blocks are not functions of their own. Their obligations are charged to the
   enclosing contributor, without flow-sensitive credits, and they export
   nothing. Lambdas are functions of their own and follow the rules above.
@@ -612,6 +714,7 @@ exceptions for caller-only categories are:
 | Hardening, bounded iterators, trapping UBSan, `-ftrapv` | Undefined behavior becomes a crash (trapped). |
 | Safe Buffers adoption (`std::span`, hardened containers instead of pointer arithmetic) | Raw Bounds obligations become hardened preconditions (trapped). The opt-out pragma does not help: it is reported as suppressed. |
 | `-Wlifetime-safety` enabled, and checked `noescape` | Proven-alive local pointers are discharged. Checked `noescape` keeps escapes in the body instead of at every caller. |
+| Checked `lifetimebound` on helpers that return what they are given | What they return is proven alive where what it borrows is, and the helper costs what the inline code does. |
 | WebKit SaferCpp rules (`RefPtr`/`Ref` guardians, `CheckedPtr`) with the checkers running | Lifetime is discharged (ref-counted) or trapped (checked), where the family is in force. |
 | Owner annotations on classes that really own their pointer fields | `owner-invariant`. Trusted, so reviewers should audit the listed classes. |
 | Deleting dead code | Its body obligations disappear. Its exports were not charged anyway. |
@@ -632,6 +735,7 @@ delta against a baseline (see
 | Weights lowered | "the weights changed", attribution "weights" |
 | Owner annotations added | "Owner invariants (trusted)", "Trusted annotations" |
 | `noescape` annotations | "Trusted annotations" or "Untrusted annotations (credit withdrawn)" |
+| `lifetimebound` annotations | "Trusted annotations" as `checked` or `unchecked (outside the link unit)` with their credit, or "Untrusted annotations (credit withdrawn)"; the `lifetimebound` credit in JSON |
 | `noescape`, `_Nonnull` or `returns_nonnull` on declarations outside the link unit (undefined functions, function pointer types) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit; the `unchecked_annotation` credit in JSON |
 | System roots | The `system roots` line, warnings, attribution "environment" |
 | Analysis version | "the analysis changed (version N)", attribution "analysis" |
@@ -672,7 +776,11 @@ instead of estimated.
 - Callee-checkable obligations are charged in the body even if every caller
   passes valid values.
 - Flow-insensitive parameter tracking: anything other than copies, offsets,
-  `?:`, and `std::move`/`std::forward` makes an export opaque.
+  `?:`, `std::move`/`std::forward`, unchanged fields of by-value aggregates
+  and `lifetimebound` results makes an export opaque.
+- The callees a `lifetimebound` proof relies on are found flow-insensitively:
+  a local pointer that once held the result of such a call relies on its
+  callee for every dereference.
 - A function that may end an object anywhere makes Lifetime exports opaque.
 - A lambda stored in a variable is assumed to escape, which adds a body
   fallback.
@@ -721,7 +829,8 @@ instead of estimated.
   `emplace` may be missed.
 - **Trusted without a check**: owner classes, annotations of code outside the
   link unit (`noescape`, and `_Nonnull` and `returns_nonnull` results, of
-  undefined functions and of function and block pointer types), WebKit
+  undefined functions and of function and block pointer types, and
+  `lifetimebound` of undefined and system functions), WebKit
   conditional mechanisms (they assume the checker run is clean outside the
   expectations files), and hardening (decided from the system library's source
   as configured in that translation unit).

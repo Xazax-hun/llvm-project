@@ -234,10 +234,10 @@ struct UnsafetyScoreExtractorTest : TestFixture {
     if (const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name)))
       if (S->Definition)
         for (const CheckedAnnotation &A : S->Definition->Annotations)
-          Result.push_back(
-              toString(A.Kind).str() + ":" + std::to_string(A.Param) + "@" +
-              std::to_string(A.At.Line) + ":" + std::to_string(A.At.Column) +
-              "=" + toString(A.Check).str());
+          Result.push_back(toString(A.Kind).str() + ":" + paramString(A.Param) +
+                           "@" + std::to_string(A.At.Line) + ":" +
+                           std::to_string(A.At.Column) + "=" +
+                           toString(A.Check).str());
     return Result;
   }
 
@@ -255,16 +255,20 @@ struct UnsafetyScoreExtractorTest : TestFixture {
 
   /// \returns the obligations of the entity named \p Name (those of its
   /// unresolved calls too) that trust a declaration unchecked
-  /// (Mechanism::UncheckedAnnotation), as "category@line:column" followed by
-  /// the declaration they trust, as the summary records it
-  /// (TrustedDeclarations): "name@line:column".
+  /// (Mechanism::UncheckedAnnotation), or the `lifetimebound` annotations of
+  /// a callee (Mechanism::LifetimeBound, or an Argument export relying on
+  /// them), as "category@line:column" followed by the declaration they
+  /// trust, as the summary records it (TrustedDeclarations):
+  /// "name@line:column".
   std::vector<std::string> trustsOf(StringRef Name) {
     std::vector<std::string> Result;
     const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name));
     if (!S)
       return Result;
     auto Add = [&](const Obligation &O) {
-      if (O.By != Mechanism::UncheckedAnnotation)
+      if (O.By != Mechanism::UncheckedAnnotation &&
+          O.By != Mechanism::LifetimeBound &&
+          !(O.By == Mechanism::Exported && O.Trusts))
         return;
       std::string Decl = "?";
       for (const TrustedDeclaration &D : S->TrustedDeclarations)
@@ -2146,15 +2150,13 @@ int maybeUnset(bool c) { int x = 0; int *p; if (c) p = &x; return *p; }
 int null() { int *p = nullptr; return *p; }
 int addressTaken() { int x = 0; int *p = &x; int **pp = &p; *pp = &x; return *p; }
 int captured() { int x = 0; int *p = &x; auto l = [&] { return *p; }; return *p + l(); }
-int throughCall() { int x = 0; int *p = pass(&x); return *p; }
 int laundered() { int x = 0; int *p = (int *)(unsigned long)&x; return *p; }
 int S::f() { int *q = &m; return *q; }
 )cpp",
           LifetimeSafetyArgs);
-  for (StringRef Name :
-       {"param", "fromCall", "fromNew", "loaded", "element", "field", "global",
-        "partial", "maybeUnset", "null", "captured", "throughCall", "laundered",
-        "f", "operator()"})
+  for (StringRef Name : {"param", "fromCall", "fromNew", "loaded", "element",
+                         "field", "global", "partial", "maybeUnset", "null",
+                         "captured", "laundered", "f", "operator()"})
     for (const std::string &O : lifetimes(obligationsOf(Name)))
       EXPECT_THAT(O, testing::Not(testing::HasSubstr("lifetime-safety")))
           << Name.str();
@@ -2221,6 +2223,237 @@ int reported(int n) {
   // which `q` still holds in the next iteration.
   EXPECT_THAT(lifetimes(obligationsOf("reported")),
               ElementsAre("lifetime@8:10", "lifetime@10:12"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeBoundResultsAreTracked) {
+  extract(R"cpp(
+int *pickp(int *p [[clang::lifetimebound]]);
+int &pick(int &x [[clang::lifetimebound]]);
+int *plain(int *p);
+const int *pickc(const int *a [[clang::lifetimebound]], const int *b);
+struct S { int v; int *get() [[clang::lifetimebound]]; void reset(); };
+int direct() { int x = 0; return *pickp(&x); }
+int copied() { int x = 0; int *q = pickp(&x); return *q; }
+int reference() { int x = 0; int *p = &pick(x); return *p; }
+int object() { S s{}; return *s.get(); }
+int invalidated() { S s{}; int *p = s.get(); s.reset(); return *p; }
+int dangling() { int *r; { int x = 0; r = pickp(&x); } return *r; }
+int unannotated() { int x = 0; return *plain(&x); }
+int other() { int x = 0, y = 0; return *pickc(&x, &y); }
+int nested() { int x = 0; return *pickp(pickp(&x)); }
+int twoCallees() { int x = 0; S s{}; int *p = pickp(&x); p = s.get(); return *p; }
+int spared() { int x = 0; int *q = &x; pickp(&x); return *q; }
+)cpp",
+          LifetimeSafetyArgs);
+  // What a call returns for a `lifetimebound` parameter (or object) borrows
+  // only from that argument: proven while it is alive, trusting the callee.
+  EXPECT_THAT(lifetimes(obligationsOf("direct")),
+              ElementsAre("lifetime@7:34=lifetimebound"));
+  EXPECT_THAT(trustsOf("direct"), ElementsAre("lifetime@7:34 pickp@2:6"));
+  EXPECT_THAT(lifetimes(obligationsOf("copied")),
+              ElementsAre("lifetime@8:54=lifetimebound"));
+  EXPECT_THAT(lifetimes(obligationsOf("reference")),
+              ElementsAre("lifetime@9:56=lifetimebound"));
+  EXPECT_THAT(trustsOf("reference"), ElementsAre("lifetime@9:56 pick@3:6"));
+  EXPECT_THAT(trustsOf("object"), ElementsAre("lifetime@10:30 S::get@6:24"));
+  // A non-const call may end the object; the result of a call ending what
+  // it borrows dangles; nothing propagates through an unannotated call.
+  EXPECT_THAT(lifetimes(obligationsOf("invalidated")),
+              ElementsAre("lifetime@11:64"));
+  EXPECT_THAT(lifetimes(obligationsOf("dangling")),
+              ElementsAre("lifetime@12:63"));
+  EXPECT_THAT(lifetimes(obligationsOf("unannotated")),
+              ElementsAre("lifetime@13:39"));
+  // Only the argument for the `lifetimebound` parameter is borrowed.
+  EXPECT_THAT(lifetimes(obligationsOf("other")),
+              ElementsAre("lifetime@14:40=lifetimebound"));
+  EXPECT_THAT(lifetimes(obligationsOf("nested")),
+              ElementsAre("lifetime@15:34=lifetimebound"));
+  // A proof names one callee.
+  EXPECT_THAT(lifetimes(obligationsOf("twoCallees")),
+              ElementsAre("lifetime@16:78"));
+  // The call is trusted not to end what it is given for such a parameter,
+  // but not to keep borrows of it made before valid (it may invalidate what
+  // the object owns).
+  EXPECT_THAT(lifetimes(obligationsOf("spared")),
+              ElementsAre("lifetime@17:58"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeBoundCallsInvalidateEarlierResults) {
+  extract(R"cpp(
+struct [[gsl::Owner(int)]] Vec { int *grow() [[clang::lifetimebound]]; };
+int &emplace(Vec &v [[clang::lifetimebound]], int x);
+int *grow(Vec &v [[clang::lifetimebound]]);
+int oneGrow() { Vec v; int *a = grow(v); return *a; }
+int twoGrow() { Vec v; int *a = grow(v); grow(v); return *a; }
+int twoEmplace() { Vec v; int *a = &emplace(v, 1); emplace(v, 2); return *a; }
+int twoGrowM() { Vec b; int *a = b.grow(); b.grow(); return *a; }
+int loop2(int n) {
+  Vec v; int s = 0; int *a = grow(v);
+  for (int i = 0; i < n; ++i) { int *b = grow(v); s += *a; a = b; }
+  return s;
+}
+int loopOk(int n) {
+  Vec v; int *a = grow(v); int s = 0;
+  for (int i = 0; i < n; ++i) { s += *a; a = grow(v); }
+  return s;
+}
+)cpp",
+          LifetimeSafetyArgs);
+  // A call trusted not to end what it borrows from may still invalidate
+  // what earlier calls returned (a container growing).
+  EXPECT_THAT(lifetimes(obligationsOf("oneGrow")),
+              ElementsAre("lifetime@5:49=lifetimebound"));
+  EXPECT_THAT(lifetimes(obligationsOf("twoGrow")),
+              ElementsAre("lifetime@6:58"));
+  EXPECT_THAT(lifetimes(obligationsOf("twoEmplace")),
+              ElementsAre("lifetime@7:74"));
+  EXPECT_THAT(lifetimes(obligationsOf("twoGrowM")),
+              ElementsAre("lifetime@8:61"));
+  EXPECT_THAT(lifetimes(obligationsOf("loop2")), ElementsAre("lifetime@11:56"));
+  EXPECT_THAT(lifetimes(obligationsOf("loopOk")),
+              ElementsAre("lifetime@16:38=lifetimebound"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeBoundOfReportedUsesIsNotCredited) {
+  extract(R"cpp(
+int *deref(int **pp [[clang::lifetimebound]]);
+int dangling() { int *x; { int y = 1; x = &y; } int *r = deref(&x); return *r; }
+int alive() { int y = 1; int *x = &y; int *r = deref(&x); return *r; }
+)cpp",
+          LifetimeSafetyArgs);
+  // `x` dangles where it is given to `deref`, which the analysis reports:
+  // what `deref` returns from it is not proven, whatever it borrows.
+  EXPECT_THAT(lifetimes(obligationsOf("dangling")),
+              ElementsAre("lifetime@3:76"));
+  EXPECT_THAT(lifetimes(obligationsOf("alive")),
+              ElementsAre("lifetime@4:66=lifetimebound"));
+}
+
+const char *const LifetimeBoundDefinitions = R"cpp(
+int *pickp(int *p [[clang::lifetimebound]]) { return p; }
+struct S {
+  int v;
+  int *get() [[clang::lifetimebound]] { return &v; }
+};
+int *either(int *a [[clang::lifetimebound]], int *b, bool c) {
+  return c ? a : b;
+}
+int *unused(int *a [[clang::lifetimebound]], int *b) { return b; }
+)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeBoundAnnotationsAreChecked) {
+  extract(LifetimeBoundDefinitions, {"-std=c++20", "-Wlifetime-safety-all"});
+  EXPECT_THAT(annotationsOf("pickp"),
+              ElementsAre("lifetimebound:0@2:17=checked"));
+  EXPECT_THAT(annotationsOf("get"),
+              ElementsAre("lifetimebound:this@5:8=checked"));
+  // Returning an unannotated parameter is suggested an annotation; an
+  // annotated parameter that is not returned is a violation.
+  EXPECT_THAT(annotationsOf("either"),
+              ElementsAre("lifetimebound:0@7:18=fired"));
+  EXPECT_THAT(annotationsOf("unused"),
+              ElementsAre("lifetimebound:0@10:18=fired"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeBoundAnnotationsNeedTheWarnings) {
+  extract(LifetimeBoundDefinitions, LifetimeSafetyArgs);
+  EXPECT_THAT(annotationsOf("pickp"),
+              ElementsAre("lifetimebound:0@2:17=disabled"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeBoundAnnotationsNeedTheSuggestions) {
+  // Nothing checks then that no other parameter is returned.
+  extract(LifetimeBoundDefinitions,
+          {"-std=c++20", "-Wlifetime-safety",
+           "-Wlifetime-safety-lifetimebound-violation"});
+  EXPECT_THAT(annotationsOf("pickp"),
+              ElementsAre("lifetimebound:0@2:17=disabled"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeBoundReturnsAreArgumentExports) {
+  extract(R"cpp(
+struct Foo { int x; };
+template <class T> T *as(void *p [[clang::lifetimebound]]) {
+  return static_cast<T *>(p);
+}
+template <class T> T *cast(void *p) { return static_cast<T *>(p); }
+int annotated(void *a) { return as<Foo>(a)->x; }
+int unannotated(void *a) { return cast<Foo>(a)->x; }
+void use(Foo *);
+void forwarded(void *a) { use(as<Foo>(a)); }
+)cpp",
+          LifetimeSafetyArgs);
+  // An argument export relying on the callee's annotations, which the
+  // whole-program step makes opaque unless it trusts them.
+  EXPECT_THAT(lifetimes(obligationsOf("annotated")),
+              ElementsAre("lifetime@7:43=exported:0"));
+  EXPECT_THAT(trustsOf("annotated"), ElementsAre("lifetime@7:43 as@3:23"));
+  EXPECT_THAT(lifetimes(obligationsOf("unannotated")),
+              ElementsAre("lifetime@8:47=opaque:0"));
+  // What a call returns is not forwarded: what its callee exports is
+  // charged at that call.
+  EXPECT_THAT(callsOf("forwarded"),
+              Contains(testing::StartsWith("direct:use@10:27")));
+  EXPECT_THAT(
+      callsOf("forwarded"),
+      testing::Not(Contains(testing::HasSubstr("use@10:27 0:forwards"))));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, FieldsOfAggregateParametersAreTheirs) {
+  extract(R"cpp(
+struct Box { int *p; int n; };
+struct Pair { Box a; int *q; };
+struct NotAggregate { NotAggregate(int *); int *p; };
+int unbox(Box b) { return *b.p; }
+int nested(Pair p) { return *p.a.p + *p.q; }
+int changed(Box b) { int x = 0; b.p = &x; return *b.p; }
+int classy(NotAggregate o) { return *o.p; }
+int g;
+void escapes(Box *);
+void top() {
+  int w = 1, v = 2, u = 3, t = 4, r = 5;
+  unbox(Box{&w});
+  Box b{&v};
+  unbox(b);
+  unbox(Box{&g});
+  unbox(Box{nullptr});
+  Box c{&u};
+  escapes(&c);
+  unbox(c);
+  Box d{&u, 1};
+  d.n = 2;
+  unbox(d);
+  nested(Pair{{&t}, &r});
+  Box e{nullptr};
+  unbox(e);
+}
+)cpp",
+          LifetimeSafetyArgs);
+  // A pointer field of a by-value aggregate parameter it does not change is
+  // the parameter's.
+  EXPECT_THAT(lifetimes(obligationsOf("unbox")),
+              ElementsAre("lifetime@5:27=exported:0"));
+  EXPECT_THAT(
+      lifetimes(obligationsOf("nested")),
+      ElementsAre("lifetime@6:29=exported:0", "lifetime@6:38=exported:0"));
+  EXPECT_THAT(lifetimes(obligationsOf("changed")),
+              ElementsAre("lifetime@7:50=opaque:0"));
+  EXPECT_THAT(lifetimes(obligationsOf("classy")),
+              ElementsAre("lifetime@8:37=opaque:0"));
+  // A braced list, or a local variable initialized by one and only copied,
+  // whose pointers are proven (or null, or static storage) decides them;
+  // not a variable whose address is taken, or that is changed. (A call
+  // given a pointer to a local by value may end it, so each local is
+  // borrowed once.)
+  EXPECT_THAT(callsOf("top"),
+              ElementsAre("direct:unbox@13:3 0:live",
+                          "direct:unbox@15:3 0:live",
+                          "direct:unbox@16:3 0:live:static",
+                          "direct:unbox@17:3 0:live:static",
+                          "direct:escapes@19:3 0:live,own", "direct:unbox@20:3",
+                          "direct:unbox@23:3", "direct:nested@24:3 0:live",
+                          "direct:unbox@26:3 0:live:static"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyInLambdas) {
@@ -5026,11 +5259,12 @@ void local(B *p) {
   // A downcast or a conversion from `void`, a reinterpretation between types
   // that may not alias, and casting away const are charged; an upcast, a
   // conversion to bytes, adding const and `dynamic_pointer_cast` are not.
-  // The `shared_ptr` parameters are objects passed by value: what they hold
-  // is up to the caller, but no call says what (opaque).
+  // The `shared_ptr` parameters are objects passed by value (aggregates
+  // here, whose fields are the caller's: argument exports); nothing at a
+  // call decides a cast.
   EXPECT_THAT(castsAmong(obligationsOf("casts")),
-              ElementsAre("cast@41:9=opaque:0", "cast@43:9=opaque:2",
-                          "cast@46:9=opaque:4", "cast@48:9=opaque:3"));
+              ElementsAre("cast@41:9=exported:0", "cast@43:9=exported:2",
+                          "cast@46:9=exported:4", "cast@48:9=exported:3"));
   EXPECT_THAT(castsAmong(obligationsOf("local")),
               ElementsAre("cast@53:9=opaque:0"));
 }

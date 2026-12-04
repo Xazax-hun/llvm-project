@@ -1,0 +1,301 @@
+// `lifetimebound` is credited: the lifetime safety analysis propagates the
+// borrows of the arguments of a call for `lifetimebound` parameters (or of
+// its object, for a method so declared) into its result, which is taken to
+// borrow only from them. A dereference of such a result (or of a local copy
+// of it) is proven while what it borrows is alive, and the analysis warns
+// otherwise; the proof relies on the callee's annotations
+// ("lifetimebound"). Where the link unit defines the callee, they are trusted
+// only if -Wlifetime-safety-lifetimebound-violation,
+// -Wlifetime-safety-suggestions and -Wlifetime-safety-return-stack-addr (all
+// in -Wlifetime-safety-all) checked them on its definition; elsewhere they
+// are trusted unchecked. A call is trusted not to end what it borrows, but
+// not to keep what earlier calls returned valid (`grow(v)` twice). The report lists
+// each annotated declaration with its credit, trusted or not.
+//
+// A call returning such an argument that is exactly a parameter of the caller
+// is an argument export of that parameter, so a cast helper annotated
+// `lifetimebound` (`as<Foo>(a)->x`) costs what the inline cast does; without
+// the annotation, the export is opaque and charged at the call. A pointer
+// field of a by-value aggregate parameter (`*b.p` for `Box b`) is the
+// parameter's, decided at a call by the pointers a braced list (or a local
+// variable initialized by one) gives it, as the pointer itself would be.
+
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+// DEFINE: %{report} = clang-ssaf-unsafety-report --config %t/config.yaml
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+
+// One translation unit, with the warnings checking the annotations.
+// RUN: %{extract} -Wlifetime-safety-all %t/one.cpp \
+// RUN:   --ssaf-compilation-unit-id=one --ssaf-tu-summary-file=%t/one.json
+// RUN: clang-ssaf-linker %t/one.json -o %t/one.lu.json
+// RUN: clang-ssaf-analyzer %t/one.lu.json -o %t/one.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/one.wpa.json --format=text -o %t/one.txt
+// RUN: FileCheck %s --check-prefix=ONE --input-file=%t/one.txt
+// RUN: %{report} %t/one.wpa.json -o %t/one.report.json
+// RUN: FileCheck %s --check-prefix=JSON --input-file=%t/one.report.json
+
+// Without them, the annotations of the definitions are not checked: their
+// credit is withdrawn, and they are listed as untrusted.
+// RUN: %{extract} -Wlifetime-safety %t/one.cpp \
+// RUN:   --ssaf-compilation-unit-id=one --ssaf-tu-summary-file=%t/off.json
+// RUN: clang-ssaf-linker %t/off.json -o %t/off.lu.json
+// RUN: clang-ssaf-analyzer %t/off.lu.json -o %t/off.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/off.wpa.json --format=text -o %t/off.txt
+// RUN: FileCheck %s --check-prefix=OFF --input-file=%t/off.txt
+
+// Two translation units: `use.cpp` calls `pick`, which `def.cpp` defines.
+// Alone, `pick` is outside the link unit: trusted unchecked. Linked with its
+// definition, it is trusted if checked there, in either link order.
+// RUN: %{extract} -Wlifetime-safety %t/use.cpp \
+// RUN:   --ssaf-compilation-unit-id=use --ssaf-tu-summary-file=%t/use.json
+// RUN: %{extract} -Wlifetime-safety-all %t/def.cpp \
+// RUN:   --ssaf-compilation-unit-id=def --ssaf-tu-summary-file=%t/def-on.json
+// RUN: %{extract} -Wlifetime-safety %t/def.cpp \
+// RUN:   --ssaf-compilation-unit-id=def --ssaf-tu-summary-file=%t/def-off.json
+// RUN: clang-ssaf-linker %t/use.json -o %t/use.lu.json
+// RUN: clang-ssaf-analyzer %t/use.lu.json -o %t/use.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/use.wpa.json --format=text -o %t/use.txt
+// RUN: FileCheck %s --check-prefix=USE --input-file=%t/use.txt
+// RUN: clang-ssaf-linker %t/use.json %t/def-on.json -o %t/on.lu.json
+// RUN: clang-ssaf-analyzer %t/on.lu.json -o %t/on.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/on.wpa.json --format=text -o %t/on.txt
+// RUN: FileCheck %s --check-prefix=ON --input-file=%t/on.txt
+// RUN: clang-ssaf-linker %t/def-on.json %t/use.json -o %t/on2.lu.json
+// RUN: clang-ssaf-analyzer %t/on2.lu.json -o %t/on2.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/on2.wpa.json --format=text -o %t/on2.txt
+// RUN: diff %t/on.txt %t/on2.txt
+// RUN: clang-ssaf-linker %t/use.json %t/def-off.json -o %t/doff.lu.json
+// RUN: clang-ssaf-analyzer %t/doff.lu.json -o %t/doff.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/doff.wpa.json --format=text -o %t/doff.txt
+// RUN: FileCheck %s --check-prefix=DOFF --input-file=%t/doff.txt
+
+// A call that grows what it borrows from invalidates what earlier calls
+// returned: only the dereferences after the last call are credited.
+// RUN: %{extract} -Wlifetime-safety %t/grow.cpp \
+// RUN:   --ssaf-compilation-unit-id=grow --ssaf-tu-summary-file=%t/grow.json
+// RUN: clang-ssaf-linker %t/grow.json -o %t/grow.lu.json
+// RUN: clang-ssaf-analyzer %t/grow.lu.json -o %t/grow.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/grow.wpa.json --format=text -o %t/grow.txt
+// RUN: FileCheck %s --check-prefix=GROW --input-file=%t/grow.txt
+
+// Inline and outlined forms cost the same: the cast helper annotated
+// `lifetimebound` and the inline cast; `unbox(Box)` and `unbox(int *)`.
+// RUN: %{extract} -Wlifetime-safety-all %t/inline.cpp \
+// RUN:   --ssaf-compilation-unit-id=inline \
+// RUN:   --ssaf-tu-summary-file=%t/inline.json
+// RUN: %{extract} -Wlifetime-safety-all %t/outlined.cpp \
+// RUN:   --ssaf-compilation-unit-id=outlined \
+// RUN:   --ssaf-tu-summary-file=%t/outlined.json
+// RUN: %{extract} -Wlifetime-safety-all %t/unannotated.cpp \
+// RUN:   --ssaf-compilation-unit-id=unannotated \
+// RUN:   --ssaf-tu-summary-file=%t/unannotated.json
+// RUN: clang-ssaf-linker %t/inline.json -o %t/inline.lu.json
+// RUN: clang-ssaf-analyzer %t/inline.lu.json -o %t/inline.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/inline.wpa.json --format=text -o %t/inline.txt
+// RUN: FileCheck %s --check-prefix=FORMS --input-file=%t/inline.txt
+// RUN: clang-ssaf-linker %t/outlined.json -o %t/outlined.lu.json
+// RUN: clang-ssaf-analyzer %t/outlined.lu.json -o %t/outlined.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: %{report} %t/outlined.wpa.json --format=text -o %t/outlined.txt
+// RUN: FileCheck %s --check-prefixes=FORMS,OUTLINED --input-file=%t/outlined.txt
+// RUN: clang-ssaf-linker %t/unannotated.json -o %t/unannotated.lu.json
+// RUN: clang-ssaf-analyzer %t/unannotated.lu.json \
+// RUN:   -o %t/unannotated.wpa.json -a UnsafetyScoreResult
+// RUN: %{report} %t/unannotated.wpa.json --format=text \
+// RUN:   -o %t/unannotated.txt
+// RUN: FileCheck %s --check-prefix=UNANNOTATED \
+// RUN:   --input-file=%t/unannotated.txt
+
+// Proven through `pickp` (twice), `pick` and `S::get`; the dangling result
+// (which the analysis reports) and the unannotated helper are not (the
+// argument `&x` of the call of `plain`, which the link unit does not define,
+// is proven alive without relying on anything).
+// ONE:      lifetime                                        2.000  (2 unsafe)
+// ONE-NEXT:   discharged:lifetime-safety{{ +}}1  credit 1.000
+// ONE-NEXT:   discharged:lifetimebound{{ +}}4  credit 4.000
+// ONE-NEXT:   unsafe{{ +}}2
+// ONE:      Trusted annotations
+// ONE-NEXT:   lifetimebound pickp at {{.*}}one.cpp:1:17: checked, 2.000 points (2 obligations)
+// ONE-NEXT:   lifetimebound pick at {{.*}}one.cpp:2:16: checked, 1.000 points (1 obligation)
+// ONE-NEXT:   lifetimebound S::get at {{.*}}one.cpp:6:8: checked, 1.000 points (1 obligation)
+// ONE-NOT:  Untrusted annotations
+
+// JSON:      "trusted": [
+// JSON-NEXT:   {
+// JSON-NEXT:     "check": "checked",
+// JSON-NEXT:     "column": 17,
+// JSON-NEXT:     "credit": "2000",
+// JSON-NEXT:     "file": "{{.*}}one.cpp",
+// JSON-NEXT:     "kind": "lifetimebound",
+// JSON-NEXT:     "line": 1,
+// JSON-NEXT:     "name": "pickp",
+// JSON-NEXT:     "obligations": "2"
+// JSON-NEXT:   },
+// JSON:      "lifetimebound": "4000",
+
+// OFF:      lifetime                                        6.000  (6 unsafe)
+// OFF-NOT:    discharged:lifetimebound
+// OFF:      Untrusted annotations (credit withdrawn)
+// OFF-NEXT:   lifetimebound pickp at {{.*}}one.cpp:1:17: disabled
+// OFF-NEXT:   lifetimebound pick at {{.*}}one.cpp:2:16: disabled
+// OFF-NEXT:   lifetimebound S::get at {{.*}}one.cpp:6:8: disabled
+
+// USE:      lifetime                                        0.000  (0 unsafe)
+// USE-NEXT:   discharged:lifetimebound{{ +}}1  credit 1.000
+// USE:      Trusted annotations
+// USE-NEXT:   lifetimebound pick at {{.*}}pick.h:1:6: unchecked (outside the link unit), 1.000 points (1 obligation)
+
+// ON:      lifetime                                        0.000  (0 unsafe)
+// ON-NEXT:   discharged:lifetimebound{{ +}}1  credit 1.000
+// ON:      Trusted annotations
+// ON-NEXT:   lifetimebound pick at {{.*}}def.cpp:2:16: checked, 1.000 points (1 obligation)
+// ON-NOT:  outside the link unit
+
+// DOFF:      lifetime                                        1.000  (1 unsafe)
+// DOFF-NOT:    discharged:lifetimebound
+// DOFF:      Untrusted annotations (credit withdrawn)
+// DOFF-NEXT:   lifetimebound pick at {{.*}}def.cpp:2:16: disabled
+
+// FORMS:      Unsafety score: 5.000 points
+// FORMS:      cast                                            2.000  (2 unsafe)
+// FORMS:      lifetime                                        0.000  (0 unsafe)
+// FORMS:      null                                            3.000  (3 unsafe)
+// OUTLINED:   Trusted annotations
+// OUTLINED-NEXT: lifetimebound as at {{.*}}outlined.cpp:2:32: checked
+
+// Without the annotation, what the helper returns is opaque: both
+// dereferences are charged at the call.
+// UNANNOTATED:      Unsafety score: 6.000 points
+// UNANNOTATED:      lifetime                                        2.000  (2 unsafe)
+
+//--- one.cpp
+int *pickp(int *p [[clang::lifetimebound]]) { return p; }
+int &pick(int &x [[clang::lifetimebound]]) { return x; }
+int *plain(int *p);
+struct S {
+  int v;
+  int *get() [[clang::lifetimebound]] { return &v; }
+};
+int direct() { int x = 1; return *pickp(&x); }
+int copied() { int x = 1; int *q = pickp(&x); return *q; }
+int reference() { int x = 1; int *p = &pick(x); return *p; }
+int object() { S s{1}; return *s.get(); }
+int dangling() {
+  int *r;
+  {
+    int x = 1;
+    r = pickp(&x);
+  }
+  return *r;
+}
+int unannotated() { int x = 1; return *plain(&x); }
+
+// Credited: oneGrow, oneGrowM, loopOk and twoGrowDeref's first two
+// dereferences; not twoGrow, twoEmplace, twoGrowM, loop2 nor twoGrowDeref's
+// last (the unresolved calls charge their arguments too).
+// GROW:      lifetime
+// GROW-NEXT:   discharged:lifetimebound{{ +}}5  credit 5.000
+// GROW:      Trusted annotations
+// GROW-NEXT:   lifetimebound Vec::grow at {{.*}}grow.cpp:4:8: unchecked (outside the link unit), 1.000 points (1 obligation)
+// GROW-NEXT:   lifetimebound grow at {{.*}}grow.cpp:7:6: unchecked (outside the link unit), 4.000 points (4 obligations)
+
+//--- grow.cpp
+struct [[gsl::Owner(int)]] Vec {
+  Vec();
+  ~Vec();
+  int *grow() [[clang::lifetimebound]];
+};
+int &emplace(Vec &v [[clang::lifetimebound]], int x);
+int *grow(Vec &v [[clang::lifetimebound]]);
+int oneGrow() { Vec v; int *a = grow(v); return *a; }
+int oneGrowM() { Vec b; int *a = b.grow(); return *a; }
+int twoGrow() { Vec v; int *a = grow(v); grow(v); return *a; }
+int twoEmplace() { Vec v; int *a = &emplace(v, 1); emplace(v, 2); return *a; }
+int twoGrowM() { Vec b; int *a = b.grow(); b.grow(); return *a; }
+int twoGrowDeref() { Vec v; int *a = grow(v); return *a + *grow(v) + *a; }
+int loop2(int n) {
+  Vec v;
+  int s = 0;
+  int *a = grow(v);
+  for (int i = 0; i < n; ++i) {
+    int *b = grow(v);
+    s += *a;
+    a = b;
+  }
+  return s;
+}
+int loopOk(int n) {
+  Vec v;
+  int *a = grow(v);
+  int s = 0;
+  for (int i = 0; i < n; ++i) {
+    s += *a;
+    a = grow(v);
+  }
+  return s;
+}
+
+//--- pick.h
+int &pick(int &x [[clang::lifetimebound]]);
+
+//--- use.cpp
+#include "pick.h"
+int use() { int x = 1; int *p = &pick(x); return *p; }
+
+//--- def.cpp
+#include "pick.h"
+int &pick(int &x [[clang::lifetimebound]]) { return x; }
+
+//--- inline.cpp
+struct Foo { int x; };
+bool same(void *a, void *b) {
+  return static_cast<Foo *>(a)->x == static_cast<Foo *>(b)->x;
+}
+int unbox(int *p) { return *p; }
+void top() {
+  Foo f{1}, g{2};
+  same(&f, &g);
+  int w = 4, v = 5;
+  unbox(&w);
+  unbox(&v);
+}
+
+//--- outlined.cpp
+struct Foo { int x; };
+template <class T> T *as(void *p [[clang::lifetimebound]]) {
+  return static_cast<T *>(p);
+}
+bool same(void *a, void *b) { return as<Foo>(a)->x == as<Foo>(b)->x; }
+struct Box { int *p; };
+int unbox(Box b) { return *b.p; }
+void top() {
+  Foo f{1}, g{2};
+  same(&f, &g);
+  int w = 4, v = 5;
+  unbox(Box{&w});
+  Box b{&v};
+  unbox(b);
+}
+
+//--- unannotated.cpp
+struct Foo { int x; };
+template <class T> T *as(void *p) { return static_cast<T *>(p); }
+bool same(void *a, void *b) { return as<Foo>(a)->x == as<Foo>(b)->x; }
+void top() {
+  Foo f{1}, g{2};
+  same(&f, &g);
+}
+
+//--- config.yaml
+version: 1
