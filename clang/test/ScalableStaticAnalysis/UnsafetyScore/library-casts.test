@@ -1,0 +1,101 @@
+// `std::bit_cast` converts with `__builtin_bit_cast` inside system code,
+// which is not scored: its calls are charged the Cast obligation of the
+// builtin instead, by the same rules. Written with the builtin, with
+// `std::bit_cast`, or in a helper of the project, the casts cost the same.
+
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/sys \
+// DEFINE:   --ssaf-unsafety-system-root=%t/sys \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %{extract} %t/builtin.cpp --ssaf-compilation-unit-id=builtin \
+// RUN:   --ssaf-tu-summary-file=%t/builtin.summary.json
+// RUN: %{extract} %t/library.cpp --ssaf-compilation-unit-id=library \
+// RUN:   --ssaf-tu-summary-file=%t/library.summary.json
+// RUN: %{extract} %t/helper.cpp --ssaf-compilation-unit-id=helper \
+// RUN:   --ssaf-tu-summary-file=%t/helper.summary.json
+// RUN: clang-ssaf-linker %t/builtin.summary.json -o %t/builtin.lu.json
+// RUN: clang-ssaf-linker %t/library.summary.json -o %t/library.lu.json
+// RUN: clang-ssaf-linker %t/helper.summary.json -o %t/helper.lu.json
+// RUN: clang-ssaf-analyzer %t/builtin.lu.json -o %t/builtin.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-analyzer %t/library.lu.json -o %t/library.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-analyzer %t/helper.lu.json -o %t/helper.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/builtin.wpa.json \
+// RUN:   --config %t/config.yaml --format=text -o %t/builtin.txt
+// RUN: clang-ssaf-unsafety-report %t/library.wpa.json \
+// RUN:   --config %t/config.yaml --format=text -o %t/library.txt
+// RUN: clang-ssaf-unsafety-report %t/helper.wpa.json \
+// RUN:   --config %t/config.yaml --format=text -o %t/helper.txt
+// RUN: FileCheck %s --check-prefix=SAME --input-file=%t/builtin.txt
+// RUN: FileCheck %s --check-prefix=SAME --input-file=%t/library.txt
+// RUN: FileCheck %s --check-prefix=SAME --input-file=%t/helper.txt
+
+// The conversion of `fromPointer`'s parameter is charged at each of its two
+// calls, that of `fromLong`'s at its call, and the one in `use` there. A
+// float has no trap representation.
+// SAME:      by category (penalty, and obligations by outcome):
+// SAME-NEXT:   cast 4.000 (4 unsafe)
+// SAME-NEXT:     unsafe 4
+
+//--- sys/bit.h
+namespace std {
+template <class To, class From>
+constexpr To bit_cast(const From &f) noexcept {
+  return __builtin_bit_cast(To, f);
+}
+}
+
+//--- builtin.cpp
+#include <bit.h>
+long unknownLong();
+void *unknownPointer();
+static int *fromPointer(void *vp) { return __builtin_bit_cast(int *, vp); }
+static int *fromLong(long l) { return __builtin_bit_cast(int *, l); }
+void use() {
+  long l = unknownLong();
+  fromPointer(unknownPointer());
+  fromPointer(&l);
+  fromLong(l);
+  (void)__builtin_bit_cast(int *, l);
+  (void)__builtin_bit_cast(float, 1);
+}
+
+//--- library.cpp
+#include <bit.h>
+long unknownLong();
+void *unknownPointer();
+static int *fromPointer(void *vp) { return std::bit_cast<int *>(vp); }
+static int *fromLong(long l) { return std::bit_cast<int *>(l); }
+void use() {
+  long l = unknownLong();
+  fromPointer(unknownPointer());
+  fromPointer(&l);
+  fromLong(l);
+  (void)std::bit_cast<int *>(l);
+  (void)std::bit_cast<float>(1);
+}
+
+//--- helper.cpp
+#include <bit.h>
+long unknownLong();
+void *unknownPointer();
+template <class T, class F> static T as(const F &f) {
+  return std::bit_cast<T>(f);
+}
+static int *fromPointer(void *vp) { return as<int *>(vp); }
+static int *fromLong(long l) { return as<int *>(l); }
+void use() {
+  long l = unknownLong();
+  fromPointer(unknownPointer());
+  fromPointer(&l);
+  fromLong(l);
+  (void)as<int *>(l);
+  (void)as<float>(1);
+}
+
+//--- config.yaml
+version: 1

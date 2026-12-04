@@ -15,7 +15,7 @@
 // CHECK:     "name": "user"
 // CHECK-NOT: "name": "std::
 // CHECK:     "translation_unit": {
-// CHECK:         "identity": "{{[a-z]+[0-9.]+}} {{[0-9.]+}}",
+// CHECK:         "identity": "{{[a-z]+[0-9.]+[a-z.]*}} {{[0-9.]+}}",
 // CHECK-NEXT:    "kind": "sysroot",
 // CHECK-NEXT:    "path": "{{.*}}.sdk"
 

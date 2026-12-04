@@ -1641,6 +1641,28 @@ void optOut(char *d, const char *s, int i) {
                                    "lifetime@6:6=opaque:0"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutCoversArithmetic) {
+  WithPreprocessor = true;
+  extract(R"cpp(
+int *gp();
+int optOut(int i) {
+  int *p = gp();
+#pragma clang unsafe_buffer_usage begin
+  return *(p + i) + p[i];
+#pragma clang unsafe_buffer_usage end
+}
+)cpp",
+          {"-std=c++20", "-Wunsafe-buffer-usage"});
+  // Pointer arithmetic and indexing are both warned about, so both are
+  // suppressed.
+  std::vector<std::string> Bounds;
+  for (const std::string &O : obligationsOf("optOut"))
+    if (StringRef(O).starts_with("bounds@"))
+      Bounds.push_back(O);
+  EXPECT_THAT(Bounds, ElementsAre("bounds@6:14=safe-buffers-opt-out",
+                                  "bounds@6:24=safe-buffers-opt-out"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutWithoutWarning) {
   WithPreprocessor = true;
   extract(R"cpp(
@@ -4743,6 +4765,369 @@ float bitCastFloat(int v) { return __builtin_bit_cast(float, v); }
   // A bit cast may make a pointer, but any bits are a float.
   EXPECT_EQ(countOf(obligationsOf("bitCastPointer"), "cast"), 1u);
   EXPECT_EQ(countOf(obligationsOf("bitCastFloat"), "cast"), 0u);
+}
+
+/// \returns the Cast obligations among \p Obligations.
+std::vector<std::string>
+castsAmong(const std::vector<std::string> &Obligations) {
+  std::vector<std::string> Result;
+  for (const std::string &O : Obligations)
+    if (StringRef(O).starts_with("cast@"))
+      Result.push_back(O);
+  return Result;
+}
+
+// The standard functions whose system bodies convert as unchecked casts do,
+// out of sight of the score.
+constexpr StringRef LibraryCastDecls = R"cpp(
+# 1 "bit.h" 3
+namespace std {
+template <class To, class From>
+constexpr To bit_cast(const From &f) noexcept {
+  return __builtin_bit_cast(To, f);
+}
+template <class T> T *start_lifetime_as(void *p) noexcept {
+  return static_cast<T *>(p);
+}
+template <class T>
+T *start_lifetime_as_array(void *p, unsigned long) noexcept {
+  return static_cast<T *>(p);
+}
+template <class T> struct shared_ptr {
+  T *ptr;
+  T *get() const { return ptr; }
+};
+template <class T, class U>
+shared_ptr<T> static_pointer_cast(const shared_ptr<U> &r) {
+  return {static_cast<T *>(r.get())};
+}
+template <class T, class U>
+shared_ptr<T> dynamic_pointer_cast(const shared_ptr<U> &r) {
+  return {dynamic_cast<T *>(r.get())};
+}
+template <class T, class U>
+shared_ptr<T> reinterpret_pointer_cast(const shared_ptr<U> &r) {
+  return {reinterpret_cast<T *>(r.get())};
+}
+template <class T, class U>
+shared_ptr<T> const_pointer_cast(const shared_ptr<U> &r) {
+  return {const_cast<T *>(r.get())};
+}
+}
+# 37 "input.cc" 2)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, LibraryBitCastsAreTheBuiltin) {
+  extract((LibraryCastDecls + R"cpp(
+struct S { int *p; };
+int *builtin(void *vp) { return __builtin_bit_cast(int *, vp); }
+int *library(void *vp) { return std::bit_cast<int *>(vp); }
+template <class T> T *helper(void *p) { return std::bit_cast<T *>(p); }
+int *viaHelper(void *vp) { return helper<int>(vp); }
+float toFloat(int i) { return std::bit_cast<float>(i); }
+S toS(long l) { return std::bit_cast<S>(l); }
+int *local() { long l = 0; return std::bit_cast<int *>(l); }
+long fromPointer(int *p) { return std::bit_cast<long>(p); }
+)cpp")
+              .str());
+  // `std::bit_cast` costs what `__builtin_bit_cast`, its body, does: charged
+  // if the result may have a trap representation, and exported if what it
+  // converts depends on a parameter, inline or in a helper the call
+  // forwards to.
+  EXPECT_THAT(castsAmong(obligationsOf("builtin")),
+              ElementsAre("cast@38:33=exported:0"));
+  EXPECT_THAT(castsAmong(obligationsOf("library")),
+              ElementsAre("cast@39:33=exported:0"));
+  EXPECT_THAT(castsAmong(obligationsOf("helper")),
+              ElementsAre("cast@40:48=exported:0"));
+  EXPECT_THAT(castsAmong(obligationsOf("viaHelper")), IsEmpty());
+  EXPECT_THAT(callsOf("viaHelper"),
+              ElementsAre("direct:helper@41:35 0:forwards=0"));
+  EXPECT_THAT(castsAmong(obligationsOf("toFloat")), IsEmpty());
+  EXPECT_THAT(castsAmong(obligationsOf("toS")),
+              ElementsAre("cast@43:24=opaque:0"));
+  EXPECT_THAT(castsAmong(obligationsOf("local")), ElementsAre("cast@44:35"));
+  EXPECT_THAT(castsAmong(obligationsOf("fromPointer")), IsEmpty());
+}
+
+TEST_F(UnsafetyScoreExtractorTest, StartingLifetimesIsReinterpreting) {
+  extract((LibraryCastDecls + R"cpp(
+struct T { int i; };
+T *start(void *p) { return std::start_lifetime_as<T>(p); }
+T *startArray(char *p) { return std::start_lifetime_as_array<T>(p, 2); }
+unsigned char *bytes(void *p) {
+  return std::start_lifetime_as<unsigned char>(p);
+}
+T *typed(T *p) { return std::start_lifetime_as<T>(p); }
+)cpp")
+              .str());
+  // As `reinterpret_cast<T *>(p)` of the pointer before it is converted to
+  // `void *`.
+  EXPECT_THAT(castsAmong(obligationsOf("start")),
+              ElementsAre("cast@38:28=exported:0"));
+  EXPECT_THAT(castsAmong(obligationsOf("startArray")),
+              ElementsAre("cast@39:33=exported:0"));
+  EXPECT_THAT(castsAmong(obligationsOf("bytes")), IsEmpty());
+  EXPECT_THAT(castsAmong(obligationsOf("typed")), IsEmpty());
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SharedPointerCastsAreTheirPointerCasts) {
+  extract((LibraryCastDecls + R"cpp(
+struct B { virtual ~B(); };
+struct D : B {};
+void casts(std::shared_ptr<B> b, std::shared_ptr<D> d, std::shared_ptr<void> v,
+           std::shared_ptr<const int> ci, std::shared_ptr<int> i) {
+  (void)std::static_pointer_cast<D>(b);
+  (void)std::static_pointer_cast<B>(d);
+  (void)std::static_pointer_cast<int>(v);
+  (void)std::static_pointer_cast<unsigned char>(v);
+  (void)std::dynamic_pointer_cast<D>(b);
+  (void)std::reinterpret_pointer_cast<long>(i);
+  (void)std::reinterpret_pointer_cast<unsigned>(i);
+  (void)std::const_pointer_cast<int>(ci);
+  (void)std::const_pointer_cast<const int>(i);
+}
+void local(B *p) {
+  std::shared_ptr<B> b{p};
+  (void)std::static_pointer_cast<D>(b);
+}
+)cpp")
+              .str());
+  // A downcast or a conversion from `void`, a reinterpretation between types
+  // that may not alias, and casting away const are charged; an upcast, a
+  // conversion to bytes, adding const and `dynamic_pointer_cast` are not.
+  // The `shared_ptr` parameters are objects passed by value: what they hold
+  // is up to the caller, but no call says what (opaque).
+  EXPECT_THAT(castsAmong(obligationsOf("casts")),
+              ElementsAre("cast@41:9=opaque:0", "cast@43:9=opaque:2",
+                          "cast@46:9=opaque:4", "cast@48:9=opaque:3"));
+  EXPECT_THAT(castsAmong(obligationsOf("local")),
+              ElementsAre("cast@53:9=opaque:0"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LibraryCastsOfCodeThatIsNotSystemCode) {
+  extract(R"cpp(
+namespace std {
+template <class To, class From> To bit_cast(const From &f) {
+  return __builtin_bit_cast(To, f);
+}
+}
+int *f(long l) { return std::bit_cast<int *>(l); }
+)cpp");
+  // The body of a standard function the project defines is scored; its
+  // calls are not charged again.
+  EXPECT_THAT(castsAmong(obligationsOf("f")), IsEmpty());
+  EXPECT_EQ(countOf(obligationsOf("std::bit_cast"), "cast"), 1u);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, BytesCopiedIntoAnotherType) {
+  extract(R"cpp(
+extern "C" void *memcpy(void *, const void *, unsigned long);
+struct P { int *p; };
+enum E { A };
+void copies(int **pp, long *lp, char *bytes, void *vp, P *ps, int *ip,
+            int **qq, E *e) {
+  memcpy(pp, lp, 8);
+  memcpy(pp, qq, 8);
+  memcpy(pp, bytes, 8);
+  memcpy(pp, vp, 8);
+  memcpy(lp, pp, 8);
+  memcpy(bytes, pp, 8);
+  memcpy(vp, pp, 8);
+  memcpy(ps, ps + 1, sizeof(P));
+  memcpy((void *)pp, (char *)lp, 8);
+  __builtin_memmove(ps, ip, 4);
+  memcpy(e, lp, sizeof(E));
+}
+void arrays() {
+  int *arr[2], *brr[2];
+  memcpy(arr, brr, sizeof arr);
+}
+void local() {
+  int *p;
+  long l = 0;
+  memcpy(&p, &l, sizeof p);
+}
+)cpp");
+  // Copying bytes of another type (or of no known type) into an object with
+  // values its bytes may not be is a bit cast; copying into bytes, or into
+  // an object of the same type, is not.
+  EXPECT_THAT(castsAmong(obligationsOf("copies")),
+              ElementsAre("cast@7:3=exported:1", "cast@9:3=exported:2",
+                          "cast@10:3=exported:3", "cast@15:3=exported:1",
+                          "cast@16:3=exported:5", "cast@17:3=exported:1"));
+  EXPECT_THAT(castsAmong(obligationsOf("arrays")), IsEmpty());
+  EXPECT_THAT(castsAmong(obligationsOf("local")), ElementsAre("cast@26:3"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, BytesCopiedIntoDynamicClasses) {
+  extract(R"cpp(
+extern "C" void *memcpy(void *, const void *, unsigned long);
+struct P { virtual int f(); int x; };
+struct VB : virtual P { int y; };
+struct Plain { int x; };
+void copies(P *p, VB *v, Plain *q, const long *l) {
+  memcpy(p, l, sizeof *p);
+  memcpy(v, l, sizeof *v);
+  memcpy(q, l, sizeof *q);
+}
+)cpp");
+  // The bytes of a long are not a virtual table pointer.
+  EXPECT_THAT(castsAmong(obligationsOf("copies")),
+              ElementsAre("cast@7:3=exported:3", "cast@8:3=exported:3"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OnlyEnumerationsWithoutAFixedTypeTrap) {
+  extract(R"cpp(
+extern "C" void *memcpy(void *, const void *, unsigned long);
+
+
+
+enum class Scoped { A };
+enum Fixed : unsigned char { B };
+enum Unfixed { C, D };
+void casts(int i) {
+  Scoped s;
+  Fixed f;
+  Unfixed u;
+  memcpy(&s, &i, sizeof s);
+  memcpy(&f, &i, sizeof f);
+  memcpy(&u, &i, sizeof u);
+  (void)__builtin_bit_cast(Scoped, i);
+  (void)__builtin_bit_cast(Fixed, (unsigned char)i);
+  (void)__builtin_bit_cast(Unfixed, i);
+}
+)cpp");
+  // An enumeration with a fixed underlying type (every scoped one) has all
+  // the values of that type; one without has only those its enumerators'
+  // bits make.
+  EXPECT_THAT(castsAmong(obligationsOf("casts")),
+              ElementsAre("cast@15:3", "cast@18:9"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, EnumerationsInCHaveEveryValue) {
+  AST = tooling::buildASTFromCodeWithArgs(R"c(
+void *memcpy(void *, const void *, unsigned long);
+enum E { A, B };
+void copies(int i, long l) {
+  enum E e;
+  int *p;
+  memcpy(&e, &i, sizeof e);
+  memcpy(&p, &l, sizeof p);
+}
+)c",
+                                          {"-std=c11"}, "input.c");
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  // An enumeration of C has the values of its compatible integer type.
+  EXPECT_THAT(castsAmong(obligationsOf("copies")), ElementsAre("cast@8:3"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OtherByteCopies) {
+  extract(R"cpp(
+extern "C" {
+void *memccpy(void *, const void *, int, unsigned long);
+void bcopy(const void *, void *, unsigned long);
+}
+void copies(long l) {
+  int *p;
+  __builtin_memcpy_inline(&p, &l, sizeof p);
+  memccpy(&p, &l, 0, sizeof p);
+  __builtin___memccpy_chk(&p, &l, 0, sizeof p, sizeof p);
+  bcopy(&l, &p, sizeof p);
+  __builtin_bcopy(&l, &p, sizeof p);
+  bcopy(&p, &l, sizeof p);
+}
+)cpp");
+  // `bcopy` copies its first argument into its second.
+  EXPECT_THAT(castsAmong(obligationsOf("copies")),
+              ElementsAre("cast@8:3", "cast@9:3", "cast@10:3", "cast@11:3",
+                          "cast@12:3"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, BytesSetToValuesThatMayTrap) {
+  extract(R"cpp(
+extern "C" {
+void *memset(void *, int, unsigned long);
+void bzero(void *, unsigned long);
+}
+void sets(int c) {
+  int *p;
+  long l;
+  memset(&p, 0, sizeof p);
+  memset(&p, 0x100, sizeof p);
+  bzero(&p, sizeof p);
+  memset(&p, 0xff, sizeof p);
+  memset(&p, c, sizeof p);
+  __builtin_memset_inline(&p, 1, sizeof p);
+  __builtin___memset_chk(&p, 1, sizeof p, sizeof p);
+  memset(&l, 0xff, sizeof l);
+}
+)cpp");
+  // Zero bytes are a null pointer; others may forge one. A byte the caller
+  // passes is charged in the body: an `int` cannot carry a pointer.
+  EXPECT_THAT(castsAmong(obligationsOf("sets")),
+              ElementsAre("cast@12:3", "cast@13:3", "cast@14:3", "cast@15:3"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, StandardAlgorithmsCopyingIntoBytes) {
+  extract(R"cpp(
+# 1 "algorithm.h" 3
+namespace std {
+template <class In, class Out> Out copy(In first, In last, Out out) {
+  while (first != last)
+    *out++ = *first++;
+  return out;
+}
+template <class In, class N, class Out> Out copy_n(In first, N n, Out out) {
+  for (; n > 0; --n)
+    *out++ = *first++;
+  return out;
+}
+template <class C> struct char_traits {
+  static C *copy(C *d, const C *s, unsigned long n) {
+    for (unsigned long i = 0; i < n; ++i)
+      d[i] = s[i];
+    return d;
+  }
+};
+namespace ranges {
+struct __copy {
+  template <class In, class Out> Out operator()(In f, In l, Out o) const {
+    while (f != l)
+      *o++ = *f++;
+    return o;
+  }
+};
+inline namespace __cpo {
+inline constexpr __copy copy{};
+}
+}
+}
+# 34 "input.cc" 2
+struct B {};
+struct D : B {};
+void algorithms(long l, const char *bytes, int **pp, D **dd) {
+  int *p;
+  std::copy((char *)&l, (char *)&l + sizeof l, (char *)&p);
+  std::copy_n(bytes, sizeof p, (char *)&p);
+  std::char_traits<char>::copy((char *)&p, bytes, sizeof p);
+  std::ranges::copy((char *)&l, (char *)&l + sizeof l, (char *)&p);
+  std::copy((char *)pp, (char *)(pp + 1), (char *)&p);
+  char buf[8];
+  std::copy((char *)&p, (char *)&p + sizeof p, buf);
+  B *bs[1];
+  std::copy(dd, dd + 1, bs);
+}
+)cpp");
+  // Copying bytes into an object viewed as bytes is copying them as
+  // `memcpy` does; copying into bytes, or elements of another type that
+  // their assignment converts to, is not. The call of the `std::ranges` object
+  // is located at its parenthesis, as other operator calls are.
+  EXPECT_THAT(castsAmong(obligationsOf("algorithms")),
+              ElementsAre("cast@39:3", "cast@40:3=exported:1",
+                          "cast@41:3=exported:1", "cast@42:66"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ImplicitCastsFromVoidPointerInC) {

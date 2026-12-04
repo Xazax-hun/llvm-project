@@ -256,6 +256,42 @@
 // unit records its roots once, in the summary of an entity of its own
 // (TranslationUnitMarkerUSR), even if it has nothing else to record.
 //
+// Casts in the library: a system function whose body converts as an
+// unchecked cast does, out of sight of the score, is charged that Cast
+// obligation at its call, by the rules of the cast it hides, and exported
+// if what it converts depends on a parameter (so `std::bit_cast` costs what
+// `__builtin_bit_cast` does, inline or in a helper):
+//  - `std::bit_cast<T>(x)` is `__builtin_bit_cast(T, x)`: charged if T may
+//    have a trap representation: a pointer (to an object, a function or a
+//    member, or a block), a `bool`, in C++ an enumeration without a fixed
+//    underlying type, an object of a dynamic class (its virtual table
+//    pointer), or an aggregate holding one;
+//  - `std::start_lifetime_as<T>(p)` and `std::start_lifetime_as_array<T>(p,
+//    n)` are `reinterpret_cast<T *>(p)`, of p before it converts to `void *`;
+//  - `std::static_pointer_cast<T>(sp)` is `static_cast<T *>(sp.get())`:
+//    charged for a downcast or a conversion from `shared_ptr<void>`;
+//    `std::reinterpret_pointer_cast` and `std::const_pointer_cast` are their
+//    casts of the pointer; `std::dynamic_pointer_cast` is checked;
+//  - byte copies: `memcpy`, `memmove`, `mempcpy`, `memccpy`, `bcopy` (source
+//    first), their builtins (`_chk` too) and `__builtin_memcpy_inline`; and
+//    the standard algorithms copying into a byte pointer (`std::copy`,
+//    `copy_n`, `copy_backward`, `move`, `move_backward`, their `std::ranges`
+//    objects, `std::char_traits<C>::copy` and `move`): copying the bytes of
+//    an object into one of another type with values its bytes may not be, as
+//    `__builtin_bit_cast` would: charged if the type the destination points
+//    to (before it converts to `void *`, `char *`, `unsigned char *` or
+//    `std::byte *`; of an array, its elements) may have a trap representation
+//    and the source points to another type (bytes of no known type, `void *`,
+//    `char *` or a range, are another type). A destination of no known type
+//    is not charged: what reads it as a typed object is;
+//  - byte sets (`memset`, its builtins, `__builtin_memset_inline`): charged
+//    as a copy is if the byte is not a constant zero (zero bytes are a null
+//    pointer, `false` and a value of every enumeration on the targets the
+//    score knows; `bzero` is free).
+// The list is deliberately closed: other standard functions convert only
+// where the type system checks them (`std::launder`, `std::as_bytes`,
+// `std::any_cast`, `std::get`).
+//
 // Owner invariants: a class annotated `[[gsl::Owner]]` or
 // `SWIFT_SELF_CONTAINED` (`__attribute__((swift_attr("import_owned")))`,
 // which API notes may add too) says that it owns what its pointer fields

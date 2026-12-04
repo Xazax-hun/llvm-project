@@ -105,19 +105,9 @@ bool isConstantInitialized(const VarDecl *VD) {
   return VD->isConstexpr() || VD->hasAttr<ConstInitAttr>();
 }
 
-/// \returns whether the explicit cast \p CE removes a qualifier at any level
-/// of indirection, as `const_cast<T *>(cp)` does.
-bool castsAwayQualifiers(const ExplicitCastExpr *CE, const ASTContext &Ctx) {
-  QualType From = CE->getSubExprAsWritten()->getType();
-  QualType To = CE->getTypeAsWritten();
-  // A cast to a reference type views its operand as an object of the
-  // referenced type, so compare pointers to both.
-  if (const auto *Ref = To->getAs<ReferenceType>()) {
-    From = Ctx.getPointerType(From);
-    To = Ctx.getPointerType(Ref->getPointeeType());
-  } else if (From->isArrayType()) {
-    From = Ctx.getArrayDecayedType(From);
-  }
+/// \returns whether converting a value of type \p From to type \p To removes
+/// a qualifier at any level of indirection, as `const_cast<T *>(cp)` does.
+bool removesQualifiers(QualType From, QualType To, const ASTContext &Ctx) {
   From = Ctx.getCanonicalType(From);
   To = Ctx.getCanonicalType(To);
   // The qualifiers of an array are those of its elements.
@@ -138,18 +128,41 @@ bool castsAwayQualifiers(const ExplicitCastExpr *CE, const ASTContext &Ctx) {
   return Unwrapped && RemovesQualifiers();
 }
 
+/// \returns whether the explicit cast \p CE removes a qualifier at any level
+/// of indirection, as `const_cast<T *>(cp)` does.
+bool castsAwayQualifiers(const ExplicitCastExpr *CE, const ASTContext &Ctx) {
+  QualType From = CE->getSubExprAsWritten()->getType();
+  QualType To = CE->getTypeAsWritten();
+  // A cast to a reference type views its operand as an object of the
+  // referenced type, so compare pointers to both.
+  if (const auto *Ref = To->getAs<ReferenceType>()) {
+    From = Ctx.getPointerType(From);
+    To = Ctx.getPointerType(Ref->getPointeeType());
+  } else if (From->isArrayType()) {
+    From = Ctx.getArrayDecayedType(From);
+  }
+  return removesQualifiers(From, To, Ctx);
+}
+
+/// \returns whether a glvalue of type \p To may access an object of any type:
+/// \p To is `void`, `char`, `unsigned char` or `std::byte` (in C, any
+/// character type).
+bool accessesAnyObject(QualType To, const ASTContext &Ctx) {
+  To = Ctx.getCanonicalType(To).getUnqualifiedType();
+  return To->isVoidType() || To->isStdByteType() ||
+         (To->isCharType() && (!Ctx.getLangOpts().CPlusPlus ||
+                               !To->isSpecificBuiltinType(BuiltinType::SChar)));
+}
+
 /// \returns whether accessing an object of type \p From through a glvalue of
 /// type \p To is allowed by the aliasing rules: through `char`, `unsigned
 /// char` and `std::byte` (in C, any character type), or as the signed or
 /// unsigned variant of its type.
 bool mayAlias(QualType To, QualType From, const ASTContext &Ctx) {
+  if (accessesAnyObject(To, Ctx))
+    return true;
   To = Ctx.getCanonicalType(To).getUnqualifiedType();
   From = Ctx.getCanonicalType(From).getUnqualifiedType();
-  if (To->isVoidType() || To->isStdByteType())
-    return true;
-  if (To->isCharType() && (!Ctx.getLangOpts().CPlusPlus ||
-                           !To->isSpecificBuiltinType(BuiltinType::SChar)))
-    return true;
   if (To == From)
     return true;
   // The types `long` and `long long`, or `int` and `wchar_t`, are distinct
@@ -165,16 +178,20 @@ bool mayAlias(QualType To, QualType From, const ASTContext &Ctx) {
 }
 
 /// \returns whether reading an object of type \p T may read a trap
-/// representation if its bytes are those of another type: a pointer, a
-/// `bool`, or an aggregate holding one; with \p Enums, an enumeration too,
-/// whose values may be limited to those of its enumerators.
+/// representation if its bytes are those of another type: a pointer (to an
+/// object, a function or a member, or a block), a `bool`, an object of a
+/// dynamic class (its virtual table pointer), or an aggregate holding one;
+/// with \p Enums, in C++, an enumeration without a fixed underlying type
+/// too, whose values are limited to the bits its enumerators need (one with
+/// a fixed type, and any C enumeration, has every value of that type).
 bool mayHaveTrapRepresentation(QualType T, const ASTContext &Ctx, bool Enums,
                                unsigned Depth = 0) {
   T = T.getCanonicalType();
   if (T->isAnyPointerType() || T->isBlockPointerType() ||
-      T->isMemberPointerType() || T->isBooleanType() ||
-      (Enums && T->isEnumeralType()))
+      T->isMemberPointerType() || T->isBooleanType())
     return true;
+  if (const auto *ET = T->getAs<EnumType>())
+    return Enums && Ctx.getLangOpts().CPlusPlus && !ET->getDecl()->isFixed();
   if (const ArrayType *AT = Ctx.getAsArrayType(T))
     return mayHaveTrapRepresentation(AT->getElementType(), Ctx, Enums,
                                      Depth + 1);
@@ -183,13 +200,15 @@ bool mayHaveTrapRepresentation(QualType T, const ASTContext &Ctx, bool Enums,
     return false;
   if (Depth > 8)
     return true;
+  const auto *CRD = dyn_cast<CXXRecordDecl>(RD);
+  if (CRD && CRD->isDynamicClass())
+    return true;
   auto MayHave = [&](QualType Sub) {
     return mayHaveTrapRepresentation(Sub, Ctx, Enums, Depth + 1);
   };
   if (llvm::any_of(RD->fields(),
                    [&](const FieldDecl *F) { return MayHave(F->getType()); }))
     return true;
-  const auto *CRD = dyn_cast<CXXRecordDecl>(RD);
   return CRD && llvm::any_of(CRD->bases(), [&](const CXXBaseSpecifier &B) {
            return MayHave(B.getType());
          });
@@ -220,6 +239,278 @@ bool isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx) {
   default:
     return false;
   }
+}
+
+/// \returns \p E without the conversions that only view the object it
+/// points to as bytes: to `void *`, `char *`, `unsigned char *` or
+/// `std::byte *` (accessesAnyObject), implicit or explicit, and those that
+/// only add qualifiers.
+const Expr *withoutByteViews(const Expr *E, const ASTContext &Ctx) {
+  while (true) {
+    E = E->IgnoreParens();
+    const auto *CE = dyn_cast<CastExpr>(E);
+    if (!CE ||
+        !(CE->getCastKind() == CK_NoOp ||
+          (CE->getCastKind() == CK_BitCast && CE->getType()->isPointerType() &&
+           accessesAnyObject(CE->getType()->getPointeeType(), Ctx))))
+      return E;
+    E = CE->getSubExpr();
+  }
+}
+
+/// \returns the type of the elements of the standard `shared_ptr` type \p T
+/// (of an array, its elements), if \p T is one.
+QualType getSharedPointerElementType(QualType T, const ASTContext &Ctx) {
+  const auto *Spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
+      T.getNonReferenceType()->getAsCXXRecordDecl());
+  if (!Spec || !Spec->isInStdNamespace() || !Spec->getIdentifier() ||
+      Spec->getName() != "shared_ptr" || Spec->getTemplateArgs().size() < 1 ||
+      Spec->getTemplateArgs()[0].getKind() != TemplateArgument::Type)
+    return QualType();
+  QualType Element = Spec->getTemplateArgs()[0].getAsType();
+  if (const ArrayType *AT = Ctx.getAsArrayType(Element))
+    Element = AT->getElementType();
+  return Element;
+}
+
+/// Where a builtin copies bytes: the index of the argument pointing to where
+/// it copies, and of the one pointing to what it copies.
+struct ByteCopy {
+  unsigned Dest;
+  unsigned Source;
+};
+
+/// \returns where \p FD copies bytes, if it is `memcpy`, `memmove`,
+/// `mempcpy`, `memccpy`, `bcopy` or a builtin they may be (which may be
+/// declared implicitly, nowhere: not in a system header).
+std::optional<ByteCopy> getByteCopy(const FunctionDecl &FD) {
+  switch (FD.getBuiltinID()) {
+  case Builtin::BImemcpy:
+  case Builtin::BImemmove:
+  case Builtin::BImempcpy:
+  case Builtin::BImemccpy:
+  case Builtin::BI__builtin_memcpy:
+  case Builtin::BI__builtin_memcpy_inline:
+  case Builtin::BI__builtin_memmove:
+  case Builtin::BI__builtin_mempcpy:
+  case Builtin::BI__builtin___memcpy_chk:
+  case Builtin::BI__builtin___memmove_chk:
+  case Builtin::BI__builtin___mempcpy_chk:
+  case Builtin::BI__builtin___memccpy_chk:
+    return ByteCopy{0, 1};
+  case Builtin::BIbcopy:
+  case Builtin::BI__builtin_bcopy:
+    return ByteCopy{1, 0};
+  default:
+    break;
+  }
+  // The functions of POSIX are builtins only with the GNU extensions; the
+  // C library declares them anyway.
+  if (!FD.isExternC() || !FD.getIdentifier() ||
+      !FD.getDeclContext()->getRedeclContext()->isTranslationUnit())
+    return std::nullopt;
+  if (llvm::is_contained({"mempcpy", "memccpy"}, FD.getName()))
+    return ByteCopy{0, 1};
+  if (FD.getName() == "bcopy")
+    return ByteCopy{1, 0};
+  return std::nullopt;
+}
+
+/// \returns whether \p FD sets bytes to a value, as `memset` does (`bzero`
+/// only sets them to zero).
+bool isByteSet(const FunctionDecl &FD) {
+  switch (FD.getBuiltinID()) {
+  case Builtin::BImemset:
+  case Builtin::BI__builtin_memset:
+  case Builtin::BI__builtin_memset_inline:
+  case Builtin::BI__builtin___memset_chk:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// \returns the type of the objects the pointer \p Dest points to before it
+/// is viewed as bytes (of an array, its elements), if bytes written there
+/// may make a trap representation (mayHaveTrapRepresentation).
+QualType getTrapDestination(const Expr *Dest, const ASTContext &Ctx) {
+  QualType T = withoutByteViews(Dest, Ctx)->getType();
+  if (!T->isPointerType())
+    return QualType();
+  QualType To = Ctx.getBaseElementType(T->getPointeeType());
+  if (accessesAnyObject(To, Ctx) ||
+      !mayHaveTrapRepresentation(To, Ctx, /*Enums=*/true))
+    return QualType();
+  return To;
+}
+
+/// \returns the source of copying the bytes \p Source points to (or holds,
+/// for a range) into the objects \p Dest points to, if that is a bit cast:
+/// those objects may have a trap representation, and the source points to
+/// another type (bytes of no known type, a range, are another type).
+const Expr *getByteCopyCastSource(const Expr *Dest, const Expr *Source,
+                                  const ASTContext &Ctx) {
+  QualType To = getTrapDestination(Dest, Ctx);
+  if (To.isNull())
+    return nullptr;
+  Source = withoutByteViews(Source, Ctx);
+  if (Source->getType()->isPointerType() &&
+      Ctx.hasSameUnqualifiedType(
+          To, Ctx.getBaseElementType(Source->getType()->getPointeeType())))
+    return nullptr;
+  return Source;
+}
+
+/// \returns whether \p DC is the namespace `std::ranges`, or one inline in
+/// it.
+bool isStdRanges(const DeclContext *DC) {
+  while (const auto *NS = dyn_cast<NamespaceDecl>(DC)) {
+    if (!NS->isInline())
+      return NS->getIdentifier() && NS->getName() == "ranges" &&
+             NS->getParent()->isStdNamespace();
+    DC = NS->getParent();
+  }
+  return false;
+}
+
+/// \returns the source of the call \p Call of the system function \p FD, if
+/// it is a standard algorithm copying elements into bytes (`std::copy`,
+/// `std::copy_n`, `std::copy_backward`, `std::move`, `std::move_backward`,
+/// their `std::ranges` objects, `std::char_traits<C>::copy` and `move`) and
+/// so copies the bytes of another type into objects that may have a trap
+/// representation, as `memcpy` would (getByteCopyCastSource). A copy into
+/// elements of another type assigns them as the type system checks.
+const Expr *getByteAlgorithmCastSource(const CallExpr &Call,
+                                       const FunctionDecl &FD,
+                                       const ASTContext &Ctx) {
+  llvm::ArrayRef<const Expr *> Args(Call.getArgs(), Call.getNumArgs());
+  StringRef Name;
+  const Expr *Dest = nullptr;
+  const Expr *Source = nullptr;
+  if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(&Call)) {
+    // `std::ranges::copy(...)` calls an object.
+    if (Op->getOperator() != OO_Call || Args.empty())
+      return nullptr;
+    const auto *DRE = dyn_cast<DeclRefExpr>(Args[0]->IgnoreParenImpCasts());
+    const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
+    if (!VD || !VD->getIdentifier() || !isStdRanges(VD->getDeclContext()))
+      return nullptr;
+    Name = VD->getName();
+    Args = Args.drop_front();
+  } else if (const auto *MD = dyn_cast<CXXMethodDecl>(&FD)) {
+    const CXXRecordDecl *RD = MD->getParent();
+    if (!MD->isStatic() || !RD->isInStdNamespace() || !RD->getIdentifier() ||
+        RD->getName() != "char_traits" || !MD->getIdentifier() ||
+        (MD->getName() != "copy" && MD->getName() != "move") ||
+        Args.size() != 3)
+      return nullptr;
+    Dest = Args[0];
+    Source = Args[1];
+  } else {
+    if (!FD.isInStdNamespace() || !FD.getIdentifier())
+      return nullptr;
+    Name = FD.getName();
+  }
+  if (!Dest) {
+    if (Args.size() < 2 ||
+        !llvm::is_contained(
+            {"copy", "copy_n", "copy_backward", "move", "move_backward"}, Name))
+      return nullptr;
+    Dest = Args.back();
+    Source = Args.front();
+  }
+  QualType DestType = Dest->IgnoreParenImpCasts()->getType();
+  if (!DestType->isPointerType() || DestType->isVoidPointerType() ||
+      !accessesAnyObject(DestType->getPointeeType(), Ctx))
+    return nullptr;
+  return getByteCopyCastSource(Dest, Source, Ctx);
+}
+
+/// \returns the operand whose value the call \p Call of \p FD converts (a
+/// pointer, or what a `shared_ptr` holds), if \p FD is a library function
+/// that converts as a cast isUncheckedCastKind charges would, and does so
+/// with the types of \p Call (see "Casts in the library" in UnsafetyScore.h).
+/// \p System is whether \p FD is system code: the standard functions are
+/// only recognized there (elsewhere, their bodies are scored).
+const Expr *getLibraryCastOperand(const CallExpr &Call, const FunctionDecl &FD,
+                                  bool System, const ASTContext &Ctx) {
+  if (Call.isInstantiationDependent() || Call.getNumArgs() == 0)
+    return nullptr;
+  // Copying the bytes of an object into an object of another type with
+  // values its bytes may not be, as `__builtin_bit_cast` would.
+  if (std::optional<ByteCopy> Copy = getByteCopy(FD)) {
+    if (std::max(Copy->Dest, Copy->Source) >= Call.getNumArgs())
+      return nullptr;
+    return getByteCopyCastSource(Call.getArg(Copy->Dest),
+                                 Call.getArg(Copy->Source), Ctx);
+  }
+  // Setting the bytes of such an object to a value other than zero (zero
+  // is a null pointer, `false`, and the first enumerator of an enumeration
+  // without a fixed type, as on every target the score knows).
+  if (isByteSet(FD)) {
+    if (Call.getNumArgs() < 2 ||
+        getTrapDestination(Call.getArg(0), Ctx).isNull())
+      return nullptr;
+    const Expr *Byte = Call.getArg(1);
+    Expr::EvalResult Value;
+    if (Byte->EvaluateAsInt(Value, Ctx) &&
+        Value.Val.getInt().extOrTrunc(8).isZero())
+      return nullptr;
+    return Byte;
+  }
+  if (!System)
+    return nullptr;
+  if (const Expr *Source = getByteAlgorithmCastSource(Call, FD, Ctx))
+    return Source;
+  if (!FD.isInStdNamespace() || !FD.getIdentifier() || Call.getNumArgs() > 2)
+    return nullptr;
+  StringRef Name = FD.getName();
+  const Expr *Operand = Call.getArg(0);
+  // `std::bit_cast` is `__builtin_bit_cast`.
+  if (Name == "bit_cast") {
+    if (!mayHaveTrapRepresentation(Call.getType(), Ctx, /*Enums=*/true))
+      return nullptr;
+    return Operand;
+  }
+  // `std::start_lifetime_as<T>(p)` is `reinterpret_cast<T *>(p)`, of the
+  // pointer before it is converted to `void *`.
+  if (Name == "start_lifetime_as" || Name == "start_lifetime_as_array") {
+    const Expr *Pointer = withoutByteViews(Operand, Ctx);
+    if (!Call.getType()->isPointerType() ||
+        !Pointer->getType()->isPointerType() ||
+        mayAlias(Call.getType()->getPointeeType(),
+                 Pointer->getType()->getPointeeType(), Ctx))
+      return nullptr;
+    return Pointer;
+  }
+  // The casts of `shared_ptr` are the casts of the pointers they hold.
+  bool Static = Name == "static_pointer_cast";
+  bool Reinterpret = Name == "reinterpret_pointer_cast";
+  bool Const = Name == "const_pointer_cast";
+  if (!Static && !Reinterpret && !Const)
+    return nullptr;
+  QualType To = getSharedPointerElementType(Call.getType(), Ctx);
+  QualType From = getSharedPointerElementType(Operand->getType(), Ctx);
+  if (To.isNull() || From.isNull())
+    return nullptr;
+  bool Unchecked;
+  if (Const) {
+    Unchecked = removesQualifiers(Ctx.getPointerType(From),
+                                  Ctx.getPointerType(To), Ctx);
+  } else if (Reinterpret) {
+    Unchecked = !mayAlias(To, From, Ctx);
+  } else {
+    // A downcast, or a conversion from `void *`.
+    const CXXRecordDecl *Derived = To->getAsCXXRecordDecl();
+    const CXXRecordDecl *Base = From->getAsCXXRecordDecl();
+    Unchecked = (Derived && Base && Derived->hasDefinition() &&
+                 Derived->getCanonicalDecl() != Base->getCanonicalDecl() &&
+                 Derived->isDerivedFrom(Base)) ||
+                (From->isVoidType() && !mayAlias(To, From, Ctx));
+  }
+  if (!Unchecked)
+    return nullptr;
+  return Operand;
 }
 
 /// \returns the expression naming the function a call calls, if it names
@@ -1572,6 +1863,7 @@ public:
         FD && Call->getNumArgs() && FD->isInStdNamespace() &&
         FD->getIdentifier() && FD->getName() == "construct_at")
       noteUnionConstruction(Call->getArg(0));
+    addLibraryCast(Call, Loc);
     bool AddedBounds = addLibraryPrecondition(Call, Loc);
     InUnresolved = SavedInUnresolved;
     std::pair<size_t, size_t> LibraryCharges{
@@ -1811,8 +2103,28 @@ private:
   }
 
   void addCast(const CastExpr *CE) {
-    if (add(ObligationCategory::Cast, CE->getExprLoc()))
-      CastObligations.push_back({CE, Out.Obligations.size() - 1});
+    const auto *Explicit = dyn_cast<ExplicitCastExpr>(CE);
+    addCast(Explicit ? Explicit->getSubExprAsWritten() : CE->getSubExpr(),
+            CE->isGLValue(), CE->getExprLoc());
+  }
+
+  /// Adds a Cast obligation at \p Loc of converting \p Operand: the object it
+  /// designates if \p Object, else its value.
+  void addCast(const Expr *Operand, bool Object, SourceLocation Loc) {
+    if (add(ObligationCategory::Cast, Loc))
+      CastObligations.push_back({Operand, Object, Out.Obligations.size() - 1});
+  }
+
+  /// Adds the Cast obligation of the call \p Call at \p Loc of a library
+  /// function that converts as an unchecked cast would
+  /// (getLibraryCastOperand).
+  void addLibraryCast(const CallExpr *Call, SourceLocation Loc) {
+    const FunctionDecl *FD = Call->getDirectCallee();
+    if (!FD)
+      return;
+    if (const Expr *Operand =
+            getLibraryCastOperand(*Call, *FD, System.isSystem(FD), Ctx))
+      addCast(Operand, /*Object=*/false, Loc);
   }
 
   /// \returns \p E as it appears in the CFG: without parentheses and
@@ -3866,32 +4178,12 @@ private:
     return QualType();
   }
 
-  /// Where a builtin copies a buffer: the index of the argument pointing to
-  /// where it copies, and of the one pointing to what it copies.
-  struct BufferStore {
-    unsigned Dest;
-    unsigned Source;
-  };
+  /// Where a builtin copies a buffer (getByteCopy). The standard algorithms
+  /// are modeled as any system function (addSystemStoreEscapes).
+  using BufferStore = ByteCopy;
 
-  /// \returns where \p FD copies a buffer, if it is `memcpy`, `memmove` or a
-  /// builtin they may be (which may be declared implicitly, nowhere: not in
-  /// a system header). The standard algorithms are modeled as any system
-  /// function (addSystemStoreEscapes).
   static std::optional<BufferStore> getBufferStore(const FunctionDecl &FD) {
-    switch (FD.getBuiltinID()) {
-    case Builtin::BImemcpy:
-    case Builtin::BImemmove:
-    case Builtin::BImempcpy:
-    case Builtin::BI__builtin_memcpy:
-    case Builtin::BI__builtin_memmove:
-    case Builtin::BI__builtin_mempcpy:
-    case Builtin::BI__builtin___memcpy_chk:
-    case Builtin::BI__builtin___memmove_chk:
-    case Builtin::BI__builtin___mempcpy_chk:
-      return BufferStore{0, 1};
-    default:
-      return std::nullopt;
-    }
+    return getByteCopy(FD);
   }
 
   /// Adds the Escape obligations of the buffer or range copy \p Call (see
@@ -4109,8 +4401,8 @@ private:
     };
     for (auto [Site, Pointer, Index] : LifetimeObligations)
       Export(Index, Origins.trace(Pointer));
-    for (auto [Cast, Index] : CastObligations)
-      Export(Index, traceCastOperand(Cast, Origins));
+    for (auto [Operand, Object, Index] : CastObligations)
+      Export(Index, traceCastOperand(Operand, Object, Origins));
     for (auto [Member, Index] : UnionObligations)
       Export(Index, traceUnionObject(Member, FD, Origins));
     // The parameters some escape depends on, and those the score sees
@@ -4193,18 +4485,14 @@ private:
     return Param;
   }
 
-  /// \returns the origin of what the unchecked cast \p CE converts: the
-  /// value of its operand (an integer parameter converted to a pointer is
-  /// Derived from it), or, for a cast to a reference type, the object it
-  /// designates (reinterpreting the function's own copy of a parameter is
-  /// not up to the caller).
-  static ParameterOrigin traceCastOperand(const CastExpr *CE,
+  /// \returns the origin of what an unchecked cast converts: the value of
+  /// its operand \p Operand (an integer parameter converted to a pointer is
+  /// Derived from it), or, if \p Object (a cast to a reference type), the
+  /// object it designates (reinterpreting the function's own copy of a
+  /// parameter is not up to the caller).
+  static ParameterOrigin traceCastOperand(const Expr *Operand, bool Object,
                                           const ParameterOrigins &Origins) {
-    const auto *Explicit = dyn_cast<ExplicitCastExpr>(CE);
-    const Expr *Operand =
-        Explicit ? Explicit->getSubExprAsWritten() : CE->getSubExpr();
-    return CE->isGLValue() ? Origins.traceObject(Operand)
-                           : Origins.trace(Operand);
+    return Object ? Origins.traceObject(Operand) : Origins.trace(Operand);
   }
 
   /// \returns the origin of the union whose member \p E (a member access, or
@@ -5240,9 +5528,10 @@ private:
   /// The Bounds obligations of indexing a pointer or of arithmetic on it in
   /// the current contributor: the pointer, and the index of the obligation.
   std::vector<std::pair<const Expr *, size_t>> BoundsObligations;
-  /// The Cast obligations of the current contributor: the cast, and the
-  /// index of the obligation.
-  std::vector<std::pair<const CastExpr *, size_t>> CastObligations;
+  /// The Cast obligations of the current contributor: what the cast
+  /// converts, whether that is the object it designates (traceCastOperand),
+  /// and the index of the obligation.
+  std::vector<std::tuple<const Expr *, bool, size_t>> CastObligations;
   /// The casts an explicit cast is made of.
   llvm::DenseSet<const CastExpr *> ExplicitCastSteps;
   /// The Union obligations of the current contributor: the member read (a
