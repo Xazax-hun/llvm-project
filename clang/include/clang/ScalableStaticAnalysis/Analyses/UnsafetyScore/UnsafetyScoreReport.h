@@ -273,7 +273,12 @@ constexpr unsigned NumObligationCategories =
 /// field of a parameter of class type passed by value is the parameter's
 /// (an Argument export), which a braced list, or a local variable
 /// initialized by one, whose pointers are proven decides at a call.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 12;
+/// Version 13: null checks of fields (`this->m`, `p->a`, `r.a`), of global,
+/// static and aliased variables, and of standard smart pointers
+/// (`std::unique_ptr`, `std::shared_ptr`) discharge the Null obligations of
+/// the dereferences they protect (Mechanism::KnownNonNull), if nothing that
+/// may change the pointer (a call, an overlapping store) comes between.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 13;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {

@@ -182,7 +182,43 @@ give the conditions.
 | `safe-buffers-opt-out` | suppressed | bounds |
 
 - `known-non-null`: the pointer is non-null on every path to the use, for
-  example after a check or after an earlier dereference.
+  example after a check or after an earlier dereference, and nothing between
+  may have changed it. A check is `if (p)`, `if (!p) return;`,
+  `p != nullptr`, or, for a `std::unique_ptr` or `std::shared_ptr`, `if (p)`
+  or `if (p.get())`. These pointers are followed:
+  - Local variables and parameters (raw or standard smart pointers) whose
+    address is never taken and that are only assigned by whole statements.
+    Only those assignments change them; a call does not. A smart pointer
+    must also only be observed (`*`, `->`, `[]`, `get`, `bool`, comparisons).
+    Calling `reset`, moving it, or passing it by reference makes it follow
+    the next rule instead.
+  - Values in memory: fields (`m` and `this->m` in a member function,
+    `p->a`, `r.a` through a reference, `s.a` of a parameter passed by value,
+    `p->a->b`), global and static variables, and other local variables. The
+    check is forgotten at any call (except to functions declared `const` or
+    `pure`, target-independent builtins that write no memory and return a
+    value, and the observers of standard smart pointers listed above),
+    destructor, `new` or `delete`, inline assembly, atomic operation or
+    access to an `_Atomic` object, or volatile access. A store to a field of
+    the same type in any class forgets it. So does a store to the variable
+    it is rooted at, or any other store that may write a pointer, such as
+    `*pp = q` or a store through a reference field. Under the strict aliasing
+    rules a store of an `int`, say, cannot write a pointer; with
+    `-fno-strict-aliasing` any store except to a followed local variable
+    forgets every value in memory. Stores to union members, and to objects of
+    class or array type, forget every value in memory. Volatile and atomic
+    pointers, union members, and a `std::unique_ptr` whose deleter names
+    another `pointer` type are not followed. Neither are values in memory in
+    coroutines, or in Objective-C functions where automatic reference
+    counting releases objects.
+
+  The analysis is sound for programs without data races: there, another
+  thread changes a value the function reads only across a synchronization
+  (an atomic access or a call), which forgets it. Code in lambdas, blocks, and default
+  arguments is analyzed separately or not at all. Exceptions reset what is
+  known. A check discharges the Null obligation of a smart pointer's
+  dereference even where `hardening` would also trap it, and that of an
+  owner's field, which `owner-invariant` would otherwise discharge.
 - `flow-nullability`: the dataflow pointer nullability model proves it. The
   model runs only on functions without loops, and within a budget.
 - `declared-non-null`: the pointer is declared `_Nonnull`, every conversion to
@@ -585,7 +621,9 @@ following are excluded:
 - `p[i]` and `*(p + 1)`;
 - classes in system code.
 
-The report lists every owner class with its credit.
+The report lists every owner class with its credit. A Null obligation that a
+null check discharges (`known-non-null`, as in `p ? *p : 0`) does not credit
+the class; the class still discharges the Lifetime obligation.
 
 ### Deduplication
 
@@ -706,7 +744,7 @@ exceptions for caller-only categories are:
 
 | Change | Why it is real |
 |---|---|
-| Local checks (`if (!p) return;`, bounds checks before indexing) | `known-non-null` or `constant-index` proves the obligation. |
+| Local checks (`if (!p) return;` on locals, fields, globals or smart pointers, bounds checks before indexing) | `known-non-null` or `constant-index` proves the obligation. |
 | `_Nonnull` with conversions that are proven or checked | The Null obligation moves to conversions. They are free only where they are proven non-null, or where a trapping nullability sanitizer checks them. |
 | References instead of nullable pointers | A body is charged neither a dereference nor indexing of a reference parameter. The risk moves to where the reference is formed (`*p` at the caller) and where it escapes. |
 | `std::unique_ptr` / `std::shared_ptr` instead of raw owning pointers | A dereference is a Null precondition with no Lifetime obligation. It is trapped where the library's implementation checks it. |

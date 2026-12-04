@@ -182,8 +182,8 @@ ssaf::getLibraryPrecondition(const Expr *E) {
   // Accessing the value of an empty optional.
   if (Class == "optional" && IsDereference)
     return {Precondition(ObligationCategory::Precondition)};
-  // Unlike raw pointers, smart pointers are not tracked by the known-non-null
-  // analysis; their lifetime is that of the smart pointer itself.
+  // A dereferenced smart pointer may be null (the known-non-null analysis
+  // follows its null checks); its lifetime is that of the smart pointer.
   if (Class == "unique_ptr" || Class == "shared_ptr") {
     if (IsDereference)
       return {Precondition(ObligationCategory::Null)};
