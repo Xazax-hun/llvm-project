@@ -894,23 +894,23 @@ exceptions for caller-only categories are:
 
 ## Reductions to audit
 
-Each of these changes is visible in the report, in its fingerprints, and in a
-delta against a baseline (see
+Each of these changes is visible in the report, and in a delta against a
+baseline, which lists the configuration sections that changed (see
 [Reading the report](UnsafetyScore.md#reading-the-report)).
 
 | Change | Where it shows |
 |---|---|
-| Allowlist entries added or widened | The Allowlist section, the `allowlist` fingerprint, attribution "allowlist" |
-| `exclude` patterns | The Excluded section, "excluded penalty", attribution "exclude" |
-| `open_api` closed or narrowed | `not-counted` cells, `exported API:` in the header, attribution "open_api" |
-| `conditional` families added, or excluded files or expectations removed | `conditional mechanisms in force`, counterfactuals, attribution "conditional" |
-| Weights lowered | "the weights changed", attribution "weights" |
+| Allowlist entries added or widened | The Allowlist section, the changed section `allowlist`, the allowlist credit, and its change per entry (also when a trusted wrapper or method covers more code) |
+| `exclude` patterns | The Excluded section, "excluded penalty", the changed section `exclude` |
+| `open_api` closed or narrowed | `not-counted` cells, `exported API:` in the header, the changed section `open_api` |
+| `conditional` families added, or excluded files or expectations removed | `conditional mechanisms in force`, counterfactuals, the changed section `conditional` |
+| Weights lowered | The changed section `weights` |
 | Owner annotations added | "Owner invariants (trusted)", "Trusted annotations" |
 | `noescape` annotations | "Trusted annotations" or "Untrusted annotations (credit withdrawn)" |
 | `lifetimebound` annotations | "Trusted annotations" as `checked` or `unchecked (outside the link unit)` with their credit, or "Untrusted annotations (credit withdrawn)"; the `lifetimebound` credit in JSON |
 | `noescape` on declarations outside the link unit (undefined functions, function pointer types) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit; the `unchecked_annotation` credit in JSON |
-| System roots | The `system roots` line, warnings, attribution "environment" |
-| Analysis version | "the analysis changed (version N)", attribution "analysis" |
+| System roots | The `system roots` line, warnings |
+| Analysis version | "the analysis changed (version N)", a warning |
 
 Notes:
 
@@ -921,25 +921,21 @@ Notes:
 - **Conditional families.** The credit assumes that the WebKit checkers run
   and stay silent on those files.
 - **Owner annotations** (`[[gsl::Owner]]`, `SWIFT_SELF_CONTAINED`) appear in
-  "Trusted annotations" as `owner ... unchecked`. The delta does not attribute
-  owner credit separately: it counts as code.
+  "Trusted annotations" as `owner ... unchecked`. They are code, not
+  configuration: the delta lists no section for them.
 - **Annotations outside the link unit** are trusted without any check: anyone
   can declare an external function or a function pointer type `noescape`.
-  Each is listed per declaration, with what it discharges. The
-  delta does not attribute their credit separately: it counts as code. Defining
+  Each is listed per declaration, with what it discharges. They are code,
+  not configuration: the delta lists no section for them. Defining
   the function in the link unit replaces the trust by the checked annotation
   of its definition.
 - **System roots** (`--ssaf-unsafety-system-root=`, a different `-isysroot` or
   resource directory). The report shows one line per distinct set of roots,
-  warns about differing sets, and reports "the environment changed" in the
-  delta (roots compared by kind and path, so moving the SDK or the checkout
-  counts too). A given root that points into the project trusts project code.
+  and warns about differing sets. Compare the `system roots` lines of two
+  reports to see a change (moving the SDK or the checkout shows too). A
+  given root that points into the project trusts project code.
 - **Suppressions** (`#pragma clang unsafe_buffer_usage`, `[[clang::suppress]]`)
   do not reduce the score. Disabling a warning only withdraws credit.
-
-Use `--baseline-config` to score the current result also under the
-baseline's configuration. This makes the configuration/code split exact
-instead of estimated.
 
 ## Known limitations
 

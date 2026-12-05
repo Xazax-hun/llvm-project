@@ -663,7 +663,7 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
   if (Heat)
     Heat->Root = C.Root;
   Out.Fingerprint = C.Fingerprint;
-  Out.SectionFingerprints = C.SectionFingerprints;
+  Out.SectionTexts = C.SectionTexts;
   Out.RootAsWritten = C.RootAsWritten;
   Out.Weight = C.Weight;
   Out.OpenApi = C.Api.All                                          ? "open"
@@ -796,7 +796,8 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
   for (auto &[Name, S] : Components)
     Out.Components.push_back({Name, std::move(S)});
 
-  auto Ranking = [Top](std::map<std::string, UnsafetyScoreReport::Ranked> &M) {
+  auto Ranking = [Top](std::map<std::string, UnsafetyScoreReport::Ranked> &M,
+                       bool &Truncated) {
     std::vector<UnsafetyScoreReport::Ranked> V;
     for (auto &[Name, Entry] : M)
       V.push_back(std::move(Entry));
@@ -804,12 +805,13 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
                             const UnsafetyScoreReport::Ranked &R) {
       return L.Penalty > R.Penalty;
     });
-    if (Top && V.size() > Top)
+    Truncated = Top && V.size() > Top;
+    if (Truncated)
       V.resize(Top);
     return V;
   };
-  Out.TopFiles = Ranking(FileCosts);
-  Out.TopFunctions = Ranking(FunctionCosts);
+  Out.TopFiles = Ranking(FileCosts, Out.TopFilesTruncated);
+  Out.TopFunctions = Ranking(FunctionCosts, Out.TopFunctionsTruncated);
 
   constexpr uint64_t Max = std::numeric_limits<uint64_t>::max();
   if (Out.Total.Penalty == Max || Out.Excluded.Penalty == Max ||
@@ -949,7 +951,7 @@ static Array rootSetsToJSON(const std::vector<SystemRootSet> &V) {
 
 llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
   Object Sections;
-  for (const auto &[K, V] : R.SectionFingerprints)
+  for (const auto &[K, V] : R.SectionTexts)
     Sections[K] = V;
   Object Config{{"fingerprint", R.Fingerprint},
                 {"sections", std::move(Sections)},
@@ -1022,7 +1024,9 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
                          {"lifetimebound", amount(LifetimeBoundCredit)}}},
       {"components", std::move(Components)},
       {"top_files", rankedToJSON(R.TopFiles, "file")},
+      {"top_files_truncated", R.TopFilesTruncated},
       {"top_functions", rankedToJSON(R.TopFunctions, "function")},
+      {"top_functions_truncated", R.TopFunctionsTruncated},
       {"allowlist", std::move(Allowlist)},
       {"owner_invariants", std::move(Owners)},
       {"annotations", Object{{"trusted", std::move(Trusted)},
@@ -1044,25 +1048,20 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
             Obj[K] = ChangeToJSON(C);
           return Obj;
         };
-    Object Attribution;
-    for (const auto &[K, V] : D->Attribution)
-      Attribution[K] = signedAmount(V);
     Root["delta"] =
         Object{{"baseline_fingerprint", D->BaselineFingerprint},
                {"baseline_link_unit", D->BaselineLinkUnit},
                {"config_changed", D->ConfigChanged},
                {"changed_sections", strings(D->ChangedSections)},
-               {"weights_changed", D->WeightsChanged},
                {"analysis_changed", D->BaselineAnalysisVersion.has_value()},
-               {"system_roots_changed", D->SystemRootsChanged},
-               {"exact", D->Exact},
                {"penalty", ChangeToJSON(D->Penalty)},
                {"excluded_penalty", ChangeToJSON(D->ExcludedPenalty)},
                {"allowlist_credit", ChangeToJSON(D->AllowlistCredit)},
                {"components", Changes(D->Components)},
                {"categories", Changes(D->Categories)},
                {"allowlist", Changes(D->Allowlist)},
-               {"attribution", std::move(Attribution)}};
+               {"files", Changes(D->Files)},
+               {"functions", Changes(D->Functions)}};
   }
   return Root;
 }
@@ -1085,81 +1084,8 @@ static llvm::Expected<uint64_t> readAmount(const Value *V,
                                  What.str().c_str());
 }
 
-/// Reads the weights a report writes (weightsToJSON). A category added since
-/// the first version of the report (Union, Escape) may be missing from it: it
-/// has the weight of \p Current then, so that it does not count as a change.
-/// The weight per unprotected level of an indirect call that reports before
-/// analysis version 5 have is not read: indirect calls no longer have one.
-static llvm::Expected<UnsafetyScoreConfig::Weights>
-readWeights(const Object *Obj, const UnsafetyScoreConfig::Weights &Current) {
-  UnsafetyScoreConfig::Weights W;
-  const Object *Categories = Obj ? Obj->getObject("categories") : nullptr;
-  const Object *Indirect = Obj ? Obj->getObject("indirect_call") : nullptr;
-  if (!Categories || !Indirect)
-    return llvm::createStringError("baseline report: expected weights");
-  for (unsigned I = 0; I < NumObligationCategories; ++I) {
-    auto C = static_cast<ObligationCategory>(I);
-    llvm::StringRef Name = toString(C);
-    if ((C == ObligationCategory::Union || C == ObligationCategory::Escape) &&
-        !Categories->get(Name)) {
-      W.Category[I] = Current.Category[I];
-      continue;
-    }
-    llvm::Expected<uint64_t> N = readAmount(Categories->get(Name), Name);
-    if (!N)
-      return N.takeError();
-    W.Category[I] = *N;
-  }
-  llvm::Expected<uint64_t> Base = readAmount(Indirect->get("base"), "base");
-  if (!Base)
-    return Base.takeError();
-  W.IndirectBase = *Base;
-  return W;
-}
-
-/// \returns what the obligations and indirect calls that cost in \p S would
-/// cost under the weights \p W.
-static uint64_t rescore(const ScoreSection &S,
-                        const UnsafetyScoreConfig::Weights &W) {
-  uint64_t Total = 0;
-  for (const auto &[Category, Cost] : S.byCategory())
-    addTo(Total, llvm::SaturatingMultiply(W.of(*categoryFromString(Category)),
-                                          Cost.Obligations));
-  auto Indirect = S.Origins.find("indirect-call");
-  uint64_t Calls =
-      Indirect == S.Origins.end() ? 0 : Indirect->second.Obligations;
-  addTo(Total, llvm::SaturatingMultiply(W.IndirectBase, Calls));
-  return Total;
-}
-
-/// \returns the credit of the cells of \p S whose outcome starts with one of
-/// \p Prefixes, under the weights \p W.
-static uint64_t creditUnder(const ScoreSection &S,
-                            llvm::ArrayRef<std::string> Prefixes,
-                            const UnsafetyScoreConfig::Weights &W) {
-  uint64_t Total = 0;
-  for (const auto &[Category, Row] : S.Matrix)
-    for (const auto &[Outcome, Cell] : Row)
-      if (llvm::any_of(Prefixes, [&, &Outcome = Outcome](const std::string &P) {
-            return llvm::StringRef(Outcome).starts_with(P);
-          }))
-        addTo(Total,
-              llvm::SaturatingMultiply(W.of(*categoryFromString(Category)),
-                                       Cell.Obligations));
-  return Total;
-}
-
-static std::vector<std::string> conditionalOutcomes() {
-  std::vector<std::string> Out;
-  for (Mechanism M : ConditionalMechanisms)
-    for (Verdict V : {Verdict::Discharged, Verdict::Trapped})
-      Out.push_back((toString(V) + ":" + toString(M)).str());
-  return Out;
-}
-
 llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
-                                      const llvm::json::Value &Baseline,
-                                      const UnsafetyScoreReport *Rescored) {
+                                      const llvm::json::Value &Baseline) {
   const Object *Root = Baseline.getAsObject();
   if (!Root || Root->getInteger("version") != ReportVersion)
     return llvm::createStringError(
@@ -1170,8 +1096,7 @@ llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
   const Object *Excluded = Root->getObject("excluded");
   const Object *Credits = Root->getObject("credits");
   const Array *Components = Root->getArray("components");
-  const Array *Allowlist = Root->getArray("allowlist");
-  if (!Config || !Total || !Excluded || !Credits || !Components || !Allowlist)
+  if (!Config || !Total || !Excluded || !Credits || !Components)
     return llvm::createStringError("baseline report: missing sections");
 
   UnsafetyScoreReport::Delta D;
@@ -1181,45 +1106,20 @@ llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
                          D.BaselineLinkUnit + "', not '" + R.LinkUnit + "'");
   D.BaselineFingerprint = Config->getString("fingerprint").value_or("").str();
   D.ConfigChanged = D.BaselineFingerprint != R.Fingerprint;
-  if (const Object *Sections = Config->getObject("sections"))
-    for (const auto &[K, V] : R.SectionFingerprints)
-      if (Sections->getString(K) != llvm::StringRef(V))
-        D.ChangedSections.push_back(K);
-  llvm::Expected<UnsafetyScoreConfig::Weights> BaselineWeights =
-      readWeights(Config->getObject("weights"), R.Weight);
-  if (!BaselineWeights)
-    return BaselineWeights.takeError();
-  D.WeightsChanged = !(*BaselineWeights == R.Weight);
+  const Object *Sections = Config->getObject("sections");
+  for (const auto &[K, V] : R.SectionTexts)
+    if (!Sections || Sections->getString(K) != llvm::StringRef(V))
+      D.ChangedSections.push_back(K);
   // Reports before the version of the analysis was recorded are version 1.
   int64_t AnalysisVersion = Root->getInteger("analysis_version").value_or(1);
-  if (AnalysisVersion != UnsafetyScoreAnalysisVersion)
+  if (AnalysisVersion != UnsafetyScoreAnalysisVersion) {
     D.BaselineAnalysisVersion = static_cast<unsigned>(AnalysisVersion);
-  // The roots: each set as the kinds and paths of its roots. Reports before
-  // the roots were recorded have none.
-  using Identities = std::set<std::pair<std::string, std::string>>;
-  std::set<Identities> BaselineRoots, CurrentRoots;
-  if (const Array *Sets = Root->getArray("system_roots"))
-    for (const Value &Set : *Sets) {
-      Identities Roots;
-      const Object *SetObj = Set.getAsObject();
-      if (const Array *Dirs = SetObj ? SetObj->getArray("roots") : nullptr)
-        for (const Value &Dir : *Dirs)
-          if (const Object *Obj = Dir.getAsObject())
-            Roots.insert({Obj->getString("kind").value_or("").str(),
-                          Obj->getString("path").value_or("").str()});
-      BaselineRoots.insert(std::move(Roots));
-    }
-  for (const SystemRootSet &Set : R.SystemRoots) {
-    Identities Roots;
-    for (const SystemRoot &Root : Set.Roots)
-      Roots.insert({toString(Root.Kind).str(), Root.Path});
-    CurrentRoots.insert(std::move(Roots));
+    R.Warnings.push_back("the baseline is a report of version " +
+                         std::to_string(AnalysisVersion) +
+                         " of the analysis, not " +
+                         std::to_string(UnsafetyScoreAnalysisVersion) +
+                         ": the change is the analysis' as well as the code's");
   }
-  D.SystemRootsChanged = BaselineRoots != CurrentRoots;
-  // The change the configuration does not explain.
-  std::string RestKey = D.BaselineAnalysisVersion ? "analysis"
-                        : D.SystemRootsChanged    ? "environment"
-                                                  : "code";
 
   auto Read = [](const Object *O, llvm::StringRef Key) {
     return readAmount(O ? O->get(Key) : nullptr, Key);
@@ -1263,99 +1163,61 @@ llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
   for (const auto &[K, M] : R.Total.Matrix)
     D.Categories[K];
 
-  // Keyed by the key of the entries, which the configuration keeps unique.
-  for (const Value &V : *Allowlist) {
-    const Object *A = V.getAsObject();
-    std::optional<llvm::StringRef> Key = A ? A->getString("key") : std::nullopt;
-    if (!Key)
-      return llvm::createStringError("baseline report: allowlist entry "
-                                     "without a key");
-    llvm::Expected<uint64_t> P = Read(A, "penalty");
-    if (!P)
-      return P.takeError();
-    D.Allowlist[Key->str()].Before = *P;
-  }
-  for (const UnsafetyScoreReport::AllowlistCredit &A : R.Allowlist)
-    D.Allowlist[A.Key].After = A.Penalty;
-
-  if (Rescored && Rescored->Fingerprint != D.BaselineFingerprint) {
-    R.Warnings.push_back("the baseline configuration is not the one the "
-                         "baseline report was computed with; the change is "
-                         "estimated");
-    Rescored = nullptr;
-  }
-  if (Rescored) {
-    // Exact: the current code under both configurations.
-    D.Exact = true;
-    D.Attribution["config"] =
-        UnsafetyScoreReport::Change{Rescored->Total.Penalty, R.Total.Penalty}
-            .delta();
-    D.Attribution[RestKey] =
-        UnsafetyScoreReport::Change{*Penalty, Rescored->Total.Penalty}.delta();
-    R.Compared = std::move(D);
+  // Lists of named amounts: the allowlist entries by key, and the files and
+  // functions either report ranks. An entry missing from a list that was
+  // cut off has no known amount there: it is left out.
+  using Amounts = std::map<std::string, uint64_t>;
+  auto ReadList = [&](llvm::StringRef Key, llvm::StringRef NameKey,
+                      Amounts &Out) -> llvm::Error {
+    if (const Array *List = Root->getArray(Key))
+      for (const Value &V : *List) {
+        const Object *E = V.getAsObject();
+        std::optional<llvm::StringRef> Name =
+            E ? E->getString(NameKey) : std::nullopt;
+        if (!Name)
+          return llvm::createStringError(
+              "baseline report: unnamed entry of '%s'", Key.str().c_str());
+        llvm::Expected<uint64_t> P = Read(E, "penalty");
+        if (!P)
+          return P.takeError();
+        Out[Name->str()] = *P;
+      }
     return llvm::Error::success();
-  }
+  };
+  auto Compare = [](const Amounts &Before, bool BeforeCut, const Amounts &After,
+                    bool AfterCut,
+                    std::map<std::string, UnsafetyScoreReport::Change> &Into) {
+    for (const auto &[K, V] : Before)
+      if (!AfterCut || After.count(K))
+        Into[K].Before = V;
+    for (const auto &[K, V] : After)
+      if (!BeforeCut || Before.count(K))
+        Into[K].After = V;
+  };
+  auto AmountsOf = [](const std::vector<UnsafetyScoreReport::Ranked> &V) {
+    Amounts Out;
+    for (const UnsafetyScoreReport::Ranked &E : V)
+      Out[E.Name] = E.Penalty;
+    return Out;
+  };
+  Amounts Entries, Files, Functions;
+  if (llvm::Error Err = ReadList("allowlist", "key", Entries))
+    return Err;
+  if (llvm::Error Err = ReadList("top_files", "file", Files))
+    return Err;
+  if (llvm::Error Err = ReadList("top_functions", "function", Functions))
+    return Err;
+  Amounts EntriesNow;
+  for (const UnsafetyScoreReport::AllowlistCredit &A : R.Allowlist)
+    EntriesNow[A.Key] = A.Penalty;
+  Compare(Entries, false, EntriesNow, false, D.Allowlist);
+  // Reports that did not record whether their lists were cut off may have
+  // been.
+  Compare(Files, Root->getBoolean("top_files_truncated").value_or(true),
+          AmountsOf(R.TopFiles), R.TopFilesTruncated, D.Files);
+  Compare(Functions, Root->getBoolean("top_functions_truncated").value_or(true),
+          AmountsOf(R.TopFunctions), R.TopFunctionsTruncated, D.Functions);
 
-  // What the changes of the configuration explain, estimated from the
-  // change of what they credit, under the weights of the baseline (the
-  // change of the weights is what the costing obligations cost more or
-  // less); the code explains the rest.
-  int64_t Rest = D.Penalty.delta();
-  auto UnderBaselineWeights = [&](uint64_t Now,
-                                  llvm::ArrayRef<std::string> Prefixes) {
-    if (!D.WeightsChanged)
-      return Now;
-    uint64_t AtCurrent = creditUnder(R.Total, Prefixes, R.Weight);
-    return llvm::SaturatingAdd(
-        Now - std::min(Now, AtCurrent),
-        creditUnder(R.Total, Prefixes, *BaselineWeights));
-  };
-  auto Attribute = [&](llvm::StringRef Name, int64_t Part) {
-    D.Attribution[Name.str()] = Part;
-    int64_t Diff;
-    if (llvm::SubOverflow(Rest, Part, Diff))
-      Diff = Part > 0 ? std::numeric_limits<int64_t>::min()
-                      : std::numeric_limits<int64_t>::max();
-    Rest = Diff;
-  };
-  if (D.WeightsChanged)
-    Attribute("weights",
-              UnsafetyScoreReport::Change{rescore(R.Total, *BaselineWeights),
-                                          R.Total.Penalty}
-                  .delta());
-  auto Changed = [&](llvm::StringRef Section) {
-    return llvm::is_contained(D.ChangedSections, Section);
-  };
-  if (Changed("allowlist"))
-    Attribute(
-        "allowlist",
-        -UnsafetyScoreReport::Change{
-            D.AllowlistCredit.Before,
-            UnderBaselineWeights(D.AllowlistCredit.After, {"allowlisted"})}
-             .delta());
-  for (auto [Section, Key, Now, Prefixes] :
-       {std::tuple{"open_api", "not_counted", R.Total.credit("not-counted"),
-                   std::vector<std::string>{"not-counted"}},
-        std::tuple{"conditional", "conditional", conditionalCredit(R.Total),
-                   conditionalOutcomes()}}) {
-    if (!Changed(Section))
-      continue;
-    llvm::Expected<uint64_t> Before = Read(Credits, Key);
-    if (!Before)
-      return Before.takeError();
-    Attribute(Section,
-              -UnsafetyScoreReport::Change{*Before,
-                                           UnderBaselineWeights(Now, Prefixes)}
-                   .delta());
-  }
-  if (Changed("exclude") || Changed("root"))
-    Attribute("exclude",
-              -UnsafetyScoreReport::Change{
-                  D.ExcludedPenalty.Before,
-                  D.WeightsChanged ? rescore(R.Excluded, *BaselineWeights)
-                                   : D.ExcludedPenalty.After}
-                   .delta());
-  D.Attribution[RestKey] = Rest;
   R.Compared = std::move(D);
   return llvm::Error::success();
 }
@@ -1550,20 +1412,13 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
                  ? std::string("(formatting or allowlist metadata)")
                  : llvm::join(D->ChangedSections, ", "))
          << "\n";
-    if (D->WeightsChanged)
-      OS << "  the weights changed\n";
     if (D->BaselineAnalysisVersion)
       OS << "  the analysis changed (version " << *D->BaselineAnalysisVersion
          << " -> " << UnsafetyScoreAnalysisVersion << ")\n";
-    if (D->SystemRootsChanged)
-      OS << "  the environment changed: other system roots\n";
     OS << "  excluded penalty: " << SignedPoints{D->ExcludedPenalty.delta()}
        << "\n";
     OS << "  allowlist credit: " << SignedPoints{D->AllowlistCredit.delta()}
        << "\n";
-    for (const auto &[K, V] : D->Attribution)
-      OS << "  explained by " << llvm::left_justify(K, 20) << " "
-         << SignedPoints{V} << (D->Exact ? "" : " (estimated)") << "\n";
     auto Changes =
         [&](llvm::StringRef Title,
             const std::map<std::string, UnsafetyScoreReport::Change> &M) {
@@ -1581,5 +1436,7 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
     Changes("components", D->Components);
     Changes("categories", D->Categories);
     Changes("allowlist credit", D->Allowlist);
+    Changes("files", D->Files);
+    Changes("functions", D->Functions);
   }
 }

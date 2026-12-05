@@ -66,20 +66,22 @@
 // (the first one declared on a tie, with a warning).
 //
 // The configuration is fingerprinted (SHA-256 of the file and of the
-// expectations files it reads, and of each section: the root as written,
-// not as resolved on the machine, and the allowlist without justifications
-// and owners), so that a report says which configuration it applies, the
-// same in every checkout, and a delta which change of the configuration
-// explains a change of the score. A report also records the version of the
+// expectations files it reads), so that a report says which configuration it
+// applies, the same in every checkout, and each section is recorded in a
+// canonical text (the root as written, not as resolved on the machine, and
+// the allowlist without justifications and owners), so that a delta lists
+// the sections that changed. A report also records the version of the
 // analysis (UnsafetyScoreAnalysisVersion): a delta against a baseline of
-// another version attributes what the configuration does not explain to the
-// analysis, not to the code. A report also lists the system roots the
-// translation units trusted (UnsafetyScoreResult::SystemRoots), with their
-// kinds and how many translation units trusted each set: it warns if they
-// are not the same in every translation unit (code one trusts, another
-// scores). Roots are compared with a baseline by their kinds and paths. A
-// delta against a baseline with other roots attributes the rest to the
-// "environment" rather than to the code.
+// another version warns that the change is the analysis' as well as the
+// code's. A delta compares the totals, the penalty of each category and
+// component, the credit of each allowlist entry, and the penalty of each
+// file and function either report ranks (one missing from a list `--top` cut
+// off is left out); it does not try to tell what explains the change.
+//
+// A report also lists the system roots the translation units trusted
+// (UnsafetyScoreResult::SystemRoots), with their kinds and how many
+// translation units trusted each set: it warns if they are not the same in
+// every translation unit (code one trusts, another scores).
 //
 // How a charge is scored, for each part of it (one category, one verdict):
 //  1. Charges in an excluded file go to the excluded section, not the score.
@@ -327,9 +329,6 @@ struct UnsafetyScoreConfig {
     uint64_t of(ObligationCategory C) const {
       return Category[static_cast<unsigned>(C)];
     }
-    bool operator==(const Weights &O) const {
-      return Category == O.Category && IndirectBase == O.IndirectBase;
-    }
   };
 
   struct Component {
@@ -389,8 +388,10 @@ struct UnsafetyScoreConfig {
 
   /// SHA-256 of the configuration file and of the expectations files.
   std::string Fingerprint;
-  /// SHA-256 of each section as it was parsed, keyed by section name.
-  std::map<std::string, std::string> SectionFingerprints;
+  /// Each section as it was parsed, in a canonical text (the root as
+  /// written, the allowlist without justifications and owners, the
+  /// expectations files by their SHA-256), keyed by section name.
+  std::map<std::string, std::string> SectionTexts;
   /// What parsing found to warn about (keys it accepts but ignores), which
   /// reports repeat.
   std::vector<std::string> Warnings;
@@ -549,39 +550,30 @@ struct UnsafetyScoreReport {
     std::string BaselineFingerprint;
     std::string BaselineLinkUnit;
     bool ConfigChanged = false;
+    /// The sections of the configuration (SectionTexts) that differ.
     std::vector<std::string> ChangedSections;
-    bool WeightsChanged = false;
     /// The version of the analysis of the baseline, if it is not
-    /// UnsafetyScoreAnalysisVersion.
+    /// UnsafetyScoreAnalysisVersion: the change is then also the analysis'.
     std::optional<unsigned> BaselineAnalysisVersion;
-    /// Whether the baseline records other system roots (kinds and paths):
-    /// other code may have been trusted as system code rather than scored,
-    /// or another library trusted.
-    bool SystemRootsChanged = false;
-    /// Whether the attribution is exact: the current result was also
-    /// scored under the configuration of the baseline.
-    bool Exact = false;
     Change Penalty;
     Change ExcludedPenalty;
     Change AllowlistCredit;
     std::map<std::string, Change> Components;
     std::map<std::string, Change> Categories;
+    /// By the key of the entry (AllowlistCredit::Key).
     std::map<std::string, Change> Allowlist;
-    /// What explains the change of the penalty. Exact: "config" and "code".
-    /// Otherwise estimated: "weights" (the costing obligations rescored
-    /// under the weights of the baseline), "allowlist", "open_api",
-    /// "conditional", "exclude" (from the change of their credit, for the
-    /// sections that changed), and "code", the rest. "code" is "analysis"
-    /// if the version of the analysis changed, and otherwise "environment"
-    /// if the system roots changed, which the code changes it may also hold
-    /// cannot be told apart from.
-    std::map<std::string, int64_t> Attribution;
+    /// Of the files and functions either report ranks (TopFiles,
+    /// TopFunctions). One a report does not rank costs 0 there if its list
+    /// is complete; if the list was cut off (by `Top`), its cost there is
+    /// not known and it is left out.
+    std::map<std::string, Change> Files;
+    std::map<std::string, Change> Functions;
   };
 
   /// The link unit, as the tool names it (its input file).
   std::string LinkUnit;
   std::string Fingerprint;
-  std::map<std::string, std::string> SectionFingerprints;
+  std::map<std::string, std::string> SectionTexts;
   std::string RootAsWritten;
   UnsafetyScoreConfig::Weights Weight;
   std::vector<std::string> InForce;
@@ -602,6 +594,9 @@ struct UnsafetyScoreReport {
   std::vector<Component> Components;
   std::vector<Ranked> TopFiles;
   std::vector<Ranked> TopFunctions;
+  /// Whether `Top` cut the lists off: more files or functions cost.
+  bool TopFilesTruncated = false;
+  bool TopFunctionsTruncated = false;
   std::vector<AllowlistCredit> Allowlist;
   /// Sorted by credit, then by name and place.
   std::vector<OwnerInvariantCredit> OwnerInvariants;
@@ -625,12 +620,9 @@ computeUnsafetyScoreReport(const UnsafetyScoreResult &Result,
                            UnsafetyScoreHeatMap *HeatMap = nullptr);
 
 /// Compares \p Report with the report \p Baseline (in JSON, as toJSON writes
-/// it) and records the changes in Report.Compared. \p Rescored, if given, is
-/// the report of the same result as \p Report under the configuration of the
-/// baseline, which makes the attribution exact.
+/// it) and records the changes in Report.Compared.
 llvm::Error compareWithBaseline(UnsafetyScoreReport &Report,
-                                const llvm::json::Value &Baseline,
-                                const UnsafetyScoreReport *Rescored = nullptr);
+                                const llvm::json::Value &Baseline);
 
 /// The report in JSON. 64-bit amounts (obligations, penalties, credits, in
 /// millipoints) are strings of decimal digits, as JSON numbers above 2^53 are

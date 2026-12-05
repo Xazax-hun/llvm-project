@@ -82,12 +82,6 @@
 // RUN:   -o %t/right.json 2>&1 | FileCheck %s --check-prefix=RIGHT-PREFIX
 // RIGHT-PREFIX: warning: expectations:2: 'gone.cpp' matches no file of the link unit
 
-// --baseline-config needs a baseline.
-// RUN: not clang-ssaf-unsafety-report %t/wpa.json \
-// RUN:   --baseline-config %t/right-prefix.yaml 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=BASELINE-CONFIG
-// BASELINE-CONFIG: error: --baseline-config needs --baseline
-
 // A report cannot be compared with something that is not a report.
 // RUN: not clang-ssaf-unsafety-report %t/wpa.json --baseline %t/wpa.json \
 // RUN:   2>&1 | FileCheck %s --check-prefix=BASELINE
