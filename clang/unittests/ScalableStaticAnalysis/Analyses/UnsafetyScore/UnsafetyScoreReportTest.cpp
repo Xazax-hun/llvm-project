@@ -185,7 +185,7 @@ allowlist:
   EXPECT_EQ(C->Allowlist[1].key(),
             "WebCore::(anonymous namespace)::clamp @ Source/WebCore/Color.cpp");
   EXPECT_EQ(C->Fingerprint.size(), 64u);
-  EXPECT_EQ(C->SectionFingerprints.size(), 7u);
+  EXPECT_EQ(C->SectionTexts.size(), 7u);
 }
 
 TEST_F(UnsafetyScoreConfigTest, ComponentTies) {
@@ -211,10 +211,8 @@ TEST_F(UnsafetyScoreConfigTest, FingerprintsFollowTheContents) {
   ASSERT_THAT_EXPECTED(A, llvm::Succeeded());
   ASSERT_THAT_EXPECTED(B, llvm::Succeeded());
   EXPECT_NE(A->Fingerprint, B->Fingerprint);
-  EXPECT_NE(A->SectionFingerprints["exclude"],
-            B->SectionFingerprints["exclude"]);
-  EXPECT_EQ(A->SectionFingerprints["allowlist"],
-            B->SectionFingerprints["allowlist"]);
+  EXPECT_NE(A->SectionTexts["exclude"], B->SectionTexts["exclude"]);
+  EXPECT_EQ(A->SectionTexts["allowlist"], B->SectionTexts["allowlist"]);
 }
 
 TEST_F(UnsafetyScoreConfigTest, FingerprintsDoNotDependOnTheCheckout) {
@@ -236,7 +234,7 @@ conditional:
   EXPECT_EQ(One->Root, "/one");
   EXPECT_EQ(Two->Root, "/two");
   EXPECT_EQ(One->Fingerprint, Two->Fingerprint);
-  EXPECT_EQ(One->SectionFingerprints, Two->SectionFingerprints);
+  EXPECT_EQ(One->SectionTexts, Two->SectionTexts);
 }
 
 TEST_F(UnsafetyScoreConfigTest, RejectsInvalidConfigurations) {
@@ -395,8 +393,11 @@ protected:
         });
     if (!C)
       return C.takeError();
-    return computeUnsafetyScoreReport(R, *C, 0, HeatMap);
+    return computeUnsafetyScoreReport(R, *C, Top, HeatMap);
   }
+
+  /// How many files and functions reports rank, all if 0.
+  unsigned Top = 0;
 
   /// The heat map of the report under \p ConfigText.
   UnsafetyScoreHeatMap heatMap(llvm::StringRef ConfigText) {
@@ -752,20 +753,22 @@ TEST_F(UnsafetyScoreReportFixture, ComparesWithABaseline) {
   BaseReport.LinkUnit = "lu";
   llvm::json::Value Baseline = toJSON(BaseReport);
 
-  // Same configuration, more code: the code explains everything.
+  // Same configuration, more code.
   body("/p/a.cpp", Null, {Use});
   UnsafetyScoreReport Rep = report(Base);
   Rep.LinkUnit = "lu";
   ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Succeeded());
   ASSERT_TRUE(Rep.Compared);
   EXPECT_FALSE(Rep.Compared->ConfigChanged);
+  EXPECT_TRUE(Rep.Compared->ChangedSections.empty());
   EXPECT_EQ(Rep.Compared->Penalty.delta(), 1000);
   EXPECT_EQ(Rep.Compared->Categories["null"].delta(), 1000);
-  EXPECT_EQ(Rep.Compared->Attribution,
-            (std::map<std::string, int64_t>{{"code", 1000}}));
+  EXPECT_EQ(Rep.Compared->Files["/p/a.cpp"].delta(), 1000);
+  EXPECT_EQ(Rep.Compared->Files["/p/RefPtr.h"].delta(), 0);
+  EXPECT_EQ(Rep.Compared->Functions["use"].delta(), 1000);
   EXPECT_FALSE(warns(Rep, "link unit"));
 
-  // An allowlist entry: the drop is the configuration's.
+  // An allowlist entry: the section that changed is listed.
   llvm::StringRef Allowing = R"(
 version: 1
 allowlist:
@@ -778,80 +781,84 @@ allowlist:
             std::vector<std::string>{"allowlist"});
   EXPECT_EQ(Rep.Compared->Penalty.delta(), 0);
   EXPECT_EQ(Rep.Compared->AllowlistCredit.delta(), 1000);
-  EXPECT_EQ(Rep.Compared->Attribution["allowlist"], -1000);
-  EXPECT_EQ(Rep.Compared->Attribution["code"], 1000);
-  EXPECT_FALSE(Rep.Compared->WeightsChanged);
+  // By entry.
+  EXPECT_EQ(Rep.Compared->Allowlist["WTF::RefPtr"].delta(), 1000);
+  // What a report no longer ranks, of all that cost, costs 0 there.
+  EXPECT_EQ(Rep.Compared->Functions["WTF::RefPtr::get"].delta(), -1000);
   // Another link unit.
   EXPECT_TRUE(warns(Rep, "the baseline is a report of link unit 'lu'"));
 
-  // Exactly, with the report of the current code under the configuration of
-  // the baseline.
-  UnsafetyScoreReport Rescored = report(Base);
-  Rep = report(Allowing);
-  ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline, &Rescored),
-                    llvm::Succeeded());
-  EXPECT_TRUE(Rep.Compared->Exact);
-  EXPECT_EQ(Rep.Compared->Attribution, (std::map<std::string, int64_t>{
-                                           {"code", 1000}, {"config", -1000}}));
-
-  // Weights: the costing obligations rescored under the old ones.
+  // Weights.
   Rep = report("version: 1\nweights: { categories: { lifetime: 5000 } }\n");
   ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Succeeded());
-  EXPECT_TRUE(Rep.Compared->WeightsChanged);
+  EXPECT_EQ(Rep.Compared->ChangedSections, std::vector<std::string>{"weights"});
   EXPECT_EQ(Rep.Compared->Penalty.delta(), 5000);
-  EXPECT_EQ(Rep.Compared->Attribution["weights"], 4000);
-  EXPECT_EQ(Rep.Compared->Attribution["code"], 1000);
 
   // Exclusions.
   Rep = report("version: 1\nroot: /p\nexclude: [ RefPtr.h ]\n");
   ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Succeeded());
   EXPECT_EQ(Rep.Compared->ExcludedPenalty.delta(), 1000);
-  EXPECT_EQ(Rep.Compared->Attribution["exclude"], -1000);
-  EXPECT_EQ(Rep.Compared->Attribution["code"], 1000);
+  EXPECT_EQ(Rep.Compared->ChangedSections,
+            (std::vector<std::string>{"exclude", "root"}));
 
   EXPECT_THAT_ERROR(compareWithBaseline(Rep, llvm::json::Object{}),
                     llvm::Failed());
 }
 
+TEST_F(UnsafetyScoreReportFixture, ComparesListsCutOffByTop) {
+  // b costs the most, then a; with one ranked, a is cut off the baseline.
+  body("/p/a.cpp", Null, {entity("a")});
+  body("/p/b.cpp", Null, {entity("b")});
+  body("/p/b.cpp", Null, {entity("b")});
+  Top = 1;
+  UnsafetyScoreReport BaseReport = report("version: 1\n");
+  EXPECT_TRUE(BaseReport.TopFilesTruncated);
+  EXPECT_TRUE(BaseReport.TopFunctionsTruncated);
+  llvm::json::Value Baseline = toJSON(BaseReport);
+  EXPECT_EQ(Baseline.getAsObject()->getBoolean("top_files_truncated"), true);
+
+  // a now costs the most: it is ranked, b is cut off. Neither has a known
+  // amount on both sides, so neither is compared.
+  body("/p/a.cpp", Null, {entity("a")});
+  body("/p/a.cpp", Null, {entity("a")});
+  UnsafetyScoreReport Rep = report("version: 1\n");
+  ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Succeeded());
+  EXPECT_TRUE(Rep.Compared->Files.empty());
+  EXPECT_TRUE(Rep.Compared->Functions.empty());
+
+  // Ranking all: a, cut off the baseline, is still not compared; b, ranked
+  // in both, is.
+  Top = 0;
+  Rep = report("version: 1\n");
+  EXPECT_FALSE(Rep.TopFilesTruncated);
+  ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Succeeded());
+  EXPECT_EQ(Rep.Compared->Functions.size(), 1u);
+  EXPECT_EQ(Rep.Compared->Functions["b"].delta(), 0);
+}
+
 TEST_F(UnsafetyScoreReportFixture, ComparesWithABaselineOfAnOlderAnalysis) {
   EntityId Use = entity("use");
   body("/p/a.cpp", Null, {Use});
-  llvm::StringRef Config =
-      "version: 1\nweights: { categories: { union: 2000 } }\n";
+  llvm::StringRef Config = "version: 1\n";
   UnsafetyScoreReport BaseReport = report(Config);
   llvm::json::Value Baseline = toJSON(BaseReport);
-  // A report of the first version of the analysis, which had no Union or
-  // Escape category, nor recorded its version, and weighed the unprotected
-  // levels of indirect calls.
+  // A report of the first version of the analysis, which did not record its
+  // version.
   llvm::json::Object &Root = *Baseline.getAsObject();
   Root.erase("analysis_version");
-  llvm::json::Object *Weights = Root.getObject("config")->getObject("weights");
-  Weights->getObject("categories")->erase("union");
-  Weights->getObject("categories")->erase("escape");
-  (*Weights->getObject("indirect_call"))["per_level"] = 250;
 
   body("/p/a.cpp", Null, {Use});
   UnsafetyScoreReport Rep = report(Config);
   ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Succeeded());
-  // The missing category has the current weight; the analysis, not the
-  // code, explains the change.
-  EXPECT_FALSE(Rep.Compared->WeightsChanged);
   EXPECT_EQ(Rep.Compared->BaselineAnalysisVersion, 1u);
-  EXPECT_EQ(Rep.Compared->Attribution,
-            (std::map<std::string, int64_t>{{"analysis", 1000}}));
+  EXPECT_TRUE(warns(Rep, "the baseline is a report of version 1 of the "
+                         "analysis"));
   std::string Text;
   llvm::raw_string_ostream OS(Text);
   printText(OS, Rep);
   EXPECT_NE(Text.find("the analysis changed (version 1 -> " +
                       std::to_string(UnsafetyScoreAnalysisVersion) + ")"),
             std::string::npos);
-
-  // Any other missing category is an error.
-  Root.getObject("config")
-      ->getObject("weights")
-      ->getObject("categories")
-      ->erase("null");
-  EXPECT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Failed());
 }
 
 TEST_F(UnsafetyScoreReportFixture, ShowsTheSystemRoots) {
@@ -889,28 +896,10 @@ TEST_F(UnsafetyScoreReportFixture, ShowsTheSystemRoots) {
                                   {"kind", "toolchain-libcxx"}},
                llvm::json::Object{{"path", "/p/third"}, {"kind", "given"}}}}}));
 
-  // The same roots change nothing, but they must be the same in every
-  // translation unit.
+  // The roots must be the same in every translation unit.
   R.SystemRoots = {{{SDK, LibCxx}, 1}, {{SDK, LibCxx, Given}, 1}};
   UnsafetyScoreReport Same = report(Config);
   EXPECT_TRUE(warns(Same, "2 different sets of system roots"));
-  R.SystemRoots.erase(R.SystemRoots.begin());
-  Same = report(Config);
-  ASSERT_THAT_ERROR(compareWithBaseline(Same, Baseline), llvm::Succeeded());
-  EXPECT_FALSE(Same.Compared->SystemRootsChanged);
-
-  // Another SDK is a change of the environment, which explains the rest.
-  R.SystemRoots = {{{{"/sdk28", SystemRootKind::Sysroot}, LibCxx, Given}, 2}};
-  UnsafetyScoreReport Two = report(Config);
-  ASSERT_THAT_ERROR(compareWithBaseline(Two, Baseline), llvm::Succeeded());
-  EXPECT_TRUE(Two.Compared->SystemRootsChanged);
-  EXPECT_FALSE(Two.Compared->BaselineAnalysisVersion);
-  EXPECT_TRUE(Two.Compared->Attribution.count("environment"));
-  EXPECT_FALSE(Two.Compared->Attribution.count("code"));
-  Text.clear();
-  printText(OS, Two);
-  EXPECT_NE(Text.find("the environment changed: other system roots\n"),
-            std::string::npos);
 }
 
 TEST_F(UnsafetyScoreReportFixture, WritesAmountsAsStrings) {
@@ -1235,20 +1224,6 @@ conditional:
     expectations: [ { file: expectations, prefix: WebKit/, optional: true } ]
 )");
   EXPECT_TRUE(warns(Rep, "optional expectations file"));
-}
-
-TEST_F(UnsafetyScoreReportFixture, BaselineConfigurationMustMatch) {
-  EntityId Use = entity("use");
-  body("/p/a.cpp", Null, {Use});
-  UnsafetyScoreReport BaseReport = report("version: 1\n");
-  llvm::json::Value Baseline = toJSON(BaseReport);
-  UnsafetyScoreReport Rescored =
-      report("version: 1\nweights: { default: 3000 }\n");
-  UnsafetyScoreReport Rep = report("version: 1\n");
-  ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline, &Rescored),
-                    llvm::Succeeded());
-  EXPECT_FALSE(Rep.Compared->Exact);
-  EXPECT_TRUE(warns(Rep, "the change is estimated"));
 }
 
 //===----------------------------------------------------------------------===//

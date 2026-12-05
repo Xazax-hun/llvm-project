@@ -71,13 +71,6 @@ cl::opt<OutputFormat> Format(
 cl::opt<bool> TextFlag("text", cl::desc("Alias for --format=text"),
                        cl::cat(ReportCategory));
 
-cl::opt<std::string> BaselineConfigPath(
-    "baseline-config",
-    cl::desc("The configuration of the baseline: the input is also scored "
-             "under it, which attributes the change exactly to the "
-             "configuration and the code"),
-    cl::value_desc("path"), cl::cat(ReportCategory));
-
 cl::opt<std::string>
     LinkUnitName("link-unit",
                  cl::desc("The name of the link unit in the report "
@@ -137,8 +130,6 @@ int main(int argc, const char **argv) {
   if (!HeatMapDir.empty())
     if (Error Err = checkHeatMapOutputs(HeatMapDir))
       fail(std::move(Err));
-  if (!BaselineConfigPath.empty() && BaselinePath.empty())
-    fail("--baseline-config needs --baseline");
 
   UnsafetyScoreConfig Config = loadConfig(ConfigPath);
 
@@ -166,17 +157,7 @@ int main(int argc, const char **argv) {
     Expected<json::Value> Baseline = json::parse(*Text);
     if (!Baseline)
       fail(Baseline.takeError());
-    std::optional<UnsafetyScoreReport> Rescored;
-    if (!BaselineConfigPath.empty()) {
-      UnsafetyScoreConfig BaselineConfig = loadConfig(BaselineConfigPath);
-      Expected<UnsafetyScoreReport> R =
-          computeUnsafetyScoreReport(*Result, BaselineConfig, Top);
-      if (!R)
-        fail(R.takeError());
-      Rescored = std::move(*R);
-    }
-    if (Error Err = compareWithBaseline(*Report, *Baseline,
-                                        Rescored ? &*Rescored : nullptr))
+    if (Error Err = compareWithBaseline(*Report, *Baseline))
       fail(std::move(Err));
   }
   for (const std::string &W : Report->Warnings)

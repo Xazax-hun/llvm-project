@@ -44,7 +44,7 @@ clang-ssaf-analyzer lu.json -o wpa.json -a UnsafetyScoreResult
 
 # 4. Apply the project's configuration and write a report.
 clang-ssaf-unsafety-report wpa.json --config=score.yaml --text \
-      [--baseline=old-report.json [--baseline-config=old.yaml]] \
+      [--baseline=old-report.json] \
       [--link-unit=<name>] [--heatmap=<dir>] [--top=N] [-o report.txt]
 ```
 
@@ -58,7 +58,6 @@ The options of `clang-ssaf-unsafety-report` are:
 | `--config=<file>` | The project's [configuration](#configuration). Without it, the defaults apply. |
 | `--format=json` (default), `--format=text`, `--text` | The report format. The JSON report is the source of truth; use it as the baseline of later runs. The text report is a view of it for people. |
 | `--baseline=<report.json>` | Compare with an earlier JSON report (see [Baselines](#baselines)). |
-| `--baseline-config=<file>` | The configuration of the baseline. The input is also scored under it, which makes the attribution of the change exact. |
 | `--link-unit=<name>` | The name of the link unit in the report. The default is the stem of the input file name. |
 | `--heatmap=<dir>` | Also write a [heat map](#heat-map) to this directory. |
 | `--top=N` | How many files and functions to rank. The default is 10; 0 ranks all. |
@@ -76,8 +75,8 @@ The report applies a reviewed YAML file checked into the project. The
 whole-program result does not depend on it. Every key is validated: an
 unknown or repeated key, a missing `version`, `justification` or `owner`, an
 unknown category or family, or a repeated component, family or allowlist
-entry is an error. The report records a SHA-256 fingerprint of the file, of
-each section, and of the expectations files it reads.
+entry is an error. The report records a SHA-256 fingerprint of the file and
+of the expectations files it reads, and each section in a canonical text.
 
 ```yaml
 version: 1
@@ -160,10 +159,9 @@ the report fails: the `prefix` is probably wrong.
 - **Excluded**: what `exclude` removed.
 - **Warnings**: configuration patterns that match nothing, differing system
   root sets, and deprecated configuration keys.
-- **Change from the baseline**: the delta, the changed configuration
-  sections, and the attribution to config, weights, allowlist, open_api,
-  conditional, exclude, code, analysis or environment. The attribution is
-  estimated unless `--baseline-config` is given.
+- **Change from the baseline**: the totals before and after, the changed
+  configuration sections, and the change of each category, component,
+  allowlist entry, and ranked file and function.
 
 [Reductions to audit](UnsafetyScoreModel.md#reductions-to-audit) lists, for
 each change that lowers the score without changing code, where it shows in the
@@ -180,9 +178,15 @@ annotations.
 ### Baselines
 
 Keep the JSON report of the main branch as a baseline. The delta compares
-weights, configuration sections, system roots (kind and path), and the
-analysis version. A baseline from another
-analysis version or another environment attributes the unexplained part to
-"analysis" or "environment" instead of "code". When the configuration
-changed, pass the old configuration with `--baseline-config` to get an exact
-split.
+the penalty, the excluded penalty and the allowlist credit, the penalty of
+each category and component, the credit of each allowlist entry (by its
+name and file), and the penalty of each file and function either report
+ranks. A file or function that a report does not rank costs 0 there if the
+report ranks all that cost; if `--top` cut its list off, the entry is left
+out of the delta, as its cost there is not known. Files and functions are
+compared by name: a renamed one shows as a drop of the old name and a rise
+of the new one. The delta lists the configuration sections whose canonical
+text changed, by name, and warns if the baseline is of another analysis
+version, whose changes are then mixed with those of the code. It does not
+try to say what explains the change: to separate a configuration change
+from a code change, compare reports that differ in one of them only.

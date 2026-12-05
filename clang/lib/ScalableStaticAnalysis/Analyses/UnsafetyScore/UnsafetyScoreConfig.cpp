@@ -389,7 +389,7 @@ UnsafetyScoreConfig::parse(llvm::StringRef Text, llvm::StringRef Path,
   std::string Section;
   llvm::raw_string_ostream OS(Section);
   auto EndSection = [&](llvm::StringRef Name) {
-    C.SectionFingerprints[Name.str()] = sha256(Section);
+    C.SectionTexts[Name.str()] = Section;
     Section.clear();
   };
 

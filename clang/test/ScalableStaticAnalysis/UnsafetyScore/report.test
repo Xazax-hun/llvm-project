@@ -170,8 +170,6 @@
 // DELTA-NEXT:   the configuration changed: allowlist
 // DELTA-NEXT:   excluded penalty: +0.000
 // DELTA-NEXT:   allowlist credit: +6.000
-// DELTA-NEXT:   explained by allowlist            -6.000 (estimated)
-// DELTA-NEXT:   explained by code                 +0.000 (estimated)
 // DELTA-NEXT:   components:
 // DELTA-NEXT:     WTF                            -3.000
 // DELTA-NEXT:     WebCore                        -3.000
@@ -180,51 +178,43 @@
 // DELTA-NEXT:     lifetime                       -4.000
 // DELTA-NEXT:     null                           -1.000
 // DELTA-NEXT:     overflow                       -1.000
+// What each allowlist entry credits: WTF's covers what the Reader
+// constructor forwards to WebCore::read.
 // DELTA-NEXT:   allowlist credit:
 // DELTA-NEXT:     WTF                            +5.000
 // DELTA-NEXT:     clamp @ WebCore/dom/Node.cpp   +1.000
+// The files and functions either report ranks (all of them: the lists are
+// not cut off by --top).
+// DELTA-NEXT:   files:
+// DELTA-NEXT:     WTF/RefPtr.h                   -3.000
+// DELTA-NEXT:     WebCore/dom/Node.cpp           -3.000
+// DELTA-NEXT:   functions:
+// DELTA-NEXT:     WTF::RefPtr::operator*         -3.000
+// DELTA-NEXT:     clamp (WebCore/dom/Node.cpp)   -1.000
+// DELTA-NEXT:     viaReader                      -2.000
 
-// Heavier Lifetime obligations as well: the costing obligations, rescored
-// under the weights of the baseline, tell what the weights explain.
+// Heavier Lifetime obligations as well: both sections are listed.
 // RUN: clang-ssaf-unsafety-report %t/one/wpa.json \
 // RUN:   --config %t/one/config-weights.yaml --baseline %t/baseline.json \
 // RUN:   --text 2> /dev/null | FileCheck %s --check-prefix=WEIGHTS
 // WEIGHTS:      Change from the baseline: -4.000 points (13.100 -> 9.100)
 // WEIGHTS-NEXT:   the configuration changed: allowlist, weights
-// WEIGHTS-NEXT:   the weights changed
 // WEIGHTS-NEXT:   excluded penalty: +2.000
 // WEIGHTS-NEXT:   allowlist credit: +10.000
-// WEIGHTS-NEXT:   explained by allowlist            -6.000 (estimated)
-// WEIGHTS-NEXT:   explained by code                 +0.000 (estimated)
-// WEIGHTS-NEXT:   explained by weights              +2.000 (estimated)
-// With the configuration of the baseline, exactly.
-// RUN: clang-ssaf-unsafety-report %t/one/wpa.json \
-// RUN:   --config %t/one/config-weights.yaml --baseline %t/baseline.json \
-// RUN:   --baseline-config %t/one/config-noallow.yaml -o %t/exact.json \
-// RUN:   2> /dev/null
-// RUN: FileCheck %s --check-prefix=EXACT --input-file=%t/exact.json
-// EXACT:      "delta": {
-// EXACT-NEXT:   "allowlist": {
-// EXACT:        "attribution": {
-// EXACT-NEXT:     "code": "0",
-// EXACT-NEXT:     "config": "-4000"
-// EXACT-NEXT:   },
-// EXACT:        "exact": true,
-// EXACT-NEXT:   "excluded_penalty": {
-// EXACT-NEXT:     "after": "5000",
-// EXACT-NEXT:     "before": "3000",
-// EXACT-NEXT:     "change": "+2000"
 
-// Against itself, nothing changed.
+// Against itself, nothing changed. The sections of the configuration are
+// recorded as they were parsed.
 // RUN: clang-ssaf-unsafety-report %t/one/wpa.json --config %t/one/config.yaml \
 // RUN:   --baseline %t/report.json -o %t/self.json 2> /dev/null
 // RUN: FileCheck %s --check-prefix=SELF --input-file=%t/self.json
+// SELF:      "sections": {
+// SELF-NEXT:   "allowlist": "WTF=null,lifetime;clamp @ WebCore/dom/Node.cpp=overflow;Gone::Away=null;",
+// SELF:        "root": "src",
 // SELF:      "delta": {
-// SELF:        "attribution": {
-// SELF-NEXT:     "code": "0"
-// SELF-NEXT:   },
+// SELF:        "analysis_changed": false,
 // SELF-NEXT:   "baseline_fingerprint": "{{[0-9a-f]+}}",
 // SELF-NEXT:   "baseline_link_unit": "wpa",
+// SELF:        "changed_sections": [],
 // SELF:        "config_changed": false,
 
 //--- src/WTF/RefPtr.h
