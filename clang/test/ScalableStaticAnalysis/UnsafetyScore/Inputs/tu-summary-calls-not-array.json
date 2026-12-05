@@ -20,10 +20,8 @@
                 "param": 0
               },
               {
-                "by": "exported",
                 "category": "bounds",
                 "column": 12,
-                "export": "contract",
                 "file": 0,
                 "line": 3
               },

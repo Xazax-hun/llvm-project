@@ -184,8 +184,8 @@ struct UnsafetyScoreExtractorTest : TestFixture {
 
   /// \returns the obligations of the non-template entity named \p Name as
   /// "category@line:column", followed by "#ordinal" when it is not zero, by
-  /// "=mechanism" when the obligation is discharged (or "=opaque" and
-  /// "=contract" for those exported so, and ":param" when it is exported for
+  /// "=mechanism" when the obligation is discharged (or "=opaque" for those
+  /// exported so, and ":param" when it is exported for
   /// a parameter, ":this" for the implicit object), and by "?if:mechanism"
   /// for each conditional mechanism.
   std::vector<std::string> obligationsOf(StringRef Name) {
@@ -289,8 +289,7 @@ struct UnsafetyScoreExtractorTest : TestFixture {
 
   /// \returns the calls of the entity named \p Name as
   /// "kind:callee@line:column" ("indirect@line:column" without a callee),
-  /// followed by "#ordinal" when it is not zero, by " contract:" and the
-  /// obligation charging the contract of the callee if there is one, and by
+  /// followed by "#ordinal" when it is not zero, and by
   /// " param:facts" for each argument about which something is known, where
   /// the facts are a comma-separated list of "non-null" or "null-trapped",
   /// "live", "if:mechanism", "static" and
@@ -307,12 +306,6 @@ struct UnsafetyScoreExtractorTest : TestFixture {
       Str += llvm::formatv("@{0}:{1}", C.Line, C.Column).str();
       if (C.Ordinal)
         Str += "#" + std::to_string(C.Ordinal);
-      if (C.ContractOrdinal)
-        for (const Obligation &O : S->Obligations)
-          if (O.Category == ObligationCategory::Bounds && O.File == C.File &&
-              O.Line == C.Line && O.Column == C.Column &&
-              O.Ordinal == *C.ContractOrdinal)
-            Str += " contract:" + toTestString(O);
       for (const CallArgument &A : C.Arguments) {
         std::vector<std::string> Facts;
         if (A.Lifetime == Mechanism::LifetimeSafety)
@@ -1695,12 +1688,13 @@ int *attrs(int *p, WithField &w) {
   return w.safe;
 }
 )cpp");
-  // Accessing the annotated field has no undefined behavior of its own.
-  // Storing in what a reference parameter designates lets the pointer
-  // escape, up to the callers, which provide what it is loaded from.
-  EXPECT_THAT(obligationsOf("attrs"),
-              UnorderedElementsAre("bounds@11:3", "bounds@12:14",
-                                   "escape@13:10=opaque:1"));
+  // A call of an annotated function of the scored code is charged as that
+  // of any (here, what any callee may do with what it is given), not one
+  // Bounds obligation more. Accessing the annotated field has no undefined
+  // behavior of its own. Storing in what a reference parameter designates
+  // lets the pointer escape, up to the callers, which provide what it is
+  // loaded from.
+  EXPECT_THAT(obligationsOf("attrs"), ElementsAre("escape@13:10=opaque:1"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, SafeBuffersKeysMatchTheBuiltinOperation) {
@@ -1709,8 +1703,9 @@ struct Buf { [[clang::unsafe_buffer_usage]] int &operator[](int); };
 template <typename T> int &get(T &t, int i) { return t[i]; }
 int use(int *p, Buf &b, int i) { return get(p, i) + get(b, i); }
 )cpp");
-  // The annotated operator and the raw subscript are charged at the `]`. The
-  // extent of the buffer `t` refers to is up to the caller.
+  // The raw subscript is charged at the `]`: the extent of the buffer `t`
+  // refers to is up to the caller. The annotated operator of the scored code
+  // is charged as any call.
   using namespace ast_matchers;
   std::vector<std::vector<std::string>> Bounds;
   for (const auto &M :
@@ -1722,8 +1717,8 @@ int use(int *p, Buf &b, int i) { return get(p, i) + get(b, i); }
         B.push_back(O);
     Bounds.push_back(B);
   }
-  EXPECT_THAT(Bounds, ElementsAre(ElementsAre("bounds@3:57=exported:0"),
-                                  ElementsAre("bounds@3:57")));
+  EXPECT_THAT(Bounds,
+              ElementsAre(ElementsAre("bounds@3:57=exported:0"), IsEmpty()));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, RawPointerOperationsChargedOnce) {
@@ -3322,7 +3317,7 @@ long bounds(int *p, int *q, int i) {
                           "bounds@6:20", "bounds@6:30"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, UnsafeBufferUsageExportsBounds) {
+TEST_F(UnsafetyScoreExtractorTest, UnsafeBufferUsageIsNoContract) {
   extract(R"cpp(
 int *global;
 [[clang::unsafe_buffer_usage]] int get(int *p, int i) {
@@ -3334,19 +3329,19 @@ struct C {
 };
 void make(int *p) { C c(p, 1); }
 )cpp");
-  // The attribute makes the callers responsible for the bounds: each call is
-  // charged one Bounds obligation, which stands for those of the body.
+  // The function is scored as any other, and its calls are charged what it
+  // exports, as without the attribute: the Safe Buffers model does not
+  // charge them one Bounds obligation more.
   EXPECT_THAT(obligationsOf("get"),
-              UnorderedElementsAre("bounds@4:13=contract", "null@4:13",
-                                   "lifetime@4:13=opaque:0",
-                                   "bounds@4:25=contract", "null@4:25",
-                                   "lifetime@4:25", "overflow@4:15"));
-  EXPECT_THAT(obligationsOf("use"), ElementsAre("bounds@6:26"));
-  EXPECT_THAT(callsOf("use"),
-              ElementsAre("direct:get@6:26 contract:bounds@6:26 0:forwards=0"));
+              UnorderedElementsAre("bounds@4:13=exported:0", "null@4:13",
+                                   "lifetime@4:13=opaque:0", "bounds@4:25",
+                                   "null@4:25", "lifetime@4:25",
+                                   "overflow@4:15"));
+  EXPECT_THAT(obligationsOf("use"), IsEmpty());
+  EXPECT_THAT(obligationsOf("make"), IsEmpty());
+  EXPECT_THAT(callsOf("use"), ElementsAre("direct:get@6:26 0:forwards=0"));
   EXPECT_THAT(callsOf("make"),
-              ElementsAre("constructor:C::C@10:23 contract:bounds@10:23 "
-                          "0:forwards=0 this:own"));
+              ElementsAre("constructor:C::C@10:23 0:forwards=0 this:own"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, CallSiteArguments) {
@@ -4516,11 +4511,9 @@ TEST(UnsafetyScoreSummaryMergeTest, CallsMergeCommutatively) {
   UnsafetyScoreEntitySummary A, B;
   A.Files = B.Files = {fileEntity("a.cpp")};
   CallSite Call{CallKind::Direct, G, 0, 4, 2};
-  Call.ContractOrdinal = 1;
   Call.Arguments = {known(0, Mechanism::StaticStorage)};
   A.Calls.push_back(Call);
   Call.Kind = CallKind::Virtual;
-  Call.ContractOrdinal = 0;
   Call.Arguments = {known(0, Mechanism::StaticStorage), forwards(2, 0)};
   B.Calls.push_back(Call);
   UnsafetyScoreEntitySummary AB = A, BA = B;
@@ -4529,7 +4522,6 @@ TEST(UnsafetyScoreSummaryMergeTest, CallsMergeCommutatively) {
   EXPECT_EQ(AB, BA);
   ASSERT_EQ(AB.Calls.size(), 1u);
   EXPECT_EQ(AB.Calls[0].Kind, CallKind::Virtual);
-  EXPECT_EQ(AB.Calls[0].ContractOrdinal, 0u);
   ASSERT_EQ(AB.Calls[0].Arguments.size(), 1u);
   EXPECT_EQ(AB.Calls[0].Arguments[0].Escape, Mechanism::StaticStorage);
 }

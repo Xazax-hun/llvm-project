@@ -567,8 +567,8 @@ TEST_F(UnsafetyScoreReportFixture, CountsExportsAtCalls) {
   EntityId F = entity("f");
   EntityId G = entity("g");
   ExportCounts Row;
-  Row[ExportCounts::CastArgument] = 2;
-  Row[ExportCounts::UnionOpaque] = 1;
+  Row[ExportCounts::Cast] = 2;
+  Row[ExportCounts::Union] = 1;
   Row[ExportCounts::LifetimeArgument] = 3;
   ChargedObligation &Call = charge(ChargeOrigin::Call, "/p/a.cpp", G, Row);
   Call.LifetimeBy = Mechanism::LifetimeSafety;
@@ -587,7 +587,7 @@ TEST_F(UnsafetyScoreReportFixture, OpenApi) {
   EntityId Api = entity("WebKit::WKPageLoad");
   EntityId Other = entity("helper");
   ExportCounts Row;
-  Row[ExportCounts::CastArgument] = 1;
+  Row[ExportCounts::Cast] = 1;
   charge(ChargeOrigin::ApiFallback, "/p/src/a.cpp", Api, Row);
   charge(ChargeOrigin::ApiFallback, "/p/src/b.cpp", Other, Row);
   charge(ChargeOrigin::ApiFallback, "/p/api/c.cpp", Other, Row);
@@ -649,7 +649,7 @@ TEST_F(UnsafetyScoreReportFixture, AllowlistByCallee) {
   EntityId Leak = entity("WebCore::leak");
   EntityId Use = entity("use");
   ExportCounts Row;
-  Row[ExportCounts::CastArgument] = 2;
+  Row[ExportCounts::Cast] = 2;
   Row[ExportCounts::LifetimeArgument] = 1;
   // A trusted callee covers all its call charges, what it forwards to
   // other functions included.
@@ -1242,7 +1242,7 @@ TEST_F(UnsafetyScoreHeatMapFixture, WhereItIsCharged) {
   at(body("/p/util.h", Null, {Deref}), 5);
   ExportCounts Row;
   Row[ExportCounts::LifetimeArgument] = 4;
-  Row[ExportCounts::CastArgument] = 1;
+  Row[ExportCounts::Cast] = 1;
   ChargedObligation &Call =
       at(charge(ChargeOrigin::Call, "/p/a.cpp", Twice, Row), 10);
   Call.Owners = set({Use});

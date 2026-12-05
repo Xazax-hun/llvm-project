@@ -430,8 +430,12 @@
 //  - `lifetime_capture_by` decides nothing: it is only read on system
 //    functions (as their model), where it adds escapes (the WebKit rules the
 //    score uses do not follow `lifetimebound` either);
-//  - `[[clang::unsafe_buffer_usage]]` moves Bounds obligations to the calls
-//    (ExportKind::Contract), which are charged;
+//  - `[[clang::unsafe_buffer_usage]]` is no contract the score credits nor
+//    charges: a function of the scored code so annotated is scored as any
+//    other, and its calls are charged what it exports, not the Bounds
+//    obligation the Safe Buffers model would charge each (annotating it
+//    costs nothing more); one of system code, whose body is not scored, is
+//    charged that obligation at each call;
 //  - owner classes (see Owner invariants) are trusted unchecked, as no
 //    warning validates them, and listed by reports for review.
 //
@@ -649,12 +653,6 @@ enum class ExportKind : uint8_t {
   /// one. A call is charged it unless it forwards (one of) what it depends
   /// on.
   Opaque,
-  /// A Bounds obligation, without a parameter, of a function annotated
-  /// `[[clang::unsafe_buffer_usage]]`. The attribute is the contract that
-  /// callers check the bounds: each call is charged one Bounds obligation
-  /// by the Safe Buffers model already, which stands for all of them
-  /// (CallSite::ContractOrdinal), so they are not charged again at calls.
-  Contract,
   /// An Escape obligation of storing a value in the object a member function
   /// is called on, or a constructor constructs (in a field of `this`, or in
   /// what such a field holds by value: `this->p = q`, `m_vector.push_back(q)`,
@@ -732,10 +730,9 @@ struct Obligation {
   /// How an exported obligation is charged at the calls.
   ExportKind Export = ExportKind::Argument;
   /// The index of the parameter of the function on which an exported
-  /// obligation depends: always one for Argument, never one for Contract,
-  /// and for Opaque, unless it depends on several or on lambda captures.
-  /// ImplicitObjectParam for a Cast or Union obligation about `this`, and for
-  /// an Into export.
+  /// obligation depends: always one for Argument, and for Opaque, unless it
+  /// depends on several or on lambda captures. ImplicitObjectParam for a Cast
+  /// or Union obligation about `this`, and for an Into export.
   std::optional<unsigned> Param = std::nullopt;
   /// For an Opaque export without a Param, the parameters it depends on,
   /// sorted, ImplicitObjectParam standing for `this` or the captures of a
@@ -896,13 +893,6 @@ struct CallSite {
   unsigned Column;
   /// Distinguishes calls at the same location within one contributor.
   unsigned Ordinal = 0;
-  /// For a call of a function annotated `[[clang::unsafe_buffer_usage]]`, the
-  /// ordinal of the Bounds obligation, at the location of the call, that the
-  /// Safe Buffers model charges for the call. It is the charge of the call
-  /// for the Contract exports of the callee, which the call is not charged
-  /// again. A location and an ordinal stay valid when obligations are
-  /// deduplicated.
-  std::optional<unsigned> ContractOrdinal = std::nullopt;
   /// The arguments about which something is known, sorted by parameter;
   /// none for an indirect call.
   std::vector<CallArgument> Arguments = {};
@@ -921,11 +911,11 @@ struct CallSite {
   std::vector<Obligation> IfUnresolved = {};
 
   bool operator==(const CallSite &Other) const {
-    return std::tie(Kind, Callee, File, Line, Column, Ordinal, ContractOrdinal,
-                    Arguments, Expansion, IfUnresolved) ==
+    return std::tie(Kind, Callee, File, Line, Column, Ordinal, Arguments,
+                    Expansion, IfUnresolved) ==
            std::tie(Other.Kind, Other.Callee, Other.File, Other.Line,
-                    Other.Column, Other.Ordinal, Other.ContractOrdinal,
-                    Other.Arguments, Other.Expansion, Other.IfUnresolved);
+                    Other.Column, Other.Ordinal, Other.Arguments,
+                    Other.Expansion, Other.IfUnresolved);
   }
 };
 
@@ -1154,9 +1144,8 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// what a caller-only obligation depends on (a pointer of any kind, a
   /// reference, a class or union, or an integer or enumeration as wide as a
   /// pointer),
-  /// is a method or constructor (about the object, ImplicitObjectParam), is
-  /// annotated `[[clang::unsafe_buffer_usage]]`, or is the call operator of
-  /// a lambda.
+  /// is a method or constructor (about the object, ImplicitObjectParam), or
+  /// is the call operator of a lambda.
   std::vector<CallSite> Calls;
 
   /// The functions that may export obligations and that may be called where

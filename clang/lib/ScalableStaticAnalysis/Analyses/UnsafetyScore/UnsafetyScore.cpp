@@ -198,8 +198,6 @@ llvm::StringRef ssaf::toString(ExportKind K) {
     return "argument";
   case ExportKind::Opaque:
     return "opaque";
-  case ExportKind::Contract:
-    return "contract";
   case ExportKind::Into:
     return "into";
   }
@@ -210,7 +208,6 @@ std::optional<ExportKind> ssaf::exportKindFromString(llvm::StringRef Name) {
   return llvm::StringSwitch<std::optional<ExportKind>>(Name)
       .Case("argument", ExportKind::Argument)
       .Case("opaque", ExportKind::Opaque)
-      .Case("contract", ExportKind::Contract)
       .Case("into", ExportKind::Into)
       .Default(std::nullopt);
 }
@@ -537,10 +534,6 @@ bool knowsNothing(const CallArgument &A) {
 }
 
 void mergeCall(CallSite &Into, const CallSite &From) {
-  // Deterministically, whichever copy comes first.
-  if (From.ContractOrdinal &&
-      (!Into.ContractOrdinal || *From.ContractOrdinal < *Into.ContractOrdinal))
-    Into.ContractOrdinal = From.ContractOrdinal;
   // A copy that knows the callee less (a virtual call, an indirect one
   // still less) is the worse; otherwise, deterministically, the larger kind.
   auto KnowsLess = [](CallKind K) {
