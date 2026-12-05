@@ -1,24 +1,20 @@
 // `lifetimebound` is credited: the lifetime safety analysis propagates the
 // borrows of the arguments of a call for `lifetimebound` parameters (or of
-// its object, for a method so declared) into its result, which is taken to
-// borrow only from them. A dereference of such a result (or of a local copy
-// of it) is proven while what it borrows is alive, and the analysis warns
-// otherwise; the proof relies on the callee's annotations
-// ("lifetimebound"). Where the link unit defines the callee, they are trusted
-// only if -Wlifetime-safety-lifetimebound-violation,
-// -Wlifetime-safety-suggestions and -Wlifetime-safety-return-stack-addr (all
-// in -Wlifetime-safety-all) checked them on its definition; elsewhere they
-// are trusted unchecked. A call is trusted not to end what it borrows, but
-// not to keep what earlier calls returned valid (`grow(v)` twice). The report lists
-// each annotated declaration with its credit, trusted or not.
+// its object, for a method so declared) into its result. A dereference of
+// such a result is credited when it only borrows local storage and the
+// analysis reports nothing in the function; a dereference of the call's
+// result itself relies on the callee's annotations ("lifetimebound"), one of
+// a variable holding it is plain "lifetime-safety". Where the link unit
+// defines the callee, the annotations are trusted only if
+// -Wlifetime-safety-lifetimebound-violation, -Wlifetime-safety-suggestions
+// and -Wlifetime-safety-return-stack-addr (all in -Wlifetime-safety-all)
+// checked them on its definition; elsewhere they are trusted unchecked. The
+// report lists each annotated declaration with its credit, trusted or not.
 //
 // A call returning such an argument that is exactly a parameter of the caller
 // is an argument export of that parameter, so a cast helper annotated
 // `lifetimebound` (`as<Foo>(a)->x`) costs what the inline cast does; without
-// the annotation, the export is opaque and charged at the call. A pointer
-// field of a by-value aggregate parameter (`*b.p` for `Box b`) is the
-// parameter's, decided at a call by the pointers a braced list (or a local
-// variable initialized by one) gives it, as the pointer itself would be.
+// the annotation, the export is opaque and charged at the call.
 
 // DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t \
 // DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
@@ -78,18 +74,8 @@
 // RUN: %{report} %t/doff.wpa.json --format=text -o %t/doff.txt
 // RUN: FileCheck %s --check-prefix=DOFF --input-file=%t/doff.txt
 
-// A call that grows what it borrows from invalidates what earlier calls
-// returned: only the dereferences after the last call are credited.
-// RUN: %{extract} -Wlifetime-safety %t/grow.cpp \
-// RUN:   --ssaf-compilation-unit-id=grow --ssaf-tu-summary-file=%t/grow.json
-// RUN: clang-ssaf-linker %t/grow.json -o %t/grow.lu.json
-// RUN: clang-ssaf-analyzer %t/grow.lu.json -o %t/grow.wpa.json \
-// RUN:   -a UnsafetyScoreResult
-// RUN: %{report} %t/grow.wpa.json --format=text -o %t/grow.txt
-// RUN: FileCheck %s --check-prefix=GROW --input-file=%t/grow.txt
-
 // Inline and outlined forms cost the same: the cast helper annotated
-// `lifetimebound` and the inline cast; `unbox(Box)` and `unbox(int *)`.
+// `lifetimebound` and the inline cast.
 // RUN: %{extract} -Wlifetime-safety-all %t/inline.cpp \
 // RUN:   --ssaf-compilation-unit-id=inline \
 // RUN:   --ssaf-tu-summary-file=%t/inline.json
@@ -117,17 +103,18 @@
 // RUN: FileCheck %s --check-prefix=UNANNOTATED \
 // RUN:   --input-file=%t/unannotated.txt
 
-// Proven through `pickp` (twice), `pick` and `S::get`; the dangling result
-// (which the analysis reports) and the unannotated helper are not (the
-// argument `&x` of the call of `plain`, which the link unit does not define,
-// is proven alive without relying on anything).
+// Credited through `pickp` and `S::get`, relying on them; through the
+// variables holding what `pickp` and `pick` return, and the argument `&x` of
+// the call of `plain` (which the link unit does not define), without relying
+// on anything. Neither the dangling result (the analysis reports it) nor the
+// unannotated helper is.
 // ONE:      lifetime                                        2.000  (2 unsafe)
-// ONE-NEXT:   discharged:lifetime-safety{{ +}}1  credit 1.000
-// ONE-NEXT:   discharged:lifetimebound{{ +}}4  credit 4.000
+// ONE-NEXT:   discharged:lifetime-safety{{ +}}3  credit 3.000
+// ONE-NEXT:   discharged:lifetimebound{{ +}}2  credit 2.000
 // ONE-NEXT:   unsafe{{ +}}2
 // ONE:      Trusted annotations
-// ONE-NEXT:   lifetimebound pickp at {{.*}}one.cpp:1:17: checked, 2.000 points (2 obligations)
-// ONE-NEXT:   lifetimebound pick at {{.*}}one.cpp:2:16: checked, 1.000 points (1 obligation)
+// ONE-NEXT:   lifetimebound pickp at {{.*}}one.cpp:1:17: checked, 1.000 points (1 obligation)
+// ONE-NEXT:   lifetimebound pick at {{.*}}one.cpp:2:16: checked, 0.000 points (0 obligations)
 // ONE-NEXT:   lifetimebound S::get at {{.*}}one.cpp:6:8: checked, 1.000 points (1 obligation)
 // ONE-NOT:  Untrusted annotations
 
@@ -135,16 +122,19 @@
 // JSON-NEXT:   {
 // JSON-NEXT:     "check": "checked",
 // JSON-NEXT:     "column": 17,
-// JSON-NEXT:     "credit": "2000",
+// JSON-NEXT:     "credit": "1000",
 // JSON-NEXT:     "file": "{{.*}}one.cpp",
 // JSON-NEXT:     "kind": "lifetimebound",
 // JSON-NEXT:     "line": 1,
 // JSON-NEXT:     "name": "pickp",
-// JSON-NEXT:     "obligations": "2"
+// JSON-NEXT:     "obligations": "1"
 // JSON-NEXT:   },
-// JSON:      "lifetimebound": "4000",
+// JSON:      "lifetimebound": "2000",
 
-// OFF:      lifetime                                        6.000  (6 unsafe)
+// What relies on the annotations is charged; a variable holding the result
+// is not, the analysis' loans of it are trusted.
+// OFF:      lifetime                                        4.000  (4 unsafe)
+// OFF-NEXT:   discharged:lifetime-safety{{ +}}3  credit 3.000
 // OFF-NOT:    discharged:lifetimebound
 // OFF:      Untrusted annotations (credit withdrawn)
 // OFF-NEXT:   lifetimebound pickp at {{.*}}one.cpp:1:17: disabled
@@ -152,12 +142,12 @@
 // OFF-NEXT:   lifetimebound S::get at {{.*}}one.cpp:6:8: disabled
 
 // USE:      lifetime                                        0.000  (0 unsafe)
-// USE-NEXT:   discharged:lifetimebound{{ +}}1  credit 1.000
+// USE:        discharged:lifetimebound{{ +}}1  credit 1.000
 // USE:      Trusted annotations
 // USE-NEXT:   lifetimebound pick at {{.*}}pick.h:1:6: unchecked (outside the link unit), 1.000 points (1 obligation)
 
 // ON:      lifetime                                        0.000  (0 unsafe)
-// ON-NEXT:   discharged:lifetimebound{{ +}}1  credit 1.000
+// ON:        discharged:lifetimebound{{ +}}1  credit 1.000
 // ON:      Trusted annotations
 // ON-NEXT:   lifetimebound pick at {{.*}}def.cpp:2:16: checked, 1.000 points (1 obligation)
 // ON-NOT:  outside the link unit
@@ -167,10 +157,10 @@
 // DOFF:      Untrusted annotations (credit withdrawn)
 // DOFF-NEXT:   lifetimebound pick at {{.*}}def.cpp:2:16: disabled
 
-// FORMS:      Unsafety score: 5.000 points
+// FORMS:      Unsafety score: 4.000 points
 // FORMS:      cast                                            2.000  (2 unsafe)
 // FORMS:      lifetime                                        0.000  (0 unsafe)
-// FORMS:      null                                            3.000  (3 unsafe)
+// FORMS:      null                                            2.000  (2 unsafe)
 // OUTLINED:   Trusted annotations
 // OUTLINED-NEXT: lifetimebound as at {{.*}}outlined.cpp:2:32: checked
 
@@ -201,74 +191,25 @@ int dangling() {
 }
 int unannotated() { int x = 1; return *plain(&x); }
 
-// Credited: oneGrow, oneGrowM, loopOk and twoGrowDeref's first two
-// dereferences; not twoGrow, twoEmplace, twoGrowM, loop2 nor twoGrowDeref's
-// last (the unresolved calls charge their arguments too).
-// GROW:      lifetime
-// GROW-NEXT:   discharged:lifetimebound{{ +}}5  credit 5.000
-// GROW:      Trusted annotations
-// GROW-NEXT:   lifetimebound Vec::grow at {{.*}}grow.cpp:4:8: unchecked (outside the link unit), 1.000 points (1 obligation)
-// GROW-NEXT:   lifetimebound grow at {{.*}}grow.cpp:7:6: unchecked (outside the link unit), 4.000 points (4 obligations)
-
-//--- grow.cpp
-struct [[gsl::Owner(int)]] Vec {
-  Vec();
-  ~Vec();
-  int *grow() [[clang::lifetimebound]];
-};
-int &emplace(Vec &v [[clang::lifetimebound]], int x);
-int *grow(Vec &v [[clang::lifetimebound]]);
-int oneGrow() { Vec v; int *a = grow(v); return *a; }
-int oneGrowM() { Vec b; int *a = b.grow(); return *a; }
-int twoGrow() { Vec v; int *a = grow(v); grow(v); return *a; }
-int twoEmplace() { Vec v; int *a = &emplace(v, 1); emplace(v, 2); return *a; }
-int twoGrowM() { Vec b; int *a = b.grow(); b.grow(); return *a; }
-int twoGrowDeref() { Vec v; int *a = grow(v); return *a + *grow(v) + *a; }
-int loop2(int n) {
-  Vec v;
-  int s = 0;
-  int *a = grow(v);
-  for (int i = 0; i < n; ++i) {
-    int *b = grow(v);
-    s += *a;
-    a = b;
-  }
-  return s;
-}
-int loopOk(int n) {
-  Vec v;
-  int *a = grow(v);
-  int s = 0;
-  for (int i = 0; i < n; ++i) {
-    s += *a;
-    a = grow(v);
-  }
-  return s;
-}
-
 //--- pick.h
-int &pick(int &x [[clang::lifetimebound]]);
+int *pick(int *x [[clang::lifetimebound]]);
 
 //--- use.cpp
 #include "pick.h"
-int use() { int x = 1; int *p = &pick(x); return *p; }
+int use() { int x = 1; return *pick(&x); }
 
 //--- def.cpp
 #include "pick.h"
-int &pick(int &x [[clang::lifetimebound]]) { return x; }
+int *pick(int *x [[clang::lifetimebound]]) { return x; }
 
 //--- inline.cpp
 struct Foo { int x; };
 bool same(void *a, void *b) {
   return static_cast<Foo *>(a)->x == static_cast<Foo *>(b)->x;
 }
-int unbox(int *p) { return *p; }
 void top() {
   Foo f{1}, g{2};
   same(&f, &g);
-  int w = 4, v = 5;
-  unbox(&w);
-  unbox(&v);
 }
 
 //--- outlined.cpp
@@ -277,15 +218,9 @@ template <class T> T *as(void *p [[clang::lifetimebound]]) {
   return static_cast<T *>(p);
 }
 bool same(void *a, void *b) { return as<Foo>(a)->x == as<Foo>(b)->x; }
-struct Box { int *p; };
-int unbox(Box b) { return *b.p; }
 void top() {
   Foo f{1}, g{2};
   same(&f, &g);
-  int w = 4, v = 5;
-  unbox(Box{&w});
-  Box b{&v};
-  unbox(b);
 }
 
 //--- unannotated.cpp

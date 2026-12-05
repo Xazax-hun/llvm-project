@@ -853,20 +853,6 @@ bool passesAddress(QualType T) {
          T->isBlockPointerType();
 }
 
-/// \returns whether a parameter of type \p T is an aggregate of class type
-/// (no base, no constructor) passed by value, whose pointer fields the
-/// function reads as the caller passed them (see ParameterOrigin::Exact):
-/// what a call knows about the pointers it initializes them with (a braced
-/// list) decides what the function exports about them.
-bool passesFields(QualType T) {
-  const auto *RD = T->getAsRecordDecl();
-  if (!RD || RD->isUnion())
-    return false;
-  const auto *CRD = dyn_cast<CXXRecordDecl>(RD);
-  return !CRD || (CRD->hasDefinition() && CRD->isAggregate() &&
-                  CRD->getNumBases() == 0);
-}
-
 /// \returns whether \p FD may export obligations about the object it is
 /// called on (ImplicitObjectParam): it is a method or a constructor, but not
 /// a destructor, whose calls are implicit, nor the call operator of a lambda,
@@ -879,9 +865,8 @@ bool exportsForObject(const FunctionDecl *FD) {
 
 /// \returns whether \p FD is a const member function of a view (isViewType),
 /// whose dereferences of the pointer fields of the view are accesses through
-/// it: they are exported for the object (ParameterOrigin::Exact), and each
-/// call decides them by what it knows about the view, as it would decide
-/// them for a pointer.
+/// it: they are exported for the object, as Opaque exports that each call
+/// pays.
 bool isViewAccessor(const FunctionDecl *FD) {
   const auto *MD = dyn_cast<CXXMethodDecl>(FD);
   return MD && MD->isConst() && exportsForObject(MD) &&
@@ -1435,11 +1420,8 @@ public:
       if (Call.EmittedElsewhere)
         continue;
       for (const PendingArgument &Arg : Call.Args)
-        if (isPointerLike(Arg.ParamType) || passesFields(Arg.ParamType) ||
-            isViewType(Arg.ParamType))
+        if (isPointerLike(Arg.ParamType) || isViewType(Arg.ParamType))
           Borrows.push_back({Call.Call, Arg.Arg});
-      if (isViewObject(Call))
-        Borrows.push_back({Call.Call, Call.Object});
     }
     for (auto [Site, Pointer, Index] : NullObligations)
       Values.push_back(Pointer);
@@ -4084,61 +4066,10 @@ private:
   /// stay in the body.
   void exportObligations(const FunctionDecl &FD,
                          const ParameterOrigins &Origins, size_t First) {
-    // The parameters whose object an operation in the function may end. The
-    // lifetime of what the caller passes is then not what the caller knows
-    // about it. This is flow-insensitive: a dereference before the
-    // operation counts too, but for the call whose own argument the
-    // obligation is about: what the callee does with it once given it is the
-    // callee's, as a known callee's own obligations are.
-    struct Ending {
-      const Expr *Call;
-      llvm::SmallBitVector Params;
-      /// The callee, if it is given the object for a `lifetimebound`
-      /// parameter: it is trusted not to end it, when what the obligation
-      /// is about is its result (ParameterOrigin::Via).
-      const FunctionDecl *SparedBy;
-    };
-    std::optional<std::vector<Ending>> Endings;
-    auto MayBeEnded = [&](unsigned Param, const Expr *ByCall,
-                          const FunctionDecl *Via) {
-      if (!Endings) {
-        Endings.emplace();
-        for (const ObjectEnding &E : findEndings(FD)) {
-          // An object other than a pointer (a view, or one holding
-          // pointers) may also end what its value depends on.
-          ParameterOrigin O = Origins.trace(E.Object);
-          if (!E.Object->getType()->isPointerType())
-            O.join(Origins.traceObject(E.Object));
-          if (!O.dependsOnCaller())
-            continue;
-          // `this` is numbered after the parameters.
-          llvm::SmallBitVector Params(FD.getNumParams() + 1);
-          for (unsigned I : O.Params.set_bits())
-            if (I < Params.size())
-              Params.set(I);
-          const FunctionDecl *SparedBy = nullptr;
-          if (E.Call) {
-            lifetimes::FunctionCallInfo Info(E.Call);
-            for (unsigned I = 0; I < Info.Args.size(); ++I)
-              if (Info.Args[I]->IgnoreParens() == E.Object->IgnoreParens() &&
-                  lifetimes::getTrackedArgInfo(Info.FD, Info.Args, I))
-                SparedBy = Info.FD;
-          }
-          Endings->push_back({E.Call, std::move(Params), SparedBy});
-        }
-      }
-      return llvm::any_of(*Endings, [&](const Ending &E) {
-        return (!ByCall || E.Call != ByCall) &&
-               E.Params.test(Param == ImplicitObjectParam ? FD.getNumParams()
-                                                          : Param) &&
-               !(Via && E.SparedBy == Via);
-      });
-    };
     // A coroutine may use its parameters after it first suspends, when the
     // caller's objects may have ended.
     bool Coroutine = isa_and_nonnull<CoroutineBodyStmt>(FD.getBody());
-    auto Export = [&](size_t Index, const ParameterOrigin &Origin,
-                      const Expr *ByCall = nullptr) {
+    auto Export = [&](size_t Index, const ParameterOrigin &Origin) {
       Obligation &O = Out.Obligations[Index];
       assert(isCallerOnly(O.Category) && "exporting what the callee checks");
       if (O.By != Mechanism::None || !O.Conditional.empty() ||
@@ -4158,19 +4089,23 @@ private:
       O.By = Mechanism::Exported;
       O.Param = getParam(From, FD);
       // What a call knows about its argument is about an address, or what a
-      // view refers to: a value passed by value (an integer, a union) is
-      // Opaque.
-      O.Export = From.K == ParameterOrigin::Exact && O.Param &&
-                         (*O.Param == ImplicitObjectParam ||
-                          passesAddress(FD.getParamDecl(*O.Param)->getType()) ||
-                          passesFields(FD.getParamDecl(*O.Param)->getType()) ||
-                          isViewType(FD.getParamDecl(*O.Param)->getType()))
+      // view refers to: a value passed by value (an integer, a union, a
+      // struct of pointers) is Opaque. So is what an accessor of a view
+      // exports about the object (isViewAccessor). Whether the function may
+      // end what it is given before using it is not looked for: its own
+      // lifetime warnings are trusted to see that.
+      bool Decidable = false;
+      if (O.Param && *O.Param == ImplicitObjectParam) {
+        Decidable = O.Category != ObligationCategory::Lifetime;
+      } else if (O.Param) {
+        QualType T = FD.getParamDecl(*O.Param)->getType();
+        Decidable = passesAddress(T) || isViewType(T);
+      }
+      if (O.Category == ObligationCategory::Lifetime && Coroutine)
+        Decidable = false;
+      O.Export = From.K == ParameterOrigin::Exact && Decidable
                      ? ExportKind::Argument
                      : ExportKind::Opaque;
-      if (O.Category == ObligationCategory::Lifetime &&
-          O.Export == ExportKind::Argument &&
-          (Coroutine || MayBeEnded(*O.Param, ByCall, From.Via)))
-        O.Export = ExportKind::Opaque;
       // An Argument export relying on the `lifetimebound` annotations of a
       // callee names it: the whole-program step makes it Opaque unless it
       // trusts them.
@@ -4216,7 +4151,7 @@ private:
       ParameterOrigin Origin = traceValueObligation(V, Origins);
       NoteEscape(V.Index, Origin, V.isDefinite());
       if (!V.IntoThis) {
-        Export(V.Index, Origin, V.Call);
+        Export(V.Index, Origin);
         continue;
       }
       // A store into the object a member function is called on is up to
@@ -4917,22 +4852,19 @@ private:
       for (const PendingArgument &Arg : Call.Args) {
         CallArgument A{Arg.Param};
         if (isPointerLike(Arg.ParamType)) {
-          if (Proven && Proven->Arguments.contains(Arg.Arg))
-            A.Lifetime = Mechanism::LifetimeSafety;
-          else if (Arg.ParamType->isObjectPointerType() &&
-                   pointsToStaticStorage(Arg.Arg))
+          if (Arg.ParamType->isObjectPointerType() &&
+              pointsToStaticStorage(Arg.Arg))
             A.Lifetime = Mechanism::StaticStorage;
+          else if (Proven && Proven->Arguments.contains(Arg.Arg))
+            A.Lifetime = Mechanism::LifetimeSafety;
           else if (FD && !Call.EmittedElsewhere &&
                    Arg.ParamType->isObjectPointerType())
             SaferCpp.decideArgument(*FD, Call.Call, Arg.Arg, Arg.ParamType, A);
         } else if (isViewType(Arg.ParamType)) {
-          // A view that is an aggregate is also decided by its fields.
-          A.Lifetime = decideView(Proven, Arg.Arg);
-          if (A.Lifetime == Mechanism::None && Proven &&
-              passesFields(Arg.ParamType))
-            A.Lifetime = decideFields(*Proven, Arg.Arg);
-        } else if (Proven && passesFields(Arg.ParamType)) {
-          A.Lifetime = decideFields(*Proven, Arg.Arg);
+          if (viewsStaticStorage(Arg.Arg))
+            A.Lifetime = Mechanism::StaticStorage;
+          else if (Proven && Proven->Arguments.contains(Arg.Arg))
+            A.Lifetime = Mechanism::LifetimeSafety;
         }
         // An object pointer passed, or an object a reference designates,
         // that outlives any storage decides the callee's escapes of it; a
@@ -4969,14 +4901,8 @@ private:
       // variable of static storage duration, nor what `new` allocates).
       std::optional<unsigned> Object;
       bool IntoOwn = false;
-      Mechanism ObjectLifetime = Mechanism::None;
       if (Call.ConstructsThis && FD && exportsForObject(FD)) {
         Object = ImplicitObjectParam;
-      } else if (Call.Object && isViewObject(Call)) {
-        // What an accessor of a view exports about the object is about the
-        // pointer the view holds (isViewAccessor), as for a pointer argument.
-        Object = Forwarded(Origins.trace(Call.Object));
-        ObjectLifetime = decideView(Proven, Call.Object);
       } else if (Call.Object) {
         bool Pointer = Call.Object->getType()->isPointerType();
         Object = Forwarded(Pointer ? Origins.trace(Call.Object)
@@ -4988,34 +4914,14 @@ private:
         IntoOwn = !Call.ConstructsThis &&
                   !NotOwnConstructions.contains(Call.Constructs);
       }
-      if (Object || IntoOwn || ObjectLifetime != Mechanism::None) {
+      if (Object || IntoOwn) {
         CallArgument A{ImplicitObjectParam};
         A.Forwards = Object;
-        A.Lifetime = ObjectLifetime;
         if (IntoOwn)
           A.Into = Mechanism::OwnStorage;
         Site.Arguments.push_back(std::move(A));
       }
     }
-  }
-
-  /// \returns whether the object of \p Call is a view (not a pointer to one)
-  /// that a const member function is called on: an accessor of it, if the
-  /// view is of the scored code (isViewAccessor).
-  static bool isViewObject(const PendingCall &Call) {
-    return Call.Object && !Call.StoresIntoObject &&
-           isViewType(Call.Object->getType());
-  }
-
-  /// \returns what decides the Lifetime exports for the view \p View, an
-  /// argument passed by value or the object of an accessor: LifetimeSafety
-  /// if it is proven, as a pointer argument is (\p Proven), StaticStorage if
-  /// it only views static storage (viewsStaticStorage).
-  Mechanism decideView(const LifetimeProofs *Proven, const Expr *View) const {
-    if (Proven && Proven->Arguments.contains(View))
-      return Mechanism::LifetimeSafety;
-    return viewsStaticStorage(View) ? Mechanism::StaticStorage
-                                    : Mechanism::None;
   }
 
   /// \returns whether the view \p E only views static storage: a view of the
@@ -5050,27 +4956,6 @@ private:
     if (Arg->getType()->isPointerType())
       return pointsToStaticStorage(Arg);
     return Arg->getType()->isArrayType() && designatesStaticStorage(Arg);
-  }
-
-  /// \returns what decides the Lifetime exports for a by-value argument
-  /// \p Arg of class type, whose pointer fields an Argument export is about:
-  /// LifetimeSafety if every pointer its fields are initialized with (a
-  /// braced list, or a local variable initialized by one) is proven, or is
-  /// null or static storage, and one is proven; StaticStorage if all are
-  /// null or static storage.
-  Mechanism decideFields(const LifetimeProofs &Proven, const Expr *Arg) const {
-    auto It = Proven.Aggregates.find(Arg);
-    if (It == Proven.Aggregates.end())
-      return Mechanism::None;
-    bool AnyProven = false;
-    for (auto [Init, IsProven] : It->second) {
-      if (IsProven)
-        AnyProven = true;
-      else if (!isa<ImplicitValueInitExpr>(Init->IgnoreParenImpCasts()) &&
-               !pointsToStaticStorage(Init))
-        return Mechanism::None;
-    }
-    return AnyProven ? Mechanism::LifetimeSafety : Mechanism::StaticStorage;
   }
 
   /// \returns the origin of what the argument \p Arg passes: the pointer

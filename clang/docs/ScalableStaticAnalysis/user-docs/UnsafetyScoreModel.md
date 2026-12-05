@@ -218,13 +218,12 @@ give the conditions.
   dereference even where `hardening` would also trap it, and that of an
   owner's field, which `owner-invariant` would otherwise discharge.
 - `constant-index`: a constant index inside a known array bound.
-- `lifetime-safety`: `-Wlifetime-safety` is enabled where the operation is,
-  and the analysis proves that the pointer (or the view) holds only live
-  local storage. If the warning is disabled, this mechanism gives no credit.
-- `lifetimebound`: as `lifetime-safety`, where the pointer is (or was copied
-  from) the result of a call whose `lifetimebound` parameters, or object, the
-  analysis takes it to borrow from, or where a call was given the storage for
-  such a parameter (see [Lifetimebound](#lifetimebound)). The callee's
+- `lifetime-safety`: the lifetime safety analysis vouches for the pointer
+  (or the view). See [Lifetime safety](#lifetime-safety). If the warning is
+  disabled, this mechanism gives no credit.
+- `lifetimebound`: as `lifetime-safety`, where the pointer is the result of
+  a call whose `lifetimebound` parameters, or object, the analysis takes it
+  to borrow from (see [Lifetimebound](#lifetimebound)). The callee's
   annotations must be trusted, and the report lists the callee with its
   credit.
 - `static-storage`: the pointer only points to static storage, or is null;
@@ -271,9 +270,40 @@ The summary records what the mechanism would decide, and the report applies it
 only where the configuration says the checker is in force.
 
 Analyses that depend on a warning (lifetime safety, for example) give credit
-only where that warning is enabled at the operation. `-Wno-...`,
-`#pragma clang diagnostic ignored`, and clang's suppression of warnings in
-system headers therefore never earn credit.
+only where that warning is enabled (for lifetime safety, where Sema decides
+to check the function). `-Wno-...`, `#pragma clang diagnostic ignored`, and
+clang's suppression of warnings in system headers therefore never earn
+credit.
+
+### Lifetime safety
+
+The score does not prove lifetimes itself: it asks clang's lifetime safety
+analysis what it already computed. It is an estimate, meant to reward
+enabling `-Wlifetime-safety`, fixing what it reports and adding the
+annotations it needs. A dereference (or an access through a
+[view](#views)) is credited `lifetime-safety` when:
+
+- Sema runs the analysis on the function, the analysis ran (it skips large
+  functions), and `-Wlifetime-safety-use-after-scope` is enabled at the
+  function;
+- the function has no `try` or `__try`, indirect `goto`, `asm goto`, call to
+  a `returns_twice` function such as `setjmp`, and is not a coroutine: the
+  CFG does not model their control flow;
+- the analysis reports no dangling or invalidated borrow anywhere in the
+  function: one warning withdraws every lifetime credit of the function;
+- the pointer, where the dereference evaluates it, holds at least one loan,
+  and every loan it holds is of a local variable of the function (or part of
+  one, or what it owns), a temporary, or a variable of static storage.
+
+A call argument is credited the same way where the call evaluates it, which
+decides the Lifetime obligations the callee exports for it.
+
+The analysis only tracks what it models: a value it does not model (what an
+unannotated call returns, a load through another pointer) adds no loan, so
+`int *p = c ? &x : unknown();` is credited, and so is a pointer an alias
+the analysis does not follow changes. Nor does the score look for what may
+end an object behind the analysis' back (a call given it, a union member
+written). These are accepted: the estimate trends the right way.
 
 ### Weights and penalty
 
@@ -313,27 +343,26 @@ a pointer. Obligations that depend only on other parameters (`bool`, `int`,
 
 | Kind | What it is |
 |---|---|
-| `argument` | The operand is exactly the parameter's value: possibly copied, offset, or chosen by `?:`; a pointer field of a by-value aggregate parameter that the function does not change; a view parameter, or a copy of it (see [Views](#views)); or what a call returns for a `lifetimebound` parameter given exactly the parameter (see [Lifetimebound](#lifetimebound)). |
+| `argument` | The operand is exactly the parameter's value: possibly copied, offset, or chosen by `?:`; a view parameter, or a copy of it (see [Views](#views)); or what a call returns for a `lifetimebound` parameter given exactly the parameter (see [Lifetimebound](#lifetimebound)). |
 | `opaque` | The operand is computed from the parameter in some other way. |
 | `contract` | A Bounds obligation inside a `[[clang::unsafe_buffer_usage]]` function. |
 | `into` | A store into `this` (fields, or what fields hold by value), from setters and member initializers. |
 
 What a call can decide about each kind:
 
-- `argument`: a Lifetime obligation is decided if the argument is proven alive
+- `argument`: a Lifetime obligation is decided if the argument is credited
   (`lifetime-safety`, `static-storage`, or the WebKit rules where they are in
-  force), or, for a view, if what it views is. For a by-value aggregate (`f(Box{&x})`, or a local `Box b{&x}` that
-  is only copied, `f(b)`), every pointer its fields are initialized with must
-  be proven alive, null or static storage. An Escape obligation is decided if
-  the argument points to static storage or is null. Nothing decides Bounds,
-  Cast or Union at a call.
+  force), or, for a view, if what it views is. Whether the callee ends what
+  it is given before using it is not looked for: its own lifetime warnings
+  are trusted to see that. An Escape obligation is decided if the argument
+  points to static storage or is null. Nothing decides Bounds, Cast or Union
+  at a call.
 - `opaque`: nothing. The call is charged unless it forwards a parameter that
   the obligation depends on. Values loaded through a parameter, values that
   depend on several parameters, and lambda captures are opaque. So are a
-  Lifetime obligation in a coroutine or in a function that may end the object
-  first, every escape below the outer level, what an unannotated call returns,
-  and fields of parameters that are not aggregates, or that the function
-  changes.
+  Lifetime obligation in a coroutine, every escape below the outer level,
+  what an unannotated call returns, and fields of parameters (see
+  [Fields of by-value parameters](#fields-of-by-value-parameters)).
 - `contract`: the Safe Buffers Bounds obligation at each call already charges
   for it.
 - `into`: `own-storage`, when the call's object is a local or a temporary.
@@ -348,7 +377,7 @@ For `this`, only Cast, Union and Into obligations are exported. The lifetime of
 `this` is charged where the call names the object (the dereference in
 `p->f()`). The exception is a view of the scored code: its const member
 functions export the Lifetime obligations of what they dereference through
-the view's pointer fields (see [Views](#views)).
+the view's pointer fields, as `opaque` exports (see [Views](#views)).
 
 ### Calls whose callers are not all known (fallbacks)
 
@@ -569,24 +598,19 @@ The score is an estimate, and it credits `lifetimebound` as the lifetime
 safety analysis uses it. The analysis propagates the borrows of the arguments
 of a call for `lifetimebound` parameters (or of its object, for a method
 declared `lifetimebound`, including libc++'s `_LIBCPP_LIFETIMEBOUND` and what
-clang infers for the standard library) into the call's result. The score
-takes the result to borrow only from those arguments; what it may borrow from
-the other arguments is ignored. Then:
+clang infers for the standard library) into the call's result, so the result
+holds the loans of those arguments. Then:
 
-- A dereference of the result (`*pickp(&x)`, `*v.data()`, `s.c_str()[0]`),
-  or of a local copy of it, is proven when the analysis proves the borrowed
-  local storage alive there. Liveness is the analysis's: it warns when the
-  storage has ended (`r = pickp(&x)` in a scope that ends before `*r`), and
-  then there is no credit. A call is also trusted not to end the object it is
-  given for such a parameter, since its own result would dangle at once. It
-  may still invalidate what the object owns (a container that grows), so
-  every other borrow of the object made before the call stops being proven
-  there: in `int *a = grow(v); grow(v); return *a;` (and in a loop calling
-  `grow(v)` again before using the previous result), `*a` is not credited. A
-  proof relying on the annotations of more than one callee gets no credit,
-  nor does one whose call is given an argument whose use the analysis
-  reports, and nothing relying on the annotations proves an argument of a
-  call.
+- A dereference of the result (`*pickp(&x)`, `*v.data()`, `s.c_str()[0]`)
+  is credited `lifetimebound` when those loans are of local storage (see
+  [Lifetime safety](#lifetime-safety)), relying on the callee's
+  annotations: the report lists the callee with the credit. The analysis
+  warns when the storage has ended (`r = pickp(&x)` in a scope that ends
+  before `*r`), or a container invalidates what it returned, and then the
+  function gets no credit. A dereference of a variable holding the result
+  (`int *q = pickp(&x); *q`) is credited `lifetime-safety`, as any other
+  pointer holding local loans: it is not listed with the callee, whose
+  annotations it relies on all the same.
 - A call that returns such an argument, which is exactly a parameter of the
   caller, is an `argument` export of that parameter. So a cast helper
   `template <class T> T *as(void *p [[clang::lifetimebound]])` costs what the
@@ -620,8 +644,8 @@ Whether the annotations are trusted:
 The report lists each annotated function once (kind `lifetimebound`, at its
 first annotation): trusted (`checked`, or `unchecked (outside the link unit)`)
 with the obligations its annotations discharge, or untrusted with why
-(`disabled`, `fired`, `not-analyzed`). An untrusted proof is unsafe, and an
-untrusted `argument` export is `opaque`. The credit of an `argument` export
+(`disabled`, `fired`, `not-analyzed`). An untrusted dereference is unsafe,
+and an untrusted `argument` export is `opaque`. The credit of an `argument` export
 that the callers decide is reported where it is decided (`lifetime-safety`
 at the call), not with the annotation.
 
@@ -655,88 +679,48 @@ an empty view covers it.
 
 The Lifetime obligation is decided as for a pointer dereference:
 
-- `lifetime-safety`: the analysis proves the view where the access uses it.
-  The view is a local variable that is only copied, or that only const member
-  functions of the library are called on (which neither change it nor end
-  what it views), a temporary, or what a call returns. The view must be built
-  by a copy or by a constructor of the library view (`std::span<int> s = a;`,
-  `std::span<int> s = v;` for a local array or container), or be a braced
-  list of one pointer: those view exactly what they are given. A view
-  assigned to is not proven. The access of a range-based `for` is proven
-  when what the view borrows where the loop reads it is alive at every
-  iteration: iterating with the library's iterators ends nothing, but a call
-  in the loop given an element (or the container) may end it.
-- `lifetimebound`: the view is (or was copied from) what a call returns for
-  `lifetimebound` arguments, as a `std::string_view` converted from a
-  `std::string` (libc++'s conversion is `lifetimebound`), or what `begin()`
-  returns.
+- `lifetime-safety`: what the view views (the loans the analysis gives it)
+  where the access uses it is local storage (see
+  [Lifetime safety](#lifetime-safety)). For a range-based `for`, that is
+  where the loop reads the view.
+- `lifetimebound`: the view is what a call returns for `lifetimebound`
+  arguments, as a `std::string_view` converted from a `std::string`
+  (libc++'s conversion is `lifetimebound`), or what `begin()` returns.
 - exported: a view parameter (passed by value) that is only copied or given
   to const member functions is the parameter's, as a pointer parameter is: an
   `argument` export. So is a library view constructed from a pointer
   parameter (`std::span<int> s(p, n)`). A call decides it by what it passes:
   `lifetime-safety` for a view of a live local array or container,
   `static-storage` for a view of a string literal or a global array
-  (`at(G, 1)`, `first("abc")`). As for a pointer dereference, there is no
-  static-storage credit at the access itself. A view that is an aggregate
-  (a project struct of pointers annotated `[[gsl::Pointer]]`) is also decided
-  as an aggregate is (see
-  [Fields of by-value aggregates](#fields-of-by-value-aggregates)): every
-  pointer of the braced list is proven, null or static storage.
-- A call given a view of elements it may change by value (`std::span<int>`)
-  may end what the view views, as a call given a pointer to non-const may.
-  One given a `std::string_view` or a `std::span<const T>` ends nothing, as a
-  pointer to const.
+  (`at(G, 1)`, `first("abc")`).
 
 A view of the scored code (a class of the project annotated
 `[[gsl::Pointer]]`) is scored in its member functions. In a const member
 function, a dereference of a pointer field the class declares (`p[i]` in
 `int &operator[](size_t i) const { return p[i]; }`), or an access through a
 view field, is about what the view views where the function is called: its
-Lifetime obligation is an `argument` export for the object. Each call is
-charged it unless it proves the view, or forwards a view parameter whose
-const member functions alone are called. A non-const member function may
-change the view first: its dereferences are charged once, in its body. The
-limits:
+Lifetime obligation is an `opaque` export for the object, charged at each
+call. A non-const member function may change the view first: its
+dereferences are charged once, in its body.
 
-- Such a view is proven at a call given it by value when it is a braced list
-  of one pointer (`twice(View{a})` for a local array `a`), or a copy of a
-  proven view. One built by a constructor of the project is not proven: the
-  analysis does not know what such a constructor makes it view. Nor is a
-  local variable of such a view at the calls of its member functions, which
-  may end what it views.
-- A const member function calling another one on the same object
-  (`(*this)[0]`) is charged what the callee exports at that call, once,
-  rather than exporting it to its own callers.
-- A const member function is trusted not to change the view unless the
-  class has a mutable field.
-
-What is not charged, or not proven:
+What is not charged, or not credited:
 
 - `std::ranges` views (`std::views::take`, `std::ranges::subrange`...) and
   `std::mdspan` are not `[[gsl::Pointer]]`: accessing through them is not
   charged.
-- A local variable of a view of the project is never proven.
-- A view assigned to is never proven, even from itself
+- A view assigned to is not exported, even from itself
   (`s = s.subspan(1); s[0]`).
 - A view passed by `const` reference (`const std::span<int> &`) is charged
   at the callers even for a live local: only views passed by value are
   decided at calls.
 
-### Fields of by-value aggregates
+### Fields of by-value parameters
 
-A pointer field read from a parameter of aggregate type passed by value (a
-struct without bases or constructors), which the function does not change,
-is the parameter's: `int unbox(Box b) { return *b.p; }` exports the Lifetime
-obligation as an `argument` export of `b`. A call decides it when every
-pointer the fields of its argument are initialized with is proven alive
-(or is null or static storage): a braced list (`unbox(Box{&x})`), or a local
-variable initialized by one that is only copied into by-value arguments, or
-has its fields that hold no pointers read (`Box b{&x}; unbox(b);`). So
-`unbox(Box{&x})` costs what `unbox(int *)` with `unbox(&x)` costs. As for a
-pointer argument, a call given such an aggregate may end what its pointers
-point to: a later use of the same local is not proven. Only the call decides:
-a dereference of `b.p` written inline in the function holding `b` is not
-proven.
+A pointer field read from a parameter passed by value
+(`int unbox(Box b) { return *b.p; }`) is what the caller passed, but what a
+call knows about a struct is not looked into: the Lifetime obligation is an
+`opaque` export, charged at each call (`unbox(Box{&x})` costs one, where
+`unbox(int *)` with `unbox(&x)` costs nothing).
 
 ### Owner invariants
 
@@ -855,17 +839,18 @@ exceptions for caller-only categories are:
   makes what it returns opaque: its dereferences in the caller are charged at
   the caller's calls even when the inline form is decided there. Annotating
   the helper (checked) removes the difference.
-- A pointer field of a by-value aggregate is decided at a call
-  (`unbox(Box{&x})`), but a dereference of the field of a local aggregate
-  written inline (`Box b{&x}; *b.p`) is not proven: the outlined form costs
-  less. A proof relying on the `lifetimebound` of two callees
-  (`*pickp(other(&x))`) is not credited, while each alone is.
+- A pointer field of a by-value parameter is an opaque export, charged at
+  each call (`unbox(Box{&x})`), while a dereference of the field of a local
+  struct written inline (`Box b{&x}; *b.p`) may be credited: the outlined
+  form costs more. So does an accessor of a view of the project
+  (`View::operator[]`), charged at each call whatever the view views.
+- What a helper does to an object it is given (ending it, `p->~T()`) is not
+  looked for: the helper's Lifetime exports are decided at its calls by what
+  the caller passes, trusting the helper's own lifetime warnings, while the
+  inline form may be reported by the analysis. This is an under-charge.
 - Blocks are not functions of their own. Their obligations are charged to the
   enclosing contributor, without flow-sensitive credits, and they export
   nothing. Lambdas are functions of their own and follow the rules above.
-- A const member function of a view of the project that calls another one on
-  the same object is charged the callee's accesses at that call, once, not at
-  each of its own calls (see [Views](#views)).
 - A byte-copy helper whose destination parameter is `void *`
   (`void cp(void *d, const void *s, size_t n) { memcpy(d, s, n); }`) hides the
   destination's type: `cp(&p, &l, sizeof p)` costs no Cast, while
@@ -901,8 +886,8 @@ exceptions for caller-only categories are:
 | Typed APIs instead of `void *` (templates, typed callbacks, `dynamic_cast`, `std::variant`) | They remove Cast and Union obligations. These are never discharged at calls, so typing the code is the only way to remove them without an allowlist entry. |
 | Hardening, bounded iterators, trapping UBSan, `-ftrapv` | Undefined behavior becomes a crash (trapped). |
 | Safe Buffers adoption (`std::span`, hardened containers instead of pointer arithmetic) | Raw Bounds obligations become hardened preconditions (trapped). The Lifetime obligations stay: an access through a view has one, as a dereference has. The opt-out pragma does not help: the operations stay unsafe. |
-| `-Wlifetime-safety` enabled, and checked `noescape` | Proven-alive local pointers are discharged. Checked `noescape` keeps escapes in the body instead of at every caller. |
-| Checked `lifetimebound` on helpers that return what they are given | What they return is proven alive where what it borrows is, and the helper costs what the inline code does. |
+| `-Wlifetime-safety` enabled and its warnings fixed, and checked `noescape` | Pointers holding only local loans are discharged in functions the analysis is silent on. Checked `noescape` keeps escapes in the body instead of at every caller. |
+| Checked `lifetimebound` on helpers that return what they are given | What they return holds what it borrows, and the helper costs what the inline code does. |
 | WebKit SaferCpp rules (`RefPtr`/`Ref` guardians, `CheckedPtr`) with the checkers running | Lifetime is discharged (ref-counted) or trapped (checked), where the family is in force. |
 | Owner annotations on classes that really own their pointer fields | `owner-invariant`. Trusted, so reviewers should audit the listed classes. |
 | Deleting dead code | Its body obligations disappear. Its exports were not charged anyway. |
@@ -962,12 +947,9 @@ instead of estimated.
 - Callee-checkable obligations are charged in the body even if every caller
   passes valid values.
 - Flow-insensitive parameter tracking: anything other than copies, offsets,
-  `?:`, `std::move`/`std::forward`, unchanged fields of by-value aggregates
-  and `lifetimebound` results makes an export opaque.
-- The callees a `lifetimebound` proof relies on are found flow-insensitively:
-  a local pointer that once held the result of such a call relies on its
-  callee for every dereference.
-- A function that may end an object anywhere makes Lifetime exports opaque.
+  `?:`, `std::move`/`std::forward` and `lifetimebound` results makes an
+  export opaque; so do fields of by-value parameters.
+- One lifetime warning in a function withdraws every lifetime credit of it.
 - A lambda stored in a variable is assumed to escape, which adds a body
   fallback.
 - A sanitizer that checks dereferences of a `_Nonnull` parameter in the callee
@@ -978,10 +960,10 @@ instead of estimated.
   credits (lifetime safety, `noescape` checks) are withheld.
 - A byte copy from a derived object into its base, or from `const T *` into
   `T *`, counts as a copy between different types.
-- A view built by a constructor of the project, a local variable of a view of
-  the project, and a view assigned to are never proven, nor is an access
-  through a pointer to a view (`p->front()`). A view parameter assigned to,
-  or given to a non-const member function, makes its exports opaque.
+- An access through a pointer to a view (`p->front()`) is never credited,
+  and an accessor of a view of the project is charged at each call. A view
+  parameter assigned to, or given to a non-const member function, makes its
+  exports opaque.
 
 ### Under-charges and trust assumptions
 
@@ -1002,6 +984,11 @@ instead of estimated.
   to change nothing and end nothing.
 - **Views**: a const member function of a view of the project is trusted not
   to change the view unless the class has a mutable field.
+- **Lifetime safety** is trusted (see [Lifetime safety](#lifetime-safety)):
+  a pointer holding local loans next to a value the analysis does not model,
+  an alias it does not follow, or an operation ending an object it does not
+  see is credited; and a helper's Lifetime exports are decided at its calls
+  whatever the helper does to what it is given.
 - **Objective-C**: message sends are not calls, methods export nothing, values
   read through Objective-C method parameters are not trusted non-null,
   Objective-C object pointer casts are not Cast obligations, and an
