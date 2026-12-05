@@ -31,10 +31,10 @@
 // ONE:        bounds                                          2.000  (2 unsafe)
 
 // Two translation units: `two` does not define `libfn` nor `Holder::set`.
-// Under the root, their calls there get the model of the library (what
-// `Holder::set` stores escapes), even though the link unit defines them: what
-// the definitions export is not charged, only the bodies' own obligations
-// are. Without the root, the calls are charged what the definitions export.
+// Under the root, their calls there get the model of the library (which
+// says nothing of `Holder::set`: only the holders of the standard library
+// are modeled), even though the link unit defines them: what the definitions
+// export is not charged, only the bodies' own obligations are. Without the root, the calls are charged what the definitions export.
 // RUN: %{extract} %{root} %t/two.cpp --ssaf-compilation-unit-id=two \
 // RUN:   --ssaf-tu-summary-file=%t/tworoot.two.json
 // RUN: %{extract} %{root} %t/defs.cpp --ssaf-compilation-unit-id=defs \
@@ -51,11 +51,10 @@
 // RUN: %{analyze} %t/two.lu.json -o %t/two.wpa.json
 // RUN: %{report} %t/two.wpa.json -o %t/two.txt
 // RUN: FileCheck %s --check-prefix=TWO --input-file=%t/two.txt
-// TWOROOT:      Unsafety score: 2.000 points
-// TWOROOT:        escape                                          1.000  (1 unsafe)
+// TWOROOT:      Unsafety score: 1.000 points
 // TWOROOT:        null                                            1.000  (1 unsafe)
 // TWOROOT:      by origin:
-// TWOROOT-NEXT:   body                                            2.000  (2 obligations)
+// TWOROOT-NEXT:   body                                            1.000  (1 obligations)
 // TWO:      Unsafety score: 4.000 points
 // TWO:        bounds                                          1.000  (1 unsafe)
 // TWO:        escape                                          1.000  (1 unsafe)

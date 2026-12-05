@@ -1082,6 +1082,77 @@ private:
   llvm::DenseMap<std::pair<const RecordDecl *, unsigned>, unsigned> Memo;
 };
 
+/// Tells whether a value of a type holds pointers, so that storing it where
+/// it outlives the function is an escape (see UnsafetyScore.h): it is a
+/// pointer to an object (`void *` among them), a reference or a block
+/// pointer, or an array, class or union one of whose elements, fields or
+/// bases does; a view (a gsl::Pointer type) and a type-erased callable
+/// (`std::function`) do, an owner (a container, a string, a smart pointer)
+/// if one of its type arguments does (what it points to itself lives as long
+/// as it does), or if it is not a template (`std::any`), and so does an
+/// incomplete class. Shared by the contributors of a translation unit.
+class PointerHolders {
+public:
+  bool holds(QualType T) {
+    if (T.isNull() || T->isDependentType())
+      return false;
+    T = T.getCanonicalType();
+    if (T->isReferenceType() || T->isObjectPointerType() ||
+        T->isBlockPointerType())
+      return true;
+    while (const ArrayType *AT = T->getAsArrayTypeUnsafe())
+      T = AT->getElementType().getCanonicalType();
+    if (lifetimes::isGslPointerType(T))
+      return true;
+    const auto *RD = T->getAsRecordDecl();
+    return RD && holds(cast<RecordDecl>(RD->getCanonicalDecl()));
+  }
+
+private:
+  bool holds(const RecordDecl *RD) {
+    if (auto It = Memo.find(RD); It != Memo.end())
+      return It->second;
+    // A class holding itself again does so through an owner; whatever else
+    // it holds decides.
+    if (!Visiting.insert(RD).second) {
+      ++Cycles;
+      return false;
+    }
+    unsigned CyclesBefore = Cycles;
+    bool Holds = false;
+    const auto *CRD = dyn_cast<CXXRecordDecl>(RD);
+    const auto *Spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(CRD);
+    if (CRD && lifetimes::isStdCallableWrapperType(CRD)) {
+      Holds = true;
+    } else if (CRD && ownsWhatItPointsTo(CRD)) {
+      if (!Spec)
+        Holds = true;
+      else
+        forEachTypeArgument(Spec,
+                            [&](QualType Arg) { Holds = Holds || holds(Arg); });
+    } else if (const RecordDecl *Def = RD->getDefinition()) {
+      Holds = llvm::any_of(Def->fields(), [&](const FieldDecl *F) {
+        return holds(F->getType());
+      });
+      if (const auto *CDef = dyn_cast<CXXRecordDecl>(Def); CDef && !Holds)
+        Holds = llvm::any_of(CDef->bases(), [&](const CXXBaseSpecifier &B) {
+          return holds(B.getType());
+        });
+    } else {
+      Holds = true;
+    }
+    Visiting.erase(RD);
+    // What reached a class still being looked at is not known yet.
+    if (Holds || Cycles == CyclesBefore)
+      Memo[RD] = Holds;
+    return Holds;
+  }
+
+  unsigned Cycles = 0;
+  llvm::DenseMap<const RecordDecl *, bool> Memo;
+  llvm::SmallPtrSet<const RecordDecl *, 8> Visiting;
+};
+
 /// Collects the obligations of one contributor.
 class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
   /// An argument of a call, as it is known while traversing.
@@ -1134,7 +1205,9 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
   /// about an operation on it: of an argument of an indirect call, or of
   /// what escapes.
   struct ValueObligation {
-    const Expr *Value;
+    /// What it is about: one value, or each of those one store stores (the
+    /// elements of a braced list), which are then of no single level.
+    llvm::SmallVector<const Expr *, 1> Values;
     ValueLevel Level;
     /// Its index in Out.Obligations.
     size_t Index;
@@ -1163,13 +1236,13 @@ public:
       ASTContext &Ctx, TrapOracle &Traps, LibraryChecks &Library,
       SafeBuffersModel &SafeBuffers, LifetimeSafetyModel &Lifetimes,
       SaferCppModel &SaferCpp, const SystemRoots &System,
-      IndirectionCounter &Indirection,
+      IndirectionCounter &Indirection, PointerHolders &Holders,
       llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity,
       UnsafetyScoreEntitySummary &Out)
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
         SafeBuffers(SafeBuffers), Lifetimes(Lifetimes), SaferCpp(SaferCpp),
-        System(System), Indirection(Indirection), AddEntity(AddEntity),
-        Out(Out) {
+        System(System), Indirection(Indirection), Holders(Holders),
+        AddEntity(AddEntity), Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
   }
@@ -1239,8 +1312,6 @@ public:
     IndirectArguments.clear();
     ParamEscapes.clear();
     NotOwnConstructions.clear();
-    ReturnedValues.clear();
-    LocalAssignments.clear();
     UnionWrites.clear();
     CallOn.clear();
     PendingCalls.clear();
@@ -1277,7 +1348,6 @@ public:
     if (FD && FD->doesThisDeclarationHaveABody() &&
         isa<CoroutineBodyStmt>(FD->getBody()))
       addCoroutineEscapes(*FD);
-    addReturnedClosureEscapes();
     // The initializers Sema adds (of bases and members a constructor does
     // not initialize itself) make calls too. Those of default member
     // initializers are charged to the class.
@@ -1598,7 +1668,6 @@ public:
     QualType Computation = BO->getType();
     if (BO->getOpcode() == BO_Assign) {
       noteUnionWrite(LHS);
-      noteLocalAssignment(LHS, RHS);
       StoreTarget Target = classifyStorage(LHS);
       if (Target != StoreTarget::Own && !storesOffsetOf(LHS, RHS))
         addEscapes(RHS, QualType(), BO->getOperatorLoc(),
@@ -1927,7 +1996,7 @@ public:
     const Expr *Value = RS->getRetValue();
     if (!Value || !ReturnContext)
       return true;
-    ReturnedValues.push_back(Value);
+    addReturnedClosureEscape(Value);
     if (const auto *FD = dyn_cast<FunctionDecl>(ReturnContext)) {
       SourceLocation Loc = Value->getExprLoc();
       if (requiresNonNullReturn(*FD))
@@ -2045,97 +2114,80 @@ private:
   }
 
   /// Adds the Escape obligations of the coroutine \p FD keeping its
-  /// parameters in its frame: one per level of indirection of each, at the
-  /// parameter, exported to the calls as an escape of what they pass would
-  /// be; and one for `this`, if it has one, charged in its body as storing
-  /// `this` is.
+  /// parameters in its frame: one for each that holds pointers
+  /// (PointerHolders), at the parameter, exported to the calls as an escape
+  /// of what they pass would be; and one for `this`, if it has one, charged
+  /// in its body as storing `this` is.
   void addCoroutineEscapes(const FunctionDecl &FD) {
     for (const ParmVarDecl *P : FD.parameters()) {
       QualType T = P->getType();
-      unsigned Levels = Indirection.count(T);
-      for (unsigned L = 0; L < Levels; ++L) {
-        ValueLevel Level = ValueLevel::Inner;
-        if (L == 0 && T->isReferenceType())
-          Level = ValueLevel::Object;
-        else if (L == 0 && T->isObjectPointerType())
-          Level = ValueLevel::Pointer;
-        if (add(ObligationCategory::Escape, P->getLocation()))
-          ParamEscapes.push_back(
-              {Out.Obligations.size() - 1, P->getFunctionScopeIndex(), Level});
-      }
+      if (!Holders.holds(T))
+        continue;
+      ValueLevel Level = T->isReferenceType()       ? ValueLevel::Object
+                         : T->isObjectPointerType() ? ValueLevel::Pointer
+                                                    : ValueLevel::Inner;
+      if (add(ObligationCategory::Escape, P->getLocation()))
+        ParamEscapes.push_back(
+            {Out.Obligations.size() - 1, P->getFunctionScopeIndex(), Level});
     }
     if (const auto *MD = dyn_cast<CXXMethodDecl>(&FD);
         MD && MD->isImplicitObjectMemberFunction())
       add(ObligationCategory::Escape, FD.getLocation());
   }
 
-  /// Adds an Escape obligation for each variable of automatic storage
-  /// duration (not a reference; or the object an init-capture by reference
-  /// is bound to, if it is one) captured by reference by a closure whose
-  /// value the function may return (ReturnedValues): it ends when the
-  /// function returns, so the closure dangles whoever calls it, as a struct
-  /// returned holding the address of a local does (whose use is charged as a
-  /// dereference of what the call returns; the use of a capture in the
-  /// closure's body is not one). The closures a returned value may hold are
-  /// the lambdas in it, through what may hold one (`std::function`, a
-  /// struct, a smart pointer to one: the subexpressions whose type has
-  /// levels of indirection, not what a call computes from a lambda, as an
-  /// algorithm's result), and those of the local variables it names,
-  /// through their initializers and what is assigned to them. Returning is
-  /// not an escape otherwise (see UnsafetyScore.h).
-  void addReturnedClosureEscapes() {
-    llvm::SmallPtrSet<const Decl *, 4> Visited;
-    llvm::SmallPtrSet<const LambdaExpr *, 4> Charged;
-    for (const Expr *Value : ReturnedValues)
-      addReturnedClosureEscapes(Value, Visited, Charged, 0);
-  }
-
-  void addReturnedClosureEscapes(
-      const Expr *E, llvm::SmallPtrSetImpl<const Decl *> &Visited,
-      llvm::SmallPtrSetImpl<const LambdaExpr *> &Charged, unsigned Depth) {
-    if (!E || Depth > 32 || E->isInstantiationDependent())
-      return;
-    E = E->IgnoreParens();
-    if (const auto *L = dyn_cast<LambdaExpr>(E)) {
-      if (CalledAtOnce.contains(L) || !Charged.insert(L).second)
-        return;
-      for (const LambdaCapture &C : L->captures()) {
-        if (!C.capturesVariable())
-          continue;
-        const auto *VD = dyn_cast<VarDecl>(C.getCapturedVar());
-        if (!VD)
-          continue;
-        bool Dangles =
-            VD->isInitCapture()
-                ? VD->getType()->isReferenceType() && VD->getInit() &&
-                      classifyStorage(VD->getInit()) == StoreTarget::Own
-                : C.getCaptureKind() == LCK_ByRef && VD->hasLocalStorage() &&
-                      !VD->getType()->isReferenceType();
-        if (Dangles)
-          add(ObligationCategory::Escape,
-              C.isImplicit() ? L->getCaptureDefaultLoc() : C.getLocation());
+  /// Adds an Escape obligation if the function may return \p Value, a
+  /// lambda (possibly converted, to a `std::function` say) capturing by
+  /// reference a variable of automatic storage duration that is not a
+  /// reference (or binding an init-capture by reference to storage of the
+  /// contributor's own): the variable ends when the function returns, so the
+  /// closure dangles whoever calls it, as a struct returned holding the
+  /// address of a local does (the use of a capture in the closure's body is
+  /// no dereference). Only what is returned is looked at, and the
+  /// initializer of a local variable returned, not what is assigned to it.
+  /// Returning is not an escape otherwise (see UnsafetyScore.h).
+  void addReturnedClosureEscape(const Expr *Value) {
+    const Expr *E = Value;
+    bool Followed = false;
+    while (true) {
+      E = E->IgnoreImplicit()->IgnoreParens();
+      if (const auto *Construct = dyn_cast<CXXConstructExpr>(E);
+          Construct && Construct->getNumArgs() == 1) {
+        E = Construct->getArg(0);
+      } else if (const auto *Cast = dyn_cast<CastExpr>(E)) {
+        E = Cast->getSubExpr();
+      } else if (const auto *DRE = dyn_cast<DeclRefExpr>(E); DRE && !Followed) {
+        // A local variable returned: its initializer.
+        const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+        if (!VD || !VD->isLocalVarDecl() || VD->getType()->isReferenceType() ||
+            !VD->getInit())
+          break;
+        E = VD->getInit();
+        Followed = true;
+      } else {
+        break;
       }
-      for (const Expr *Init : L->capture_inits())
-        addReturnedClosureEscapes(Init, Visited, Charged, Depth + 1);
-      return;
     }
-    if (const auto *DRE = dyn_cast<DeclRefExpr>(E)) {
-      const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
-      if (!VD || !VD->hasLocalStorage() || isa<ParmVarDecl>(VD) ||
-          !Visited.insert(VD).second)
+    const auto *L = dyn_cast<LambdaExpr>(E);
+    if (!L || L->isInstantiationDependent())
+      return;
+    for (const LambdaCapture &C : L->captures()) {
+      if (!C.capturesVariable())
+        continue;
+      const auto *VD = dyn_cast<VarDecl>(C.getCapturedVar());
+      if (!VD)
+        continue;
+      bool Dangles =
+          VD->isInitCapture()
+              ? VD->getType()->isReferenceType() && VD->getInit() &&
+                    classifyStorage(VD->getInit()) == StoreTarget::Own
+              : C.getCaptureKind() == LCK_ByRef && VD->hasLocalStorage() &&
+                    !VD->getType()->isReferenceType();
+      if (Dangles) {
+        add(ObligationCategory::Escape,
+            C.isImplicit() ? L->getCaptureDefaultLoc() : C.getLocation());
         return;
-      addReturnedClosureEscapes(VD->getInit(), Visited, Charged, Depth + 1);
-      for (const Expr *Assigned : LocalAssignments.lookup(VD))
-        addReturnedClosureEscapes(Assigned, Visited, Charged, Depth + 1);
-      return;
+      }
     }
-    // Only what may hold a closure carries one.
-    if (!E->getType()->isDependentType() && !E->getType()->isVoidType() &&
-        !Indirection.count(E->getType()))
-      return;
-    for (const Stmt *Child : E->children())
-      if (const auto *Sub = dyn_cast_or_null<Expr>(Child))
-        addReturnedClosureEscapes(Sub, Visited, Charged, Depth + 1);
   }
 
   /// Adds the Null obligations of passing the arguments of the call or
@@ -2522,13 +2574,17 @@ private:
   /// is called on if \p IntoThis (ExportKind::Into). \returns whether it was
   /// added.
   bool addValueObligation(ObligationCategory C, SourceLocation Loc,
-                          const Expr *Value, ValueLevel Level,
+                          llvm::ArrayRef<const Expr *> Values, ValueLevel Level,
                           Mechanism By = Mechanism::None, bool IntoThis = false,
                           const Expr *Call = nullptr) {
     if (!add(C, Loc, By))
       return false;
-    ValueObligations.push_back({Value, Level, Out.Obligations.size() - 1,
-                                IntoThis, Call, InUnresolved});
+    ValueObligations.push_back({{Values.begin(), Values.end()},
+                                Values.size() == 1 ? Level : ValueLevel::Inner,
+                                Out.Obligations.size() - 1,
+                                IntoThis,
+                                Call,
+                                InUnresolved});
     return true;
   }
 
@@ -2580,15 +2636,6 @@ private:
       return designateSame(AA->getIdx(), AB->getIdx());
     }
     return false;
-  }
-
-  /// Notes that \p Value is assigned to \p Target, if it names a local
-  /// variable (see addReturnedClosureEscapes).
-  void noteLocalAssignment(const Expr *Target, const Expr *Value) {
-    if (const auto *DRE = dyn_cast<DeclRefExpr>(Target->IgnoreParenImpCasts()))
-      if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
-          VD && VD->hasLocalStorage())
-        LocalAssignments[VD].push_back(Value);
   }
 
   bool isNullPointer(const Expr *E) const {
@@ -2853,50 +2900,75 @@ private:
     return !Callee.isDefined();
   }
 
-  /// Adds the Escape obligations, at \p Loc, of storing \p Init where it
-  /// outlives the function (into the object a member function is called on
-  /// if \p IntoThis, ExportKind::Into): one per level of indirection
-  /// (levelsOf) of each value it stores (escapedValues), or, if \p Target,
-  /// the type of what is initialized, is a reference, of the reference bound
-  /// to \p Init. If \p Constant (a constant initializer), what it stores only
-  /// points to static storage.
-  void addEscapes(const Expr *Init, QualType Target, SourceLocation Loc,
-                  bool IntoThis = false, bool Constant = false) {
-    if (Init->isInstantiationDependent() ||
-        (!Target.isNull() && Target->isDependentType()))
-      return;
-    auto Add = [&](const Expr *Value, unsigned Levels,
-                   std::optional<ValueLevel> Outer) {
-      for (unsigned L = 0; L < Levels; ++L) {
-        ValueLevel Level = L == 0 && Outer ? *Outer : ValueLevel::Inner;
-        addValueObligation(ObligationCategory::Escape, Loc, Value, Level,
-                           Constant || outlivesAnyStorage(Value, Level)
-                               ? Mechanism::StaticStorage
-                               : Mechanism::None,
-                           IntoThis);
-      }
-    };
-    if (!Target.isNull() && Target->isReferenceType()) {
-      Add(Init, Indirection.count(Target), ValueLevel::Object);
-      return;
-    }
-    for (const Expr *Value : escapedValues(Init))
-      Add(Value, storedLevels(Value),
-          Value->getType()->isObjectPointerType()
-              ? std::optional(ValueLevel::Pointer)
-              : std::nullopt);
+  /// \returns whether storing the value of \p E lets a pointer escape: it
+  /// is a pointer, or holds one (PointerHolders), or is a block literal
+  /// capturing what holds one (its type does not show what it captures).
+  bool storesPointer(const Expr *E) {
+    const auto *Block = dyn_cast<BlockExpr>(E->IgnoreParenImpCasts());
+    if (!Block)
+      return Holders.holds(E->getType());
+    const BlockDecl *BD = Block->getBlockDecl();
+    return BD->capturesCXXThis() ||
+           llvm::any_of(BD->captures(), [&](const BlockDecl::Capture &C) {
+             return C.isByRef() || Holders.holds(C.getVariable()->getType());
+           });
   }
 
-  /// \returns the levels of indirection storing \p Value lets escape: those
-  /// of its value (levelsOf), but only the pointer for what a `new`
-  /// allocates (not in storage of the contributor's own), whose contents
-  /// escape where it is initialized (addNewEscapes).
-  unsigned storedLevels(const Expr *Value) {
-    if (const auto *New = dyn_cast<CXXNewExpr>(Value->IgnoreParenImpCasts());
-        New && !(New->getNumPlacementArgs() &&
-                 classifyPointee(New->getPlacementArg(0)) == StoreTarget::Own))
-      return 1;
-    return levelsOf(Value);
+  /// Adds the Escape obligation, at \p Loc, of storing \p Init where it
+  /// outlives the function (into the object a member function is called on
+  /// if \p IntoThis, ExportKind::Into): one for the store, whatever it
+  /// stores (escapedValues: those holding pointers, storesPointer), or, if
+  /// \p Target, the type of what is initialized, is a reference, for the
+  /// reference bound to \p Init. It is about the outer level of a single
+  /// pointer stored, decided if that only points to static storage, or if
+  /// \p Constant (a constant initializer), as all it stores then does.
+  void addEscapes(const Expr *Init, QualType Target, SourceLocation Loc,
+                  bool IntoThis = false, bool Constant = false) {
+    if (!Target.isNull() && Target->isDependentType())
+      return;
+    addEscapes({{Init, !Target.isNull() && Target->isReferenceType()}}, Loc,
+               IntoThis, Constant);
+  }
+
+  /// What a store stores: a value, or the object a reference bound to it
+  /// designates.
+  struct Stored {
+    const Expr *Init;
+    bool ByReference = false;
+  };
+
+  /// As above, for one store of all of \p Inits (the arguments a container
+  /// is given to store, say): one Escape obligation for them all.
+  void addEscapes(llvm::ArrayRef<Stored> Inits, SourceLocation Loc,
+                  bool IntoThis = false, bool Constant = false) {
+    llvm::SmallVector<const Expr *, 1> Values;
+    ValueLevel Level = ValueLevel::Inner;
+    bool Static = true;
+    for (const Stored &S : Inits) {
+      if (S.Init->isInstantiationDependent())
+        continue;
+      if (S.ByReference) {
+        Values.push_back(S.Init);
+        Level = ValueLevel::Object;
+        Static = Static && outlivesAnyStorage(S.Init, ValueLevel::Object);
+        continue;
+      }
+      for (const Expr *Value : escapedValues(S.Init)) {
+        if (!storesPointer(Value))
+          continue;
+        Values.push_back(Value);
+        bool Pointer = Value->getType()->isObjectPointerType();
+        Level = Pointer ? ValueLevel::Pointer : ValueLevel::Inner;
+        Static =
+            Static && Pointer && outlivesAnyStorage(Value, ValueLevel::Pointer);
+      }
+    }
+    if (Values.empty())
+      return;
+    addValueObligation(ObligationCategory::Escape, Loc, Values, Level,
+                       Constant || Static ? Mechanism::StaticStorage
+                                          : Mechanism::None,
+                       IntoThis);
   }
 
   /// \returns what initializing (or assigning) an object with \p E stores
@@ -3278,270 +3350,46 @@ private:
                               RD->getName());
   }
 
-  /// \returns whether storing a value of type \p Source into an object of
-  /// type \p Holder may store it: \p Holder is that type, or a
-  /// specialization of a class template one of whose type arguments (or of
-  /// theirs) is (`std::vector<int *>` holds `int *`, `std::map<K, V>` a `V`;
-  /// a smart pointer to T holds a `T *`), a pointer to a base class of it,
-  /// or, not being a specialization, holds pointers at all. A stream
-  /// (`std::basic_ostream<char>`) given a view to print holds none of it.
-  bool mayHold(QualType Holder, QualType Source, unsigned Depth = 0) const {
-    Holder = Holder.getCanonicalType().getUnqualifiedType();
-    Source = Source.getNonReferenceType().getCanonicalType();
-    if (const ArrayType *AT = Ctx.getAsArrayType(Source))
-      Source = Ctx.getPointerType(AT->getElementType());
-    Source = Source.getUnqualifiedType();
-    if (Holder == Source)
+  /// \returns whether \p RD is a holder of the standard library that may
+  /// keep pointers it is given: a smart pointer, a type-erased callable
+  /// (`std::function`) or `std::any`, which may hold anything, or a
+  /// container (a `gsl::Owner`, as Sema declares the standard containers),
+  /// `std::optional` or the like, one of whose type arguments holds
+  /// pointers (`std::vector<int *>`, not `std::string`).
+  bool mayHoldPointers(const CXXRecordDecl *RD) {
+    if (!RD || !RD->isInStdNamespace())
+      return false;
+    if (isSmartPointer(RD) || lifetimes::isStdCallableWrapperType(RD) ||
+        getStdClassName(RD) == "any")
       return true;
-    // A pointer to a derived class converts to one to its base.
-    if (Holder->isPointerType() && Source->isPointerType())
-      if (const CXXRecordDecl *To = Holder->getPointeeCXXRecordDecl())
-        if (const CXXRecordDecl *From = Source->getPointeeCXXRecordDecl();
-            From && From->hasDefinition() && To->hasDefinition() &&
-            From->isDerivedFrom(To))
-          return true;
-    const auto *Spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
-        Holder->getAsCXXRecordDecl());
-    if (!Spec)
-      return Depth == 0 && Indirection.count(Holder);
-    bool Smart = isSmartPointer(Spec);
+    const auto *Spec = dyn_cast<ClassTemplateSpecializationDecl>(RD);
+    if (!Spec || !(lifetimes::isGslOwnerType(RD) ||
+                   llvm::is_contained({"optional", "variant", "pair", "tuple"},
+                                      getStdClassName(RD))))
+      return false;
     bool Holds = false;
-    forEachTypeArgument(Spec, [&](QualType Arg) {
-      if (Holds || Depth >= 4)
-        return;
-      if (Smart) {
-        if (const ArrayType *AT = Ctx.getAsArrayType(Arg))
-          Arg = AT->getElementType();
-        Holds = mayHold(Ctx.getPointerType(Arg), Source, Depth + 1);
-        return;
-      }
-      Holds = mayHold(Arg, Source, Depth + 1);
-    });
-    return Holds;
-  }
-
-  /// \returns whether an object of type \p Holder may hold pointers it is
-  /// given by a function that forwards its arguments to a constructor
-  /// (`emplace_back(Args &&...)`): what it holds (its type arguments, for a
-  /// specialization of a class template; else, itself) has levels of
-  /// indirection.
-  bool holdsPointers(QualType Holder) const {
-    Holder = Holder.getCanonicalType().getUnqualifiedType();
-    const auto *Spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
-        Holder->getAsCXXRecordDecl());
-    if (!Spec)
-      return Indirection.count(Holder);
-    bool Holds = isSmartPointer(Spec);
     forEachTypeArgument(
-        Spec, [&](QualType Arg) { Holds = Holds || Indirection.count(Arg); });
+        Spec, [&](QualType Arg) { Holds = Holds || Holders.holds(Arg); });
     return Holds;
   }
 
-  /// \returns whether the parameter \p Index of \p Callee has a type
-  /// deduced from its argument (`Args &&...`, `InputIt`), rather than one
-  /// its class says (`const value_type &`).
-  static bool isDeduced(const FunctionDecl &Callee, unsigned Index) {
-    const FunctionTemplateDecl *Template = Callee.getPrimaryTemplate();
-    if (!Template)
-      return false;
-    const FunctionDecl *Pattern = Template->getTemplatedDecl();
-    unsigned N = Pattern->getNumParams();
-    if (!N)
-      return false;
-    const ParmVarDecl *P = Pattern->getParamDecl(std::min(Index, N - 1));
-    if (Index >= N && !P->isParameterPack())
-      return false;
-    return P->getType()->isDependentType();
-  }
-
-  /// What the template of an algorithm says an iterator parameter is for.
-  enum class IteratorRole { Unknown, Input, Output };
-
-  /// \returns what the parameter \p Index of \p Callee, a function template
-  /// of a system header, is for, as the template parameter its type is
-  /// names it (`_InputIterator`, `_OutputIterator`, `_Sent`, as the standard
-  /// libraries name them): an input iterator is not written through, an
-  /// output iterator passes nothing to store.
-  static IteratorRole getIteratorRole(const FunctionDecl &Callee,
-                                      unsigned Index) {
-    const FunctionTemplateDecl *Template = Callee.getPrimaryTemplate();
-    if (!Template)
-      return IteratorRole::Unknown;
-    const FunctionDecl *Pattern = Template->getTemplatedDecl();
-    if (Index >= Pattern->getNumParams())
-      return IteratorRole::Unknown;
-    const auto *Param = Pattern->getParamDecl(Index)
-                            ->getType()
-                            .getNonReferenceType()
-                            ->getAs<TemplateTypeParmType>();
-    const IdentifierInfo *Name = Param ? Param->getIdentifier() : nullptr;
-    if (!Name)
-      return IteratorRole::Unknown;
-    llvm::StringRef N = Name->getName();
-    if (N.contains("Output") || N.contains("OutIt") || N.contains("OutIter"))
-      return IteratorRole::Output;
-    if (N.contains("Input") || N.contains("InIt") || N.contains("InIter") ||
-        N.contains("Sent"))
-      return IteratorRole::Input;
-    return IteratorRole::Unknown;
-  }
-
-  /// \returns whether the function \p FD of a system header only looks
-  /// objects up, in the object it is called on or in the ranges it is given
-  /// (the non-modifying algorithms), storing nothing of what it is given.
+  /// \returns whether the member function \p FD of a system header only
+  /// looks objects up in the object it is called on, storing nothing of what
+  /// it is given.
   static bool isLookup(const FunctionDecl &FD) {
-    return FD.getIdentifier() && llvm::is_contained({"find",
-                                                     "find_if",
-                                                     "find_if_not",
-                                                     "find_end",
-                                                     "find_first_of",
-                                                     "adjacent_find",
-                                                     "count",
-                                                     "count_if",
-                                                     "contains",
-                                                     "mismatch",
-                                                     "equal",
-                                                     "is_permutation",
-                                                     "search",
-                                                     "search_n",
-                                                     "lower_bound",
-                                                     "upper_bound",
-                                                     "equal_range",
-                                                     "binary_search",
-                                                     "includes",
-                                                     "accumulate",
-                                                     "reduce",
-                                                     "inner_product",
-                                                     "transform_reduce",
-                                                     "min_element",
-                                                     "max_element",
-                                                     "minmax_element",
-                                                     "all_of",
-                                                     "any_of",
-                                                     "none_of",
-                                                     "for_each",
-                                                     "for_each_n",
-                                                     "distance",
-                                                     "lexicographical_compare",
-                                                     "is_sorted",
-                                                     "is_sorted_until",
-                                                     "is_heap",
-                                                     "is_heap_until",
-                                                     "is_partitioned",
-                                                     "partition_point",
-                                                     "starts_with",
-                                                     "ends_with",
-                                                     "erase",
-                                                     "remove",
-                                                     "compare",
-                                                     "at"},
-                                                    FD.getName());
-  }
-
-  /// \returns the type of what a pointer or an iterator of type \p T points
-  /// to: the pointee, or what the `operator*` of an iterator class returns;
-  /// null if \p T is neither.
-  QualType elementType(QualType T) const {
-    T = T.getNonReferenceType();
-    if (T->isPointerType())
-      return T->getPointeeType()->isFunctionType() ? QualType()
-                                                   : T->getPointeeType();
-    if (const CXXRecordDecl *RD = T->getAsCXXRecordDecl())
-      for (const NamedDecl *D :
-           RD->lookup(Ctx.DeclarationNames.getCXXOperatorName(OO_Star)))
-        if (const auto *MD = dyn_cast<CXXMethodDecl>(D);
-            MD && MD->getNumParams() == 0)
-          return MD->getReturnType().getNonReferenceType();
-    return QualType();
-  }
-
-  /// \returns the type of the elements of a range of type \p T: an array, or
-  /// a class whose `begin()` returns an iterator; null otherwise.
-  QualType rangeElementType(QualType T) const {
-    T = T.getNonReferenceType();
-    if (const ArrayType *AT = Ctx.getAsArrayType(T))
-      return AT->getElementType();
-    const CXXRecordDecl *RD = T->getAsCXXRecordDecl();
-    if (!RD || !RD->hasDefinition())
-      return QualType();
-    for (const NamedDecl *D : RD->lookup(&Ctx.Idents.get("begin")))
-      if (const auto *MD = dyn_cast<CXXMethodDecl>(D);
-          MD && MD->getNumParams() == 0)
-        return elementType(MD->getReturnType());
-    return QualType();
-  }
-
-  /// \returns the levels of indirection of what a pointer or an iterator of
-  /// type \p T points to (of everything \p T holds, if it is neither).
-  unsigned elementLevels(QualType T) {
-    QualType Element = elementType(T);
-    return Indirection.count(Element.isNull() ? T : Element);
-  }
-
-  /// \returns whether a destination whose elements are of type \p Element
-  /// (null: not known, as for an output iterator that inserts; `void`: an
-  /// erased buffer) may store a value of type \p Source.
-  bool mayStoreElement(QualType Element, QualType Iterator,
-                       QualType Source) const {
-    if (!Element.isNull() && Element->isVoidType())
-      return true;
-    if (!Element.isNull() && mayHold(Element, Source))
-      return true;
-    return !Iterator.isNull() && Iterator->isRecordType() &&
-           mayHold(Iterator, Source);
-  }
-
-  /// \returns the declaration a pointer, an iterator or a range \p E is
-  /// rooted in (the variable or field whose elements it designates), if one
-  /// is seen: two arguments with the same root are the same range.
-  static const Decl *rootOf(const Expr *E) {
-    for (unsigned Depth = 0; Depth < 16; ++Depth) {
-      E = E->IgnoreParenImpCasts();
-      if (const auto *FE = dyn_cast<FullExpr>(E))
-        E = FE->getSubExpr();
-      else if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
-        E = MTE->getSubExpr();
-      else if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E))
-        E = BTE->getSubExpr();
-      else if (const auto *Construct = dyn_cast<CXXConstructExpr>(E);
-               Construct && Construct->getNumArgs())
-        E = Construct->getArg(0);
-      else if (const auto *BO = dyn_cast<BinaryOperator>(E);
-               BO && BO->isAdditiveOp())
-        E = BO->getLHS()->getType()->isIntegerType() ? BO->getRHS()
-                                                     : BO->getLHS();
-      else if (const auto *UO = dyn_cast<UnaryOperator>(E);
-               UO &&
-               (UO->getOpcode() == UO_AddrOf || UO->getOpcode() == UO_Deref))
-        E = UO->getSubExpr();
-      else if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E))
-        E = ASE->getBase();
-      else if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(E))
-        E = MCE->getImplicitObjectArgument();
-      else if (const auto *Call = dyn_cast<CallExpr>(E);
-               Call && Call->getNumArgs())
-        E = Call->getArg(0);
-      else if (const auto *DRE = dyn_cast<DeclRefExpr>(E))
-        return DRE->getDecl();
-      else if (const auto *ME = dyn_cast<MemberExpr>(E))
-        return ME->getMemberDecl();
-      else
-        return nullptr;
-      if (!E)
-        return nullptr;
-    }
-    return nullptr;
+    return FD.getIdentifier() &&
+           llvm::is_contained({"find", "count", "contains", "lower_bound",
+                               "upper_bound", "equal_range", "erase", "remove",
+                               "at"},
+                              FD.getName());
   }
 
   /// \returns the arguments of \p Callee, a function of a system header that
-  /// keeps the pointers they are given past the call, or uses them in
-  /// another thread, if it is one: the thread `pthread_create` starts (its
-  /// argument), the work `dispatch_async_f` and the like run later (their
-  /// context), the buffer `setvbuf` and `setbuf` give a stream, the value
-  /// `pthread_setspecific` keeps for the thread, `dispatch_set_context` and
-  /// `dispatch_queue_set_specific`, and everything `std::async` is given
-  /// (the callable, with its captures, and the arguments it forwards). No
-  /// attribute of the C headers says so.
+  /// gives the pointers they are given to another thread, if it is one: the
+  /// argument of the thread `pthread_create` starts, the context of the work
+  /// `dispatch_async_f` and the like run later, and everything `std::async`
+  /// is given (the callable, with its captures, and the arguments it
+  /// forwards). No attribute of the C headers says so.
   static std::optional<llvm::SmallVector<unsigned, 2>>
   getKeptArguments(const FunctionDecl &Callee) {
     if (!Callee.getIdentifier())
@@ -3558,51 +3406,31 @@ private:
     }
     if (Name == "pthread_create")
       return Indices{3};
-    if (llvm::is_contained({"pthread_setspecific", "setvbuf", "setbuf",
-                            "dispatch_async_f", "dispatch_barrier_async_f",
-                            "dispatch_set_context"},
-                           Name))
+    if (Name == "dispatch_async_f" || Name == "dispatch_barrier_async_f")
       return Indices{1};
     if (Name == "dispatch_after_f" || Name == "dispatch_group_async_f")
       return Indices{2};
-    if (Name == "dispatch_queue_set_specific")
-      return Indices{1, 2};
     return std::nullopt;
   }
 
   /// Adds the Escape obligations of the call \p Call of \p Callee, a
   /// function of a system header, which no summary says what it stores:
-  ///  - of the arguments it keeps or runs elsewhere (getKeptArguments);
+  ///  - of the arguments it gives another thread (getKeptArguments);
   ///  - of the arguments for its parameters declared `lifetime_capture_by`
   ///    (as Sema declares those of the standard containers that store
   ///    views) a target that is not storage of the contributor's own;
   ///  - of a block it is given for a parameter not declared `noescape`,
   ///    which it may call once it returns (as `dispatch_async` does);
-  ///  - of what it is given to store into an object that is not storage of
-  ///    the contributor's own, if the object may hold it:
-  ///    - the object a member function that is not `const` is called on,
-  ///      other than a lookup (`x.push_back(p)`, `o.emplace(p)`,
-  ///      `a.store(p)`, `u.reset(p)`), and the argument for a non-const
-  ///      lvalue reference parameter (`std::swap(g, p)`), which hold what
-  ///      their type holds (mayHold; for a parameter whose type is deduced
-  ///      from its argument, `emplace_back(Args &&...)`, anything if it
-  ///      holds pointers at all, holdsPointers);
-  ///    - for a free function that is not a lookup (an algorithm, a call
-  ///      operator of a function object as `std::ranges::copy`), the
-  ///      elements of a non-const pointer, iterator or range it is given
-  ///      (`std::copy_if(a, b, out)`, `std::fill(f, l, v)`, `std::iota`),
-  ///      which hold values of their element type;
-  ///    the values its other parameters pass: by value (other than an object
-  ///    of class type, an initializer list excepted), by reference (`const
-  ///    T &`, `T &&`, `Args &&...`), the elements of a pointer, an iterator
-  ///    (the first of a pair of them) or a range given to a free function,
-  ///    or to a member function forwarding them (`insert(pos, b, e)`), and
-  ///    the captures of a callable given to a free function whose call
-  ///    returns pointers (`std::generate`); a C++ callable is otherwise
-  ///    assumed to be called during the call, as the standard algorithms
-  ///    do (see also `std::thread`). A range is not its own destination
-  ///    (`std::sort(a, a + n)`). Each is charged at its argument, into the
-  ///    object a member function is called on if that is the target.
+  ///  - of each other argument holding pointers (a pointer, or what holds
+  ///    one: a struct, a view, a closure) of a member function that is not
+  ///    `const` nor a lookup (isLookup) of a holder that may keep them
+  ///    (mayHoldPointers: `v.push_back(p)`, `u.reset(p)`, `f = ...`), if its
+  ///    object is not storage of the contributor's own (into the object a
+  ///    member function is called on if it is that): one per argument. An
+  ///    argument of class type passed by value (an iterator, an allocator)
+  ///    stores nothing but an initializer list.
+  /// What the free functions of the library (the algorithms, `std::swap`)
+  /// store is not looked for.
   void addSystemStoreEscapes(const CallExpr *Call, const FunctionDecl &Callee) {
     if (std::optional<llvm::SmallVector<unsigned, 2>> Kept =
             getKeptArguments(Callee)) {
@@ -3614,68 +3442,9 @@ private:
     }
     lifetimes::FunctionCallInfo Info(Call);
     bool HasObject = lifetimes::hasImplicitObjectArg(Callee);
-    const auto *MD = dyn_cast<CXXMethodDecl>(&Callee);
-    // A call operator that keeps nothing in its object is an algorithm.
-    bool Free = !HasObject ||
-                (MD && MD->getOverloadedOperator() == OO_Call && MD->isConst());
-    bool Lookup = isLookup(Callee);
-    // The objects it may store into: the argument, where it lands, the type
-    // of the object (null for elements) or of its elements, and the range.
-    struct Destination {
-      unsigned Arg;
-      StoreTarget Target;
-      QualType Holder;
-      QualType Element;
-      QualType Iterator;
-      const Decl *Root;
-    };
-    llvm::SmallVector<Destination, 4> Destinations;
-    if (HasObject && MD && !Free && !MD->isConst() && !Info.Args.empty() &&
-        !Lookup) {
-      const Expr *Object = Info.Args.front();
-      bool Pointer = Object->getType()->isPointerType();
-      Destinations.push_back(
-          {0, Pointer ? classifyPointee(Object) : classifyStorage(Object),
-           Pointer ? Object->getType()->getPointeeType() : Object->getType(),
-           QualType(), QualType(), rootOf(Object)});
-    }
-    auto ArgOf = [&](const ParmVarDecl *P) -> const Expr * {
-      unsigned I = P->getFunctionScopeIndex() + HasObject;
-      return I < Info.Args.size() ? Info.Args[I] : nullptr;
-    };
-    for (const ParmVarDecl *P : Callee.parameters()) {
-      const Expr *Arg = ArgOf(P);
-      if (!Arg)
-        continue;
-      unsigned ArgIndex = P->getFunctionScopeIndex() + HasObject;
-      QualType T = P->getType();
-      QualType Referee = T.getNonReferenceType();
-      if (T->isLValueReferenceType() && !Referee.isConstQualified() &&
-          !Referee->isFunctionType())
-        Destinations.push_back({ArgIndex, classifyStorage(Arg), Referee,
-                                QualType(), QualType(), rootOf(Arg)});
-      if (!Free || Lookup ||
-          getIteratorRole(Callee, P->getFunctionScopeIndex()) ==
-              IteratorRole::Input)
-        continue;
-      // The elements of a non-const pointer, iterator or range.
-      if (!T->isReferenceType() && !Referee.isNull()) {
-        QualType Element = elementType(T);
-        if (!Element.isNull() && !Element.isConstQualified() &&
-            (!T->isPointerType() || Element->isVoidType() ||
-             Indirection.count(Element)))
-          Destinations.push_back({ArgIndex, classifyPointee(Arg), QualType(),
-                                  Element, T, rootOf(Arg)});
-      } else if (T->isReferenceType() && !Referee.isConstQualified()) {
-        QualType Element = rangeElementType(Referee);
-        if (!Element.isNull() && !Element.isConstQualified())
-          Destinations.push_back({ArgIndex, classifyElements(Arg), QualType(),
-                                  Element, QualType(), rootOf(Arg)});
-      }
-    }
-    // Whether storing in what the argument \p I designates (the object, for
-    // an implicit object argument that is a pointer) lets it escape.
-    auto CapturedBy = [&](unsigned I) {
+    // Where storing in what the argument \p I designates (the object, for an
+    // implicit object argument that is a pointer) lands.
+    auto TargetOf = [&](unsigned I) {
       if (I >= Info.Args.size())
         return StoreTarget::Other;
       const Expr *Target = Info.Args[I];
@@ -3683,45 +3452,27 @@ private:
         return classifyPointee(Target);
       return classifyStorage(Target);
     };
-    // Where a source of type \p Source given by argument \p ArgIndex, rooted
-    // in \p Root, may be stored; \p Deduced if its parameter's type is.
-    auto WorstTarget = [&](unsigned ArgIndex, const Decl *Root, QualType Source,
-                           bool Deduced) {
-      StoreTarget Worst = StoreTarget::Own;
-      for (const Destination &D : Destinations) {
-        if (D.Arg == ArgIndex || (Root && D.Root == Root))
-          continue;
-        bool Holds = D.Holder.isNull()
-                         ? mayStoreElement(D.Element, D.Iterator, Source)
-                         : mayHold(D.Holder, Source) ||
-                               (Deduced && holdsPointers(D.Holder));
-        if (Holds)
-          Worst = std::max(Worst, D.Target);
-      }
-      return Worst;
-    };
-    const ParmVarDecl *Previous = nullptr;
+    const auto *MD = dyn_cast<CXXMethodDecl>(&Callee);
+    StoreTarget Holder = StoreTarget::Own;
+    if (HasObject && MD && !MD->isConst() && !isLookup(Callee) &&
+        mayHoldPointers(MD->getParent()))
+      Holder = TargetOf(0);
+    // What the holder is given to store, one store.
+    llvm::SmallVector<Stored, 2> Kept;
+    SourceLocation KeptLoc;
     for (const ParmVarDecl *P : Callee.parameters()) {
-      const Expr *Arg = ArgOf(P);
-      QualType T = P->getType();
-      // The end of a pair of iterators passes no other elements.
-      bool Last = Previous && !T->isReferenceType() &&
-                  Ctx.hasSameType(T, Previous->getType()) &&
-                  !elementType(T).isNull();
-      Previous = Last ? nullptr : P;
-      if (!Arg || Last ||
-          getIteratorRole(Callee, P->getFunctionScopeIndex()) ==
-              IteratorRole::Output)
+      unsigned I = P->getFunctionScopeIndex() + HasObject;
+      if (I >= Info.Args.size())
         continue;
-      unsigned ArgIndex = P->getFunctionScopeIndex() + HasObject;
+      const Expr *Arg = Info.Args[I];
+      QualType T = P->getType();
       SourceLocation Loc = Arg->getExprLoc();
-      bool Deduced = isDeduced(Callee, P->getFunctionScopeIndex());
       if (P->hasAttr<LifetimeCaptureByAttr>()) {
         StoreTarget Worst = StoreTarget::Own;
         for (const auto *A : P->specific_attrs<LifetimeCaptureByAttr>())
           for (int Index : A->params())
-            Worst = std::max(Worst, Index >= 0 ? CapturedBy(Index)
-                                               : StoreTarget::Other);
+            Worst = std::max(Worst,
+                             Index >= 0 ? TargetOf(Index) : StoreTarget::Other);
         if (Worst != StoreTarget::Own)
           addEscapes(Arg, QualType(), Loc, Worst == StoreTarget::This);
         continue;
@@ -3731,111 +3482,45 @@ private:
           addEscapes(Arg, QualType(), Loc);
         continue;
       }
-      // The elements of a pointer or iterator, or of a range given to a free
-      // function.
-      QualType Element;
-      if (!T->isReferenceType() && (Free || Deduced) &&
-          (T->isRecordType() || T->isPointerType()))
-        Element = elementType(T);
-      else if (T->isReferenceType() && Free)
-        Element = rangeElementType(T);
-      // (A pointer to what holds no pointers passes no elements to store,
-      // but may be a value to store, as `std::iota`'s or `reset`'s.)
-      if (!Element.isNull() && !Element->isVoidType() &&
-          Indirection.count(Element)) {
-        StoreTarget Worst = WorstTarget(ArgIndex, rootOf(Arg), Element, true);
-        if (Worst != StoreTarget::Own)
-          for (unsigned L = 0, N = Indirection.count(Element); L < N; ++L)
-            addValueObligation(ObligationCategory::Escape, Loc, Arg,
-                               ValueLevel::Inner, Mechanism::None,
-                               Worst == StoreTarget::This);
+      if (Holder == StoreTarget::Own ||
+          (!T->isReferenceType() && T->isRecordType() &&
+           !isa<CXXStdInitializerListExpr>(Arg->IgnoreImplicit())))
         continue;
-      }
-      if (!Element.isNull() && !T->isPointerType())
-        continue;
-      // A callable an algorithm calls to produce what it stores.
-      if (Free && !T->isPointerType()) {
-        if (const CXXRecordDecl *RD =
-                T.getNonReferenceType()->getAsCXXRecordDecl();
-            RD && RD->hasDefinition()) {
-          QualType Result = callResultType(RD);
-          if (!Result.isNull()) {
-            if (Indirection.count(Result) &&
-                WorstTarget(ArgIndex, nullptr, Result, false) !=
-                    StoreTarget::Own)
-              addEscapes(Arg, QualType(), Loc);
-            continue;
-          }
-        }
-      }
-      // What passes a value to store.
-      if (!T->isReferenceType() && T->isRecordType() &&
-          !isa<CXXStdInitializerListExpr>(Arg->IgnoreImplicit()))
-        continue;
-      StoreTarget Worst = std::max(
-          WorstTarget(ArgIndex, nullptr, Arg->getType(), Deduced),
-          WorstTarget(ArgIndex, nullptr, T.getNonReferenceType(), false));
-      if (Worst == StoreTarget::Own)
-        continue;
-      // An lvalue forwarded to what holds pointers, holding none itself, may
-      // be kept by reference (`std::reference_wrapper`).
-      bool ByReference =
-          Deduced && T->isLValueReferenceType() && !levelsOf(Arg);
-      addEscapes(Arg, ByReference ? T : QualType(), Loc,
-                 Worst == StoreTarget::This);
+      if (Kept.empty())
+        KeptLoc = Loc;
+      // An lvalue holding no pointer, given to a non-const lvalue reference
+      // (`emplace_back(Args &&...)` given `x`), may be kept by reference
+      // (`std::reference_wrapper`).
+      Kept.push_back({Arg, T->isLValueReferenceType() &&
+                               !T.getNonReferenceType().isConstQualified() &&
+                               !storesPointer(Arg)});
     }
+    addEscapes(Kept, KeptLoc, Holder == StoreTarget::This);
   }
 
-  /// \returns what calling an object of class \p RD returns, if it is
-  /// callable (a lambda, a function object; for a generic one, an
-  /// instantiation of its call operator), or null.
-  static QualType callResultType(const CXXRecordDecl *RD) {
-    for (const Decl *D : RD->decls()) {
-      if (const auto *MD = dyn_cast<CXXMethodDecl>(D);
-          MD && MD->getOverloadedOperator() == OO_Call &&
-          !MD->getReturnType()->isUndeducedType())
-        return MD->getReturnType();
-      if (const auto *FTD = dyn_cast<FunctionTemplateDecl>(D);
-          FTD && FTD->getTemplatedDecl()->getOverloadedOperator() == OO_Call)
-        for (const FunctionDecl *Spec : FTD->specializations())
-          if (!Spec->getReturnType()->isUndeducedType())
-            return Spec->getReturnType();
-    }
-    return QualType();
-  }
-
-  /// Where a builtin copies a buffer (getByteCopy). The standard algorithms
-  /// are modeled as any system function (addSystemStoreEscapes).
-  using BufferStore = ByteCopy;
-
-  static std::optional<BufferStore> getBufferStore(const FunctionDecl &FD) {
-    return getByteCopy(FD);
-  }
-
-  /// Adds the Escape obligations of the buffer or range copy \p Call (see
-  /// getBufferStore), if where it copies is not storage of the contributor's
-  /// own: one per level of indirection of the elements of the source
-  /// (elementLevels of the pointer, before a conversion to `void *`).
-  void addBufferStoreEscapes(const CallExpr *Call, const BufferStore &Store) {
-    if (Store.Dest >= Call->getNumArgs())
+  /// Adds the Escape obligation of the byte copy \p Call (getByteCopy:
+  /// `memcpy`, `memmove` and the like) if where it copies is not storage of
+  /// the contributor's own and what it copies (the type its source points
+  /// to, before a conversion to `void *`) holds pointers.
+  void addByteCopyEscapes(const CallExpr *Call, const ByteCopy &Copy) {
+    if (Copy.Dest >= Call->getNumArgs() || Copy.Source >= Call->getNumArgs())
       return;
-    StoreTarget Target = classifyPointee(Call->getArg(Store.Dest));
+    StoreTarget Target = classifyPointee(Call->getArg(Copy.Dest));
     if (Target == StoreTarget::Own)
       return;
-    bool IntoThis = Target == StoreTarget::This;
-    if (Store.Source >= Call->getNumArgs())
+    const Expr *Source = Call->getArg(Copy.Source);
+    QualType Pointee = withoutErasure(Source)->getType()->getPointeeType();
+    if (Pointee.isNull() || Pointee->isVoidType() || !Holders.holds(Pointee))
       return;
-    const Expr *Source = Call->getArg(Store.Source);
-    unsigned Levels = elementLevels(withoutErasure(Source)->getType());
-    for (unsigned L = 0; L < Levels; ++L)
-      addValueObligation(ObligationCategory::Escape, Source->getExprLoc(),
-                         Source, ValueLevel::Inner, Mechanism::None, IntoThis);
+    addValueObligation(ObligationCategory::Escape, Source->getExprLoc(), Source,
+                       ValueLevel::Inner, Mechanism::None,
+                       Target == StoreTarget::This);
   }
 
   /// Adds the Escape obligations of the call \p Call that stores what it is
   /// given where no code of the link unit is charged for it (see
   /// UnsafetyScore.h):
-  ///  - a buffer or range copy (getBufferStore);
+  ///  - a byte copy (addByteCopyEscapes);
   ///  - an assignment operator that is trivial, defaulted or of a system
   ///    header, of what it assigns, if the object it assigns is not storage
   ///    of the contributor's own (a user-provided one exports what it
@@ -3845,15 +3530,14 @@ private:
     const FunctionDecl *Callee = Call->getDirectCallee();
     if (!Callee || Call->isInstantiationDependent())
       return;
-    if (std::optional<BufferStore> Store = getBufferStore(*Callee)) {
-      addBufferStoreEscapes(Call, *Store);
+    if (std::optional<ByteCopy> Copy = getByteCopy(*Callee)) {
+      addByteCopyEscapes(Call, *Copy);
       return;
     }
     bool IsSystem = System.isSystem(Callee);
     if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(Call);
         Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2) {
       const auto *MD = dyn_cast<CXXMethodDecl>(Callee);
-      noteLocalAssignment(Op->getArg(0), Op->getArg(1));
       StoreTarget Target = classifyStorage(Op->getArg(0));
       if (MD && (IsSystem || MD->isTrivial() || MD->isDefaulted()) &&
           Target != StoreTarget::Own)
@@ -3927,21 +3611,16 @@ private:
 
   /// \returns the origin of what the obligation \p V is about: the pointer,
   /// or the object a reference designates, at its outer level; what the
-  /// value depends on (Derived) below it.
+  /// values depend on (Derived) below it.
   static ParameterOrigin traceValueObligation(const ValueObligation &V,
                                               const ParameterOrigins &Origins) {
-    switch (V.Level) {
-    case ValueLevel::Pointer:
-      return Origins.trace(V.Value);
-    case ValueLevel::Object:
-      return Origins.traceObject(V.Value);
-    case ValueLevel::Inner: {
-      ParameterOrigin O = Origins.trace(V.Value);
+    ParameterOrigin O;
+    for (const Expr *Value : V.Values)
+      O.join(V.Level == ValueLevel::Object ? Origins.traceObject(Value)
+                                           : Origins.trace(Value));
+    if (V.Level == ValueLevel::Inner)
       O.downgrade();
-      return O;
-    }
-    }
-    llvm_unreachable("unknown ValueLevel");
+    return O;
   }
 
   /// Exports the caller-only obligations (see isCallerOnly) of \p FD that
@@ -5122,6 +4801,7 @@ private:
   /// this.
   const SystemRoots &System;
   IndirectionCounter &Indirection;
+  PointerHolders &Holders;
   llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity;
   UnsafetyScoreEntitySummary &Out;
   const NamedDecl *Root = nullptr;
@@ -5170,11 +4850,6 @@ private:
   /// The Escape obligations of a coroutine's parameters, which its frame
   /// keeps: the index of the obligation, the parameter, and the level.
   std::vector<std::tuple<size_t, unsigned, ValueLevel>> ParamEscapes;
-  /// The values the current contributor returns, and what it assigns to
-  /// each of its local variables (addReturnedClosureEscapes).
-  std::vector<const Expr *> ReturnedValues;
-  llvm::DenseMap<const VarDecl *, llvm::SmallVector<const Expr *, 1>>
-      LocalAssignments;
   /// The constructions of objects that are not storage of the current
   /// contributor's own (noteNotOwnConstructions).
   llvm::DenseSet<const CXXConstructExpr *> NotOwnConstructions;
@@ -5249,6 +4924,7 @@ private:
     SaferCppModel SaferCpp(Ctx);
     const SystemRoots &System = Roots;
     IndirectionCounter Indirection(Ctx);
+    PointerHolders Holders;
     // As extractAndAddSummaries (SSAFAnalysesCommon.h; keep the two in sync),
     // but for the files each summary refers to.
     llvm::MapVector<const NamedDecl *, std::vector<const NamedDecl *>>
@@ -5265,8 +4941,8 @@ private:
       auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
       auto AddEntity = [this](const NamedDecl *D) { return addEntity(D); };
       ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers, Lifetimes,
-                                    SaferCpp, System, Indirection, AddEntity,
-                                    *Summary);
+                                    SaferCpp, System, Indirection, Holders,
+                                    AddEntity, *Summary);
       for (const NamedDecl *D : Decls)
         Collector.collect(D);
       Collector.finish();
