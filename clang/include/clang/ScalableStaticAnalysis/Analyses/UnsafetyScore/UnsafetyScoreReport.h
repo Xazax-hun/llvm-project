@@ -288,7 +288,18 @@ constexpr unsigned NumObligationCategories =
 /// the object by the const member functions of a view of the scored code. A
 /// view is proven, exported, and decided at calls (by-value arguments,
 /// objects of such accessors) as a pointer is.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 17;
+/// Version 18: the model is simplified into an estimate (the score is not
+/// comparable with version 17): other analyses are trusted as they are;
+/// the Suppressed verdict is gone; nullability is local (no cross-TU views
+/// or flow model); lifetime safety is credited by one query on its loans;
+/// calls of unknown callees charge one set per pointer-like argument and a
+/// store one Escape; virtual calls charge the largest single override;
+/// annotations are trusted or not; null checks of values in memory are
+/// forgotten at any call or store; every access to a union member that is
+/// not a store is a read; the heat map has only the paid view. Summaries use
+/// short keys, names come from USRs, exports are counts, and a metric-only
+/// detail without source locations exists.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {

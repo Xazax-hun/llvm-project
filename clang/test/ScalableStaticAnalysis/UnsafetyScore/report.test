@@ -141,7 +141,7 @@
 // JSON-NEXT: "open_api_scope": "closed",
 // JSON-NEXT: "root": "src",
 // JSON:      "link_unit": "wpa",
-// JSON:      "version": 1,
+// JSON:      "version": 2,
 
 // An output is not overwritten.
 // RUN: not clang-ssaf-unsafety-report %t/one/wpa.json \
