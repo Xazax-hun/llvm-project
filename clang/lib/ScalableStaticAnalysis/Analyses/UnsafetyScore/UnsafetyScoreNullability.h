@@ -62,9 +62,6 @@ bool requiresNonNullReturn(const FunctionDecl &FD);
 /// \p Index declares the parameter non-null.
 bool hasNonNullAttribute(const FunctionDecl &FD, unsigned Index);
 
-/// \returns \p E without its parentheses and full-expression wrappers.
-const Expr *ignoreParensAndFullExprs(const Expr *E);
-
 } // namespace ssaf
 } // namespace clang
 

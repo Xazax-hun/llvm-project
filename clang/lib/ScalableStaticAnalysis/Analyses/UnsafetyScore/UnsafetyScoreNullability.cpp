@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "UnsafetyScoreNullability.h"
+#include "UnsafetyScoreUtils.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclObjC.h"
@@ -17,16 +18,6 @@
 
 using namespace clang;
 using namespace ssaf;
-
-const Expr *ssaf::ignoreParensAndFullExprs(const Expr *E) {
-  while (true) {
-    E = E->IgnoreParens();
-    const auto *FE = dyn_cast<FullExpr>(E);
-    if (!FE)
-      return E;
-    E = FE->getSubExpr();
-  }
-}
 
 bool ssaf::isNonNullPointer(QualType T) {
   return !T.isNull() && T->isObjectPointerType() &&

@@ -20,6 +20,7 @@
 #include "UnsafetyScoreSafeBuffers.h"
 #include "UnsafetyScoreSystem.h"
 #include "UnsafetyScoreToolchain.h"
+#include "UnsafetyScoreUtils.h"
 #include "UnsafetyScoreWebKit.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
@@ -330,15 +331,9 @@ bool mayHaveTrapRepresentation(QualType T, const ASTContext &Ctx, bool Enums,
   const auto *CRD = dyn_cast<CXXRecordDecl>(RD);
   if (CRD && CRD->isDynamicClass())
     return true;
-  auto MayHave = [&](QualType Sub) {
+  return anyFieldOrBaseType(*RD, [&](QualType Sub) {
     return mayHaveTrapRepresentation(Sub, Ctx, Enums, Depth + 1);
-  };
-  if (llvm::any_of(RD->fields(),
-                   [&](const FieldDecl *F) { return MayHave(F->getType()); }))
-    return true;
-  return CRD && llvm::any_of(CRD->bases(), [&](const CXXBaseSpecifier &B) {
-           return MayHave(B.getType());
-         });
+  });
 }
 
 /// \returns whether a step of a cast reinterprets the bits of its operand or
@@ -810,14 +805,6 @@ bool isTypeErasedCall(const FunctionDecl *FD) {
                             RD->getName());
 }
 
-/// \returns whether a value of type \p T is a pointer to an object, or a
-/// reference to one.
-bool isPointerLike(QualType T) {
-  if (const auto *Ref = T->getAs<ReferenceType>())
-    T = Ref->getPointeeType();
-  return T->isObjectPointerType();
-}
-
 bool isLambdaCallOperator(const FunctionDecl *FD) {
   const auto *MD = dyn_cast<CXXMethodDecl>(FD);
   return MD && MD->getParent()->isLambda() &&
@@ -897,11 +884,7 @@ const Expr *getArgumentValue(const Expr *Arg) {
 /// lives as long as it does: an owner (`[[gsl::Owner]]`, as the standard
 /// containers and strings are), or a standard smart pointer.
 bool ownsWhatItPointsTo(const CXXRecordDecl *RD) {
-  if (lifetimes::isGslOwnerType(RD))
-    return true;
-  return RD->isInStdNamespace() && RD->getIdentifier() &&
-         llvm::is_contained({"unique_ptr", "shared_ptr", "weak_ptr"},
-                            RD->getName());
+  return lifetimes::isGslOwnerType(RD) || isStdSmartPointer(RD);
 }
 
 /// Calls \p Fn on each type template argument of \p Spec, those of packs
@@ -968,13 +951,7 @@ private:
         forEachTypeArgument(Spec,
                             [&](QualType Arg) { Holds = Holds || holds(Arg); });
     } else if (const RecordDecl *Def = RD->getDefinition()) {
-      Holds = llvm::any_of(Def->fields(), [&](const FieldDecl *F) {
-        return holds(F->getType());
-      });
-      if (const auto *CDef = dyn_cast<CXXRecordDecl>(Def); CDef && !Holds)
-        Holds = llvm::any_of(CDef->bases(), [&](const CXXBaseSpecifier &B) {
-          return holds(B.getType());
-        });
+      Holds = anyFieldOrBaseType(*Def, [&](QualType T) { return holds(T); });
     } else {
       Holds = true;
     }
@@ -2340,12 +2317,7 @@ private:
       const Expr *E,
       llvm::function_ref<bool(const Expr *, SourceLocation)> Visit) {
     while (true) {
-      E = E->IgnoreParens();
-      if (const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
-          ICE && ICE->getCastKind() == CK_NoOp) {
-        E = ICE->getSubExpr();
-        continue;
-      }
+      E = ignoreParenNoOpCasts(E);
       const Expr *Member = nullptr;
       SourceLocation Loc;
       const Expr *Base = nullptr;
@@ -2709,14 +2681,8 @@ private:
   /// at the construction unless the object is storage of the caller's own.
   llvm::SmallVector<const Expr *, 1> escapedValues(const Expr *E) const {
     while (true) {
-      E = E->IgnoreParens();
-      if (const auto *FE = dyn_cast<FullExpr>(E))
-        E = FE->getSubExpr();
-      else if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
-        E = MTE->getSubExpr();
-      else if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E))
-        E = BTE->getSubExpr();
-      else if (const auto *DIE = dyn_cast<CXXDefaultInitExpr>(E))
+      E = ignoreTemporaries(E);
+      if (const auto *DIE = dyn_cast<CXXDefaultInitExpr>(E))
         E = DIE->getExpr();
       else if (const auto *DAE = dyn_cast<CXXDefaultArgExpr>(E))
         E = DAE->getExpr();
@@ -2768,7 +2734,7 @@ private:
       return {};
     // A smart pointer adopts the raw pointer it is given, which its type
     // does not show; an aliasing one escapes where it is constructed.
-    if (isSmartPointer(Ctor->getParent())) {
+    if (isStdSmartPointer(Ctor->getParent())) {
       if (isAliasingConstruction(Construct))
         return {};
       llvm::SmallVector<const Expr *, 1> Values;
@@ -2791,12 +2757,12 @@ private:
   /// alive.
   static bool isAliasingConstruction(const CXXConstructExpr *Construct) {
     const CXXConstructorDecl *Ctor = Construct->getConstructor();
-    if (!isSmartPointer(Ctor->getParent()) || Construct->getNumArgs() != 2)
+    if (!isStdSmartPointer(Ctor->getParent()) || Construct->getNumArgs() != 2)
       return false;
-    return isSmartPointer(Construct->getArg(0)
-                              ->getType()
-                              .getNonReferenceType()
-                              ->getAsCXXRecordDecl()) &&
+    return isStdSmartPointer(Construct->getArg(0)
+                                 ->getType()
+                                 .getNonReferenceType()
+                                 ->getAsCXXRecordDecl()) &&
            Construct->getArg(1)->getType()->isPointerType();
   }
 
@@ -2877,30 +2843,17 @@ private:
   /// (x)`), offset or not. Anything else is Other.
   StoreTarget classifyPointee(const Expr *E) const {
     while (true) {
-      E = E->IgnoreParens();
+      E = ignoreTemporaries(E);
       if (const auto *ICE = dyn_cast<ImplicitCastExpr>(E)) {
         if (ICE->getCastKind() == CK_ArrayToPointerDecay)
           return classifyStorage(ICE->getSubExpr());
-        if (ICE->getCastKind() == CK_NoOp || ICE->getCastKind() == CK_BitCast ||
+        if (ICE->getCastKind() == CK_BitCast ||
             ICE->getCastKind() == CK_DerivedToBase ||
-            ICE->getCastKind() == CK_UncheckedDerivedToBase ||
-            ICE->getCastKind() == CK_ConstructorConversion) {
+            ICE->getCastKind() == CK_UncheckedDerivedToBase) {
           E = ICE->getSubExpr();
           continue;
         }
         return StoreTarget::Other;
-      }
-      if (const auto *FE = dyn_cast<FullExpr>(E)) {
-        E = FE->getSubExpr();
-        continue;
-      }
-      if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E)) {
-        E = MTE->getSubExpr();
-        continue;
-      }
-      if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E)) {
-        E = BTE->getSubExpr();
-        continue;
       }
       if (const auto *BO = dyn_cast<BinaryOperator>(E);
           BO && (BO->getOpcode() == BO_Add || BO->getOpcode() == BO_Sub)) {
@@ -2976,14 +2929,8 @@ private:
       if (Holds)
         return true;
     }
-    if (llvm::any_of(RD->fields(), [&](const FieldDecl *F) {
-          return F->getType()->isReferenceType() ||
-                 (F->getType()->isRecordType() &&
-                  holdsReferences(F->getType(), Depth + 1));
-        }))
-      return true;
-    return llvm::any_of(RD->bases(), [&](const CXXBaseSpecifier &B) {
-      return holdsReferences(B.getType(), Depth + 1);
+    return anyFieldOrBaseType(*RD, [&](QualType Member) {
+      return Member->isReferenceType() || holdsReferences(Member, Depth + 1);
     });
   }
 
@@ -3065,14 +3012,6 @@ private:
     return false;
   }
 
-  /// \returns whether \p RD is a standard smart pointer, which adopts the
-  /// raw pointers it is given.
-  static bool isSmartPointer(const CXXRecordDecl *RD) {
-    return RD && RD->isInStdNamespace() && RD->getIdentifier() &&
-           llvm::is_contained({"unique_ptr", "shared_ptr", "weak_ptr"},
-                              RD->getName());
-  }
-
   /// \returns whether \p RD is a holder of the standard library that may
   /// keep pointers it is given: a smart pointer, a type-erased callable
   /// (`std::function`) or `std::any`, which may hold anything, or a
@@ -3082,7 +3021,7 @@ private:
   bool mayHoldPointers(const CXXRecordDecl *RD) {
     if (!RD || !RD->isInStdNamespace())
       return false;
-    if (isSmartPointer(RD) || lifetimes::isStdCallableWrapperType(RD) ||
+    if (isStdSmartPointer(RD) || lifetimes::isStdCallableWrapperType(RD) ||
         getStdClassName(RD) == "any")
       return true;
     const auto *Spec = dyn_cast<ClassTemplateSpecializationDecl>(RD);
@@ -3299,21 +3238,7 @@ private:
   /// construct escapes (ExportKind::Into). \p Static if the object is of
   /// static storage duration (not thread-local), outliving anything.
   void noteNotOwnConstructions(const Expr *E, bool Static = false) {
-    while (true) {
-      E = E->IgnoreParens();
-      if (const auto *FE = dyn_cast<FullExpr>(E))
-        E = FE->getSubExpr();
-      else if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
-        E = MTE->getSubExpr();
-      else if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E))
-        E = BTE->getSubExpr();
-      else if (const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
-               ICE && (ICE->getCastKind() == CK_NoOp ||
-                       ICE->getCastKind() == CK_ConstructorConversion))
-        E = ICE->getSubExpr();
-      else
-        break;
-    }
+    E = ignoreTemporaries(E);
     if (const auto *Construct = dyn_cast<CXXConstructExpr>(E)) {
       NotOwnConstructions.insert(Construct);
       if (Static)
@@ -4185,21 +4110,7 @@ private:
   /// of static storage (a string literal) or another such view. The
   /// constructors of the library view what they are given.
   bool viewsStaticStorage(const Expr *E) const {
-    while (true) {
-      E = E->IgnoreParens();
-      if (const auto *Full = dyn_cast<FullExpr>(E))
-        E = Full->getSubExpr();
-      else if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
-        E = MTE->getSubExpr();
-      else if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E))
-        E = BTE->getSubExpr();
-      else if (const auto *Cast = dyn_cast<ImplicitCastExpr>(E);
-               Cast && (Cast->getCastKind() == CK_NoOp ||
-                        Cast->getCastKind() == CK_ConstructorConversion))
-        E = Cast->getSubExpr();
-      else
-        break;
-    }
+    E = ignoreTemporaries(E);
     const auto *Construct = dyn_cast<CXXConstructExpr>(E);
     if (!Construct || Construct->getNumArgs() == 0 ||
         !isViewType(Construct->getType()) ||

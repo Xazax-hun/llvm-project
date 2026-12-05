@@ -35,6 +35,7 @@
 
 #include "UnsafetyScoreNonNull.h"
 #include "UnsafetyScoreLibrary.h"
+#include "UnsafetyScoreUtils.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DynamicRecursiveASTVisitor.h"
 #include "clang/AST/Expr.h"
@@ -58,32 +59,11 @@ using namespace ssaf;
 
 namespace {
 
-/// \returns whether \p RD is a standard smart pointer whose dereference the
-/// library model charges a Null obligation (getLibraryPrecondition), and
-/// that holds a raw pointer: a `std::unique_ptr` whose deleter names another
-/// `pointer` type holds an object whose operations may run any code.
-bool isSmartPointer(const CXXRecordDecl *RD) {
-  StringRef Class = getStdClassName(RD);
-  if (Class == "shared_ptr")
-    return true;
-  if (Class != "unique_ptr")
-    return false;
-  for (const NamedDecl *D :
-       RD->lookup(&RD->getASTContext().Idents.get("pointer")))
-    if (const auto *Pointer = dyn_cast<TypedefNameDecl>(D))
-      return Pointer->getUnderlyingType()->isPointerType();
-  return true;
-}
-
-bool isSmartPointer(QualType T) {
-  return isSmartPointer(T->getAsCXXRecordDecl());
-}
-
 /// \returns whether \p MD, a member function of a standard smart pointer,
 /// tells whether it is null or dereferences it, without changing anything:
 /// `get`, `operator bool`, `operator*`, `operator->`, `operator[]`.
 bool isSmartPointerObserver(const CXXMethodDecl *MD) {
-  if (!MD || !isSmartPointer(MD->getParent()))
+  if (!MD || !isTrackedSmartPointer(MD->getParent()))
     return false;
   if (const auto *Conversion = dyn_cast<CXXConversionDecl>(MD))
     return Conversion->getConversionType()->isBooleanType();
@@ -101,7 +81,7 @@ bool isSmartPointerComparison(const CXXOperatorCallExpr *Call) {
          llvm::is_contained({OO_EqualEqual, OO_ExclaimEqual},
                             Call->getOperator()) &&
          llvm::any_of(Call->arguments(), [](const Expr *Arg) {
-           return isSmartPointer(Arg->getType());
+           return isTrackedSmartPointer(Arg->getType());
          });
 }
 
@@ -114,17 +94,6 @@ bool isSmartPointerComparison(const CXXRewrittenBinaryOperator *Op) {
     E = Not->getSubExpr()->IgnoreImplicit();
   const auto *Call = dyn_cast<CXXOperatorCallExpr>(E);
   return Call && isSmartPointerComparison(Call);
-}
-
-/// \returns \p E without parentheses and qualification conversions.
-const Expr *ignoreParenNoOpCasts(const Expr *E) {
-  while (true) {
-    E = E->IgnoreParens();
-    const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
-    if (!ICE || ICE->getCastKind() != CK_NoOp)
-      return E;
-    E = ICE->getSubExpr();
-  }
 }
 
 /// Finds the automatic object pointers whose every reference reads them or is
@@ -147,7 +116,7 @@ public:
     const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
     if (!VD || !VD->hasLocalStorage() ||
         !(VD->getType()->isObjectPointerType() ||
-          isSmartPointer(VD->getType())) ||
+          isTrackedSmartPointer(VD->getType())) ||
         VD->getType().isVolatileQualified())
       return true;
     bool &Trackable = Variables.try_emplace(VD, true).first->second;
@@ -181,7 +150,7 @@ public:
       return true;
     if (isSmartPointerObserver(MD) ||
         (Call->getOperator() == OO_Equal && FullExpressions.contains(Call) &&
-         MD && isSmartPointer(MD->getParent())))
+         MD && isTrackedSmartPointer(MD->getParent())))
       allowObject(Call->getArg(0));
     else if (isSmartPointerComparison(Call))
       llvm::for_each(Call->arguments(),
@@ -455,7 +424,7 @@ private:
         (Call->getType()->isPointerType() || Call->getType()->isBooleanType()))
       E = Call->getImplicitObjectArgument()->IgnoreParenImpCasts();
     QualType T = E->getType();
-    if (!(T->isObjectPointerType() || isSmartPointer(T)) ||
+    if (!(T->isObjectPointerType() || isTrackedSmartPointer(T)) ||
         T.isVolatileQualified())
       return std::nullopt;
     Place P;
@@ -546,7 +515,8 @@ private:
     // `u = std::make_unique<T>()`), whose destructor does nothing.
     if (!CS) {
       if (std::optional<CFGTemporaryDtor> Dtor = Elem.getAs<CFGTemporaryDtor>();
-          !Dtor || !isSmartPointer(Dtor->getBindTemporaryExpr()->getType()))
+          !Dtor ||
+          !isTrackedSmartPointer(Dtor->getBindTemporaryExpr()->getType()))
         State.reset(Memory);
       return;
     }
@@ -581,11 +551,11 @@ private:
     if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(S);
         Full && Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2)
       if (std::optional<unsigned> P = placeOf(Op->getArg(0));
-          P && isSmartPointer(Op->getArg(0)->getType()))
+          P && isTrackedSmartPointer(Op->getArg(0)->getType()))
         Assigned.push_back({*P, isNonNullSmartPointer(Op->getArg(1), State)});
     if (const auto *Call = dyn_cast<CXXMemberCallExpr>(S); Call && Full) {
       const CXXMethodDecl *MD = Call->getMethodDecl();
-      if (MD && isSmartPointer(MD->getParent()) && MD->getIdentifier() &&
+      if (MD && isTrackedSmartPointer(MD->getParent()) && MD->getIdentifier() &&
           MD->getName() == "reset" && Call->getNumArgs() >= 1 &&
           Call->getArg(0)->getType()->isPointerType())
         if (std::optional<unsigned> P =
@@ -620,7 +590,8 @@ private:
     if (const auto *Cast = dyn_cast<CXXFunctionalCastExpr>(E))
       return isNonNullSmartPointer(Cast->getSubExpr(), State);
     if (const auto *Construct = dyn_cast<CXXConstructExpr>(E)) {
-      if (!isSmartPointer(Construct->getType()) || Construct->getNumArgs() == 0)
+      if (!isTrackedSmartPointer(Construct->getType()) ||
+          Construct->getNumArgs() == 0)
         return false;
       const Expr *Arg = Construct->getArg(0);
       // `std::shared_ptr<T>(p, deleter)` holds `p`; the aliasing
@@ -636,7 +607,7 @@ private:
       StringRef Name = Callee->getName();
       if (Name == "move" && Call->getNumArgs() == 1)
         return isNonNullSmartPointer(Call->getArg(0), State);
-      return isSmartPointer(Call->getType()) &&
+      return isTrackedSmartPointer(Call->getType()) &&
              llvm::is_contained({"make_unique", "make_shared",
                                  "allocate_shared", "make_unique_for_overwrite",
                                  "make_shared_for_overwrite"},
@@ -808,7 +779,24 @@ private:
 
 } // namespace
 
-bool ssaf::isTrackedSmartPointer(QualType T) { return isSmartPointer(T); }
+bool ssaf::isTrackedSmartPointer(const CXXRecordDecl *RD) {
+  StringRef Class = getStdClassName(RD);
+  if (Class == "shared_ptr")
+    return true;
+  if (Class != "unique_ptr")
+    return false;
+  // A `std::unique_ptr` whose deleter names another `pointer` type holds an
+  // object whose operations may run any code.
+  for (const NamedDecl *D :
+       RD->lookup(&RD->getASTContext().Idents.get("pointer")))
+    if (const auto *Pointer = dyn_cast<TypedefNameDecl>(D))
+      return Pointer->getUnderlyingType()->isPointerType();
+  return true;
+}
+
+bool ssaf::isTrackedSmartPointer(QualType T) {
+  return isTrackedSmartPointer(T->getAsCXXRecordDecl());
+}
 
 bool ssaf::refersToWeak(const Expr *E) {
   while (true) {

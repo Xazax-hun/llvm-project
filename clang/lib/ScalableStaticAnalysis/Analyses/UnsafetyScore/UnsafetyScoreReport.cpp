@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreReport.h"
+#include "UnsafetyScoreUtils.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreHeatMap.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -47,10 +48,6 @@ static std::optional<llvm::StringRef> uncheckedLabel(llvm::StringRef Check) {
 //===----------------------------------------------------------------------===//
 // Tallies
 //===----------------------------------------------------------------------===//
-
-static void addTo(uint64_t &Into, uint64_t N) {
-  Into = llvm::SaturatingAdd(Into, N);
-}
 
 void ScoreTally::add(uint64_t N, uint64_t P) {
   addTo(Obligations, N);
@@ -139,18 +136,6 @@ constexpr llvm::StringLiteral Unassigned = "(unassigned)";
 constexpr size_t MaxWarnings = 20;
 constexpr size_t MaxExamples = 3;
 
-unsigned rank(Verdict V) {
-  switch (V) {
-  case Verdict::Unsafe:
-  case Verdict::Exported:
-    return 0;
-  case Verdict::Trapped:
-  case Verdict::Discharged:
-    return 2;
-  }
-  llvm_unreachable("unknown Verdict");
-}
-
 class ReportBuilder {
 public:
   ReportBuilder(const UnsafetyScoreResult &R, const UnsafetyScoreConfig &C,
@@ -186,11 +171,11 @@ private:
       Verdict V = getVerdict(By);
       return {V == Verdict::Exported ? Verdict::Unsafe : V, By};
     }
-    std::pair<Verdict, Mechanism> Best = {Verdict::Unsafe, Mechanism::None};
+    // A conditional mechanism discharges or traps.
     for (const ConditionalVerdict &CV : Conditional)
-      if (InForce(CV.By) && rank(CV.getVerdict()) > rank(Best.first))
-        Best = {CV.getVerdict(), CV.By};
-    return Best;
+      if (InForce(CV.By))
+        return {CV.getVerdict(), CV.By};
+    return {Verdict::Unsafe, Mechanism::None};
   }
 
   /// The index of \p Id in R.Entities, if it is named.
@@ -560,7 +545,7 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
       return;
     }
     auto [V, M] = verdict(P.By, P.Conditional, InForce);
-    if (rank(V) == 2) {
+    if (V != Verdict::Unsafe) {
       Row[(toString(V) + ":" + toString(M)).str()].add(
           {P.Count, 0, WeightOf(P.Count)});
       if (M == Mechanism::OwnerInvariant && Ch.Trusts && !F.Excluded)
@@ -601,7 +586,7 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
       auto [V2, M2] = verdict(P.By, P.Conditional, [&](Mechanism X) {
         return X == Cond || InForce(X);
       });
-      if (rank(V2) == 2)
+      if (V2 != Verdict::Unsafe)
         S.Counterfactuals[toString(Cond).str()].add(N, W);
     }
     addTo(S.Penalty, W);

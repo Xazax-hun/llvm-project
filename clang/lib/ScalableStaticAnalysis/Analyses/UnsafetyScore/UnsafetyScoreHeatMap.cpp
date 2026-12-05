@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreHeatMap.h"
+#include "UnsafetyScoreUtils.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreReport.h"
 #include "llvm/ADT/STLExtras.h"
@@ -28,10 +29,6 @@ using namespace ssaf;
 using llvm::json::Array;
 using llvm::json::Object;
 using llvm::json::Value;
-
-static void addTo(uint64_t &Into, uint64_t N) {
-  Into = llvm::SaturatingAdd(Into, N);
-}
 
 void HeatCell::add(llvm::StringRef Category, uint64_t N, uint64_t P) {
   addTo(Penalty, P);
