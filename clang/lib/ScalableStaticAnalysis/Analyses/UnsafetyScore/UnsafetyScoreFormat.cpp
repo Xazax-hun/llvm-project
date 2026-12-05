@@ -22,6 +22,7 @@
 //   c     column           n     ordinal          es    escape
 //   e     expansion        cnt   count            in    into
 //   ne    noescape         nn    nonnull_result   ec    export counts
+//   lv    lifetime vouched
 //
 // The whole-program result uses the same keys for what it shares with
 // summaries (locations, "f", "p", "k", "fw", "lt", "es", "in"), and words
@@ -132,13 +133,16 @@
 //   "if": {"webkit-checked": "trapped", "webkit-ref-counted": "discharged"}
 //
 // mapping each mechanism to the verdict it decides.
-// An argument lists them likewise when its lifetime is omitted.
+// An argument lists them likewise when its lifetime is omitted or
+// "lifetime-safety" (which only decides for a callee the analysis vouches
+// for).
 //
 // An obligation, a call or a definition in a macro has its expansion key
 // (Obligation::Expansion) as its expansion, 16 hexadecimal digits (a
 // string: JSON numbers above 2^53 are not exact everywhere). "visibility"
 // is omitted when "discardable" (the most frequent: inline functions and
-// template instantiations), "virtual" when false, the definition for a
+// template instantiations), "virtual" and lifetime vouched
+// (FunctionDefinition::LifetimeVouched) when false, the definition for a
 // contributor that is not a function with a body. "annotations"
 // (FunctionDefinition::Annotations), omitted when empty, are sorted by kind
 // and parameter, each with "trusted": false and why as "reason" (omitted
@@ -232,6 +236,7 @@ constexpr llvm::StringLiteral Into = "in";
 constexpr llvm::StringLiteral NoEscape = "ne";
 constexpr llvm::StringLiteral NonNullResult = "nn";
 constexpr llvm::StringLiteral ExportCounts = "ec";
+constexpr llvm::StringLiteral LifetimeVouched = "lv";
 } // namespace keys
 
 static void serializeConditional(Object &Obj,
@@ -672,6 +677,8 @@ static Object serialize(const EntitySummary &S,
     serializeExpansion(Def, D->Expansion);
     if (D->Virtual)
       Def["virtual"] = true;
+    if (D->LifetimeVouched)
+      Def[keys::LifetimeVouched] = true;
     Array Annotations;
     for (const CheckedAnnotation &A : D->Annotations)
       Annotations.push_back(serializeAnnotation(A));
@@ -1145,8 +1152,13 @@ readArgument(const llvm::json::Value &V, unsigned Position,
           *Obj, keys::Lifetime,
           {Mechanism::LifetimeSafety, Mechanism::StaticStorage}, A.Lifetime))
     return std::move(Err);
-  if (llvm::Error Err = readConditional(*Obj, A.Lifetime != Mechanism::None,
-                                        keys::Lifetime, A))
+  // What lifetime safety credits only decides for a callee it vouches for:
+  // what conditional mechanisms decide is kept with it.
+  if (llvm::Error Err =
+          readConditional(*Obj,
+                          A.Lifetime != Mechanism::None &&
+                              A.Lifetime != Mechanism::LifetimeSafety,
+                          keys::Lifetime, A))
     return std::move(Err);
   if (llvm::Error Err = readMechanism(*Obj, keys::Escape,
                                       {Mechanism::StaticStorage}, A.Escape))
@@ -1470,6 +1482,12 @@ deserialize(const Object &Data, EntityIdTable &,
       if (!B)
         return makeSawButExpectedError(*Virtual, "a boolean at key 'virtual'");
       D.Virtual = *B;
+    }
+    if (const llvm::json::Value *Vouched = Def->get(keys::LifetimeVouched)) {
+      std::optional<bool> B = Vouched->getAsBoolean();
+      if (!B)
+        return makeSawButExpectedError(*Vouched, "a boolean at key 'lv'");
+      D.LifetimeVouched = *B;
     }
     if (const llvm::json::Value *AnnotationsValue = Def->get("annotations")) {
       const Array *Annotations = AnnotationsValue->getAsArray();

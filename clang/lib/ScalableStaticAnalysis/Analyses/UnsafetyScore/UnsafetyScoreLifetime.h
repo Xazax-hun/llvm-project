@@ -86,9 +86,9 @@ namespace ssaf {
 /// it decides the Lifetime obligations the callee exports for it.
 ///
 /// The function itself vouches for its parameters (Vouches) when the
-/// conditions on the function above hold: then the Lifetime obligations of
-/// what it is given can be exported to its callers as Arguments, decided by
-/// what they pass.
+/// conditions on the function above hold: then what the analysis of its
+/// callers credits of their arguments decides the Lifetime obligations it
+/// exports for them (FunctionDefinition::LifetimeVouched).
 struct LifetimeProofs {
   llvm::DenseSet<const Expr *> Dereferences;
   llvm::DenseSet<const Expr *> Arguments;

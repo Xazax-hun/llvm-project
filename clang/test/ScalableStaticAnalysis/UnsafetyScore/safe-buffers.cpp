@@ -43,7 +43,7 @@ void f(char *d, const char *s, int i) {
 // CHECK:       "ec": [
 // CHECK-NEXT:    {
 // CHECK-NEXT:      "bounds": 1,
-// CHECK-NEXT:      "lifetime-opaque": 1,
+// CHECK-NEXT:      "lifetime": 1,
 // CHECK-NEXT:      "p": 0
 // CHECK:       "o": [
 // CHECK:       "c": 3,

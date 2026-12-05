@@ -629,8 +629,8 @@ enum class ExportKind : uint8_t {
   /// it: the operand is computed from the parameter in another way (loaded
   /// through it, converted from an integer, a union passed by value, say),
   /// or from several parameters or the captures of the lambda
-  /// (Obligation::Params), or, for a Lifetime obligation, the function is a
-  /// coroutine, or it is about a pointer field of a by-value parameter or
+  /// (Obligation::Params), or, for a Lifetime obligation, it is about a
+  /// pointer field of a by-value parameter or
   /// of the object a view's accessor is called on; an Escape
   /// obligation of a level below the outer one of what escapes is always
   /// one. A call is charged it unless it forwards (one of) what it depends
@@ -844,12 +844,15 @@ struct CallArgument {
   unsigned Param;
   /// What decides the Lifetime obligations: LifetimeSafety when the
   /// argument only holds loans of local storage of a caller the analysis
-  /// runs on silently (see UnsafetyScoreLifetime.h); StaticStorage when it
-  /// only points to objects of static storage duration.
+  /// runs on silently (see UnsafetyScoreLifetime.h), which only decides
+  /// them for a callee the analysis vouches for too
+  /// (FunctionDefinition::LifetimeVouched); StaticStorage when it only
+  /// points to objects of static storage duration.
   Mechanism Lifetime = Mechanism::None;
   /// What conditional mechanisms would decide about the Lifetime
   /// obligations, as Obligation::Conditional. Only consulted when
-  /// \c Lifetime is None. They are in force where they are in force for the
+  /// \c Lifetime is None, or LifetimeSafety and the callee is not vouched
+  /// for. They are in force where they are in force for the
   /// file of the call, not of the obligations.
   std::vector<ConditionalVerdict> Conditional = {};
   /// What decides the Escape obligations: StaticStorage when the argument
@@ -1059,6 +1062,15 @@ struct FunctionDefinition {
   /// has a definition (as is that of a function without internal linkage,
   /// which other translation units may call).
   bool Virtual = false;
+  /// Whether the lifetime safety analysis vouches for the function
+  /// (LifetimeProofs::Vouches in UnsafetyScoreLifetime.h): it ran, enabled,
+  /// reporting nothing, on a body without control flow it does not model.
+  /// Only then does what the analysis of a caller proves of an argument
+  /// (CallArgument::Lifetime is LifetimeSafety) decide the Lifetime
+  /// Argument exports for it. The copies of a definition merge with AND, so
+  /// that a function in a header vouches only if every translation unit
+  /// analyzes it.
+  bool LifetimeVouched = false;
   /// The annotations of the definition whose credit depends on a warning
   /// checking them, sorted by key and unique (see Checked annotations in the
   /// file comment). A summary with any is kept even if it has nothing else,
@@ -1080,11 +1092,11 @@ struct FunctionDefinition {
   }
 
   bool operator==(const FunctionDefinition &Other) const {
-    return std::tie(File, Line, Column, Expansion, Vis, Virtual, Annotations,
-                    Elsewhere) == std::tie(Other.File, Other.Line, Other.Column,
-                                           Other.Expansion, Other.Vis,
-                                           Other.Virtual, Other.Annotations,
-                                           Other.Elsewhere);
+    return std::tie(File, Line, Column, Expansion, Vis, Virtual,
+                    LifetimeVouched, Annotations, Elsewhere) ==
+           std::tie(Other.File, Other.Line, Other.Column, Other.Expansion,
+                    Other.Vis, Other.Virtual, Other.LifetimeVouched,
+                    Other.Annotations, Other.Elsewhere);
   }
 };
 
@@ -1309,7 +1321,9 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
 ///  - Two conditional copies keep the mechanisms both carry (conservative: a
 ///    configuration in which each copy is decided by another mechanism counts
 ///    it unsafe); if none is left, unsafe.
-///  - Otherwise, at equal rank, the smaller mechanism (None before Exported).
+///  - Otherwise, at equal rank, the smaller mechanism (None before Exported),
+///    with the conditional mechanisms both carry if it is LifetimeSafety
+///    (CallArgument::Conditional), else none.
 /// \returns how favorable the verdict \p By, \p Conditional is in the order of
 /// mergeVerdict: the worse copy has the lower rank.
 unsigned getMergeRank(Mechanism By,

@@ -20,6 +20,7 @@
               ],
               "c": 6,
               "l": 2,
+              "lv": true,
               "visibility": "external"
             },
             "fs": [

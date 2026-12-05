@@ -389,7 +389,12 @@ void ssaf::mergeVerdict(
     return;
   if (Mine != 1) {
     By = std::min(By, OtherBy);
-    return;
+    // Only a call argument credited by lifetime safety keeps what
+    // conditional mechanisms decide (CallArgument::Conditional).
+    if (By != Mechanism::LifetimeSafety) {
+      Conditional.clear();
+      return;
+    }
   }
   std::vector<ConditionalVerdict> Both;
   for (const ConditionalVerdict &C : Conditional) {
@@ -729,6 +734,9 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
     I.setLocation(L);
     I.Vis = std::max(I.Vis, D.Vis);
     I.Virtual |= D.Virtual;
+    // But the analysis vouches for it only where every copy is analyzed, so
+    // that enabling it in one translation unit only credits nothing more.
+    I.LifetimeVouched &= D.LifetimeVouched;
     // The copies of a definition are the same code: an annotation any of
     // them trusts is trusted.
     std::vector<CheckedAnnotation> Annotations;

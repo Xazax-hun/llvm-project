@@ -28,7 +28,7 @@
 // CHECK:      "entity_id": 0,
 // CHECK:      "ec": [
 // CHECK-NEXT:   {
-// CHECK-NEXT:     "lifetime-opaque": 1,
+// CHECK-NEXT:     "lifetime": 1,
 // CHECK-NEXT:     "p": 0
 // CHECK-NEXT:   }
 // CHECK-NEXT: ],

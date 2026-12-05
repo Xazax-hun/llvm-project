@@ -1221,7 +1221,9 @@ public:
       if (!trustsAnnotation(Out.Obligations[I].By))
         Out.Obligations[I].Trusts.reset();
 
-    exportObligations(*FD, Origins, Proven.Vouches);
+    if (Out.Definition)
+      Out.Definition->LifetimeVouched = Proven.Vouches;
+    exportObligations(*FD, Origins);
     // What WebKit's checkers would decide matters only for what nothing
     // else decides, and is not the callers' (exported): the checkers accept
     // a parameter because they check its callers' arguments.
@@ -3271,12 +3273,9 @@ private:
   /// Exports the caller-only obligations (see isCallerOnly) of \p FD that
   /// nothing decides and whose operand depends on what the callers provide,
   /// per \p Origins. Null obligations, and the other obligations the
-  /// function can check itself, stay in the body. Lifetime obligations are
-  /// only Argument exports if the lifetime safety analysis vouches for
-  /// \p FD's parameters (\p LifetimeVouched, LifetimeProofs::Vouches).
+  /// function can check itself, stay in the body.
   void exportObligations(const FunctionDecl &FD,
-                         const ParameterOrigins &Origins,
-                         bool LifetimeVouched) {
+                         const ParameterOrigins &Origins) {
     auto Export = [&](size_t Index, const ParameterOrigin &Origin) {
       Obligation &O = Out.Obligations[Index];
       assert(isCallerOnly(O.Category) && "exporting what the callee checks");
@@ -3300,11 +3299,11 @@ private:
       // view refers to: a value passed by value (an integer, a union, a
       // struct of pointers) is Opaque. So is what an accessor of a view
       // exports about the object (isViewAccessor). Whether the function may
-      // end what it is given before using it is not looked for: what a call
-      // passes only decides a Lifetime obligation if the analysis vouches
-      // for the function (it is enabled there and reports nothing; a
-      // coroutine, which may use its parameters once the caller's objects
-      // have ended, is not vouched for), which trusts it to see that.
+      // end what it is given before using it is not looked for: the
+      // whole-program step only lets the lifetime safety analysis of a
+      // caller decide a Lifetime obligation if the analysis vouches for the
+      // function (FunctionDefinition::LifetimeVouched), which trusts it to
+      // see that.
       bool Decidable = false;
       if (O.Param && *O.Param == ImplicitObjectParam) {
         Decidable = O.Category != ObligationCategory::Lifetime;
@@ -3312,8 +3311,6 @@ private:
         QualType T = FD.getParamDecl(*O.Param)->getType();
         Decidable = passesAddress(T) || isViewType(T);
       }
-      if (O.Category == ObligationCategory::Lifetime && !LifetimeVouched)
-        Decidable = false;
       O.Export = From.K == ParameterOrigin::Exact && Decidable
                      ? ExportKind::Argument
                      : ExportKind::Opaque;
@@ -3996,13 +3993,19 @@ private:
         CallArgument A{Arg.Param};
         if (isPointerLike(Arg.ParamType)) {
           if (Arg.ParamType->isObjectPointerType() &&
-              pointsToStaticStorage(Arg.Arg))
+              pointsToStaticStorage(Arg.Arg)) {
             A.Lifetime = Mechanism::StaticStorage;
-          else if (Proven && Proven->Arguments.contains(Arg.Arg))
-            A.Lifetime = Mechanism::LifetimeSafety;
-          else if (FD && !Call.EmittedElsewhere &&
-                   Arg.ParamType->isObjectPointerType())
-            SaferCpp.decideArgument(*FD, Call.Call, Arg.Arg, Arg.ParamType, A);
+          } else {
+            if (Proven && Proven->Arguments.contains(Arg.Arg))
+              A.Lifetime = Mechanism::LifetimeSafety;
+            // WebKit's checkers decide even where the callee's analysis does
+            // not vouch for it (FunctionDefinition::LifetimeVouched), which
+            // the lifetime safety credit needs.
+            if (FD && !Call.EmittedElsewhere &&
+                Arg.ParamType->isObjectPointerType())
+              SaferCpp.decideArgument(*FD, Call.Call, Arg.Arg, Arg.ParamType,
+                                      A);
+          }
         } else if (isViewType(Arg.ParamType)) {
           // What a view of static storage views is alive and outlives
           // anything.

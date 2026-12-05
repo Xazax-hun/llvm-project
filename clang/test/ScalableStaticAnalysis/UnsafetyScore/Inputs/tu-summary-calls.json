@@ -90,6 +90,9 @@
                 "n": 1,
                 "t": {
                   "fw": "this",
+                  "if": {
+                    "webkit-checked": "trapped"
+                  },
                   "lt": "lifetime-safety"
                 }
               },
