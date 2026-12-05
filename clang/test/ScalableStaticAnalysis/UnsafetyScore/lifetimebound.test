@@ -11,7 +11,9 @@
 // `lifetimebound` (`as<Foo>(a)->x`) costs what the inline cast does; without
 // the annotation, the export is opaque and charged at the call. The
 // annotations are trusted unchecked, wherever the callee is; the report lists
-// those of the definitions as unchecked.
+// those of the definitions as unchecked. The credit itself is invisible: a
+// helper that lies (returns what does not borrow from the annotated
+// parameter) launders it, and the report only lists the annotation.
 
 // DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t \
 // DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
@@ -116,8 +118,8 @@
 // ONE-NEXT:   discharged:lifetime-safety{{ +}}5  credit 5.000
 // ONE-NEXT:   unsafe{{ +}}2
 // ONE:      Trusted annotations
-// ONE-NEXT:   lifetimebound pickp param 0 at {{.*}}one.cpp:1:6: unchecked
-// ONE-NEXT:   lifetimebound pick param 0 at {{.*}}one.cpp:2:6: unchecked
+// ONE-NEXT:   lifetimebound pickp param 0 (p) at {{.*}}one.cpp:1:6: unchecked
+// ONE-NEXT:   lifetimebound pick param 0 (x) at {{.*}}one.cpp:2:6: unchecked
 // ONE-NEXT:   lifetimebound S::get at {{.*}}one.cpp:6:8: unchecked
 // ONE-NOT:  Untrusted annotations
 
@@ -129,7 +131,8 @@
 // JSON-NEXT:     "kind": "lifetimebound",
 // JSON-NEXT:     "line": 1,
 // JSON-NEXT:     "name": "pickp",
-// JSON-NEXT:     "param": 0
+// JSON-NEXT:     "param": 0,
+// JSON-NEXT:     "param_name": "p"
 // JSON-NEXT:   },
 // JSON:      "credits": {
 // JSON-NOT:  "lifetimebound"
@@ -142,7 +145,7 @@
 // ON-NEXT:    discharged:lifetime-safety{{ +}}1  credit 1.000
 // USE-NOT:  annotations
 // ON:       Trusted annotations
-// ON-NEXT:    lifetimebound pick param 0 at {{.*}}def.cpp:2:6: unchecked
+// ON-NEXT:    lifetimebound pick param 0 (x) at {{.*}}def.cpp:2:6: unchecked
 // ON-NOT:   Untrusted annotations
 
 // FORMS:      Unsafety score: 4.000 points
@@ -150,7 +153,7 @@
 // FORMS:      lifetime                                        0.000  (0 unsafe)
 // FORMS:      null                                            2.000  (2 unsafe)
 // OUTLINED:   Trusted annotations
-// OUTLINED-NEXT: lifetimebound as param 0 at {{.*}}outlined.cpp:2:23: unchecked
+// OUTLINED-NEXT: lifetimebound as param 0 (p) at {{.*}}outlined.cpp:2:23: unchecked
 
 // Without the annotation, what the helper returns is opaque: both
 // dereferences are charged at the call.

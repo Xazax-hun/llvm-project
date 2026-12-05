@@ -113,8 +113,9 @@ public:
   /// \p FD is not trusted, or nothing if it is: "disabled" if Sema does not
   /// run the analysis on \p FD or -Wlifetime-safety-noescape is ignored at
   /// \p FD (where Sema decides to check) or at \p P (where it warns);
-  /// "fired" if the analysis reports \p P. An analysis that does not run
-  /// (no CFG, or too large) is silent. The analysis runs at most once per
+  /// "fired" if the analysis reports \p P; "not analyzed" if it does not run
+  /// (no CFG, or too large), and then \p P is trusted all the same, with
+  /// this reason to show. The analysis runs at most once per
   /// function, for this and findProven, if findProven runs it first. The
   /// warning only sees a parameter escape through a return, into a field, a
   /// global or the object (`this`).
@@ -128,8 +129,9 @@ private:
   ASTContext &Ctx;
   llvm::DenseMap<const FunctionDecl *, LifetimeProofs> Proven;
   /// The parameters the analysis reports escaping despite `noescape`, for
-  /// each function it ran on, or could not run on (none then).
-  llvm::DenseMap<const FunctionDecl *, llvm::DenseSet<const ParmVarDecl *>>
+  /// each function it ran on, or could not run on (nothing then).
+  llvm::DenseMap<const FunctionDecl *,
+                 std::optional<llvm::DenseSet<const ParmVarDecl *>>>
       NoEscapeViolations;
 };
 

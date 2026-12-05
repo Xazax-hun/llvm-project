@@ -257,14 +257,17 @@ private:
       A.Name = displayName(Rec.Function);
       if (CA.Param != ImplicitObjectParam)
         A.Param = CA.Param;
+      A.ParamName = CA.ParamName;
       A.File = F.Rel;
       A.Line = Rec.At.Line;
       A.Column = Rec.At.Column;
       A.Trusted = CA.Trusted;
-      A.Check = CA.Kind == AnnotationKind::LifetimeBound ? "unchecked"
-                : CA.Trusted                             ? "checked"
-                : CA.Reason.empty()                      ? "untrusted"
-                                                         : CA.Reason;
+      if (CA.Kind == AnnotationKind::LifetimeBound)
+        A.Check = "unchecked";
+      else if (CA.Trusted)
+        A.Check = CA.Reason.empty() ? "checked" : "trusted (" + CA.Reason + ")";
+      else
+        A.Check = CA.Reason.empty() ? "untrusted" : CA.Reason;
       List(std::move(A));
     }
     for (const UnsafetyScoreReport::OwnerInvariantCredit &O :
@@ -957,6 +960,8 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
                {"line", A.Line}, {"column", A.Column}, {"check", A.Check}};
     if (A.Param)
       Obj["param"] = *A.Param;
+    if (!A.ParamName.empty())
+      Obj["param_name"] = A.ParamName;
     if (uncheckedLabel(A.Check)) {
       addTo(UncheckedCredit, A.Credit);
       Obj["obligations"] = amount(A.Obligations);
@@ -1336,6 +1341,8 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
       OS << "  " << A.Kind << " " << A.Name;
       if (A.Param)
         OS << " param " << *A.Param;
+      if (!A.ParamName.empty())
+        OS << " (" << A.ParamName << ")";
       OS << " at "
          << (A.File.empty() ? std::string("(unknown)")
                             : A.File + ":" + std::to_string(A.Line) + ":" +

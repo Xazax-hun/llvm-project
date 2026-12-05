@@ -3061,12 +3061,13 @@ int byValue(U u) { return u.i; }
 int anonymous(Tagged t) { return t.i; }
 union V { int i; long l; int get() { return i; } };
 )cpp");
-  // Only loading a member (or a part of it) reads it; storing to one,
-  // binding a reference to it, or a compound assignment costs nothing. A
-  // member of an anonymous union is a union member.
+  // Storing to a member (or a part of it) makes it active; any other access
+  // may read an inactive member: reading it, binding a reference to it, or a
+  // compound assignment. A member of an anonymous union is a union member.
   EXPECT_THAT(obligationsOf("locals"),
               UnorderedElementsAre("bounds@9:10=constant-index", "union@10:10",
-                                   "union@11:10", "union@16:10"));
+                                   "union@11:10", "union@12:14", "union@13:5",
+                                   "union@16:10"));
   // Which member of a union the caller passes is active is up to it.
   EXPECT_THAT(obligationsOf("byPointer"),
               UnorderedElementsAre("null@18:24", "lifetime@18:24=opaque:0",
@@ -3080,6 +3081,45 @@ union V { int i; long l; int get() { return i; } };
   // Which member of the union a member function is called on is active is
   // up to the code naming the object.
   EXPECT_THAT(obligationsOf("get"), ElementsAre("union@22:45=exported:this"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, UnionMembersAreReadByAnyAccess) {
+  extract(R"cpp(
+void *operator new(unsigned long, void *p) noexcept;
+struct T { int a; int b; };
+struct Str { Str(); Str(const Str &); ~Str(); unsigned size() const; };
+union W { int i; float f; T t; Str s; int arr[2]; W() {} ~W() {} };
+W g;
+int helperRead(const int &r);
+void stores(T t) { g.t = t; g.i = 1; g.t.a = 2; g.arr[1] = 3; }
+T copy() { T t = g.t; return t; }
+void assign(T &t) { t = g.t; }
+int binding() { auto [x, y] = g.t; return x; }
+int reference() { const T &r = g.t; return r.a; }
+int *address() { return &g.i; }
+void increment() { g.i++; }
+unsigned method() { return g.s.size(); }
+Str returned() { return g.s; }
+int bitCast() { return __builtin_bit_cast(int, g.f); }
+int helper() { return helperRead(g.i); }
+void construct() { new (&g.s) Str(); }
+)cpp");
+  auto UnionsOf = [&](StringRef Name) {
+    std::vector<std::string> Unions;
+    for (std::string &O : obligationsOf(Name))
+      if (StringRef(O).starts_with("union@"))
+        Unions.push_back(O);
+    return Unions;
+  };
+  // A built-in or trivial assignment stores to a member (or a part of it).
+  EXPECT_THAT(UnionsOf("stores"), IsEmpty());
+  // Copying a member of class type (a trivial copy), binding a reference to
+  // it, taking its address and calling its member functions read it, as
+  // does constructing an object in its storage.
+  for (StringRef Name :
+       {"copy", "assign", "binding", "reference", "address", "increment",
+        "method", "returned", "bitCast", "helper", "construct"})
+    EXPECT_THAT(UnionsOf(Name), testing::SizeIs(1)) << Name;
 }
 
 TEST_F(UnsafetyScoreExtractorTest, PointerToMemberOfUnion) {
