@@ -413,16 +413,8 @@ struct UnsafetyScoreGraphResult final : AnalysisResult {
 
 void mergeBody(ChargedObligation &Into, const ChargedObligation &From) {
   Mechanism IntoBy = Into.By;
-  bool LifetimeBoundConflict = Into.By == Mechanism::LifetimeBound &&
-                               From.By == Mechanism::LifetimeBound &&
-                               Into.Trusts != From.Trusts;
   mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
   Into.Trusts = mergeTrusts(Into.By, IntoBy, Into.Trusts, From.By, From.Trusts);
-  // Copies proven trusting different callees are proven by neither.
-  if (LifetimeBoundConflict) {
-    Into.By = Mechanism::None;
-    Into.Trusts.reset();
-  }
 }
 
 /// Sorts \p Charges by key and merges those with the same key with \p Merge.
@@ -620,13 +612,10 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       if (!Inserted && D < It->second)
         It->second = std::move(D);
     }
-    // Trusting a class or a declaration no summary locates decides nothing;
-    // nor do `lifetimebound` annotations that are not trusted.
+    // Trusting a class or a declaration no summary locates decides nothing.
     auto Untrusted = [&](const Obligation &O) {
       if (!O.Trusts)
         return false;
-      if (O.By == Mechanism::LifetimeBound)
-        return !TrustsLifetimeBound(*O.Trusts);
       return O.By == Mechanism::OwnerInvariant
                  ? !OwnerClasses.contains(*O.Trusts)
                  : !R.Trusted.count(*O.Trusts);
@@ -1022,20 +1011,10 @@ void Charger::run(UnsafetyScoreResult &Out) {
   // The declarations trusted unchecked have no summary of their own, unless
   // they are contributors too (a global variable holding a pointer to a
   // function); those trusting them name and locate them.
-  // So do the callees outside the link unit whose `lifetimebound` charges
-  // trust.
   llvm::DenseSet<EntityId> TrustedUnchecked;
-  for (const ChargedObligation &C : Charges) {
-    if (!C.Trusts)
-      continue;
-    if (C.By == Mechanism::UncheckedAnnotation)
+  for (const ChargedObligation &C : Charges)
+    if (C.Trusts && C.By == Mechanism::UncheckedAnnotation)
       TrustedUnchecked.insert(*C.Trusts);
-    if (C.By == Mechanism::LifetimeBound) {
-      auto It = FunctionIndex.find(*C.Trusts);
-      if (It == FunctionIndex.end() || !Graph.Functions[It->second].Definition)
-        TrustedUnchecked.insert(*C.Trusts);
-    }
-  }
   for (EntityId Id : Referred) {
     std::optional<ChargedEntity> E;
     if (auto It = FunctionIndex.find(Id); It != FunctionIndex.end()) {

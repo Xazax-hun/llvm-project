@@ -44,10 +44,11 @@ void f(char *d, const char *s, int i) {
 // CHECK-NEXT:  "column": 3,
 // CHECK-NEXT:  "line": 30
 // CHECK:       "category": "null",
-// CHECK:       "categories": [
-// CHECK-NEXT:    "lifetime",
-// CHECK-NEXT:    "bounds"
-// CHECK-NEXT:  ],
+// CHECK:       "category": "lifetime",
+// CHECK-NEXT:  "column": 6,
+// CHECK-NEXT:  "export": "opaque",
+// CHECK-NEXT:  "line": 31
+// CHECK:       "category": "bounds",
 // CHECK-NEXT:  "column": 6,
 // CHECK-NEXT:  "line": 31
 // CHECK:       "category": "bounds",

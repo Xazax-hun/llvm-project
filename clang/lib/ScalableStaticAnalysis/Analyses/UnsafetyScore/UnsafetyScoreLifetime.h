@@ -52,42 +52,47 @@ namespace ssaf {
 ///    goto`, no call to a `returns_twice` function such as `setjmp`, and it
 ///    is not a coroutine;
 ///  - the analysis reports no dangling or invalidated borrow anywhere in the
-///    function. Any such warning withdraws every lifetime credit of the
-///    function, which is simpler than finding what it is about and rewards
-///    fixing it;
+///    function. Any such report withdraws every lifetime credit of the
+///    function, even if its warning is ignored (as the invalidation warnings
+///    are unless enabled on their own): that is simpler than finding what it
+///    is about, and rewards fixing it;
 ///  - the origin of the pointer (or of what the view views) where the
 ///    dereference evaluates it holds at least one loan, and every loan it
 ///    holds is of storage the analysis models the end of: a variable of the
 ///    function's own automatic storage (or a part of it, or what an owner of
-///    it owns), a temporary, or a variable of static storage, which does not
-///    end.
+///    it owns), a temporary, or a variable of static storage (or an element
+///    of one that is an array), which does not end. What an owner of static
+///    storage owns is not: any call may change it;
+///  - every value that flows into that origin, directly or through other
+///    origins (anywhere in the function, not only on the paths reaching the
+///    dereference), holds a loan where it flows, or is a null pointer
+///    constant. A value the analysis does not model (the result of an
+///    unannotated call, a load through another pointer) holds none, so a
+///    pointer that may hold one next to the loans of locals is not credited.
 ///
-/// The analysis' loan sets are may-sets over what it models: a value it does
-/// not model (the result of an unannotated call, a load through another
-/// pointer) contributes no loan. A pointer holding no loan is therefore not
-/// credited, but one that holds some loans and also a value the analysis
-/// does not model may be. Nor does the analysis see every way an object may
-/// be ended or changed behind its back (through aliases it does not follow).
-/// The score accepts both: it is an estimate that trends the right way.
+/// The analysis does not see every way an object may be ended or changed
+/// behind its back (through aliases it does not follow, by a call given it
+/// by reference or a lambda capturing it). The score accepts that: it is an
+/// estimate that trends the right way.
 ///
 /// The analysis propagates the loans of the arguments of a call for
 /// `lifetimebound` parameters (or of its object, for a method declared
 /// `lifetimebound`, including clang's inference for the standard library)
 /// into its result, so what such a call returns is credited when those
-/// arguments are. A dereference of the result of such a call itself names
-/// the callee (LifetimeProofs::Trusting), so the whole-program step trusts it
-/// only if the analysis checks its annotations (checkLifetimeBound) where it
-/// is defined. A dereference of a variable holding such a result is credited
-/// without naming the callee.
+/// arguments are, relying on nothing the score records: what the callee
+/// declares is trusted as the analysis trusts it.
 ///
 /// An argument of a call is credited likewise, where the call evaluates it:
 /// it decides the Lifetime obligations the callee exports for it.
+///
+/// The function itself vouches for its parameters (Vouches) when the
+/// conditions on the function above hold: then the Lifetime obligations of
+/// what it is given can be exported to its callers as Arguments, decided by
+/// what they pass.
 struct LifetimeProofs {
   llvm::DenseSet<const Expr *> Dereferences;
   llvm::DenseSet<const Expr *> Arguments;
-  /// For each credited dereference of the result of a call whose callee
-  /// takes the result to borrow from `lifetimebound` arguments, that callee.
-  llvm::DenseMap<const Expr *, const FunctionDecl *> Trusting;
+  bool Vouches = false;
 };
 
 class LifetimeSafetyModel {
@@ -96,12 +101,13 @@ public:
 
   /// \returns the dereferences among \p Sites (each a site and the pointer,
   /// or view, it dereferences) in the body of \p FD whose Lifetime
-  /// obligation is credited, and the arguments among \p Arguments (each a
-  /// call or construction and an argument of it) that are. The analysis runs
-  /// at most once per function, and not at all if Sema does not run it.
-  const LifetimeProofs &
-  findProven(const FunctionDecl &FD, const DereferenceSites &Sites,
-             llvm::ArrayRef<std::pair<const Expr *, const Expr *>> Arguments);
+  /// obligation is credited, the arguments of calls among \p Arguments that
+  /// are, and whether \p FD vouches for its parameters (none if there are
+  /// neither sites nor arguments). The analysis runs at most once per
+  /// function, and not at all if Sema does not run it.
+  const LifetimeProofs &findProven(const FunctionDecl &FD,
+                                   const DereferenceSites &Sites,
+                                   llvm::ArrayRef<const Expr *> Arguments);
 
   /// \returns how -Wlifetime-safety-noescape checks the parameter \p P of
   /// the definition \p FD declared `noescape`, as Sema runs the analysis:

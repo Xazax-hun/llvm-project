@@ -130,14 +130,12 @@
 // function the call names, or "callee-unknown" ("unchecked (callee
 // unknown)") for what holds the pointer to a function or block called (see
 // ChargedEntity::TrustedAt): for each declaration trusted and
-// kind ("noescape", "nonnull", "lifetimebound"), how many obligations outside
-// excluded files it discharges and what they would cost ("nonnull": one per
-// call whose result it declares non-null). The `lifetimebound`
-// annotations of a function the link unit defines are listed together, as
-// kind "lifetimebound" without a parameter, at the first, trusted if all are
-// checked (the worst check otherwise), with what they discharge
-// (Mechanism::LifetimeBound; what an Argument export relying on them lets a
-// call decide is credited to what decides it at the call).
+// kind ("noescape", "nonnull"), how many obligations outside excluded files
+// it discharges and what they would cost ("nonnull": one per call whose
+// result it declares non-null). The `lifetimebound` annotations of a
+// function the link unit defines are listed as `noescape` ones are: what an
+// Argument export relying on them lets a call decide is credited to what
+// decides it at the call.
 //
 // Allowlist entries match the readable names the summaries record for
 // entities (UnsafetyScoreEntitySummary::ReadableName): qualified names
@@ -517,15 +515,15 @@ struct UnsafetyScoreReport {
     /// "noescape", "nonnull" (`_Nonnull` or `returns_nonnull` on the result
     /// of a function outside the link unit, or of the type of a pointer to a
     /// function or block; one obligation per call relying on it),
-    /// "lifetimebound" (those of a function, together), or "owner" for an
-    /// owner class.
+    /// "lifetimebound", or "owner" for an owner class.
     std::string Kind;
     /// The readable name of the function (with its file if it has internal
     /// linkage), of the owner class, or of the declaration outside the link
     /// unit trusted (a function, or what holds a pointer to a function).
     std::string Name;
-    /// The parameter annotated, if any (not for a declaration outside the
-    /// link unit, whose parameters are credited together).
+    /// The parameter annotated, if any (not the implicit object parameter,
+    /// nor for a declaration outside the link unit, whose parameters are
+    /// credited together).
     std::optional<unsigned> Param;
     /// Where it is declared (relative to the root).
     std::string File;
@@ -538,9 +536,8 @@ struct UnsafetyScoreReport {
     /// "outside-link-unit" (a function the link unit does not define) or
     /// "callee-unknown" (the type of a pointer to a function or block).
     std::string Check;
-    /// For an annotation outside the link unit, or the `lifetimebound`
-    /// annotations of a function: the obligations outside excluded files it
-    /// discharges, and what they would cost otherwise.
+    /// For an annotation outside the link unit: the obligations outside
+    /// excluded files it discharges, and what they would cost otherwise.
     uint64_t Obligations = 0;
     uint64_t Credit = 0;
   };

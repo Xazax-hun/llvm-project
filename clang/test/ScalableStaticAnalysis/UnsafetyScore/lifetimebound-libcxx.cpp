@@ -1,9 +1,16 @@
-// The `lifetimebound` annotations of libc++ (`_LIBCPP_LIFETIMEBOUND`) are
-// system code: trusted unchecked, and listed. `v.data()` and `s.c_str()`
-// borrow from the local container, so dereferencing what they return is
-// credited; through a variable holding it, without relying on the callee.
-// The analysis reports the use after `push_back` invalidates it. `v[0]`
-// returns a reference, whose read is no dereference.
+// The `lifetimebound` annotations of libc++ (`_LIBCPP_LIFETIMEBOUND`, and
+// what clang infers for the standard library) are system code, trusted as
+// the lifetime safety analysis trusts them. `v.data()` and `s.c_str()` borrow
+// from the local container, so dereferencing what they return is credited,
+// directly or through a variable holding it. The analysis sees `push_back`
+// invalidate what `v.data()` returned, even without
+// -Wlifetime-safety-experimental-invalidation: the report withdraws the
+// credit of the function although nothing is warned about. `v[0]` returns a
+// reference, whose read is no dereference.
+//
+// What a static container owns is not storage that does not end: any call
+// (`touch()`) may change it. A view that may also hold what an unannotated
+// call returns is not credited.
 
 // REQUIRES: system-darwin
 
@@ -18,15 +25,22 @@
 // RUN:   --format=text -o %t/report.txt
 // RUN: FileCheck %s --input-file=%t/report.txt
 
-// CHECK:      lifetime                                        1.000  (1 unsafe)
-// CHECK-NEXT:   discharged:lifetime-safety{{ +}}1  credit 1.000
-// CHECK-NEXT:   discharged:lifetimebound{{ +}}3  credit 3.000
-// CHECK-NEXT:   unsafe{{ +}}1
-// CHECK:      Trusted annotations
-// CHECK-NEXT:   lifetimebound std::vector::data at {{.*}}: unchecked (outside the link unit), 1.000 points (1 obligation)
-// CHECK-NEXT:   lifetimebound std::basic_string::c_str at {{.*}}: unchecked (outside the link unit), 2.000 points (2 obligations)
+// CHECK:      lifetime                                        5.000  (5 unsafe)
+// CHECK-NEXT:   discharged:lifetime-safety{{ +}}5  credit 5.000
+// CHECK-NEXT:   unsafe{{ +}}5
+// CHECK-NOT:  annotations
+
+// The credited ones: in data, dataCopied, cstr, cstrDeref and localView.
+// RUN: clang-ssaf-format --encoding --pretty %t/tu.json -o %t/tu.pretty.json
+// RUN: FileCheck %s --check-prefix=TU --input-file=%t/tu.pretty.json
+// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 47,{{[[:space:]]+}}"line": 47{{$}}
+// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 72,{{[[:space:]]+}}"line": 48{{$}}
+// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 55,{{[[:space:]]+}}"line": 55{{$}}
+// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 49,{{[[:space:]]+}}"line": 56{{$}}
+// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 14,{{[[:space:]]+}}"line": 79{{$}}
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 int index() { std::vector<int> v{1, 2}; return v[0]; }
@@ -40,3 +54,27 @@ int invalidated() {
 }
 char cstr() { std::string s = "hi"; return s.c_str()[0]; }
 char cstrDeref() { std::string s = "hi"; return *s.c_str(); }
+
+std::vector<int> gv;
+std::string gs;
+void touch();
+int globalVector() { int *p = &gv[0]; touch(); return *p; }
+char globalString() { const char *p = gs.c_str(); touch(); return *p; }
+int staticVector() {
+  static std::vector<int> sv{1};
+  int *p = sv.data();
+  touch();
+  return *p;
+}
+
+std::string_view make();
+char mixedView(bool c) {
+  std::string loc = "a";
+  std::string_view sv = c ? std::string_view(loc) : make();
+  return sv[0];
+}
+char localView() {
+  std::string loc = "a";
+  std::string_view sv = loc;
+  return sv[0];
+}

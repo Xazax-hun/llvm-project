@@ -34,6 +34,7 @@
 // CHECK-NEXT: "line": 1
 // CHECK:      "category": "lifetime",
 // CHECK-NEXT: "column": 41,
+// CHECK-NEXT: "export": "opaque",
 // CHECK-NEXT: "line": 1
 // CHECK:      "entity_id": 1,
 // CHECK-NEXT: "entity_summary": {

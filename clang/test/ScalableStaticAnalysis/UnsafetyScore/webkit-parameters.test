@@ -5,7 +5,7 @@
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
-// RUN: %clang_cc1 -fsyntax-only -std=c++20 -I %t/src \
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -Wlifetime-safety -I %t/src \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
 // RUN:   %t/src/callee.cpp --ssaf-compilation-unit-id=callee \
 // RUN:   --ssaf-tu-summary-file=%t/callee.summary.json
@@ -31,7 +31,8 @@
 // RUN: FileCheck %s --check-prefix=PLAIN --input-file=%t/plain.txt
 
 // The dereference of the parameter is exported (as an argument export, the
-// default), whatever the checkers do.
+// default, as the lifetime safety analysis vouches for the callee), whatever
+// the checkers do.
 // CALLEE: "by": "exported",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 29,{{[[:space:]]+}}"line": 2,{{[[:space:]]+}}"param": 0{{$}}
 
 // With the checkers in force but in unchecked.cpp, the argument of the call

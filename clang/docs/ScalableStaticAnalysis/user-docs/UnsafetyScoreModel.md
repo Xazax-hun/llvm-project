@@ -166,7 +166,6 @@ give the conditions.
 | `known-non-null` | discharged | null |
 | `constant-index` | discharged | bounds |
 | `lifetime-safety` | discharged | lifetime |
-| `lifetimebound` | discharged | lifetime (dereferences) |
 | `static-storage` | discharged | lifetime and escape (outer level) |
 | `own-storage` | discharged | `into` exports |
 | `owner-invariant` | discharged | null and lifetime |
@@ -221,11 +220,6 @@ give the conditions.
 - `lifetime-safety`: the lifetime safety analysis vouches for the pointer
   (or the view). See [Lifetime safety](#lifetime-safety). If the warning is
   disabled, this mechanism gives no credit.
-- `lifetimebound`: as `lifetime-safety`, where the pointer is the result of
-  a call whose `lifetimebound` parameters, or object, the analysis takes it
-  to borrow from (see [Lifetimebound](#lifetimebound)). The callee's
-  annotations must be trusted, and the report lists the callee with its
-  credit.
 - `static-storage`: the pointer only points to static storage, or is null;
   or the view, passed to a call, views only static storage (a string literal,
   a global array).
@@ -290,20 +284,35 @@ annotations it needs. A dereference (or an access through a
   a `returns_twice` function such as `setjmp`, and is not a coroutine: the
   CFG does not model their control flow;
 - the analysis reports no dangling or invalidated borrow anywhere in the
-  function: one warning withdraws every lifetime credit of the function;
+  function: one report withdraws every lifetime credit of the function, even
+  where its warning is disabled (the invalidation warnings, for example,
+  unless enabled on their own);
 - the pointer, where the dereference evaluates it, holds at least one loan,
   and every loan it holds is of a local variable of the function (or part of
-  one, or what it owns), a temporary, or a variable of static storage.
+  one, or what it owns), a temporary, or a variable of static storage (or an
+  element of a static array). What a static owner owns (`&gv[0]` of a global
+  `std::vector`, `gs.c_str()`) is not: any call may change it;
+- every value flowing into the pointer, directly or through other variables
+  and expressions, holds a loan where it flows, or is a null pointer
+  constant. A value the analysis does not model (what an unannotated call
+  returns, a load through another pointer) holds none, so
+  `int *p = c ? &x : unknown();` is not credited, nor is a pointer assigned
+  such a value anywhere in the function, before or after the dereference.
 
 A call argument is credited the same way where the call evaluates it, which
-decides the Lifetime obligations the callee exports for it.
+decides the Lifetime obligations the callee exports for it. A function's own
+Lifetime obligations on what it is given are only `argument` exports, decided
+at its calls, if the same conditions on the function hold (the analysis runs
+there, its warning is enabled, and it reports nothing); otherwise they are
+`opaque` exports, charged at the calls.
 
-The analysis only tracks what it models: a value it does not model (what an
-unannotated call returns, a load through another pointer) adds no loan, so
-`int *p = c ? &x : unknown();` is credited, and so is a pointer an alias
-the analysis does not follow changes. Nor does the score look for what may
-end an object behind the analysis' back (a call given it, a union member
-written). These are accepted: the estimate trends the right way.
+The score does not look for what may end or change an object behind the
+analysis' back (an alias it does not follow, a call given the object by
+reference, a lambda capturing it, a union member written). This is accepted:
+the estimate trends the right way.
+
+`lifetimebound` is credited as the analysis uses it (see
+[Lifetimebound](#lifetimebound)).
 
 ### Weights and penalty
 
@@ -574,8 +583,9 @@ Baselines compare roots by kind and path.
     definition (its body fallback, or its body if a checked `noescape` keeps
     them there).
 - **`lifetimebound`.** Credited as described in
-  [Lifetimebound](#lifetimebound): checked on definitions in the link unit,
-  trusted unchecked outside it.
+  [Lifetimebound](#lifetimebound): trusted as the lifetime safety analysis
+  trusts it for dereferences; checked on definitions in the link unit, and
+  trusted unchecked outside it, for `argument` exports.
 - **No credit.** `lifetime_capture_by` is read only on system functions, where
   it adds escapes; on a function outside the link unit it would ask nothing
   more of the caller than the Escape obligations an unresolved call already
@@ -594,16 +604,14 @@ declared `lifetimebound`, including libc++'s `_LIBCPP_LIFETIMEBOUND` and what
 clang infers for the standard library) into the call's result, so the result
 holds the loans of those arguments. Then:
 
-- A dereference of the result (`*pickp(&x)`, `*v.data()`, `s.c_str()[0]`)
-  is credited `lifetimebound` when those loans are of local storage (see
-  [Lifetime safety](#lifetime-safety)), relying on the callee's
-  annotations: the report lists the callee with the credit. The analysis
-  warns when the storage has ended (`r = pickp(&x)` in a scope that ends
-  before `*r`), or a container invalidates what it returned, and then the
-  function gets no credit. A dereference of a variable holding the result
-  (`int *q = pickp(&x); *q`) is credited `lifetime-safety`, as any other
-  pointer holding local loans: it is not listed with the callee, whose
-  annotations it relies on all the same.
+- A dereference of the result (`*pickp(&x)`, `*v.data()`, `s.c_str()[0]`),
+  or of a variable holding it (`int *q = pickp(&x); *q`), is credited
+  `lifetime-safety` when those loans are of local storage (see
+  [Lifetime safety](#lifetime-safety)), as any other pointer holding local
+  loans: the callee's annotations are trusted as the analysis trusts them,
+  whether or not they are checked. The analysis warns when the storage has
+  ended (`r = pickp(&x)` in a scope that ends before `*r`), or a container
+  invalidates what it returned, and then the function gets no credit.
 - A call that returns such an argument, which is exactly a parameter of the
   caller, is an `argument` export of that parameter. So a cast helper
   `template <class T> T *as(void *p [[clang::lifetimebound]])` costs what the
@@ -612,7 +620,7 @@ holds the loans of those arguments. Then:
   is `opaque` and charged at that call. Annotating such helpers gives the
   credit.
 
-Whether the annotations are trusted:
+Whether the annotations are trusted for such an export:
 
 - For a function the link unit defines: only if they are checked on its
   definition. No warning checks that the result borrows only from the
@@ -634,13 +642,12 @@ Whether the annotations are trusted:
   (libc++): trusted unchecked, as other
   [annotations outside the link unit](#annotations).
 
-The report lists each annotated function once (kind `lifetimebound`, at its
-first annotation): trusted (`checked`, or `unchecked (outside the link unit)`)
-with the obligations its annotations discharge, or untrusted with why
-(`disabled`, `fired`, `not-analyzed`). An untrusted dereference is unsafe,
-and an untrusted `argument` export is `opaque`. The credit of an `argument` export
-that the callers decide is reported where it is decided (`lifetime-safety`
-at the call), not with the annotation.
+An untrusted `argument` export is `opaque`. The report lists each
+`lifetimebound` annotation of a definition in the link unit, as it lists
+`noescape` ones: trusted (`checked`) or untrusted with why (`disabled`,
+`fired`, `not-analyzed`). The credit of an `argument` export that the
+callers decide is reported where it is decided (`lifetime-safety` at the
+call), not with the annotation.
 
 ### Views
 
@@ -676,9 +683,9 @@ The Lifetime obligation is decided as for a pointer dereference:
   where the access uses it is local storage (see
   [Lifetime safety](#lifetime-safety)). For a range-based `for`, that is
   where the loop reads the view.
-- `lifetimebound`: the view is what a call returns for `lifetimebound`
-  arguments, as a `std::string_view` converted from a `std::string`
-  (libc++'s conversion is `lifetimebound`), or what `begin()` returns.
+  That includes a view a call returns for `lifetimebound` arguments, as a
+  `std::string_view` converted from a `std::string` (libc++'s conversion is
+  `lifetimebound`), or what `begin()` returns.
 - exported: a view parameter (passed by value) that is only copied or given
   to const member functions is the parameter's, as a pointer parameter is: an
   `argument` export. So is a library view constructed from a pointer
@@ -901,7 +908,7 @@ baseline, which lists the configuration sections that changed (see
 | Weights lowered | The changed section `weights` |
 | Owner annotations added | "Owner invariants (trusted)", "Trusted annotations" |
 | `noescape` annotations | "Trusted annotations" or "Untrusted annotations (credit withdrawn)" |
-| `lifetimebound` annotations | "Trusted annotations" as `checked` or `unchecked (outside the link unit)` with their credit, or "Untrusted annotations (credit withdrawn)"; the `lifetimebound` credit in JSON |
+| `lifetimebound` annotations | "Trusted annotations" or "Untrusted annotations (credit withdrawn)" |
 | `noescape` on declarations outside the link unit (undefined functions, function pointer types) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit; the `unchecked_annotation` credit in JSON |
 | System roots | The `system roots` line, warnings |
 | Analysis version | "the analysis changed (version N)", a warning |
@@ -976,10 +983,12 @@ Notes:
 - **Views**: a const member function of a view of the project is trusted not
   to change the view unless the class has a mutable field.
 - **Lifetime safety** is trusted (see [Lifetime safety](#lifetime-safety)):
-  a pointer holding local loans next to a value the analysis does not model,
-  an alias it does not follow, or an operation ending an object it does not
-  see is credited; and a helper's Lifetime exports are decided at its calls
-  whatever the helper does to what it is given.
+  an alias it does not follow, or an operation ending or changing an object
+  it does not see (a call given a local container by reference, a lambda
+  capturing it) is credited; a helper the analysis vouches for has its
+  Lifetime exports decided at its calls whatever it does to what it is given
+  that the analysis does not see (an explicit destructor call); and
+  `lifetimebound` is trusted for dereferences whether or not it is checked.
 - **Objective-C**: message sends are not calls, methods export nothing, values
   read through Objective-C method parameters are not trusted non-null,
   Objective-C object pointer casts are not Cast obligations, and an
@@ -1002,7 +1011,8 @@ Notes:
   `emplace` may be missed.
 - **Trusted without a check**: owner classes, annotations of code outside the
   link unit (`noescape` of undefined functions and of function and block
-  pointer types, and `lifetimebound` of undefined and system functions),
+  pointer types, `lifetimebound` of undefined and system functions, and any
+  `lifetimebound` for dereferences),
   `_Nonnull`, `nonnull` and `returns_nonnull` declarations, WebKit
   conditional mechanisms (they assume the checker run is clean outside the
   expectations files, and that what the checkers accept is alive), trapping

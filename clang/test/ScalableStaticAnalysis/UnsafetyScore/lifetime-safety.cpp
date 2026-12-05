@@ -18,10 +18,10 @@
 // RUN: clang-ssaf-format --encoding --pretty %t/plain.json -o %t/plain.pretty.json
 // RUN: FileCheck %s --check-prefixes=CHECK,PLAIN --input-file=%t/plain.pretty.json
 // RUN: not grep '"by": "lifetime-safety"' %t/plain.pretty.json
-// Only the two dereferences checked below are discharged.
+// Only the three dereferences checked below are discharged.
 // RUN: grep -c '"by": "lifetime-safety"' %t/warned.pretty.json \
 // RUN:   | FileCheck %s --check-prefix=COUNT
-// COUNT: 2
+// COUNT: 3
 
 int *unknown();
 extern int *gp;
@@ -72,6 +72,8 @@ int caught() {
 }
 
 int inArray() { int a[2] = {}; int *p = a; p++; return *p; }
+// Static storage does not end.
+int staticLoan() { static int s = 0; int *p = &s; return *p; }
 
 // The obligations are matched whole: a discharged one has a "by" key before
 // its "category"; one that is not has none.
@@ -81,6 +83,8 @@ int inArray() { int a[2] = {}; int *p = a; p++; return *p; }
 // PLAIN-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"line": 34{{$}}
 // WARNED-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 56,{{[[:space:]]+}}"line": 74{{$}}
 // PLAIN-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 56,{{[[:space:]]+}}"line": 74{{$}}
+// WARNED-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 58,{{[[:space:]]+}}"line": 76{{$}}
+// PLAIN-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 58,{{[[:space:]]+}}"line": 76{{$}}
 
 // CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"line": 48{{$}}
 // CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 15,{{[[:space:]]+}}"line": 48{{$}}
