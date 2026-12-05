@@ -67,7 +67,12 @@
                   {
                     "escape": "static-storage",
                     "forwards": 1,
-                    "lifetime": "lifetime-safety"
+                    "lifetime": "lifetime-safety",
+                    "noescape": {
+                      "@": 0
+                    },
+                    "opaque": true,
+                    "unknown": "pointer"
                   },
                   {
                     "if": {
@@ -85,20 +90,6 @@
                   "@": 0
                 },
                 "column": 3,
-                "if_unresolved": [
-                  {
-                    "category": "lifetime",
-                    "column": 5,
-                    "line": 3
-                  },
-                  {
-                    "by": "exported",
-                    "category": "escape",
-                    "column": 5,
-                    "line": 3,
-                    "param": 0
-                  }
-                ],
                 "line": 6,
                 "ordinal": 1,
                 "this": {
@@ -115,9 +106,17 @@
                 "line": 7
               },
               {
+                "args": [
+                  {
+                    "unknown": "pointer"
+                  }
+                ],
                 "column": 4,
                 "kind": "indirect",
-                "line": 8
+                "line": 8,
+                "this": {
+                  "unknown": "reference"
+                }
               }
             ],
             "files": [

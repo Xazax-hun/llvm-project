@@ -1,0 +1,64 @@
+// A value only computed from a parameter (a field of it, what it points to)
+// passed to a callee that is not known costs the callers of a helper what
+// the call inline costs: the helper exports it opaquely, to each of its
+// calls.
+
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %{extract} %t/inline.cpp --ssaf-compilation-unit-id=inline \
+// RUN:   --ssaf-tu-summary-file=%t/inline.summary.json
+// RUN: %{extract} %t/helper.cpp --ssaf-compilation-unit-id=helper \
+// RUN:   --ssaf-tu-summary-file=%t/helper.summary.json
+// RUN: clang-ssaf-linker %t/inline.summary.json -o %t/inline.lu.json
+// RUN: clang-ssaf-linker %t/helper.summary.json -o %t/helper.lu.json
+// RUN: clang-ssaf-analyzer %t/inline.lu.json -o %t/inline.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-analyzer %t/helper.lu.json -o %t/helper.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/inline.wpa.json --config %t/config.yaml \
+// RUN:   --format=text -o %t/inline.txt
+// RUN: clang-ssaf-unsafety-report %t/helper.wpa.json --config %t/config.yaml \
+// RUN:   --format=text -o %t/helper.txt
+// RUN: FileCheck %s --check-prefix=SAME --input-file=%t/inline.txt
+// RUN: FileCheck %s --check-prefix=SAME --input-file=%t/helper.txt
+
+// Each of the three calls of `ext` (inline, or through the helper) costs a
+// Lifetime, a Bounds and an Escape obligation; passing a string literal
+// costs only its Bounds obligation.
+// SAME:      Unsafety score: 10.000 points
+// SAME:      by category (penalty, and obligations by outcome):
+// SAME-NEXT:   bounds                                          4.000  (4 unsafe)
+// SAME-NEXT:     unsafe                                  4
+// SAME-NEXT:   escape                                          3.000  (3 unsafe)
+// SAME-NEXT:     discharged:static-storage               1  credit 1.000
+// SAME-NEXT:     unsafe                                  3
+// SAME-NEXT:   lifetime                                        3.000  (3 unsafe)
+// SAME-NEXT:     discharged:static-storage               1  credit 1.000
+// SAME-NEXT:     unsafe                                  3
+// SAME-NEXT: by origin:
+
+//--- decls.h
+struct S { int *p; int *q; };
+void ext(const void *);
+void lit();
+
+//--- inline.cpp
+#include "decls.h"
+void one() { int a, b; S s{&a, &b}; ext(s.p); }
+void two() { int a, b; S s{&a, &b}; ext(s.p); }
+void three() { int a, b; S s{&a, &b}; ext(s.p); }
+void lit() { ext("literal"); }
+
+//--- helper.cpp
+#include "decls.h"
+static void field(S s) { ext(s.p); }
+void one() { int a, b; field(S{&a, &b}); }
+void two() { int a, b; field(S{&a, &b}); }
+void three() { int a, b; field(S{&a, &b}); }
+void lit() { ext("literal"); }
+
+//--- config.yaml
+version: 1

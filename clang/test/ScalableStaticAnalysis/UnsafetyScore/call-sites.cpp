@@ -93,28 +93,28 @@ int use(int *q) {
 // known here (whether it is null decides nothing the callee exports), and
 // with its own parameter, to which the obligations are forwarded (the
 // argument of the first parameter, "param" 0, omits it). tu2 does
-// not define `deref`: it also records what `deref` may do with its argument
-// if the link unit did not define it either (it does: tu1): the lifetime,
-// bounds and escape of its argument's one level, an entry without categories.
+// not define `deref`: it also records what its argument passes, a pointer,
+// for the whole-program step to charge if the link unit did not define it
+// either (it does: tu1).
 // LU:      "name": "other",
 // LU:      "calls": [
 // LU-NEXT:   {
+// LU-NEXT:     "args": [
+// LU-NEXT:       {
+// LU-NEXT:         "unknown": "pointer"
+// LU-NEXT:       }
+// LU-NEXT:     ],
 // LU-NEXT:     "callee": {
 // LU-NEXT:       "@": [[DEREF]]
 // LU-NEXT:     },
 // LU-NEXT:     "column": 10,
-// LU-NEXT:     "if_unresolved": [
-// LU-NEXT:       {
-// LU-NEXT:         "column": 16,
-// LU-NEXT:         "line": 7
-// LU-NEXT:       }
-// LU-NEXT:     ],
 // LU-NEXT:     "line": 7
 // LU-NEXT:   },
 // LU-NEXT:   {
 // LU-NEXT:     "args": [
 // LU-NEXT:       {
-// LU-NEXT:         "forwards": 0
+// LU-NEXT:         "forwards": 0,
+// LU-NEXT:         "unknown": "pointer"
 // LU-NEXT:       }
 // LU-NEXT:     ],
 // LU-NEXT:     "callee": {

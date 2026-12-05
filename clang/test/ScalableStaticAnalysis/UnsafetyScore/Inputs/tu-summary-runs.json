@@ -11,29 +11,6 @@
                   "@": 0
                 },
                 "column": 3,
-                "if_unresolved": [
-                  {
-                    "category": "escape",
-                    "column": 5,
-                    "line": 9,
-                    "ordinal": 1
-                  },
-                  {
-                    "category": "lifetime",
-                    "column": 5,
-                    "line": 9
-                  },
-                  {
-                    "category": "escape",
-                    "column": 5,
-                    "line": 9
-                  },
-                  {
-                    "category": "null",
-                    "column": 3,
-                    "line": 9
-                  }
-                ],
                 "line": 9
               }
             ],

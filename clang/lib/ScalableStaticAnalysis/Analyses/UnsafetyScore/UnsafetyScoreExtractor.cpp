@@ -893,11 +893,6 @@ const Expr *getArgumentValue(const Expr *Arg) {
   return Arg;
 }
 
-/// The most levels of indirection counted for one value, and the deepest
-/// nesting of pointers and references followed to count them.
-constexpr unsigned MaxIndirectionLevels = 64;
-constexpr unsigned MaxIndirectionDepth = 8;
-
 /// \returns whether an object of class \p RD owns what it points to, which
 /// lives as long as it does: an owner (`[[gsl::Owner]]`, as the standard
 /// containers and strings are), or a standard smart pointer.
@@ -923,167 +918,9 @@ void forEachTypeArgument(const ClassTemplateSpecializationDecl *Spec,
   }
 }
 
-/// Counts how many levels of indirection a value of a type has, each of
-/// which an indirect call or an escape charges (see UnsafetyScore.h):
-/// pointers to objects, references, and views (gsl::Pointer types), and
-/// those of the elements of arrays, of the fields and bases of the classes
-/// it holds or points to (the captures of a closure among them), and of the
-/// values an owner (a container, a string, a smart pointer) holds, which
-/// are its type arguments: what the owner itself points to lives as long as
-/// it does. What a view refers to, what a type-erased callable
-/// (`std::function`, a block) or owner (`std::any`) holds, an incomplete class,
-/// a class that holds itself again through pointers, and a class reached
-/// through more than MaxIndirectionDepth pointers and references, each count as
-/// one more (and a `void *` as one). Classes held by value nest as deep as they
-/// do (they cannot hold themselves). A specialization of a class template that
-/// the translation unit did not instantiate counts what it is given (the levels
-/// of its type arguments) and what its template declares: the levels of the
-/// fields and bases whose type does not depend on its arguments, and, for those
-/// that do, their pointers and references, plus one for a type other than a
-/// template parameter (a dependent class) -- so the count of a type depends
-/// only on what the translation unit declares. At most MaxIndirectionLevels.
-class IndirectionCounter {
-public:
-  explicit IndirectionCounter(const ASTContext &Ctx) : Ctx(Ctx) {}
-
-  unsigned count(QualType T) {
-    if (T.isNull() || T->isDependentType())
-      return 0;
-    llvm::SmallPtrSet<const RecordDecl *, 2> Cycles;
-    return std::min(countType(T, 0, Cycles), MaxIndirectionLevels);
-  }
-
-private:
-  /// \p Depth is the number of pointers and references followed; \p Cycles
-  /// collects the classes being counted that were reached again.
-  unsigned countType(QualType T, unsigned Depth,
-                     llvm::SmallPtrSetImpl<const RecordDecl *> &Cycles) {
-    unsigned Levels = 0;
-    while (true) {
-      if (const auto *Ref = T->getAs<ReferenceType>()) {
-        T = Ref->getPointeeType();
-      } else if (T->isObjectPointerType()) {
-        T = T->getPointeeType();
-      } else if (const ArrayType *AT = Ctx.getAsArrayType(T)) {
-        T = AT->getElementType();
-        continue;
-      } else {
-        break;
-      }
-      ++Levels;
-      ++Depth;
-    }
-    // What a `void *` points to is not known: one level, as for a view.
-    if (T->isBlockPointerType() || T->isVoidPointerType() ||
-        lifetimes::isGslPointerType(T))
-      return Levels + 1;
-    const auto *RD = T->getAsRecordDecl();
-    if (!RD)
-      return Levels;
-    if (Depth > MaxIndirectionDepth)
-      return Levels + 1;
-    return Levels + countRecord(RD, Depth, Cycles);
-  }
-
-  unsigned countRecord(const RecordDecl *RD, unsigned Depth,
-                       llvm::SmallPtrSetImpl<const RecordDecl *> &Cycles) {
-    RD = cast<RecordDecl>(RD->getCanonicalDecl());
-    if (Visiting.contains(RD)) {
-      Cycles.insert(RD);
-      return 1;
-    }
-    if (auto It = Memo.find({RD, Depth}); It != Memo.end())
-      return It->second;
-    Visiting.insert(RD);
-    llvm::SmallPtrSet<const RecordDecl *, 2> Inner;
-    unsigned Levels = 0;
-    auto Add = [&](QualType Sub) {
-      if (Levels < MaxIndirectionLevels)
-        Levels += countType(Sub, Depth, Inner);
-    };
-    const auto *CRD = dyn_cast<CXXRecordDecl>(RD);
-    const auto *Spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(CRD);
-    if (CRD && lifetimes::isStdCallableWrapperType(CRD)) {
-      Levels = 1;
-    } else if (CRD && ownsWhatItPointsTo(CRD)) {
-      // An owner that is not a template (`std::any`) erases what it holds.
-      if (Spec)
-        forEachTypeArgument(Spec, Add);
-      else
-        Levels = 1;
-    } else if (const RecordDecl *Def = RD->getDefinition()) {
-      for (const FieldDecl *F : Def->fields())
-        Add(F->getType());
-      if (const auto *CDef = dyn_cast<CXXRecordDecl>(Def))
-        for (const CXXBaseSpecifier &B : CDef->bases())
-          Add(B.getType());
-    } else if (const CXXRecordDecl *Pattern = getPattern(Spec)) {
-      forEachTypeArgument(Spec, Add);
-      for (const FieldDecl *F : Pattern->fields())
-        Levels += countDeclared(F->getType(), Add);
-      for (const CXXBaseSpecifier &B : Pattern->bases())
-        Levels += countDeclared(B.getType(), Add);
-    } else {
-      Levels = 1;
-    }
-    Visiting.erase(RD);
-    Inner.erase(RD);
-    // What reaches a class still being counted depends on how it was
-    // reached.
-    if (Inner.empty())
-      Memo[{RD, Depth}] = Levels;
-    else
-      Cycles.insert_range(Inner);
-    return Levels;
-  }
-
-  /// \returns the definition of the template (or partial specialization)
-  /// that \p Spec, which has no definition, would be instantiated from.
-  static const CXXRecordDecl *
-  getPattern(const ClassTemplateSpecializationDecl *Spec) {
-    if (!Spec)
-      return nullptr;
-    llvm::PointerUnion<ClassTemplateDecl *,
-                       ClassTemplatePartialSpecializationDecl *>
-        From = Spec->getSpecializedTemplateOrPartial();
-    const CXXRecordDecl *Pattern =
-        isa<ClassTemplateDecl *>(From)
-            ? cast<ClassTemplateDecl *>(From)->getTemplatedDecl()
-            : cast<ClassTemplatePartialSpecializationDecl *>(From);
-    return Pattern ? Pattern->getDefinition() : nullptr;
-  }
-
-  /// \returns the levels of a field or base of type \p T that a template
-  /// declares, beyond those of its type arguments (counted apart), adding
-  /// those of a type that does not depend on them with \p Add.
-  unsigned countDeclared(QualType T, llvm::function_ref<void(QualType)> Add) {
-    if (!T->isDependentType()) {
-      Add(T);
-      return 0;
-    }
-    unsigned Levels = 0;
-    while (true) {
-      if (const auto *Ref = T->getAs<ReferenceType>())
-        T = Ref->getPointeeType();
-      else if (const auto *Ptr = T->getAs<PointerType>())
-        T = Ptr->getPointeeType();
-      else if (const ArrayType *AT = Ctx.getAsArrayType(T)) {
-        T = AT->getElementType();
-        continue;
-      } else
-        break;
-      ++Levels;
-    }
-    return T->getAs<TemplateTypeParmType>() ? Levels : Levels + 1;
-  }
-
-  const ASTContext &Ctx;
-  llvm::SmallPtrSet<const RecordDecl *, 8> Visiting;
-  llvm::DenseMap<std::pair<const RecordDecl *, unsigned>, unsigned> Memo;
-};
-
 /// Tells whether a value of a type holds pointers, so that storing it where
-/// it outlives the function is an escape (see UnsafetyScore.h): it is a
+/// it outlives the function is an escape, and passing it to a callee that is
+/// not known is charged (see UnsafetyScore.h): it is a
 /// pointer to an object (`void *` among them), a reference or a block
 /// pointer, or an array, class or union one of whose elements, fields or
 /// bases does; a view (a gsl::Pointer type) and a type-erased callable
@@ -1161,6 +998,10 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
     /// The parameter it initializes, and its type.
     unsigned Param;
     QualType ParamType;
+    /// For a call whose callee may not be known, the declaration whose
+    /// `noescape` on the parameter is trusted unchecked, if any
+    /// (CallArgument::NoEscape).
+    std::optional<EntityId> NoEscape = std::nullopt;
   };
   /// A call recorded in Out.Calls, whose arguments are yet to be decided.
   struct PendingCall {
@@ -1181,11 +1022,12 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
     /// Whether the callee may store into the object (it is not a `const`
     /// method), which only matters then.
     bool StoresIntoObject = false;
-    /// The obligations of what its callee may do with its arguments if the
-    /// link unit does not define it, [UnresolvedBegin, UnresolvedEnd) in
-    /// Out.Obligations until finishCalls moves them to the call.
-    size_t UnresolvedBegin = 0;
-    size_t UnresolvedEnd = 0;
+    /// Whether its callee may not be known: it is indirect, or the link unit
+    /// may not define it (mayBeUnresolved), so that what the arguments pass
+    /// is recorded (CallArgument::IfUnknown).
+    bool Unknown = false;
+    /// CallSite::NonNullResult.
+    std::optional<EntityId> NonNullResult = std::nullopt;
     /// For a construction, the one whose object it constructs (itself, or
     /// the construction by an implicit constructor that makes it), whose
     /// storage decides its Into exports.
@@ -1202,8 +1044,7 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
     Inner,
   };
   /// An obligation about a level of indirection of a value, rather than
-  /// about an operation on it: of an argument of an indirect call, or of
-  /// what escapes.
+  /// about an operation on it: of what escapes.
   struct ValueObligation {
     /// What it is about: one value, or each of those one store stores (the
     /// elements of a braced list), which are then of no single level.
@@ -1214,21 +1055,6 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
     /// For an Escape obligation, whether it stores into the object a member
     /// function is called on (ExportKind::Into).
     bool IntoThis = false;
-    /// For an obligation about an argument of a call whose callee is not
-    /// known, the call.
-    const Expr *Call = nullptr;
-    /// Whether it is charged only if the link unit does not define the
-    /// callee of a call (CallSite::IfUnresolved).
-    bool IfUnresolved = false;
-  };
-  /// The Lifetime obligation of the outer level of a pointer argument of an
-  /// indirect call, which what the call knows about it decides.
-  struct IndirectArgument {
-    const Expr *Call;
-    const Expr *Arg;
-    QualType ParamType;
-    bool EmittedElsewhere;
-    size_t Index;
   };
 
 public:
@@ -1236,13 +1062,12 @@ public:
       ASTContext &Ctx, TrapOracle &Traps, LibraryChecks &Library,
       SafeBuffersModel &SafeBuffers, LifetimeSafetyModel &Lifetimes,
       SaferCppModel &SaferCpp, const SystemRoots &System,
-      IndirectionCounter &Indirection, PointerHolders &Holders,
+      PointerHolders &Holders,
       llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity,
       UnsafetyScoreEntitySummary &Out)
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
         SafeBuffers(SafeBuffers), Lifetimes(Lifetimes), SaferCpp(SaferCpp),
-        System(System), Indirection(Indirection), Holders(Holders),
-        AddEntity(AddEntity), Out(Out) {
+        System(System), Holders(Holders), AddEntity(AddEntity), Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
   }
@@ -1260,8 +1085,13 @@ public:
         Trusted.insert(*O.Trusts);
     };
     llvm::for_each(Out.Obligations, Note);
-    for (const CallSite &C : Out.Calls)
-      llvm::for_each(C.IfUnresolved, Note);
+    for (const CallSite &C : Out.Calls) {
+      for (const CallArgument &A : C.Arguments)
+        if (A.NoEscape)
+          Trusted.insert(*A.NoEscape);
+      if (C.NonNullResult)
+        Trusted.insert(*C.NonNullResult);
+    }
     llvm::copy_if(
         TrustedDeclarations, std::back_inserter(Out.TrustedDeclarations),
         [&](const TrustedDeclaration &D) { return Trusted.contains(D.Decl); });
@@ -1309,9 +1139,9 @@ public:
     CastObligations.clear();
     UnionObligations.clear();
     ValueObligations.clear();
-    IndirectArguments.clear();
     ParamEscapes.clear();
     NotOwnConstructions.clear();
+    StaticConstructions.clear();
     UnionWrites.clear();
     CallOn.clear();
     PendingCalls.clear();
@@ -1414,19 +1244,6 @@ public:
     for (auto [Site, Pointer, Index] : LifetimeObligations)
       if (Proven.Dereferences.contains(Site))
         Out.Obligations[Index].By = Mechanism::LifetimeSafety;
-    // What an indirect call knows about a pointer argument decides the
-    // Lifetime obligation of its outer level, as it decides the exports of a
-    // known callee.
-    for (const IndirectArgument &A : IndirectArguments) {
-      Obligation &O = Out.Obligations[A.Index];
-      if (Proven.Arguments.contains(A.Arg)) {
-        O.By = Mechanism::LifetimeSafety;
-      } else if (!A.EmittedElsewhere) {
-        CallArgument Known{0};
-        SaferCpp.decideArgument(*FD, A.Call, A.Arg, A.ParamType, Known);
-        O.Conditional = std::move(Known.Conditional);
-      }
-    }
 
     // What proves an obligation is preferred to trusting an annotation.
     for (size_t I = FirstObligation; I < Out.Obligations.size(); ++I)
@@ -1967,7 +1784,8 @@ public:
                       !VD->getInit()->isValueDependent() &&
                       VD->hasConstantInitialization();
       if (!Constant)
-        noteNotOwnConstructions(VD->getInit());
+        noteNotOwnConstructions(VD->getInit(),
+                                VD->getTLSKind() == VarDecl::TLS_None);
       addEscapes(VD->getInit(), VD->getType(), VD->getLocation(),
                  /*IntoThis=*/false, Constant);
     }
@@ -2575,16 +2393,14 @@ private:
   /// added.
   bool addValueObligation(ObligationCategory C, SourceLocation Loc,
                           llvm::ArrayRef<const Expr *> Values, ValueLevel Level,
-                          Mechanism By = Mechanism::None, bool IntoThis = false,
-                          const Expr *Call = nullptr) {
+                          Mechanism By = Mechanism::None,
+                          bool IntoThis = false) {
     if (!add(C, Loc, By))
       return false;
     ValueObligations.push_back({{Values.begin(), Values.end()},
                                 Values.size() == 1 ? Level : ValueLevel::Inner,
                                 Out.Obligations.size() - 1,
-                                IntoThis,
-                                Call,
-                                InUnresolved});
+                                IntoThis});
     return true;
   }
 
@@ -2642,22 +2458,6 @@ private:
     return E->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull);
   }
 
-  /// \returns the levels of indirection of the value of \p E: those of its
-  /// type (IndirectionCounter), or, for a block literal, whose type does not
-  /// show them, those of what it captures, as for the fields of a closure:
-  /// one per variable it shares (`__block`), the levels of each variable it
-  /// copies, and one for `this`.
-  unsigned levelsOf(const Expr *E) {
-    const auto *Block = dyn_cast<BlockExpr>(E->IgnoreParenImpCasts());
-    if (!Block)
-      return Indirection.count(E->getType());
-    const BlockDecl *BD = Block->getBlockDecl();
-    unsigned Levels = BD->capturesCXXThis();
-    for (const BlockDecl::Capture &C : BD->captures())
-      Levels += C.isByRef() ? 1 : Indirection.count(C.getVariable()->getType());
-    return std::min(Levels, MaxIndirectionLevels);
-  }
-
   /// \returns \p E without the conversions that hide what it points to: to
   /// `void *`, and from a pointer to an integer (`(uintptr_t)p` launders it;
   /// converting the integer back is a Cast obligation where it is done), and
@@ -2687,121 +2487,79 @@ private:
     }
   }
 
-  /// An argument whose levels of indirection a callee that is not known may
-  /// dereference, index or store: the parameter it initializes, and whether
-  /// it is the object of a member function (whose outer level, `this`, the
-  /// callee neither dereferences nor indexes: as in the body of a known
-  /// method, the call is charged the dereference, `p->f()`, and its bounds
-  /// are those of its type).
-  struct ChargedArgument {
-    const Expr *Arg;
-    QualType ParamType;
-    bool IsObject = false;
-    /// Whether only the outer level is charged: the object a constructor
-    /// constructs, whose fields hold nothing yet.
-    bool OnlyOuter = false;
-    /// If the parameter is declared `noescape` by code the link unit does
-    /// not have, the declaration trusted (see Annotations outside the link
-    /// unit in UnsafetyScore.h): the escape of the outer level is decided
-    /// by it.
-    std::optional<EntityId> NoEscape = std::nullopt;
-  };
-
-  /// \returns how many levels of indirection the callee may reach through
-  /// \p A: those of the value (levelsOf, through a conversion to `void *`),
-  /// at least those of the type of the parameter; none for a null pointer
+  /// \returns what the argument \p Arg, for a parameter of type
+  /// \p ParamType, passes a callee that may not be known, if it may do
+  /// anything with it that only the caller can make safe (see Calls of
+  /// unknown callees in UnsafetyScore.h): the object a reference designates,
+  /// or a pointer (through a conversion to `void *` or to an integer), as
+  /// which a value holding pointers counts; nothing for a null pointer
   /// constant.
-  unsigned argumentLevels(const ChargedArgument &A) {
-    if (A.Arg->isInstantiationDependent() || isNullPointer(A.Arg))
-      return 0;
-    if (A.OnlyOuter)
-      return 1;
-    return std::max(Indirection.count(A.ParamType),
-                    levelsOf(withoutErasure(A.Arg)));
+  std::optional<UnknownArgument> getUnknownArgument(const Expr *Arg,
+                                                    QualType ParamType) {
+    if (Arg->isInstantiationDependent() || isNullPointer(Arg))
+      return std::nullopt;
+    if (ParamType->isReferenceType())
+      return UnknownArgument::Reference;
+    const Expr *Value = withoutErasure(Arg);
+    if (Value->getType()->isObjectPointerType())
+      return UnknownArgument::Pointer;
+    // A type-erased callable constructed here holds what it wraps (whose
+    // captures its type does not show), as when it is stored.
+    const Expr *Peeled = Value->IgnoreImplicit();
+    if (const auto *Construct = dyn_cast<CXXConstructExpr>(Peeled);
+        Construct && Construct->getConstructor() &&
+        lifetimes::isStdCallableWrapperType(
+            Construct->getConstructor()->getParent()))
+      return llvm::any_of(escapedValues(Value),
+                          [&](const Expr *E) { return storesPointer(E); })
+                 ? std::optional(UnknownArgument::Pointer)
+                 : std::nullopt;
+    if (storesPointer(Value))
+      return UnknownArgument::Pointer;
+    return std::nullopt;
   }
 
-  /// Adds the obligations of what a callee that is not known may do with
-  /// each of the arguments \p Args of \p Call, at the argument: for each of
-  /// its levels of indirection (argumentLevels), dereference it (Lifetime),
-  /// index it (Bounds) and store it (Escape). The object a reference
-  /// designates is neither dereferenced nor indexed (as the body of a known
-  /// callee is charged neither for its reference parameters): it may only
-  /// escape. What the call knows about a pointer argument decides the
-  /// Lifetime obligation of its outer level (see collect), as whether it only
-  /// points to static storage decides it and its Escape obligation. A
-  /// parameter declared `noescape` (ChargedArgument::NoEscape) decides the
-  /// Escape obligation of the outer level otherwise.
-  void addArgumentObligations(const Expr *Call,
-                              llvm::ArrayRef<ChargedArgument> Args) {
-    for (const ChargedArgument &A : Args) {
-      unsigned Levels = argumentLevels(A);
-      const Expr *Arg = A.Arg;
-      // The outer level is the pointer, or the object a reference designates.
-      std::optional<ValueLevel> Outer;
-      if (A.ParamType->isReferenceType())
-        Outer = ValueLevel::Object;
-      else if (withoutErasure(Arg)->getType()->isObjectPointerType())
-        Outer = ValueLevel::Pointer;
-      SourceLocation Loc = Arg->getExprLoc();
-      for (unsigned L = 0; L < Levels; ++L) {
-        ValueLevel Level = L == 0 && Outer ? *Outer : ValueLevel::Inner;
-        if (Level != ValueLevel::Object && !(L == 0 && A.IsObject)) {
-          bool Static =
-              Level == ValueLevel::Pointer && outlivesAnyStorage(Arg, Level);
-          if (addValueObligation(ObligationCategory::Lifetime, Loc, Arg, Level,
-                                 Static ? Mechanism::StaticStorage
-                                        : Mechanism::None,
-                                 /*IntoThis=*/false, Call) &&
-              Level == ValueLevel::Pointer && !Static)
-            IndirectArguments.push_back({Call, Arg, A.ParamType,
-                                         EmittedElsewhere > 0,
-                                         Out.Obligations.size() - 1});
-          addValueObligation(ObligationCategory::Bounds, Loc, Arg, Level,
-                             Mechanism::None, /*IntoThis=*/false, Call);
-        }
-        Mechanism EscapeBy =
-            outlivesAnyStorage(Arg, Level) ? Mechanism::StaticStorage
-            : L == 0 && A.NoEscape         ? Mechanism::UncheckedAnnotation
-                                           : Mechanism::None;
-        if (addValueObligation(ObligationCategory::Escape, Loc, Arg, Level,
-                               EscapeBy, /*IntoThis=*/false, Call) &&
-            EscapeBy == Mechanism::UncheckedAnnotation)
-          Out.Obligations.back().Trusts = A.NoEscape;
-      }
-    }
+  /// Notes, for the arguments \p Args of a call whose callee may not be
+  /// known, the parameters declared `noescape` (\p IsNoEscape), whose
+  /// annotation is trusted unchecked as that of \p Trusted (trustUnchecked;
+  /// \p Holder if it holds the pointer called), if any.
+  void noteNoEscape(llvm::MutableArrayRef<PendingArgument> Args,
+                    llvm::function_ref<bool(unsigned)> IsNoEscape,
+                    const NamedDecl *Trusted, bool Holder) {
+    if (!Trusted)
+      return;
+    for (PendingArgument &Arg : Args)
+      if (IsNoEscape(Arg.Param))
+        Arg.NoEscape = trustUnchecked(Trusted, Holder);
   }
 
-  /// \returns the arguments of the indirect call \p Call, whose callee may
-  /// be any function, matched with the parameters of its type \p Args, and
-  /// the object of a call through a member pointer (`o` in `(o.*f)(x)`). If
-  /// \p Proto, the type of the callee, declares a parameter `noescape`, its
-  /// annotation is trusted, as that of the declaration holding the pointer
-  /// (getCalleeHolder), if the call names one.
-  llvm::SmallVector<ChargedArgument, 4>
-  getIndirectArguments(const CallExpr *Call,
-                       llvm::ArrayRef<PendingArgument> Args,
-                       const FunctionProtoType *Proto) {
-    llvm::SmallVector<ChargedArgument, 4> Charged;
-    if (const auto *BO =
-            dyn_cast<BinaryOperator>(Call->getCallee()->IgnoreParenImpCasts());
-        BO && BO->isPtrMemOp()) {
-      const Expr *Object = BO->getLHS();
-      Charged.push_back({Object,
-                         BO->getOpcode() == BO_PtrMemI
-                             ? Object->getType()
-                             : Ctx.getLValueReferenceType(Object->getType()),
-                         /*IsObject=*/true});
-    }
-    for (const PendingArgument &Arg : Args) {
-      ChargedArgument &A = Charged.emplace_back();
-      A.Arg = Arg.Arg;
-      A.ParamType = Arg.ParamType;
-      if (Proto && Arg.Param < Proto->getNumParams() &&
-          Proto->getExtParameterInfo(Arg.Param).isNoEscape())
-        if (const DeclaratorDecl *Holder = getCalleeHolder(Call))
-          A.NoEscape = trustUnchecked(Holder, /*Holder=*/true);
-    }
-    return Charged;
+  /// As noteNoEscape, for an indirect call \p Call, whose callee's type
+  /// \p Proto declares the parameters `noescape`, trusted as the declaration
+  /// holding the pointer (getCalleeHolder), if the call names one.
+  void noteNoEscape(const CallExpr *Call,
+                    llvm::MutableArrayRef<PendingArgument> Args,
+                    const FunctionProtoType *Proto) {
+    if (Proto)
+      noteNoEscape(
+          Args,
+          [&](unsigned I) {
+            return I < Proto->getNumParams() &&
+                   Proto->getExtParameterInfo(I).isNoEscape();
+          },
+          getCalleeHolder(Call), /*Holder=*/true);
+  }
+
+  /// As noteNoEscape, for a call of \p Callee, which the link unit may not
+  /// define, trusted as its declaration if no definition is found.
+  void noteNoEscape(const FunctionDecl &Callee,
+                    llvm::MutableArrayRef<PendingArgument> Args) {
+    noteNoEscape(
+        Args,
+        [&](unsigned I) {
+          return I < Callee.getNumParams() &&
+                 Callee.getParamDecl(I)->hasAttr<NoEscapeAttr>();
+        },
+        &Callee, /*Holder=*/false);
   }
 
   /// \returns the declaration holding the pointer to a function, member
@@ -2852,44 +2610,9 @@ private:
     return trustUnchecked(&FD, /*Holder=*/false);
   }
 
-  /// \returns the arguments of the call or construction \p Call of
-  /// \p Callee, matched with its parameters (variadic arguments with their
-  /// own type), and the object of a member function, or the one a
-  /// constructor constructs (whose outer level only, as its fields hold
-  /// nothing yet). A parameter \p Callee declares `noescape` is trusted
-  /// unchecked (trustUncheckedCallee): the call is only charged if the link
-  /// unit does not define the callee.
-  llvm::SmallVector<ChargedArgument, 4>
-  getUnresolvedArguments(const Expr *Call, const FunctionDecl &Callee) {
-    llvm::SmallVector<ChargedArgument, 4> Charged;
-    if (isa<CXXConstructExpr>(Call))
-      Charged.push_back({Call, Ctx.getLValueReferenceType(Call->getType()),
-                         /*IsObject=*/true, /*OnlyOuter=*/true});
-    lifetimes::FunctionCallInfo Info(Call);
-    bool HasObject =
-        isa<CallExpr>(Call) && lifetimes::hasImplicitObjectArg(Callee);
-    for (auto [I, Arg] : llvm::enumerate(Info.Args)) {
-      if (I == 0 && HasObject) {
-        Charged.push_back({Arg,
-                           Arg->getType()->isPointerType()
-                               ? Arg->getType()
-                               : Ctx.getLValueReferenceType(Arg->getType()),
-                           /*IsObject=*/true});
-        continue;
-      }
-      const ParmVarDecl *Param = lifetimes::getParamForArg(Callee, I);
-      ChargedArgument &A = Charged.emplace_back();
-      A.Arg = Arg;
-      A.ParamType = Param ? Param->getType() : Arg->getType();
-      if (Param && Param->hasAttr<NoEscapeAttr>())
-        A.NoEscape = trustUncheckedCallee(Callee);
-    }
-    return Charged;
-  }
-
   /// \returns whether the call of \p Callee, of kind \p Kind, may reach no
   /// function the link unit defines, so that what the callee may do with
-  /// its arguments is recorded (CallSite::IfUnresolved), for the
+  /// its arguments is recorded (CallArgument::IfUnknown), for the
   /// whole-program step to charge as for an indirect call if it finds no
   /// definition: the callee (for a virtual call, the method it names, whose
   /// override family the whole-program step looks up) is not defined in the
@@ -3573,8 +3296,9 @@ private:
   /// not storage of the contributor's own (a variable of static or thread
   /// storage duration, what `new` allocates, an exception), that construct
   /// it or its elements: what their constructor stores in the object they
-  /// construct escapes (ExportKind::Into).
-  void noteNotOwnConstructions(const Expr *E) {
+  /// construct escapes (ExportKind::Into). \p Static if the object is of
+  /// static storage duration (not thread-local), outliving anything.
+  void noteNotOwnConstructions(const Expr *E, bool Static = false) {
     while (true) {
       E = E->IgnoreParens();
       if (const auto *FE = dyn_cast<FullExpr>(E))
@@ -3592,20 +3316,22 @@ private:
     }
     if (const auto *Construct = dyn_cast<CXXConstructExpr>(E)) {
       NotOwnConstructions.insert(Construct);
+      if (Static)
+        StaticConstructions.insert(Construct);
     } else if (const auto *ILE = dyn_cast<InitListExpr>(E)) {
       if (const InitListExpr *Semantic = ILE->getSemanticForm())
         ILE = Semantic;
       for (const Expr *Init : ILE->inits())
         if (Init)
-          noteNotOwnConstructions(Init);
+          noteNotOwnConstructions(Init, Static);
       if (ILE->hasArrayFiller())
-        noteNotOwnConstructions(ILE->getArrayFiller());
+        noteNotOwnConstructions(ILE->getArrayFiller(), Static);
     } else if (const auto *PLE = dyn_cast<CXXParenListInitExpr>(E)) {
       for (const Expr *Init : PLE->getInitExprs())
-        noteNotOwnConstructions(Init);
+        noteNotOwnConstructions(Init, Static);
     } else if (const auto *PLE = dyn_cast<ParenListExpr>(E)) {
       for (const Expr *Init : PLE->exprs())
-        noteNotOwnConstructions(Init);
+        noteNotOwnConstructions(Init, Static);
     }
   }
 
@@ -4093,42 +3819,6 @@ private:
         Callee = resolveVirtual(Call, MD, Kind);
     }
 
-    llvm::SmallVector<ChargedArgument, 4> Charged;
-    // The declaration of a callee the link unit may not define whose result
-    // it declares non-null.
-    const FunctionDecl *NonNullResult = nullptr;
-    if (Kind == CallKind::Indirect) {
-      if (!isa<BlockExpr>(
-              Call->getCallee()->IgnoreParenImpCasts()->IgnoreImplicit())) {
-        Charged =
-            Signature
-                ? getIndirectArguments(Call, getArguments(Call, *Signature),
-                                       nullptr)
-                : getIndirectArguments(Call, getPendingIndirectArguments(Call),
-                                       getCalleePrototype(Call));
-        // The non-null result the type of the callee declares is trusted,
-        // as that of the declaration holding the pointer, if the call names
-        // one. (A type-erased callable's result is only `_Nonnull` by
-        // instantiating a system template.)
-        if (!Signature && declaresNonNullResult(Call))
-          if (const DeclaratorDecl *Holder = getCalleeHolder(Call))
-            addTrustedNonNullResult(Loc, trustUnchecked(Holder,
-                                                        /*Holder=*/true));
-      }
-    } else if (mayBeUnresolved(*Callee)) {
-      Charged = getUnresolvedArguments(Call, *Signature);
-      if (declaresNonNullResult(Call))
-        NonNullResult = Signature;
-    }
-    // A call of a function that exports nothing, and may do nothing with its
-    // arguments that is charged, does not matter.
-    if (Kind != CallKind::Indirect && Kind != CallKind::Virtual &&
-        !mayExport(Callee) && !NonNullResult &&
-        llvm::none_of(Charged, [&](const ChargedArgument &A) {
-          return argumentLevels(A) != 0;
-        }))
-      return;
-
     if (Signature) {
       Pending.Args = getArguments(Call, *Signature);
       if (lifetimes::FunctionCallInfo Info(Call);
@@ -4140,8 +3830,45 @@ private:
     } else {
       Pending.Args = getPendingIndirectArguments(Call);
     }
-    addCallSiteWithArguments(Kind, Callee, Loc, std::move(Pending), Charged,
-                             NonNullResult);
+    // What a callee that may not be known may do with the arguments: a block
+    // literal called at once is known.
+    if (Kind == CallKind::Indirect) {
+      Pending.Unknown = !isa<BlockExpr>(
+          Call->getCallee()->IgnoreParenImpCasts()->IgnoreImplicit());
+      if (Pending.Unknown && !Signature) {
+        noteNoEscape(Call, Pending.Args, getCalleePrototype(Call));
+        // The non-null result the type of the callee declares is trusted,
+        // as that of the declaration holding the pointer, if the call names
+        // one. (A type-erased callable's result is only `_Nonnull` by
+        // instantiating a system template.)
+        if (declaresNonNullResult(Call))
+          if (const DeclaratorDecl *Holder = getCalleeHolder(Call))
+            addTrustedNonNullResult(Loc, trustUnchecked(Holder,
+                                                        /*Holder=*/true));
+      }
+      // The object of a call through a member pointer (`o` in `(o.*f)(x)`);
+      // not the type-erased callable called.
+      Pending.Object = nullptr;
+      if (const auto *BO = dyn_cast<BinaryOperator>(
+              Call->getCallee()->IgnoreParenImpCasts());
+          BO && BO->isPtrMemOp())
+        Pending.Object = BO->getLHS();
+    } else if (mayBeUnresolved(*Callee)) {
+      Pending.Unknown = true;
+      addVariadicArguments(Call, *Signature, Pending.Args);
+      noteNoEscape(*Signature, Pending.Args);
+      // The non-null result its declaration declares is listed as trusted
+      // only if the link unit defines no callee, whose returns are otherwise
+      // charged for it (CallSite::NonNullResult).
+      if (declaresNonNullResult(Call))
+        Pending.NonNullResult = trustUncheckedCallee(*Signature);
+    }
+    // A call of a function that exports nothing, and may do nothing with its
+    // arguments that is charged, does not matter.
+    if (Kind != CallKind::Indirect && Kind != CallKind::Virtual &&
+        !mayExport(Callee) && !Pending.NonNullResult && !passesUnknown(Pending))
+      return;
+    addCallSite(Kind, Callee, Loc, std::move(Pending));
   }
 
   /// Adds the obligation, at \p Loc, that lists the declaration \p Trusted
@@ -4177,41 +3904,31 @@ private:
     return Args;
   }
 
-  /// Records the call (see addCallSite) and the obligations of what its
-  /// callee, if it is not known, may do with the arguments \p Charged
-  /// (addArgumentObligations): those of the caller for an indirect call,
-  /// which no summary can say anything about; otherwise, the callee may have
-  /// no definition in the link unit, those of the call, charged only if the
-  /// whole-program step finds none (CallSite::IfUnresolved). Unless the call
-  /// is recorded, those stay the contributor's. If \p NonNullResult, its
-  /// declaration says the result of the call is non-null: listed as trusted
-  /// (addTrustedNonNullResult) only if the link unit defines no callee,
-  /// whose returns are otherwise charged for it.
-  void addCallSiteWithArguments(CallKind Kind, const FunctionDecl *Callee,
-                                SourceLocation Loc, PendingCall Pending,
-                                llvm::ArrayRef<ChargedArgument> Charged,
-                                const FunctionDecl *NonNullResult = nullptr) {
-    const Expr *Call = Pending.Call;
-    size_t Before = PendingCalls.size();
-    addCallSite(Kind, Callee, Loc, std::move(Pending));
-    if (Kind == CallKind::Indirect) {
-      addArgumentObligations(Call, Charged);
+  /// Adds to \p Args the variadic arguments of the call \p Call of
+  /// \p Callee, each for the position it has, with its own type, as a
+  /// callee that is not known is charged them.
+  static void
+  addVariadicArguments(const Expr *Call, const FunctionDecl &Callee,
+                       llvm::SmallVectorImpl<PendingArgument> &Args) {
+    if (!Callee.isVariadic())
       return;
-    }
-    if (PendingCalls.size() == Before)
-      return;
-    PendingCall &Recorded = PendingCalls.back();
-    // Obligations of an unresolved call only exist with the call.
-    if (Charged.empty() && !NonNullResult)
-      return;
-    Recorded.UnresolvedBegin = Out.Obligations.size();
-    bool Saved = InUnresolved;
-    InUnresolved = true;
-    addArgumentObligations(Call, Charged);
-    if (NonNullResult)
-      addTrustedNonNullResult(Loc, trustUncheckedCallee(*NonNullResult));
-    InUnresolved = Saved;
-    Recorded.UnresolvedEnd = Out.Obligations.size();
+    lifetimes::FunctionCallInfo Info(Call);
+    unsigned First =
+        isa<CallExpr>(Call) && lifetimes::hasImplicitObjectArg(Callee);
+    for (unsigned I = First + Callee.getNumParams(); I < Info.Args.size(); ++I)
+      Args.push_back({Info.Args[I], I - First, Info.Args[I]->getType()});
+  }
+
+  /// \returns whether a callee that may not be known may do anything with
+  /// what the call \p Call passes that only the caller can make safe.
+  bool passesUnknown(const PendingCall &Call) {
+    if (!Call.Unknown)
+      return false;
+    if (Call.Object || isa<CXXConstructExpr>(Call.Call))
+      return true;
+    return llvm::any_of(Call.Args, [&](const PendingArgument &A) {
+      return getUnknownArgument(A.Arg, A.ParamType).has_value();
+    });
   }
 
   /// \returns the method a call of the virtual \p MD reaches, and sets
@@ -4266,22 +3983,20 @@ private:
     }
     if (Ctor->isTrivial())
       return;
-    llvm::SmallVector<ChargedArgument, 4> Charged;
-    if (mayBeUnresolved(*Ctor))
-      Charged = getUnresolvedArguments(Construct, *Ctor);
-    if (!mayExport(Ctor) &&
-        llvm::none_of(Charged, [&](const ChargedArgument &A) {
-          return argumentLevels(A) != 0;
-        }))
-      return;
     PendingCall Pending;
     Pending.Call = Construct;
     Pending.Args = getArguments(Construct, *Ctor);
     Pending.ConstructsThis = ThisConstructions.contains(Construct);
     Pending.Constructs = Construct;
-    addCallSiteWithArguments(CallKind::Constructor, Ctor,
-                             Construct->getExprLoc(), std::move(Pending),
-                             Charged);
+    if (mayBeUnresolved(*Ctor) && !Construct->isInstantiationDependent()) {
+      Pending.Unknown = true;
+      addVariadicArguments(Construct, *Ctor, Pending.Args);
+      noteNoEscape(*Ctor, Pending.Args);
+    }
+    if (!mayExport(Ctor) && !passesUnknown(Pending))
+      return;
+    addCallSite(CallKind::Constructor, Ctor, Construct->getExprLoc(),
+                std::move(Pending));
   }
 
   /// Records at the construction \p Outer the constructions the initializers
@@ -4333,42 +4048,11 @@ private:
     CallSite Site{Kind, Id, L->File, L->Line, L->Column};
     Site.Expansion = L->Expansion;
     Site.Ordinal = CallOrdinals[{L->File, L->Line, L->Column, L->Expansion}]++;
+    Site.NonNullResult = Pending.NonNullResult;
     Pending.Index = Out.Calls.size();
     Pending.EmittedElsewhere = EmittedElsewhere;
     Out.Calls.push_back(std::move(Site));
     PendingCalls.push_back(std::move(Pending));
-  }
-
-  /// Moves the obligations of the unresolved calls of the contributor, now
-  /// decided and exported as any of its obligations, to the calls
-  /// (CallSite::IfUnresolved).
-  void moveUnresolvedObligations() {
-    std::vector<bool> Moved(Out.Obligations.size());
-    bool Any = false;
-    for (const PendingCall &Call : PendingCalls) {
-      std::vector<Obligation> &To = Out.Calls[Call.Index].IfUnresolved;
-      for (size_t I = Call.UnresolvedBegin; I < Call.UnresolvedEnd; ++I) {
-        To.push_back(std::move(Out.Obligations[I]));
-        Moved[I] = Any = true;
-      }
-      llvm::sort(To, [](const Obligation &L, const Obligation &R) {
-        return std::tie(L.File, L.Line, L.Column, L.Expansion, L.Ordinal,
-                        L.Category) < std::tie(R.File, R.Line, R.Column,
-                                               R.Expansion, R.Ordinal,
-                                               R.Category);
-      });
-    }
-    if (!Any)
-      return;
-    size_t Kept = 0;
-    for (size_t I = 0; I < Out.Obligations.size(); ++I) {
-      if (Moved[I])
-        continue;
-      if (Kept != I)
-        Out.Obligations[Kept] = std::move(Out.Obligations[I]);
-      ++Kept;
-    }
-    Out.Obligations.resize(Kept);
   }
 
   /// Records what the calls of the contributor, in the body of \p FD if it
@@ -4377,7 +4061,6 @@ private:
                    const ParameterOrigins &Origins) {
     // The parameter of FD (ImplicitObjectParam for `this`) whose exports an
     // argument with the origin From forwards, if any.
-    moveUnresolvedObligations();
     auto Forwarded = [&](const ParameterOrigin &From) {
       std::optional<unsigned> Param;
       if (FD && From.K == ParameterOrigin::Exact &&
@@ -4385,12 +4068,23 @@ private:
         Param = getParam(From, *FD);
       return Param;
     };
+    // Likewise, also for a value computed from one explicit parameter (a
+    // field of it, what it points to), with whether it is only computed
+    // from it (CallArgument::ForwardsOpaque).
+    auto ForwardedOpaquely = [&](const ParameterOrigin &From)
+        -> std::pair<std::optional<unsigned>, bool> {
+      if (std::optional<unsigned> Param = Forwarded(From))
+        return {Param, false};
+      if (FD && From.K == ParameterOrigin::Derived && !From.Closure &&
+          From.Params.count() == 1) {
+        unsigned I = From.Params.find_first();
+        if (I < FD->getNumParams() && mayExportFor(*FD, I, std::nullopt))
+          return {I, true};
+      }
+      return {std::nullopt, false};
+    };
     for (const PendingCall &Call : PendingCalls) {
       CallSite &Site = Out.Calls[Call.Index];
-      // What an indirect call knows about its arguments decides the
-      // obligations of the caller about them (addArgumentObligations).
-      if (Site.Kind == CallKind::Indirect)
-        continue;
       for (const PendingArgument &Arg : Call.Args) {
         CallArgument A{Arg.Param};
         if (isPointerLike(Arg.ParamType)) {
@@ -4403,8 +4097,10 @@ private:
                    Arg.ParamType->isObjectPointerType())
             SaferCpp.decideArgument(*FD, Call.Call, Arg.Arg, Arg.ParamType, A);
         } else if (isViewType(Arg.ParamType)) {
+          // What a view of static storage views is alive and outlives
+          // anything.
           if (viewsStaticStorage(Arg.Arg))
-            A.Lifetime = Mechanism::StaticStorage;
+            A.Lifetime = A.Escape = Mechanism::StaticStorage;
           else if (Proven && Proven->Arguments.contains(Arg.Arg))
             A.Lifetime = Mechanism::LifetimeSafety;
         }
@@ -4430,10 +4126,16 @@ private:
                  : classifyPointee(Arg.Arg)) == StoreTarget::Own)
           A.Into = Mechanism::OwnStorage;
         if (mayCarry(Arg.ParamType, Ctx))
-          A.Forwards = Forwarded(traceArgument(Arg, Origins));
+          std::tie(A.Forwards, A.ForwardsOpaque) =
+              ForwardedOpaquely(traceArgument(Arg, Origins));
+        // What proves an escape harmless is preferred to an annotation.
+        if (Call.Unknown)
+          if ((A.IfUnknown = getUnknownArgument(Arg.Arg, Arg.ParamType)) &&
+              A.Escape == Mechanism::None)
+            A.NoEscape = Arg.NoEscape;
         if (A.Lifetime != Mechanism::None || !A.Conditional.empty() ||
             A.Escape != Mechanism::None || A.Into != Mechanism::None ||
-            A.Forwards)
+            A.Forwards || A.IfUnknown)
           Site.Arguments.push_back(std::move(A));
       }
       // The object a method is called on, or a constructor constructs, is
@@ -4441,8 +4143,10 @@ private:
       // pointer parameter points to, a reference parameter designates), or
       // storage of the caller's own (a local variable, a temporary; not a
       // variable of static storage duration, nor what `new` allocates).
+      // A callee that may not be known may store the object's address.
       std::optional<unsigned> Object;
       bool IntoOwn = false;
+      bool Static = false;
       if (Call.ConstructsThis && FD && exportsForObject(FD)) {
         Object = ImplicitObjectParam;
       } else if (Call.Object) {
@@ -4452,15 +4156,25 @@ private:
         IntoOwn = Call.StoresIntoObject &&
                   (Pointer ? classifyPointee(Call.Object)
                            : classifyStorage(Call.Object)) == StoreTarget::Own;
+        Static = Call.Unknown &&
+                 outlivesAnyStorage(Call.Object, Pointer ? ValueLevel::Pointer
+                                                         : ValueLevel::Object);
       } else if (Call.Constructs) {
         IntoOwn = !Call.ConstructsThis &&
                   !NotOwnConstructions.contains(Call.Constructs);
+        Static = Call.Unknown && StaticConstructions.contains(Call.Constructs);
       }
-      if (Object || IntoOwn) {
+      bool Unknown =
+          Call.Unknown && (Call.Object || isa<CXXConstructExpr>(Call.Call));
+      if (Object || IntoOwn || Unknown) {
         CallArgument A{ImplicitObjectParam};
         A.Forwards = Object;
         if (IntoOwn)
           A.Into = Mechanism::OwnStorage;
+        if (Unknown)
+          A.IfUnknown = UnknownArgument::Reference;
+        if (Static)
+          A.Escape = Mechanism::StaticStorage;
         Site.Arguments.push_back(std::move(A));
       }
     }
@@ -4740,12 +4454,7 @@ private:
       return false;
     Obligation O{Category, L->File, L->Line, L->Column};
     O.Expansion = L->Expansion;
-    O.Ordinal =
-        InUnresolved
-            ? UnresolvedOrdinalBase +
-                  UnresolvedOrdinals[{O.Category, O.File, O.Line, O.Column,
-                                      O.Expansion}]++
-            : Ordinals[{O.Category, O.File, O.Line, O.Column, O.Expansion}]++;
+    O.Ordinal = Ordinals[{O.Category, O.File, O.Line, O.Column, O.Expansion}]++;
     O.By = By;
     Out.Obligations.push_back(O);
     return true;
@@ -4800,7 +4509,6 @@ private:
   /// Every "system header" and "system function" of the extractor means
   /// this.
   const SystemRoots &System;
-  IndirectionCounter &Indirection;
   PointerHolders &Holders;
   llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity;
   UnsafetyScoreEntitySummary &Out;
@@ -4840,19 +4548,19 @@ private:
   /// The Union obligations of the current contributor: the member read (a
   /// member access, or `.*` or `->*`), and the index of the obligation.
   std::vector<std::pair<const Expr *, size_t>> UnionObligations;
-  /// The obligations of the current contributor about the arguments of
-  /// indirect calls and about what escapes.
+  /// The obligations of the current contributor about what escapes.
   std::vector<ValueObligation> ValueObligations;
   /// The parameters of the function being exported that an Escape
   /// obligation depends on.
   llvm::SmallBitVector EscapingParams;
-  std::vector<IndirectArgument> IndirectArguments;
   /// The Escape obligations of a coroutine's parameters, which its frame
   /// keeps: the index of the obligation, the parameter, and the level.
   std::vector<std::tuple<size_t, unsigned, ValueLevel>> ParamEscapes;
   /// The constructions of objects that are not storage of the current
-  /// contributor's own (noteNotOwnConstructions).
+  /// contributor's own (noteNotOwnConstructions), and those of variables of
+  /// static storage duration among them, which outlive anything.
   llvm::DenseSet<const CXXConstructExpr *> NotOwnConstructions;
+  llvm::DenseSet<const CXXConstructExpr *> StaticConstructions;
   /// The union member accesses that are stored to, which do not read them
   /// (noteUnionWrite).
   llvm::DenseSet<const Expr *> UnionWrites;
@@ -4882,14 +4590,6 @@ private:
       std::tuple<ObligationCategory, unsigned, unsigned, unsigned, uint64_t>,
       unsigned>
       Ordinals;
-  /// Likewise, for the obligations of unresolved calls, numbered apart from
-  /// UnresolvedOrdinalBase on (CallSite::IfUnresolved).
-  llvm::DenseMap<
-      std::tuple<ObligationCategory, unsigned, unsigned, unsigned, uint64_t>,
-      unsigned>
-      UnresolvedOrdinals;
-  /// Whether the obligations added are those of an unresolved call.
-  bool InUnresolved = false;
   llvm::DenseMap<std::tuple<unsigned, unsigned, unsigned, uint64_t>, unsigned>
       CallOrdinals;
 };
@@ -4923,7 +4623,6 @@ private:
     LifetimeSafetyModel Lifetimes(Ctx);
     SaferCppModel SaferCpp(Ctx);
     const SystemRoots &System = Roots;
-    IndirectionCounter Indirection(Ctx);
     PointerHolders Holders;
     // As extractAndAddSummaries (SSAFAnalysesCommon.h; keep the two in sync),
     // but for the files each summary refers to.
@@ -4941,8 +4640,8 @@ private:
       auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
       auto AddEntity = [this](const NamedDecl *D) { return addEntity(D); };
       ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers, Lifetimes,
-                                    SaferCpp, System, Indirection, Holders,
-                                    AddEntity, *Summary);
+                                    SaferCpp, System, Holders, AddEntity,
+                                    *Summary);
       for (const NamedDecl *D : Decls)
         Collector.collect(D);
       Collector.finish();
