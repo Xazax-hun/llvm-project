@@ -3061,13 +3061,12 @@ int byValue(U u) { return u.i; }
 int anonymous(Tagged t) { return t.i; }
 union V { int i; long l; int get() { return i; } };
 )cpp");
-  // Assigning a member makes it active (through `.` and array indexing);
-  // reading one, binding a reference to it or taking its address may read
-  // an inactive member. A member of an anonymous union is a union member.
+  // Only loading a member (or a part of it) reads it; storing to one,
+  // binding a reference to it, or a compound assignment costs nothing. A
+  // member of an anonymous union is a union member.
   EXPECT_THAT(obligationsOf("locals"),
               UnorderedElementsAre("bounds@9:10=constant-index", "union@10:10",
-                                   "union@11:10", "union@12:14", "union@13:5",
-                                   "union@16:10"));
+                                   "union@11:10", "union@16:10"));
   // Which member of a union the caller passes is active is up to it.
   EXPECT_THAT(obligationsOf("byPointer"),
               UnorderedElementsAre("null@18:24", "lifetime@18:24=opaque:0",
@@ -3083,27 +3082,6 @@ union V { int i; long l; int get() { return i; } };
   EXPECT_THAT(obligationsOf("get"), ElementsAre("union@22:45=exported:this"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, UnionMembersBecomeActive) {
-  extract(R"cpp(
-void *operator new(unsigned long, void *p) noexcept;
-namespace std {
-template <class T, class... A> T *construct_at(T *p, A &&...);
-}
-struct Str { Str(); ~Str(); Str &operator=(const Str &); };
-struct T { int a; };
-union W { int i; Str s; T t; W() {} ~W() {} };
-void activate(W &w, T t) {
-  new (&w.s) Str();
-  std::construct_at(&w.t);
-  w.t = t;
-  w.s = Str();
-}
-)cpp");
-  // Constructing an object in a member, or assigning one trivially, makes
-  // it active; a non-trivial assignment reads the member it assigns.
-  EXPECT_THAT(obligationsOf("activate"), ElementsAre("union@13:5=exported:0"));
-}
-
 TEST_F(UnsafetyScoreExtractorTest, PointerToMemberOfUnion) {
   extract(R"cpp(
 union U { int i; float f; };
@@ -3112,9 +3090,9 @@ int readThrough(U *u, int U::*m) { return u->*m; }
 void write(U &u, int U::*m) { u.*m = 1; }
 )cpp");
   // Which member a member pointer names is not known: reading through it
-  // may read an inactive member, assigning through it makes it active.
+  // may read an inactive member; assigning through it costs nothing.
   EXPECT_THAT(obligationsOf("read"),
-              ElementsAre("null@3:37", "union@3:37=exported:0"));
+              UnorderedElementsAre("null@3:37", "union@3:37=exported:0"));
   EXPECT_THAT(obligationsOf("readThrough"),
               UnorderedElementsAre("null@4:44", "lifetime@4:44=opaque:0",
                                    "null@4:44#1", "union@4:44=exported:0"));
@@ -3128,9 +3106,9 @@ struct V {
   union { int i; float f; };
   float asF() const { return f; }
   float twice() const { return asF() + this->asF(); }
-  V() : tag(0) { (void)f; }
-  ~V() { (void)f; (void)asF(); }
-  void lambda() { [this] { (void)f; }(); }
+  V() : tag(0) { tag = i; }
+  ~V() { tag = i; (void)asF(); }
+  void lambda() { [this] { tag = i; }(); }
 };
 struct W : V {
   W() : V() {}

@@ -500,9 +500,11 @@ enum class ObligationCategory : uint8_t {
   /// A library operation whose other precondition may not hold, e.g.
   /// accessing the value of an empty `std::optional`.
   Precondition,
-  /// Reading a member of a union that may not be its active member (in C,
-  /// where reading another member reinterprets its bytes, only a member
-  /// that may have a trap representation, e.g. a pointer).
+  /// Reading a member of a union that may not be its active member: every
+  /// load of a member (or of a part of one), whatever was stored before;
+  /// stores cost nothing (in C, where reading another member reinterprets
+  /// its bytes, only a value that may have a trap representation, e.g. a
+  /// pointer).
   Union,
   /// Storing a pointer where it outlives the function, or passing it to a
   /// callee that may: what it points to must outlive where it is stored (see
