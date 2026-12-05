@@ -6,7 +6,8 @@
 // defines is charged what that function exports instead. Written inline or
 // moved into helpers, the calls cost the same.
 
-// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/sys \
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -Wlifetime-safety \
+// DEFINE:   -isystem %t/sys \
 // DEFINE:   --ssaf-unsafety-system-root=%t/sys \
 // DEFINE:   -I %t --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
 
@@ -54,7 +55,8 @@
 // Passing the address of a global decides the Lifetime and Escape
 // obligations of its outer level, inline or through a helper (that the
 // callee may end what it is given is its own, not what the helper's caller
-// passes); its Bounds obligation stays.
+// passes, which the lifetime safety analysis vouches for); its Bounds
+// obligation stays.
 // SAME:      penalty {{.*}} 1 indirect calls
 // SAME:      by category (penalty, and obligations by outcome):
 // SAME-NEXT:   bounds                                          3.000  (3 unsafe)

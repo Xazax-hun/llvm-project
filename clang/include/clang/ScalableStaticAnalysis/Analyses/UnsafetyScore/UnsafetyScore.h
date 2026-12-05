@@ -453,11 +453,10 @@
 // its object, for a method so declared) into its result, so what the call
 // returns holds their loans, and is credited as they would be (see
 // UnsafetyScoreLifetime.h). So:
-//  - a dereference of the result itself (`*pickp(&x)`, `*v.data()`) is
-//    credited relying on the callee's annotations (Mechanism::LifetimeBound,
-//    naming the callee in Obligation::Trusts, located by
-//    TrustedDeclarations); one of a variable holding the result is plain
-//    LifetimeSafety, relying on nothing the score records;
+//  - a dereference of the result (`*pickp(&x)`, `*v.data()`), or of a
+//    variable holding it, is plain LifetimeSafety: the callee's annotations
+//    are trusted as the analysis trusts them, relying on nothing the score
+//    records;
 //  - a call returning such an argument that is exactly a parameter of the
 //    caller (`as<Foo>(a)->x`, `as` annotated) is an Argument export of that
 //    parameter relying on them (an exported obligation with Trusts), so that
@@ -479,9 +478,8 @@
 // some paths and a global, a `new` allocation or an unannotated field on
 // others, which no warning reports). Those of a callee the link unit does
 // not define, or of system code, are trusted unchecked, as annotations
-// outside the link unit. An untrusted dereference is unsafe; an untrusted
-// Argument export is Opaque. Reports list every annotated declaration with
-// what it discharges.
+// outside the link unit. An untrusted Argument export is Opaque. Reports
+// list every annotation of a definition with how it is checked.
 //
 // Fields of by-value parameters: a pointer field of a parameter passed by
 // value (`*b.p` for `Box b`) is what the caller passed, but what a call
@@ -642,19 +640,6 @@ enum class Mechanism : uint8_t {
   /// the summary locates (UnsafetyScoreEntitySummary::TrustedDeclarations),
   /// so that reports list what each is credited.
   UncheckedAnnotation,
-  /// As LifetimeSafety, for the dereference of what a call of one callee
-  /// (Obligation::Trusts) returns, which the analysis takes to borrow only
-  /// from its arguments for `lifetimebound` parameters (or its object, for a
-  /// method declared `lifetimebound`). Only decides Lifetime obligations of
-  /// dereferences.
-  /// The whole-program step decides whether the annotations are trusted: if
-  /// the link unit defines the callee, only if a warning checks them there
-  /// (FunctionDefinition::Annotations, AnnotationKind::LifetimeBound);
-  /// otherwise (a function the link unit does not define, or system code),
-  /// unchecked, as an annotation outside the link unit (located by
-  /// UnsafetyScoreEntitySummary::TrustedDeclarations). An untrusted one
-  /// decides nothing. See Lifetimebound in the file comment.
-  LifetimeBound,
   /// The obligation is charged at the calls of the function instead, as its
   /// Obligation::Export says. It is charged in the body instead when the
   /// callers of the function cannot all be known.
@@ -788,11 +773,10 @@ struct Obligation {
   /// of a macro (e.g. functions defined by `FOR_EACH(DEFINE)`).
   uint64_t Expansion = 0;
   /// For an obligation decided by trusting what an annotation says (\c By is
-  /// OwnerInvariant, UncheckedAnnotation or LifetimeBound, trustsAnnotation),
-  /// the entity annotated: the owner class; the function not defined in the
-  /// link unit, or the variable, parameter or field holding the pointer to a
-  /// function or block called; the callee whose `lifetimebound` annotations
-  /// a proof relies on. For an Argument export, the callee whose
+  /// OwnerInvariant or UncheckedAnnotation, trustsAnnotation), the entity
+  /// annotated: the owner class; the function not defined in the link unit,
+  /// or the variable, parameter or field holding the pointer to a function
+  /// or block called. For an Argument export, the callee whose
   /// `lifetimebound` annotations make it one (see Lifetimebound): Opaque if
   /// they are not trusted. Reports list what each such entity is credited,
   /// for reviewers to audit.
@@ -1343,10 +1327,8 @@ void mergeVerdict(Mechanism &By, std::vector<ConditionalVerdict> &Conditional,
 /// by \p IntoBy and \p From by \p FromBy: nothing unless \p By trusts an
 /// annotation (trustsAnnotation), otherwise what a copy so decided trusts,
 /// the smaller if both are (the copies of a template's code trust its
-/// specializations). Copies decided by LifetimeBound trusting different
-/// callees are proven by neither: the callers of mergeTrusts (mergeSummaries,
-/// the whole-program step) make them unsafe, and Argument exports relying on
-/// different callees Opaque.
+/// specializations). Argument exports relying on the `lifetimebound` of
+/// different callees are made Opaque by mergeSummaries.
 std::optional<EntityId> mergeTrusts(Mechanism By, Mechanism IntoBy,
                                     std::optional<EntityId> Into,
                                     Mechanism FromBy,

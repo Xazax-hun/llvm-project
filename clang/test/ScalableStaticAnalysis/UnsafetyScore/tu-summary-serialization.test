@@ -30,9 +30,9 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-trusted-declarations.json --pretty -o %t/tu-summary-trusted-declarations.json
 // RUN: diff %S/Inputs/tu-summary-trusted-declarations.json %t/tu-summary-trusted-declarations.json
 
-// A dereference proven trusting the `lifetimebound` annotations of a callee,
-// an argument export relying on them, and a `lifetimebound` annotation on
-// the implicit object parameter of a definition.
+// An argument export relying on the `lifetimebound` annotations of a
+// callee, and a `lifetimebound` annotation on the implicit object parameter
+// of a definition.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-lifetimebound.json --pretty -o %t/tu-summary-lifetimebound.json
 // RUN: diff %S/Inputs/tu-summary-lifetimebound.json %t/tu-summary-lifetimebound.json
 
@@ -137,15 +137,11 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-trusts-without-owner-invariant.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-TRUSTS-WITHOUT-OWNER
-// CHECK-TRUSTS-WITHOUT-OWNER: but expected an entity id at key 'trusts', with 'by' being 'owner-invariant', 'unchecked-annotation' or 'lifetimebound', or an argument export
+// CHECK-TRUSTS-WITHOUT-OWNER: but expected an entity id at key 'trusts', with 'by' being 'owner-invariant' or 'unchecked-annotation', or an argument export
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-unchecked-annotation-lifetime.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-UNCHECKED-LIFETIME
 // CHECK-UNCHECKED-LIFETIME: but expected a null or escape obligation with a key 'trusts', with 'by' being 'unchecked-annotation'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-lifetimebound-null.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-LIFETIMEBOUND-NULL
-// CHECK-LIFETIMEBOUND-NULL: but expected a lifetime obligation with a key 'trusts', with 'by' being 'lifetimebound'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-files.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NO-FILES

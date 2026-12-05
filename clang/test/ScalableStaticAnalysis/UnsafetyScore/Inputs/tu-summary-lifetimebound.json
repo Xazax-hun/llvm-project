@@ -25,15 +25,6 @@
             ],
             "obligations": [
               {
-                "by": "lifetimebound",
-                "category": "lifetime",
-                "column": 22,
-                "line": 3,
-                "trusts": {
-                  "@": 3
-                }
-              },
-              {
                 "by": "exported",
                 "category": "lifetime",
                 "column": 30,

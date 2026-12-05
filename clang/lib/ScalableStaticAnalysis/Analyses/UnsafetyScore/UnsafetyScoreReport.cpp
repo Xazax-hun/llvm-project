@@ -247,37 +247,16 @@ private:
       addTo(It->second.first.Obligations, Obligations);
       addTo(It->second.first.Credit, Credit);
     };
-    // The `lifetimebound` annotations of a function are listed together, at
-    // the first, trusted if all of them are, with what they discharge.
-    std::map<EntityId,
-             std::pair<UnsafetyScoreReport::Annotation, AnnotationCheck>>
-        LifetimeBound;
     for (const AnnotationRecord &Rec : R.Annotations) {
       const CheckedAnnotation &CA = Rec.Annotation;
       const FileInfo &F = Files[CA.At.File];
       if (F.Excluded)
         continue;
-      if (CA.Kind == AnnotationKind::LifetimeBound) {
-        auto [It, Inserted] = LifetimeBound.try_emplace(Rec.Function);
-        auto &[A, Check] = It->second;
-        if (Inserted) {
-          A.Kind = toString(CA.Kind).str();
-          A.Name = displayName(Rec.Function);
-          A.File = F.Rel;
-          A.Line = CA.At.Line;
-          A.Column = CA.At.Column;
-          Check = CA.Check;
-          if (auto C = LifetimeBoundCredits.find(Rec.Function);
-              C != LifetimeBoundCredits.end())
-            std::tie(A.Obligations, A.Credit) = C->second;
-        }
-        Check = std::max(Check, CA.Check);
-        continue;
-      }
       UnsafetyScoreReport::Annotation A;
       A.Kind = toString(CA.Kind).str();
       A.Name = displayName(Rec.Function);
-      A.Param = CA.Param;
+      if (CA.Param != ImplicitObjectParam)
+        A.Param = CA.Param;
       A.File = F.Rel;
       A.Line = CA.At.Line;
       A.Column = CA.At.Column;
@@ -296,14 +275,6 @@ private:
       A.Trusted = true;
       A.Check = "unchecked";
       List(std::move(A), AnnotationCheck::Checked);
-    }
-    for (auto &[Id, Entry] : LifetimeBound) {
-      auto &[A, Check] = Entry;
-      A.Trusted = Check == AnnotationCheck::Checked;
-      A.Check = toString(Check).str();
-      if (!A.Trusted)
-        A.Obligations = A.Credit = 0;
-      List(A, Check);
     }
     for (const auto &[Key, A] : UncheckedCredits)
       List(A, AnnotationCheck::Checked);
@@ -442,9 +413,6 @@ private:
       std::tuple<std::string, unsigned, unsigned, std::string, std::string>,
       UnsafetyScoreReport::Annotation>
       UncheckedCredits;
-  /// What the checked `lifetimebound` annotations of each function the link
-  /// unit defines discharge: obligations and what they would cost.
-  std::map<EntityId, std::pair<uint64_t, uint64_t>> LifetimeBoundCredits;
   std::vector<std::string> Warnings;
   std::map<std::string, size_t> WarningCounts;
 };
@@ -596,17 +564,6 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
                         P.Category == ObligationCategory::Escape ? "noescape"
                                                                  : "nonnull",
                         P.Count, WeightOf(P.Count));
-      if (M == Mechanism::LifetimeBound && Ch.Trusts && !F.Excluded) {
-        const ChargedEntity *E = R.getEntity(*Ch.Trusts);
-        if (E && E->TrustedAt) {
-          creditUnchecked(*Ch.Trusts, "lifetimebound", P.Count,
-                          WeightOf(P.Count));
-        } else {
-          auto &[N, W] = LifetimeBoundCredits[*Ch.Trusts];
-          addTo(N, P.Count);
-          addTo(W, WeightOf(P.Count));
-        }
-      }
       return;
     }
 
@@ -991,18 +948,14 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
   }
 
   Array Trusted, Untrusted;
-  uint64_t UncheckedCredit = 0, LifetimeBoundCredit = 0;
+  uint64_t UncheckedCredit = 0;
   for (const UnsafetyScoreReport::Annotation &A : R.Annotations) {
     Object Obj{{"kind", A.Kind}, {"name", A.Name},     {"file", A.File},
                {"line", A.Line}, {"column", A.Column}, {"check", A.Check}};
     if (A.Param)
       Obj["param"] = *A.Param;
-    bool LifetimeBound = A.Kind == "lifetimebound";
-    if (uncheckedLabel(A.Check) || LifetimeBound) {
-      if (uncheckedLabel(A.Check))
-        addTo(UncheckedCredit, A.Credit);
-      if (LifetimeBound)
-        addTo(LifetimeBoundCredit, A.Credit);
+    if (uncheckedLabel(A.Check)) {
+      addTo(UncheckedCredit, A.Credit);
       Obj["obligations"] = amount(A.Obligations);
       Obj["credit"] = amount(A.Credit);
     }
@@ -1020,8 +973,7 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
                          {"not_counted", amount(R.Total.credit("not-counted"))},
                          {"conditional", amount(conditionalCredit(R.Total))},
                          {"owner_invariant", amount(OwnerCredit)},
-                         {"unchecked_annotation", amount(UncheckedCredit)},
-                         {"lifetimebound", amount(LifetimeBoundCredit)}}},
+                         {"unchecked_annotation", amount(UncheckedCredit)}}},
       {"components", std::move(Components)},
       {"top_files", rankedToJSON(R.TopFiles, "file")},
       {"top_files_truncated", R.TopFilesTruncated},
@@ -1388,10 +1340,6 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
          << ": ";
       if (std::optional<llvm::StringRef> Label = uncheckedLabel(A.Check))
         OS << *Label << ", " << Points{A.Credit} << " points (" << A.Obligations
-           << (A.Obligations == 1 ? " obligation)" : " obligations)");
-      else if (A.Kind == "lifetimebound" && A.Trusted)
-        OS << A.Check << ", " << Points{A.Credit} << " points ("
-           << A.Obligations
            << (A.Obligations == 1 ? " obligation)" : " obligations)");
       else
         OS << A.Check;

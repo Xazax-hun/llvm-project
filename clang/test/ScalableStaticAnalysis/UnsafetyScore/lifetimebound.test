@@ -1,20 +1,21 @@
 // `lifetimebound` is credited: the lifetime safety analysis propagates the
 // borrows of the arguments of a call for `lifetimebound` parameters (or of
 // its object, for a method so declared) into its result. A dereference of
-// such a result is credited when it only borrows local storage and the
-// analysis reports nothing in the function; a dereference of the call's
-// result itself relies on the callee's annotations ("lifetimebound"), one of
-// a variable holding it is plain "lifetime-safety". Where the link unit
-// defines the callee, the annotations are trusted only if
-// -Wlifetime-safety-lifetimebound-violation, -Wlifetime-safety-suggestions
-// and -Wlifetime-safety-return-stack-addr (all in -Wlifetime-safety-all)
-// checked them on its definition; elsewhere they are trusted unchecked. The
-// report lists each annotated declaration with its credit, trusted or not.
+// such a result, or of a variable holding it, is credited "lifetime-safety"
+// when it only borrows local storage and the analysis reports nothing in the
+// function, relying on the callee's annotations as the analysis does,
+// whether or not they are checked.
 //
 // A call returning such an argument that is exactly a parameter of the caller
 // is an argument export of that parameter, so a cast helper annotated
 // `lifetimebound` (`as<Foo>(a)->x`) costs what the inline cast does; without
-// the annotation, the export is opaque and charged at the call.
+// the annotation, the export is opaque and charged at the call. That relies
+// on the annotations: where the link unit defines the callee, they are
+// trusted only if -Wlifetime-safety-lifetimebound-violation,
+// -Wlifetime-safety-suggestions and -Wlifetime-safety-return-stack-addr (all
+// in -Wlifetime-safety-all) checked them on its definition; elsewhere they
+// are trusted unchecked. The report lists the annotations of the
+// definitions, trusted or not.
 
 // DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t \
 // DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
@@ -34,8 +35,8 @@
 // RUN: %{report} %t/one.wpa.json -o %t/one.report.json
 // RUN: FileCheck %s --check-prefix=JSON --input-file=%t/one.report.json
 
-// Without them, the annotations of the definitions are not checked: their
-// credit is withdrawn, and they are listed as untrusted.
+// Without them, the annotations of the definitions are not checked, and are
+// listed as untrusted; the dereferences are credited all the same.
 // RUN: %{extract} -Wlifetime-safety %t/one.cpp \
 // RUN:   --ssaf-compilation-unit-id=one --ssaf-tu-summary-file=%t/off.json
 // RUN: clang-ssaf-linker %t/off.json -o %t/off.lu.json
@@ -45,8 +46,8 @@
 // RUN: FileCheck %s --check-prefix=OFF --input-file=%t/off.txt
 
 // Two translation units: `use.cpp` calls `pick`, which `def.cpp` defines.
-// Alone, `pick` is outside the link unit: trusted unchecked. Linked with its
-// definition, it is trusted if checked there, in either link order.
+// The dereference is credited alone or linked with the definition, in either
+// link order, whose annotation is listed as it is checked there.
 // RUN: %{extract} -Wlifetime-safety %t/use.cpp \
 // RUN:   --ssaf-compilation-unit-id=use --ssaf-tu-summary-file=%t/use.json
 // RUN: %{extract} -Wlifetime-safety-all %t/def.cpp \
@@ -57,12 +58,12 @@
 // RUN: clang-ssaf-analyzer %t/use.lu.json -o %t/use.wpa.json \
 // RUN:   -a UnsafetyScoreResult
 // RUN: %{report} %t/use.wpa.json --format=text -o %t/use.txt
-// RUN: FileCheck %s --check-prefix=USE --input-file=%t/use.txt
+// RUN: FileCheck %s --check-prefixes=USE,TWO --input-file=%t/use.txt
 // RUN: clang-ssaf-linker %t/use.json %t/def-on.json -o %t/on.lu.json
 // RUN: clang-ssaf-analyzer %t/on.lu.json -o %t/on.wpa.json \
 // RUN:   -a UnsafetyScoreResult
 // RUN: %{report} %t/on.wpa.json --format=text -o %t/on.txt
-// RUN: FileCheck %s --check-prefix=ON --input-file=%t/on.txt
+// RUN: FileCheck %s --check-prefixes=ON,TWO --input-file=%t/on.txt
 // RUN: clang-ssaf-linker %t/def-on.json %t/use.json -o %t/on2.lu.json
 // RUN: clang-ssaf-analyzer %t/on2.lu.json -o %t/on2.wpa.json \
 // RUN:   -a UnsafetyScoreResult
@@ -72,10 +73,11 @@
 // RUN: clang-ssaf-analyzer %t/doff.lu.json -o %t/doff.wpa.json \
 // RUN:   -a UnsafetyScoreResult
 // RUN: %{report} %t/doff.wpa.json --format=text -o %t/doff.txt
-// RUN: FileCheck %s --check-prefix=DOFF --input-file=%t/doff.txt
+// RUN: FileCheck %s --check-prefixes=DOFF,TWO --input-file=%t/doff.txt
 
 // Inline and outlined forms cost the same: the cast helper annotated
-// `lifetimebound` and the inline cast.
+// `lifetimebound` and the inline cast. Unchecked, the annotation does not
+// make the export an argument export.
 // RUN: %{extract} -Wlifetime-safety-all %t/inline.cpp \
 // RUN:   --ssaf-compilation-unit-id=inline \
 // RUN:   --ssaf-tu-summary-file=%t/inline.json
@@ -102,72 +104,75 @@
 // RUN:   -o %t/unannotated.txt
 // RUN: FileCheck %s --check-prefix=UNANNOTATED \
 // RUN:   --input-file=%t/unannotated.txt
+// RUN: %{extract} -Wlifetime-safety %t/outlined.cpp \
+// RUN:   --ssaf-compilation-unit-id=outlined \
+// RUN:   --ssaf-tu-summary-file=%t/unchecked.json
+// RUN: clang-ssaf-linker %t/unchecked.json -o %t/unchecked.lu.json
+// RUN: clang-ssaf-analyzer %t/unchecked.lu.json \
+// RUN:   -o %t/unchecked.wpa.json -a UnsafetyScoreResult
+// RUN: %{report} %t/unchecked.wpa.json --format=text -o %t/unchecked.txt
+// RUN: FileCheck %s --check-prefixes=UNANNOTATED,UNCHECKED \
+// RUN:   --input-file=%t/unchecked.txt
 
-// Credited through `pickp` and `S::get`, relying on them; through the
-// variables holding what `pickp` and `pick` return, and the argument `&x` of
-// the call of `plain` (which the link unit does not define), without relying
-// on anything. Neither the dangling result (the analysis reports it) nor the
-// unannotated helper is.
+// Credited through `pickp`, `pick` and `S::get`, directly and through the
+// variables holding what they return, and the argument `&x` of the call of
+// `plain` (which the link unit does not define). Neither the dangling result
+// (the analysis reports it) nor the unannotated helper is.
 // ONE:      lifetime                                        2.000  (2 unsafe)
-// ONE-NEXT:   discharged:lifetime-safety{{ +}}3  credit 3.000
-// ONE-NEXT:   discharged:lifetimebound{{ +}}2  credit 2.000
+// ONE-NEXT:   discharged:lifetime-safety{{ +}}5  credit 5.000
 // ONE-NEXT:   unsafe{{ +}}2
 // ONE:      Trusted annotations
-// ONE-NEXT:   lifetimebound pickp at {{.*}}one.cpp:1:17: checked, 1.000 points (1 obligation)
-// ONE-NEXT:   lifetimebound pick at {{.*}}one.cpp:2:16: checked, 0.000 points (0 obligations)
-// ONE-NEXT:   lifetimebound S::get at {{.*}}one.cpp:6:8: checked, 1.000 points (1 obligation)
+// ONE-NEXT:   lifetimebound pickp param 0 at {{.*}}one.cpp:1:17: checked
+// ONE-NEXT:   lifetimebound pick param 0 at {{.*}}one.cpp:2:16: checked
+// ONE-NEXT:   lifetimebound S::get at {{.*}}one.cpp:6:8: checked
 // ONE-NOT:  Untrusted annotations
 
 // JSON:      "trusted": [
 // JSON-NEXT:   {
 // JSON-NEXT:     "check": "checked",
 // JSON-NEXT:     "column": 17,
-// JSON-NEXT:     "credit": "1000",
 // JSON-NEXT:     "file": "{{.*}}one.cpp",
 // JSON-NEXT:     "kind": "lifetimebound",
 // JSON-NEXT:     "line": 1,
 // JSON-NEXT:     "name": "pickp",
-// JSON-NEXT:     "obligations": "1"
+// JSON-NEXT:     "param": 0
 // JSON-NEXT:   },
-// JSON:      "lifetimebound": "2000",
+// JSON:      "credits": {
+// JSON-NOT:  "lifetimebound"
+// JSON:        "unchecked_annotation": "0"
 
-// What relies on the annotations is charged; a variable holding the result
-// is not, the analysis' loans of it are trusted.
-// OFF:      lifetime                                        4.000  (4 unsafe)
-// OFF-NEXT:   discharged:lifetime-safety{{ +}}3  credit 3.000
-// OFF-NOT:    discharged:lifetimebound
+// OFF:      lifetime                                        2.000  (2 unsafe)
+// OFF-NEXT:   discharged:lifetime-safety{{ +}}5  credit 5.000
 // OFF:      Untrusted annotations (credit withdrawn)
-// OFF-NEXT:   lifetimebound pickp at {{.*}}one.cpp:1:17: disabled
-// OFF-NEXT:   lifetimebound pick at {{.*}}one.cpp:2:16: disabled
+// OFF-NEXT:   lifetimebound pickp param 0 at {{.*}}one.cpp:1:17: disabled
+// OFF-NEXT:   lifetimebound pick param 0 at {{.*}}one.cpp:2:16: disabled
 // OFF-NEXT:   lifetimebound S::get at {{.*}}one.cpp:6:8: disabled
 
-// USE:      lifetime                                        0.000  (0 unsafe)
-// USE:        discharged:lifetimebound{{ +}}1  credit 1.000
-// USE:      Trusted annotations
-// USE-NEXT:   lifetimebound pick at {{.*}}pick.h:1:6: unchecked (outside the link unit), 1.000 points (1 obligation)
-
-// ON:      lifetime                                        0.000  (0 unsafe)
-// ON:        discharged:lifetimebound{{ +}}1  credit 1.000
-// ON:      Trusted annotations
-// ON-NEXT:   lifetimebound pick at {{.*}}def.cpp:2:16: checked, 1.000 points (1 obligation)
-// ON-NOT:  outside the link unit
-
-// DOFF:      lifetime                                        1.000  (1 unsafe)
-// DOFF-NOT:    discharged:lifetimebound
-// DOFF:      Untrusted annotations (credit withdrawn)
-// DOFF-NEXT:   lifetimebound pick at {{.*}}def.cpp:2:16: disabled
+// The argument `&x` of the call is credited too while `pick` is outside the
+// link unit.
+// TWO:      lifetime                                        0.000  (0 unsafe)
+// USE-NEXT:   discharged:lifetime-safety{{ +}}2  credit 2.000
+// ON-NEXT:    discharged:lifetime-safety{{ +}}1  credit 1.000
+// DOFF-NEXT:  discharged:lifetime-safety{{ +}}1  credit 1.000
+// USE-NOT:  annotations
+// ON:       Trusted annotations
+// ON-NEXT:    lifetimebound pick param 0 at {{.*}}def.cpp:2:16: checked
+// DOFF:     Untrusted annotations (credit withdrawn)
+// DOFF-NEXT:  lifetimebound pick param 0 at {{.*}}def.cpp:2:16: disabled
 
 // FORMS:      Unsafety score: 4.000 points
 // FORMS:      cast                                            2.000  (2 unsafe)
 // FORMS:      lifetime                                        0.000  (0 unsafe)
 // FORMS:      null                                            2.000  (2 unsafe)
 // OUTLINED:   Trusted annotations
-// OUTLINED-NEXT: lifetimebound as at {{.*}}outlined.cpp:2:32: checked
+// OUTLINED-NEXT: lifetimebound as param 0 at {{.*}}outlined.cpp:2:32: checked
 
 // Without the annotation, what the helper returns is opaque: both
 // dereferences are charged at the call.
 // UNANNOTATED:      Unsafety score: 6.000 points
 // UNANNOTATED:      lifetime                                        2.000  (2 unsafe)
+// UNCHECKED:        Untrusted annotations (credit withdrawn)
+// UNCHECKED-NEXT:     lifetimebound as param 0 at {{.*}}outlined.cpp:2:32: disabled
 
 //--- one.cpp
 int *pickp(int *p [[clang::lifetimebound]]) { return p; }

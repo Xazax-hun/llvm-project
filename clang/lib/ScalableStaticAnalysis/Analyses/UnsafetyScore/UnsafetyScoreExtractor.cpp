@@ -1288,7 +1288,7 @@ public:
     llvm::DenseSet<EntityId> Trusted;
     auto Note = [&](const Obligation &O) {
       if ((O.By == Mechanism::UncheckedAnnotation ||
-           O.By == Mechanism::LifetimeBound || O.By == Mechanism::Exported) &&
+           O.By == Mechanism::Exported) &&
           O.Trusts)
         Trusted.insert(*O.Trusts);
     };
@@ -1415,13 +1415,13 @@ public:
     // What the calls know about their pointer arguments, and what is known
     // about the pointers the Null obligations are about.
     llvm::SmallVector<const Expr *> Values;
-    llvm::SmallVector<std::pair<const Expr *, const Expr *>> Borrows;
+    llvm::SmallVector<const Expr *> Borrows;
     for (const PendingCall &Call : PendingCalls) {
       if (Call.EmittedElsewhere)
         continue;
       for (const PendingArgument &Arg : Call.Args)
         if (isPointerLike(Arg.ParamType) || isViewType(Arg.ParamType))
-          Borrows.push_back({Call.Call, Arg.Arg});
+          Borrows.push_back(Arg.Arg);
     }
     for (auto [Site, Pointer, Index] : NullObligations)
       Values.push_back(Pointer);
@@ -1447,21 +1447,9 @@ public:
     for (auto [Site, Pointer, Index] : LifetimeObligations)
       Sites.try_emplace(Site, Pointer);
     const LifetimeProofs &Proven = Lifetimes.findProven(*FD, Sites, Borrows);
-    for (auto [Site, Pointer, Index] : LifetimeObligations) {
-      if (!Proven.Dereferences.contains(Site))
-        continue;
-      Obligation &O = Out.Obligations[Index];
-      // A proof relying on the `lifetimebound` annotations of a callee names
-      // it: the whole-program step decides whether they are trusted.
-      if (const FunctionDecl *Callee = Proven.Trusting.lookup(Site)) {
-        if (std::optional<EntityId> Trusted = trustUncheckedCallee(*Callee)) {
-          O.By = Mechanism::LifetimeBound;
-          O.Trusts = Trusted;
-        }
-        continue;
-      }
-      O.By = Mechanism::LifetimeSafety;
-    }
+    for (auto [Site, Pointer, Index] : LifetimeObligations)
+      if (Proven.Dereferences.contains(Site))
+        Out.Obligations[Index].By = Mechanism::LifetimeSafety;
     // What an indirect call knows about a pointer argument decides the
     // Lifetime obligation of its outer level, as it decides the exports of a
     // known callee.
@@ -1481,7 +1469,7 @@ public:
       if (!trustsAnnotation(Out.Obligations[I].By))
         Out.Obligations[I].Trusts.reset();
 
-    exportObligations(*FD, Origins, FirstObligation);
+    exportObligations(*FD, Origins, FirstObligation, Proven.Vouches);
     // What WebKit's checkers would decide matters only for what nothing
     // else decides, and is not the callers' (exported): the checkers accept
     // a parameter because they check its callers' arguments.
@@ -4058,12 +4046,12 @@ private:
   /// on what the callers provide, per \p Origins, or, if \p FD is annotated
   /// `[[clang::unsafe_buffer_usage]]`, its Bounds obligations. Null
   /// obligations, and the other obligations the function can check itself,
-  /// stay in the body.
+  /// stay in the body. Lifetime obligations are only Argument exports if the
+  /// lifetime safety analysis vouches for \p FD's parameters
+  /// (\p LifetimeVouched, LifetimeProofs::Vouches).
   void exportObligations(const FunctionDecl &FD,
-                         const ParameterOrigins &Origins, size_t First) {
-    // A coroutine may use its parameters after it first suspends, when the
-    // caller's objects may have ended.
-    bool Coroutine = isa_and_nonnull<CoroutineBodyStmt>(FD.getBody());
+                         const ParameterOrigins &Origins, size_t First,
+                         bool LifetimeVouched) {
     auto Export = [&](size_t Index, const ParameterOrigin &Origin) {
       Obligation &O = Out.Obligations[Index];
       assert(isCallerOnly(O.Category) && "exporting what the callee checks");
@@ -4087,8 +4075,11 @@ private:
       // view refers to: a value passed by value (an integer, a union, a
       // struct of pointers) is Opaque. So is what an accessor of a view
       // exports about the object (isViewAccessor). Whether the function may
-      // end what it is given before using it is not looked for: its own
-      // lifetime warnings are trusted to see that.
+      // end what it is given before using it is not looked for: what a call
+      // passes only decides a Lifetime obligation if the analysis vouches
+      // for the function (it is enabled there and reports nothing; a
+      // coroutine, which may use its parameters once the caller's objects
+      // have ended, is not vouched for), which trusts it to see that.
       bool Decidable = false;
       if (O.Param && *O.Param == ImplicitObjectParam) {
         Decidable = O.Category != ObligationCategory::Lifetime;
@@ -4096,7 +4087,7 @@ private:
         QualType T = FD.getParamDecl(*O.Param)->getType();
         Decidable = passesAddress(T) || isViewType(T);
       }
-      if (O.Category == ObligationCategory::Lifetime && Coroutine)
+      if (O.Category == ObligationCategory::Lifetime && !LifetimeVouched)
         Decidable = false;
       O.Export = From.K == ParameterOrigin::Exact && Decidable
                      ? ExportKind::Argument
@@ -4370,9 +4361,8 @@ private:
       insertAnnotation(Annotations, A);
     }
     // `lifetimebound` on a parameter or on the implicit object parameter,
-    // which the proofs of the callers may rely on (Mechanism::LifetimeBound,
-    // or an Argument export that a call returning one of its parameters
-    // makes).
+    // which the Argument exports of callers returning one of their
+    // parameters through a call of this function rely on.
     auto AddLifetimeBound = [&](unsigned Param, const Decl &Annotated,
                                 SourceLocation Loc, const Attr &Written) {
       CheckedAnnotation A;

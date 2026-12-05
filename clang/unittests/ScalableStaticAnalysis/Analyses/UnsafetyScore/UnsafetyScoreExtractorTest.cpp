@@ -256,10 +256,9 @@ struct UnsafetyScoreExtractorTest : TestFixture {
   /// \returns the obligations of the entity named \p Name (those of its
   /// unresolved calls too) that trust a declaration unchecked
   /// (Mechanism::UncheckedAnnotation), or the `lifetimebound` annotations of
-  /// a callee (Mechanism::LifetimeBound, or an Argument export relying on
-  /// them), as "category@line:column" followed by the declaration they
-  /// trust, as the summary records it (TrustedDeclarations):
-  /// "name@line:column".
+  /// a callee (an Argument export relying on them), as "category@line:column"
+  /// followed by the declaration they trust, as the summary records it
+  /// (TrustedDeclarations): "name@line:column".
   std::vector<std::string> trustsOf(StringRef Name) {
     std::vector<std::string> Result;
     const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name));
@@ -267,7 +266,6 @@ struct UnsafetyScoreExtractorTest : TestFixture {
       return Result;
     auto Add = [&](const Obligation &O) {
       if (O.By != Mechanism::UncheckedAnnotation &&
-          O.By != Mechanism::LifetimeBound &&
           !(O.By == Mechanism::Exported && O.Trusts))
         return;
       std::string Decl = "?";
@@ -398,7 +396,7 @@ int deref(int *p) {
 }
 )cpp");
   EXPECT_THAT(obligationsOf("deref"),
-              UnorderedElementsAre("null@3:10", "lifetime@3:10=exported:0"));
+              UnorderedElementsAre("null@3:10", "lifetime@3:10=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, DereferencesPlusOverflow) {
@@ -408,8 +406,8 @@ int sum(int *p, int *d) {
 }
 )cpp");
   EXPECT_THAT(obligationsOf("sum"),
-              UnorderedElementsAre("null@3:10", "lifetime@3:10=exported:0",
-                                   "null@3:15", "lifetime@3:15=exported:1",
+              UnorderedElementsAre("null@3:10", "lifetime@3:10=opaque:0",
+                                   "null@3:15", "lifetime@3:15=opaque:1",
                                    "overflow@3:13"));
 }
 
@@ -426,7 +424,7 @@ unsigned viaPointer(S *s) {
   // Accesses through `this` are charged where the member function is called.
   EXPECT_THAT(obligationsOf("self"), IsEmpty());
   EXPECT_THAT(obligationsOf("viaPointer"),
-              UnorderedElementsAre("null@7:11", "lifetime@7:11=exported:0"));
+              UnorderedElementsAre("null@7:11", "lifetime@7:11=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, Subscript) {
@@ -441,7 +439,7 @@ int array(unsigned i) {
 )cpp");
   EXPECT_THAT(obligationsOf("pointer"),
               UnorderedElementsAre("bounds@3:13=exported:0", "null@3:13",
-                                   "lifetime@3:13=exported:0"));
+                                   "lifetime@3:13=opaque:0"));
   // An array is never null and lives as long as its name is in scope.
   EXPECT_THAT(obligationsOf("array"),
               UnorderedElementsAre("bounds@7:15", "overflow@7:17"));
@@ -556,7 +554,7 @@ void casts(int *p, const int *cp, B *b, long l) {
               UnorderedElementsAre("cast@5:9=exported:0", "cast@6:9=exported:2",
                                    "cast@7:9=exported:1", "cast@8:9=exported:1",
                                    "cast@9:9=opaque:3", "cast@16:9=exported:2",
-                                   "null@16:26", "lifetime@16:26=exported:2"));
+                                   "null@16:26", "lifetime@16:26=opaque:2"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, CastsAwayQualifiersAtAnyLevel) {
@@ -626,10 +624,10 @@ unsigned macro(unsigned *p, unsigned *q) {
   // dereference of a pointer cannot be the first to find it null.
   EXPECT_THAT(obligationsOf("macro"),
               UnorderedElementsAre(
-                  "null@4:10", "lifetime@4:10=exported:0",
-                  "null@4:10=known-non-null", "lifetime@4:10=exported:0",
-                  "null@5:10", "lifetime@5:10=exported:1",
-                  "null@5:10=known-non-null", "lifetime@5:10=exported:1"));
+                  "null@4:10", "lifetime@4:10=opaque:0",
+                  "null@4:10=known-non-null", "lifetime@4:10=opaque:0",
+                  "null@5:10", "lifetime@5:10=opaque:1",
+                  "null@5:10=known-non-null", "lifetime@5:10=opaque:1"));
   EXPECT_EQ(expansionsOf("macro"), 4u);
 }
 
@@ -830,7 +828,7 @@ unsigned macroArg(unsigned *p) {
 }
 )cpp");
   EXPECT_THAT(obligationsOf("macroArg"),
-              UnorderedElementsAre("null@5:7", "lifetime@5:7=exported:0"));
+              UnorderedElementsAre("null@5:7", "lifetime@5:7=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, FunctionPointerDereference) {
@@ -851,9 +849,9 @@ unsigned outer(unsigned *p) {
 )cpp");
   // The init-capture is evaluated in `outer`; the body in `operator()`.
   EXPECT_THAT(obligationsOf("outer"),
-              UnorderedElementsAre("null@3:17", "lifetime@3:17=exported:0"));
+              UnorderedElementsAre("null@3:17", "lifetime@3:17=opaque:0"));
   EXPECT_THAT(obligationsOf("operator()"),
-              UnorderedElementsAre("null@3:47", "lifetime@3:47=exported:0"));
+              UnorderedElementsAre("null@3:47", "lifetime@3:47=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, TemplateInstantiations) {
@@ -863,7 +861,7 @@ int use(int *p) { return get(p); }
 )cpp");
   // The primary template is skipped; the instantiation is summarized.
   EXPECT_THAT(obligationsOf("get"),
-              UnorderedElementsAre("null@2:44", "lifetime@2:44=exported:0"));
+              UnorderedElementsAre("null@2:44", "lifetime@2:44=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, GlobalInitializer) {
@@ -955,7 +953,7 @@ int mp(S *p, S &r, int S::*field, int (S::*method)()) {
 }
 )cpp");
   EXPECT_THAT(obligationsOf("mp"),
-              UnorderedElementsAre("null@4:11", "lifetime@4:11=exported:0",
+              UnorderedElementsAre("null@4:11", "lifetime@4:11=opaque:0",
                                    "null@4:11#1", "null@4:24", "overflow@4:20",
                                    "escape@4:23=exported:1"));
 }
@@ -983,7 +981,7 @@ int generic(int *p) {
 }
 )cpp");
   EXPECT_THAT(obligationsOf("operator()"),
-              UnorderedElementsAre("null@3:33", "lifetime@3:33=exported:0"));
+              UnorderedElementsAre("null@3:33", "lifetime@3:33=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, LambdaInGenericLambda) {
@@ -1061,12 +1059,12 @@ int checks(S *a, S *b, S *c, S *d, S *e) {
   EXPECT_THAT(obligationsOf("checks"),
               UnorderedElementsAre(
                   "overflow@7:7", "null@7:11=known-non-null",
-                  "lifetime@7:11=exported:0", "null@8:24=known-non-null",
-                  "lifetime@8:24=exported:1", "overflow@9:7", "overflow@12:5",
-                  "null@12:9=known-non-null", "lifetime@12:9=exported:2",
+                  "lifetime@7:11=opaque:0", "null@8:24=known-non-null",
+                  "lifetime@8:24=opaque:1", "overflow@9:7", "overflow@12:5",
+                  "null@12:9=known-non-null", "lifetime@12:9=opaque:2",
                   "overflow@15:5", "null@15:13=known-non-null",
-                  "lifetime@15:13=exported:4", "null@15:20=known-non-null",
-                  "lifetime@15:20=exported:3"));
+                  "lifetime@15:13=opaque:4", "null@15:20=known-non-null",
+                  "lifetime@15:20=opaque:3"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NonNullValues) {
@@ -1191,11 +1189,11 @@ int sites(S *p, int *a, int S::*mp) {
 )cpp");
   EXPECT_THAT(obligationsOf("sites"),
               UnorderedElementsAre(
-                  "null@9:13=known-non-null", "lifetime@9:13=exported:0",
+                  "null@9:13=known-non-null", "lifetime@9:13=opaque:0",
                   "overflow@9:17", "null@9:21=known-non-null",
-                  "lifetime@9:21=exported:0", "null@9:21#1",
+                  "lifetime@9:21=opaque:0", "null@9:21#1",
                   "bounds@12:12=exported:1", "null@12:12=known-non-null",
-                  "lifetime@12:12=exported:1", "null@14:10=known-non-null",
+                  "lifetime@12:12=opaque:1", "null@14:10=known-non-null",
                   "lifetime@14:10"));
 }
 
@@ -1624,16 +1622,16 @@ __attribute__((no_sanitize("signed-integer-overflow"))) int unchecked(int i) {
   // have trapped.
   EXPECT_THAT(obligationsOf("checked"),
               UnorderedElementsAre(
-                  "null@6:11=sanitizer", "lifetime@6:11=exported:0",
+                  "null@6:11=sanitizer", "lifetime@6:11=opaque:0",
                   "overflow@6:14=sanitizer", "div-by-zero@6:18=sanitizer",
                   "overflow@6:18=sanitizer", "overflow@6:22=sanitizer",
                   "shift@6:27=sanitizer", "overflow@6:33=sanitizer",
                   "bounds@6:40=sanitizer", "overflow@6:42=sanitizer",
                   "conversion@6:48=sanitizer", "overflow@7:5=sanitizer",
                   "bounds@7:11=exported:0", "null@7:11=known-non-null",
-                  "lifetime@7:11=exported:0", "cast@8:9=exported:4",
+                  "lifetime@7:11=opaque:0", "cast@8:9=exported:4",
                   "overflow@9:12=sanitizer", "null@9:15=sanitizer",
-                  "lifetime@9:15=exported:4"));
+                  "lifetime@9:15=opaque:4"));
   EXPECT_THAT(obligationsOf("unchecked"), ElementsAre("overflow@12:12"));
 }
 
@@ -1769,12 +1767,12 @@ int raw(int *p, int i) {
 }
 )cpp");
   // The Safe Buffers model reports the same three operations.
-  EXPECT_THAT(
-      obligationsOf("raw"),
-      UnorderedElementsAre("bounds@3:4=exported:0", "bounds@4:13=exported:0",
-                           "null@4:13", "lifetime@4:13=exported:0",
-                           "bounds@4:21=exported:0", "null@4:17",
-                           "lifetime@4:17=exported:0", "overflow@4:15"));
+  EXPECT_THAT(obligationsOf("raw"),
+              UnorderedElementsAre("bounds@3:4=exported:0",
+                                   "bounds@4:13=exported:0", "null@4:13",
+                                   "lifetime@4:13=opaque:0",
+                                   "bounds@4:21=exported:0", "null@4:17",
+                                   "lifetime@4:17=opaque:0", "overflow@4:15"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, SafeBuffersInLambdas) {
@@ -1855,7 +1853,7 @@ void optOut(char *d, const char *s, int i) {
   // Suppressing the warning changes nothing.
   EXPECT_THAT(obligationsOf("optOut"),
               UnorderedElementsAre("bounds@5:3", "bounds@6:6=exported:0",
-                                   "null@6:6", "lifetime@6:6=exported:0"));
+                                   "null@6:6", "lifetime@6:6=opaque:0"));
 }
 
 // A stand-in for the parts of the standard library the tests use, in a
@@ -2222,26 +2220,58 @@ int loaded(int **pp) { int *p = *pp; return *p; }
 int element() { int x = 0, y = 0; int *a[2] = {&x, &y}; int *p = a[0]; return *p; }
 int field(S s) { int *p = s.p; return *p; }
 int global() { int *p = &g; return *p; }
+int ga[2];
+int globalArray() { int *p = &ga[1]; return *p; }
+struct [[gsl::Owner(int)]] Vec { int &at(int) [[clang::lifetimebound]]; };
+Vec gv;
+void touch();
+int globalOwner() { int *p = &gv.at(0); touch(); return *p; }
 int partial(bool c) { int x = 0; int *p = c ? &x : call(); return *p; }
+int reassigned(bool c) { int x = 0; int *p = &x; if (c) p = call(); return *p; }
+int later() { int x = 0; int *p = &x; int s = *p; p = call(); return s + *p; }
+int loop(int *const *a, int n) {
+  int x = 0, s = 0;
+  int *p = &x;
+  for (int i = 0; i < n; ++i) { s += *p; p = a[i]; }
+  return s;
+}
+struct Node { Node *next; int v; };
+int list(Node *h) {
+  Node head{h, 0};
+  int s = 0;
+  for (Node *n = &head; n; n = n->next) s += n->v;
+  return s;
+}
+int &lookup(int);
+int either(bool c) { int d = 0; int *p = c ? &d : &lookup(1); return *p; }
 int maybeUnset(bool c) { int x = 0; int *p; if (c) p = &x; return *p; }
 int null() { int *p = nullptr; return *p; }
+int nullOrLocal(bool c) { int x = 0; int *p = nullptr; if (c) p = &x; return *p; }
 int addressTaken() { int x = 0; int *p = &x; int **pp = &p; *pp = &x; return *p; }
 int captured() { int x = 0; int *p = &x; auto l = [&] { return *p; }; return *p + l(); }
 int laundered() { int x = 0; int *p = (int *)(unsigned long)&x; return *p; }
 int S::f() { int *q = &m; return *q; }
 )cpp",
           LifetimeSafetyArgs);
-  for (StringRef Name : {"param", "fromCall", "fromNew", "loaded", "element",
-                         "field", "null", "laundered", "f", "operator()"})
+  // What a static owner owns is not static storage: any call may change it.
+  // Nor is a pointer some value the analysis does not model (which holds no
+  // loan) flows into, next to local borrows: on some path (`partial`,
+  // `reassigned`, `either`), after the dereference (`later`, both
+  // dereferences), in a loop (`loop`, `list`).
+  for (StringRef Name :
+       {"param", "fromCall", "fromNew", "loaded", "element", "field", "null",
+        "laundered", "f", "operator()", "globalOwner", "partial", "reassigned",
+        "later", "loop", "list", "either"})
     for (const std::string &O : lifetimes(obligationsOf(Name)))
       EXPECT_THAT(O, testing::Not(testing::HasSubstr("lifetime-safety")))
           << Name.str();
-  // Static storage does not end. The analysis' loan sets only hold what it
-  // models: an unmodeled value next to a local borrow, an uninitialized
-  // pointer, an alias it does not follow or a capture by reference are not
-  // seen (estimates the score accepts).
-  for (StringRef Name :
-       {"global", "partial", "maybeUnset", "addressTaken", "captured"})
+  // Static storage (an element of a static array too) does not end. The
+  // analysis' loan sets only hold what it
+  // models: an uninitialized pointer, an alias it does not follow or a
+  // capture by reference are not seen (estimates the score accepts). A null
+  // pointer constant flowing in is no unmodeled value.
+  for (StringRef Name : {"global", "globalArray", "maybeUnset", "nullOrLocal",
+                         "addressTaken", "captured"})
     for (const std::string &O : lifetimes(obligationsOf(Name)))
       EXPECT_THAT(O, testing::HasSubstr("lifetime-safety")) << Name.str();
 }
@@ -2325,17 +2355,19 @@ int nested() { int x = 0; return *pickp(pickp(&x)); }
 )cpp",
           LifetimeSafetyArgs);
   // What a call returns for a `lifetimebound` parameter (or object) borrows
-  // what that argument does: credited while it is alive. A dereference of
-  // the call's result names the callee, whose annotations it trusts; one of
-  // a variable holding it does not.
+  // what that argument does: credited while it is alive, directly or through
+  // a variable holding it, trusting the annotations as the analysis does
+  // (naming no callee).
   EXPECT_THAT(lifetimes(obligationsOf("direct")),
-              ElementsAre("lifetime@7:34=lifetimebound"));
-  EXPECT_THAT(trustsOf("direct"), ElementsAre("lifetime@7:34 pickp@2:6"));
+              ElementsAre("lifetime@7:34=lifetime-safety"));
+  EXPECT_THAT(trustsOf("direct"), IsEmpty());
   EXPECT_THAT(lifetimes(obligationsOf("copied")),
               ElementsAre("lifetime@8:54=lifetime-safety"));
   EXPECT_THAT(lifetimes(obligationsOf("reference")),
               ElementsAre("lifetime@9:56=lifetime-safety"));
-  EXPECT_THAT(trustsOf("object"), ElementsAre("lifetime@10:30 S::get@6:24"));
+  EXPECT_THAT(lifetimes(obligationsOf("object")),
+              ElementsAre("lifetime@10:30=lifetime-safety"));
+  EXPECT_THAT(trustsOf("object"), IsEmpty());
   // The result of a call ending what it borrows dangles (reported);
   // nothing propagates through an unannotated call.
   EXPECT_THAT(lifetimes(obligationsOf("dangling")),
@@ -2344,9 +2376,9 @@ int nested() { int x = 0; return *pickp(pickp(&x)); }
               ElementsAre("lifetime@13:39"));
   // Only the argument for the `lifetimebound` parameter is borrowed.
   EXPECT_THAT(lifetimes(obligationsOf("other")),
-              ElementsAre("lifetime@14:40=lifetimebound"));
+              ElementsAre("lifetime@14:40=lifetime-safety"));
   EXPECT_THAT(lifetimes(obligationsOf("nested")),
-              ElementsAre("lifetime@15:34=lifetimebound"));
+              ElementsAre("lifetime@15:34=lifetime-safety"));
   // What the analysis does not see invalidate is credited (an estimate).
   EXPECT_THAT(lifetimes(obligationsOf("invalidated")),
               ElementsAre("lifetime@11:64=lifetime-safety"));
@@ -2364,7 +2396,7 @@ int alive() { int y = 1; int *x = &y; return *deref(&x); }
   EXPECT_THAT(lifetimes(obligationsOf("dangling")),
               ElementsAre("lifetime@3:76"));
   EXPECT_THAT(lifetimes(obligationsOf("alive")),
-              ElementsAre("lifetime@4:46=lifetimebound"));
+              ElementsAre("lifetime@4:46=lifetime-safety"));
 }
 
 const char *const LifetimeBoundDefinitions = R"cpp(
@@ -2517,10 +2549,10 @@ int pointed(int *p) { std::span<int> s(p, 2); return s[1]; }
   EXPECT_THAT(lifetimes(obligationsOf("literal")),
               ElementsAre("lifetime@35:53"));
   // What `data()` returns is a pointer, whose dereference is charged (and
-  // proven, trusting what clang infers of the view); the call is no access
-  // of its own.
+  // proven, as the analysis trusts what clang infers of the view); the call
+  // is no access of its own.
   EXPECT_THAT(lifetimes(obligationsOf("viaData")),
-              ElementsAre("lifetime@36:61=lifetimebound"));
+              ElementsAre("lifetime@36:61=lifetime-safety"));
   // A span parameter (or a copy of it, or a span of a pointer parameter) is
   // the parameter's: exported to the calls. A const member function of the
   // span neither changes it nor ends what it views; an assignment changes
@@ -2895,7 +2927,7 @@ void parameterCall(Node *n) { n->update(); }
   // It accepts a parameter because it checks the callers' arguments: the
   // obligation is exported to them.
   EXPECT_THAT(withoutLocations(obligationsOf("parameterCall")),
-              ElementsAre("null", "lifetime=exported:0"));
+              ElementsAre("null", "lifetime=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, WebKitFamilies) {
@@ -3005,7 +3037,8 @@ int use(int *q, int *r) {
     return deref(&x) + deref(q) + deref(r);
   return deref(nullptr);
 }
-)cpp");
+)cpp",
+          LifetimeSafetyArgs);
   // Outlining `*p` into a helper does not hide it: the helper exports the
   // lifetime of what it dereferences to its callers, which decide it for
   // what they pass, or forward it. Whether `p` is null the helper can check
@@ -3015,7 +3048,8 @@ int use(int *q, int *r) {
   EXPECT_THAT(obligationsOf("use"),
               UnorderedElementsAre("overflow@6:22", "overflow@6:33"));
   EXPECT_THAT(callsOf("use"),
-              ElementsAre("direct:deref@6:12", "direct:deref@6:24 0:forwards=0",
+              ElementsAre("direct:deref@6:12 0:live",
+                          "direct:deref@6:24 0:forwards=0",
                           "direct:deref@6:35 0:forwards=1",
                           "direct:deref@7:10 0:live:static,static"));
 }
@@ -3057,7 +3091,7 @@ int twice(int *p, int *q) { return deref(p) + deref(q); }
   // One check in `deref` would fix both calls: one Null obligation, while
   // the lifetime of what each call passes is the caller's.
   EXPECT_THAT(obligationsOf("deref"),
-              ElementsAre("null@2:28", "lifetime@2:28=exported:0"));
+              ElementsAre("null@2:28", "lifetime@2:28=opaque:0"));
   EXPECT_THAT(obligationsOf("twice"), ElementsAre("overflow@3:45"));
 }
 
@@ -3094,9 +3128,9 @@ union V { int i; long l; int get() { return i; } };
                                    "union@16:10"));
   // Which member of a union the caller passes is active is up to it.
   EXPECT_THAT(obligationsOf("byPointer"),
-              UnorderedElementsAre("null@18:24", "lifetime@18:24=exported:0",
+              UnorderedElementsAre("null@18:24", "lifetime@18:24=opaque:0",
                                    "null@18:41=known-non-null",
-                                   "lifetime@18:41=exported:0",
+                                   "lifetime@18:41=opaque:0",
                                    "union@18:43=exported:0"));
   EXPECT_THAT(obligationsOf("byReference"),
               ElementsAre("union@19:34=exported:0"));
@@ -3140,7 +3174,7 @@ void write(U &u, int U::*m) { u.*m = 1; }
   EXPECT_THAT(obligationsOf("read"),
               ElementsAre("null@3:37", "union@3:37=exported:0"));
   EXPECT_THAT(obligationsOf("readThrough"),
-              UnorderedElementsAre("null@4:44", "lifetime@4:44=exported:0",
+              UnorderedElementsAre("null@4:44", "lifetime@4:44=opaque:0",
                                    "null@4:44#1", "union@4:44=exported:0"));
   EXPECT_THAT(obligationsOf("write"), ElementsAre("null@5:32"));
 }
@@ -3262,9 +3296,9 @@ _Bool asBool(union P u) { return u.s.b; }
   // In C, reading another member than the last one stored reinterprets its
   // bytes: only a member that may have a trap representation is charged.
   EXPECT_THAT(obligationsOf("asInt"),
-              ElementsAre("null@3:34", "lifetime@3:34=exported:0"));
+              ElementsAre("null@3:34", "lifetime@3:34=opaque:0"));
   EXPECT_THAT(obligationsOf("asPointer"),
-              UnorderedElementsAre("null@4:38", "lifetime@4:38=exported:0",
+              UnorderedElementsAre("null@4:38", "lifetime@4:38=opaque:0",
                                    "union@4:40=exported:0"));
   EXPECT_THAT(obligationsOf("asBool"), ElementsAre("union@5:36=opaque:0"));
 }
@@ -3280,7 +3314,8 @@ int escaped(int *p) { take(&p); return *p; }
 int captured(int *p) { return [&] { return *p; }(); }
 int local(int *p) { int *q = p; return *q; }
 int member(int *p) { struct L { int *q; } l{p}; return *l.q; }
-)cpp");
+)cpp",
+          LifetimeSafetyArgs);
   // What the function decides itself is not exported.
   EXPECT_THAT(
       obligationsOf("checked"),
@@ -3342,7 +3377,7 @@ void make(int *p) { C c(p, 1); }
   // charged one Bounds obligation, which stands for those of the body.
   EXPECT_THAT(obligationsOf("get"),
               UnorderedElementsAre("bounds@4:13=contract", "null@4:13",
-                                   "lifetime@4:13=exported:0",
+                                   "lifetime@4:13=opaque:0",
                                    "bounds@4:25=contract", "null@4:25",
                                    "lifetime@4:25", "overflow@4:15"));
   EXPECT_THAT(obligationsOf("use"), ElementsAre("bounds@6:26"));
@@ -3451,7 +3486,7 @@ int proven(int x, int *q) {
   // The callee dereferences what it was promised; each call converts its
   // argument, and a second conversion of the same variable cannot be the
   // first to find it null.
-  EXPECT_THAT(obligationsOf("deref"), ElementsAre("lifetime@2:37=exported:0"));
+  EXPECT_THAT(obligationsOf("deref"), ElementsAre("lifetime@2:37=opaque:0"));
   EXPECT_THAT(obligationsOf("once"), ElementsAre("null@3:33"));
   EXPECT_THAT(obligationsOf("twice"),
               UnorderedElementsAre("null@4:34", "null@4:45=known-non-null",
@@ -3483,13 +3518,13 @@ int conv(S *s) {
   EXPECT_THAT(obligationsOf("conv"),
               UnorderedElementsAre(
                   "null@6:21", "null@8:5", "null@9:8", "null@9:4",
-                  "lifetime@9:4=exported:0", "escape@9:8", "null@10:12",
+                  "lifetime@9:4=opaque:0", "escape@9:8", "null@10:12",
                   "null@11:21=known-non-null", "lifetime@12:10",
                   "overflow@12:13", "lifetime@12:15", "overflow@12:18",
                   "null@12:20=known-non-null", "lifetime@12:20",
                   "overflow@12:23", "lifetime@12:25", "overflow@12:28",
                   "lifetime@12:30=opaque:0", "null@12:32=known-non-null",
-                  "lifetime@12:32=exported:0", "overflow@12:36",
+                  "lifetime@12:32=opaque:0", "overflow@12:36",
                   "lifetime@12:38"));
 }
 
@@ -3503,7 +3538,7 @@ int assumed(int *p);
 int calls(int *q, int *r) { return viaTypedef(q) + assumed(r); }
 )cpp");
   EXPECT_THAT(obligationsOf("viaTypedef"),
-              ElementsAre("lifetime@3:39=exported:0"));
+              ElementsAre("lifetime@3:39=opaque:0"));
   EXPECT_THAT(obligationsOf("calls"),
               UnorderedElementsAre("null@7:47", "null@7:60", "overflow@7:50"));
 }
@@ -3518,8 +3553,8 @@ int use(int *a, int *b, int *c) { return all(a) + one(b) + *make(c); }
 )cpp");
   // The attribute declares the parameter non-null, even where the body
   // assigns it (which is not a conversion: its type is not non-null).
-  EXPECT_THAT(obligationsOf("all"), ElementsAre("lifetime@2:51=exported:0"));
-  EXPECT_THAT(obligationsOf("one"), ElementsAre("lifetime@3:51=exported:0"));
+  EXPECT_THAT(obligationsOf("all"), ElementsAre("lifetime@2:51=opaque:0"));
+  EXPECT_THAT(obligationsOf("one"), ElementsAre("lifetime@3:51=opaque:0"));
   EXPECT_THAT(obligationsOf("reset"), ElementsAre("lifetime@4:68=opaque"));
   EXPECT_THAT(obligationsOf("make"), ElementsAre("null@5:61"));
   EXPECT_THAT(obligationsOf("use"),
@@ -3545,7 +3580,7 @@ void aliases(int *_Nonnull *pp, int **qq, int *_Nonnull p) {
   // Casting to non-null is a conversion. Aliases that disagree about what is
   // non-null below the outer pointer are not charged: the rule is local.
   EXPECT_THAT(obligationsOf("viaCast"),
-              UnorderedElementsAre("null@4:21", "lifetime@5:9=exported:0"));
+              UnorderedElementsAre("null@4:21", "lifetime@5:9=opaque:0"));
   EXPECT_THAT(obligationsOf("aliases"), IsEmpty());
 }
 
@@ -3618,7 +3653,7 @@ int deduced() {
   EXPECT_THAT(obligationsOf("deduced"),
               UnorderedElementsAre("overflow@6:13", "lifetime@6:10"));
   EXPECT_THAT(obligationsOf(declNamed("deref")),
-              UnorderedElementsAre("null@3:44", "lifetime@3:44=exported:0"));
+              UnorderedElementsAre("null@3:44", "lifetime@3:44=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NonNullBlocks) {
@@ -3690,7 +3725,7 @@ int noParams() { return 0; }
   EXPECT_THAT(obligationsOf("read"),
               UnorderedElementsAre("lifetime@6:44=opaque:0", "overflow@6:49",
                                    "lifetime@6:51=opaque:1", "null@6:52",
-                                   "lifetime@6:52=exported:1", "overflow@6:56",
+                                   "lifetime@6:52=opaque:1", "overflow@6:56",
                                    "lifetime@6:58"));
   EXPECT_THAT(obligationsOf("left"), IsEmpty());
   // A definition other translation units may call says the link unit
@@ -3720,12 +3755,12 @@ static void arith(int *_Nonnull p, int *_Nonnull *pp) {
   // Arithmetic does not make a non-null pointer null (or violates its Bounds
   // obligation). Storing it back where it was loaded from lets nothing new
   // escape, as `+=` does not.
-  EXPECT_THAT(obligationsOf("arith"),
-              UnorderedElementsAre(
-                  "bounds@3:9=exported:0", "bounds@4:4=exported:0",
-                  "bounds@5:5=exported:0", "null@6:9",
-                  "lifetime@6:9=exported:1", "bounds@6:13=opaque:1",
-                  "null@6:3=known-non-null", "lifetime@6:3=exported:1"));
+  EXPECT_THAT(
+      obligationsOf("arith"),
+      UnorderedElementsAre("bounds@3:9=exported:0", "bounds@4:4=exported:0",
+                           "bounds@5:5=exported:0", "null@6:9",
+                           "lifetime@6:9=opaque:1", "bounds@6:13=opaque:1",
+                           "null@6:3=known-non-null", "lifetime@6:3=opaque:1"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NullabilityReturnPrecondition) {
@@ -3774,7 +3809,7 @@ void conversions(int *_Nonnull *pp) {
               UnorderedElementsAre("null@8:7=sanitizer", "null@9:8=sanitizer",
                                    "null@10:25=sanitizer",
                                    "null@11:7=sanitizer", "null@11:3",
-                                   "lifetime@11:3=exported:0", "escape@11:7",
+                                   "lifetime@11:3=opaque:0", "escape@11:7",
                                    "null@12:28", "escape@12:24", "null@13:9"));
 }
 
@@ -3869,7 +3904,7 @@ void calls(void (*fp)(int *, int **, int &), std::function<void(int *)> &fn,
   std::vector<std::string> O = obligationsOf("calls");
   EXPECT_THAT(lifetimes(O),
               ElementsAre("lifetime@14:6", "lifetime@14:10", "lifetime@14:10#1",
-                          "lifetime@15:6=exported:4"));
+                          "lifetime@15:6=opaque:4"));
   EXPECT_THAT(ofCategory(O, "bounds"),
               ElementsAre("bounds@14:6", "bounds@14:10", "bounds@14:10#1",
                           "bounds@15:6=exported:4"));
@@ -3986,7 +4021,8 @@ int captured(int *p) { auto l = [p] { return *p; }; return l() + *p; }
 int aggregate(int *p) { struct A { int *q; } a = {p}; return *a.q; }
 int either(int *p, int *q, bool b) { return *(b ? p : q); }
 int loaded(S *p) { return p->next->m; }
-)cpp");
+)cpp",
+          LifetimeSafetyArgs);
   EXPECT_THAT(obligationsOf("arithmetic"),
               UnorderedElementsAre("bounds@3:37=exported:0", "null@3:33",
                                    "lifetime@3:33=exported:0"));
@@ -4070,10 +4106,12 @@ void viaObject() { S x; x.reset(); object(&x); }
           LifetimeSafetyArgs);
   // What depends on a parameter is exported, and decided where the call is
   // made. Whether the callee ends what it is given before using it is not
-  // looked for: its own warnings are trusted to see that.
-  EXPECT_THAT(
-      lifetimes(obligationsOf("destroyed")),
-      ElementsAre("lifetime@3:24=exported:0", "lifetime@3:40=exported:0"));
+  // looked for: the analysis is trusted to see that. It reports the explicit
+  // destructor call invalidating `*p` (although
+  // -Wlifetime-safety-experimental-invalidation is off), so `destroyed` does
+  // not vouch for its parameter: opaque exports, charged at the calls.
+  EXPECT_THAT(lifetimes(obligationsOf("destroyed")),
+              ElementsAre("lifetime@3:24=opaque:0", "lifetime@3:40=opaque:0"));
   EXPECT_THAT(
       lifetimes(obligationsOf("constCall")),
       ElementsAre("lifetime@4:31=exported:0", "lifetime@4:42=exported:0"));
@@ -4084,6 +4122,35 @@ void viaObject() { S x; x.reset(); object(&x); }
   EXPECT_THAT(callsOf("viaObject"),
               ElementsAre("direct:S::reset@9:27 this:own",
                           "direct:object@9:36 0:live,own"));
+}
+
+const char *const VouchedCallees = R"cpp(
+int freed(int *p) { delete p; return *p; }
+int read(int *p) { return *p; }
+int caller() { int x = 0; return freed(&x) + read(&x); }
+)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, OnlyVouchedCalleesExportArguments) {
+  extract(VouchedCallees, LifetimeSafetyArgs);
+  // The analysis warns in `freed`: what its callers pass does not decide its
+  // Lifetime obligations, which are opaque, charged at the calls whatever
+  // they pass.
+  EXPECT_THAT(lifetimes(obligationsOf("freed")),
+              ElementsAre("lifetime@2:38=opaque:0"));
+  EXPECT_THAT(lifetimes(obligationsOf("read")),
+              ElementsAre("lifetime@3:27=exported:0"));
+  EXPECT_THAT(callsOf("caller"), ElementsAre("direct:freed@4:34 0:live",
+                                             "direct:read@4:46 0:live"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, CalleesWithoutTheAnalysisExportOpaque) {
+  // Nor does a function in a translation unit that does not enable the
+  // analysis vouch for its parameters.
+  extract(VouchedCallees);
+  EXPECT_THAT(lifetimes(obligationsOf("freed")),
+              ElementsAre("lifetime@2:38=opaque:0"));
+  EXPECT_THAT(lifetimes(obligationsOf("read")),
+              ElementsAre("lifetime@3:27=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ForwardingReferences) {
@@ -5114,9 +5181,9 @@ void calls(void (*fp)(__attribute__((noescape)) int *, int *), int *p) {
   // may end the object it is given is the callee's own: the lifetime of what
   // the call passes is decided by what it passes.
   EXPECT_THAT(obligationsOf("calls"),
-              ElementsAre("lifetime@3:6=exported:1", "bounds@3:6=exported:1",
+              ElementsAre("lifetime@3:6=opaque:1", "bounds@3:6=exported:1",
                           "escape@3:6=unchecked-annotation",
-                          "lifetime@3:9=exported:1", "bounds@3:9=exported:1",
+                          "lifetime@3:9=opaque:1", "bounds@3:9=exported:1",
                           "escape@3:9=exported:1"));
   EXPECT_THAT(trustsOf("calls"), ElementsAre("escape@3:6 calls::fp@2:19"));
 }
@@ -5750,7 +5817,7 @@ void calls(int *q, O &o, O *po) {
   EXPECT_THAT(
       unresolvedOf("calls"),
       ElementsAre(
-          "declared:lifetime@12:12=exported:0",
+          "declared:lifetime@12:12=opaque:0",
           "declared:bounds@12:12=exported:0",
           "declared:escape@12:12=exported:0", "declared:lifetime@12:15=opaque",
           "declared:bounds@12:15=opaque", "declared:escape@12:15",
@@ -6835,7 +6902,7 @@ inline int viaLineMarker(int *p) { return *p; }
   for (StringRef Scored :
        {"viaPragma", "viaIsystem", "nearRoot", "viaLineMarker", "userGet"})
     EXPECT_THAT(withoutLocations(obligationsOf(Scored)),
-                UnorderedElementsAre("null", "lifetime=exported:0"))
+                UnorderedElementsAre("null", "lifetime=opaque:0"))
         << Scored.str();
   EXPECT_THAT(obligationsOf("underRoot"), IsEmpty());
   EXPECT_THAT(obligationsOf("sysGet"), IsEmpty());
@@ -6891,7 +6958,7 @@ void keep(int *p) { g.set(p); }
   Extractor->HandleTranslationUnit(AST->getASTContext());
   EXPECT_THAT(
       withoutLocations(obligationsOf("libfn")),
-      UnorderedElementsAre("null", "bounds=exported:0", "lifetime=exported:0"));
+      UnorderedElementsAre("null", "bounds=exported:0", "lifetime=opaque:0"));
   EXPECT_THAT(callsOf("before"), ElementsAre("direct:libfn@3:29 0:forwards=0"));
   EXPECT_THAT(callsOf("after"), ElementsAre("direct:libfn@5:28 0:forwards=0"));
   EXPECT_THAT(obligationsOf("keep"), ElementsAre("escape@7:27=exported:0"));

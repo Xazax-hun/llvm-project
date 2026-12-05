@@ -91,7 +91,6 @@ Verdict ssaf::getVerdict(Mechanism M) {
   case Mechanism::StaticStorage:
   case Mechanism::OwnStorage:
   case Mechanism::UncheckedAnnotation:
-  case Mechanism::LifetimeBound:
     return Verdict::Discharged;
   case Mechanism::WebKitChecked:
   case Mechanism::Sanitizer:
@@ -105,8 +104,7 @@ Verdict ssaf::getVerdict(Mechanism M) {
 }
 
 bool ssaf::trustsAnnotation(Mechanism M) {
-  return M == Mechanism::OwnerInvariant ||
-         M == Mechanism::UncheckedAnnotation || M == Mechanism::LifetimeBound;
+  return M == Mechanism::OwnerInvariant || M == Mechanism::UncheckedAnnotation;
 }
 
 bool ssaf::isConditional(Mechanism M) {
@@ -188,8 +186,6 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "own-storage";
   case Mechanism::UncheckedAnnotation:
     return "unchecked-annotation";
-  case Mechanism::LifetimeBound:
-    return "lifetimebound";
   case Mechanism::Exported:
     return "exported";
   }
@@ -277,7 +273,6 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("static-storage", Mechanism::StaticStorage)
       .Case("own-storage", Mechanism::OwnStorage)
       .Case("unchecked-annotation", Mechanism::UncheckedAnnotation)
-      .Case("lifetimebound", Mechanism::LifetimeBound)
       .Case("exported", Mechanism::Exported)
       .Default(std::nullopt);
 }
@@ -536,16 +531,7 @@ void mergeExport(Obligation &Into, const Obligation &From);
 void mergeObligation(Obligation &Into, const Obligation &From) {
   std::optional<EntityId> IntoExportTrusts = getExportTrusts(Into);
   std::optional<EntityId> FromExportTrusts = getExportTrusts(From);
-  bool LifetimeBoundConflict = Into.By == Mechanism::LifetimeBound &&
-                               From.By == Mechanism::LifetimeBound &&
-                               Into.Trusts != From.Trusts;
   mergeExport(Into, From);
-  // Copies proven trusting different callees: the merged one would trust
-  // only one of them, so it is proven by neither.
-  if (LifetimeBoundConflict) {
-    Into.By = Mechanism::None;
-    Into.Trusts = std::nullopt;
-  }
   // An Argument export relying on a callee's `lifetimebound` in either copy
   // relies on it; on different callees in the copies, it is Opaque, as
   // trusting one of them does not make it an Argument export.
