@@ -5,18 +5,18 @@
         {
           "entity_id": 0,
           "entity_summary": {
-            "files": [
+            "fs": [
               {
                 "@": 1
               }
             ],
-            "obligations": [
+            "o": [
               {
-                "categories": [
+                "c": 5,
+                "ks": [
                   "null"
                 ],
-                "column": 5,
-                "line": 3
+                "l": 3
               }
             ]
           }

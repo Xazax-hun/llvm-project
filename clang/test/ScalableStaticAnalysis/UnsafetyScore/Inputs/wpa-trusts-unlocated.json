@@ -34,10 +34,10 @@
         "charges": [
           {
             "by": "owner-invariant",
-            "category": "null",
-            "column": 22,
-            "file": 0,
-            "line": 3,
+            "c": 22,
+            "fi": 0,
+            "k": "null",
+            "l": 3,
             "owners": 0,
             "trusts": {
               "@": 0
@@ -47,14 +47,14 @@
         "counts": [],
         "entities": [
           {
-            "file": 0,
+            "fi": 0,
             "id": {
               "@": 0
             },
             "name": "Box"
           },
           {
-            "file": 0,
+            "fi": 0,
             "id": {
               "@": 1
             },

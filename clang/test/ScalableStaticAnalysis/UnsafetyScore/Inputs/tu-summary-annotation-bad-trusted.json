@@ -5,34 +5,34 @@
         {
           "entity_id": 0,
           "entity_summary": {
-            "definition": {
+            "d": {
               "annotations": [
                 {
                   "kind": "noescape",
-                  "param": 0,
+                  "p": 0,
                   "trusted": "maybe"
                 }
               ],
-              "column": 6,
-              "file": 0,
-              "line": 2,
+              "c": 6,
+              "fi": 0,
+              "l": 2,
               "visibility": "external"
             },
-            "files": [
+            "fs": [
               {
                 "@": 1
               }
             ],
             "name": "keep",
             "name_file": 0,
-            "obligations": [
+            "o": [
               {
                 "by": "exported",
-                "category": "escape",
-                "column": 49,
-                "file": 0,
-                "line": 2,
-                "param": 1
+                "c": 49,
+                "fi": 0,
+                "k": "escape",
+                "l": 2,
+                "p": 1
               }
             ]
           }

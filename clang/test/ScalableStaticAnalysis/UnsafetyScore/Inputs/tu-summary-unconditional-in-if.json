@@ -5,20 +5,20 @@
         {
           "entity_id": 0,
           "entity_summary": {
-            "files": [
+            "fs": [
               {
                 "@": 1
               }
             ],
-            "obligations": [
+            "o": [
               {
-                "category": "lifetime",
-                "column": 6,
-                "file": 0,
+                "c": 6,
+                "fi": 0,
                 "if": {
                   "sanitizer": "trapped"
                 },
-                "line": 6
+                "k": "lifetime",
+                "l": 6
               }
             ]
           }

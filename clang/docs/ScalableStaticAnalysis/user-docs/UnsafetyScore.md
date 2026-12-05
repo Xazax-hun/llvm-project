@@ -190,3 +190,26 @@ text changed, by name, and warns if the baseline is of another analysis
 version, whose changes are then mixed with those of the code. It does not
 try to say what explains the change: to separate a configuration change
 from a code change, compare reports that differ in one of them only.
+
+## Reading summaries
+
+The summaries are JSON; `clang-ssaf-format --encoding --pretty tu.json -o
+tu.pretty.json` writes one indented. To keep them small, the keys a
+summary has most often are short, while values stay words (categories,
+mechanisms, kinds) and rare keys keep their names:
+
+| Key | Stands for | Key | Stands for | Key | Stands for |
+|---|---|---|---|---|---|
+| `fs` | files | `k` | category | `a` | args |
+| `o` | obligations | `ks` | categories | `t` | this (the implicit object's argument) |
+| `x` | calls | `p` | param | `fw` | forwards |
+| `d` | definition | `ps` | params | `op` | opaque |
+| `fi` | file (an index into `fs`) | `ex` | export | `u` | unknown |
+| `l` | line | `f` | callee | `lt` | lifetime |
+| `c` | column | `n` | ordinal | `es` | escape |
+| `e` | expansion | `cnt` | count | `in` | into |
+| `ne` | noescape | `nn` | nonnull_result | | |
+
+The whole-program result (`wpa.json`) uses the same short keys for
+locations, `f`, `p`, `k`, `fw`, `lt`, `es` and `in`. The format is
+described in full in `UnsafetyScoreFormat.cpp`.

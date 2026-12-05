@@ -5,18 +5,18 @@
         {
           "entity_id": 0,
           "entity_summary": {
-            "files": [
+            "fs": [
               {
                 "@": 1
               }
             ],
-            "obligations": []
+            "o": []
           }
         },
         {
           "entity_id": 1,
           "entity_summary": {
-            "obligations": [],
+            "o": [],
             "path": "/src/a.cpp"
           }
         }

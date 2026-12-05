@@ -33,11 +33,11 @@
 // The credited ones: in data, dataCopied, cstr, cstrDeref and localView.
 // RUN: clang-ssaf-format --encoding --pretty %t/tu.json -o %t/tu.pretty.json
 // RUN: FileCheck %s --check-prefix=TU --input-file=%t/tu.pretty.json
-// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 47,{{[[:space:]]+}}"line": 47{{$}}
-// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 72,{{[[:space:]]+}}"line": 48{{$}}
-// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 55,{{[[:space:]]+}}"line": 55{{$}}
-// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 49,{{[[:space:]]+}}"line": 56{{$}}
-// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 14,{{[[:space:]]+}}"line": 79{{$}}
+// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 47,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 47{{$}}
+// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 72,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 48{{$}}
+// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 55,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 55{{$}}
+// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 49,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 56{{$}}
+// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 14,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 79{{$}}
 
 #include <string>
 #include <string_view>

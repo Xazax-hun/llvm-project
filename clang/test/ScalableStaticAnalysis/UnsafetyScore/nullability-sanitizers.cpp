@@ -33,41 +33,41 @@
 // The argument, the attribute's argument, the assignment (whose `*pp` is
 // not checked) and the initialization; the cast is not checked.
 // TRAP:      "by": "sanitizer",
-// TRAP-NEXT: "category": "null",
-// TRAP-NEXT: "column": 7,
-// TRAP-NEXT: "line": 84
+// TRAP-NEXT: "c": 7,
+// TRAP-NEXT: "k": "null",
+// TRAP-NEXT: "l": 84
 // TRAP:      "by": "sanitizer",
-// TRAP-NEXT: "category": "null",
-// TRAP-NEXT: "column": 8,
-// TRAP-NEXT: "line": 85
-// TRAP:      "category": "null",
-// TRAP-NEXT: "column": 3,
-// TRAP-NEXT: "line": 86
+// TRAP-NEXT: "c": 8,
+// TRAP-NEXT: "k": "null",
+// TRAP-NEXT: "l": 85
+// TRAP:      "c": 3,
+// TRAP-NEXT: "k": "null",
+// TRAP-NEXT: "l": 86
 // TRAP:      "by": "sanitizer",
-// TRAP-NEXT: "category": "null",
-// TRAP-NEXT: "column": 7,
-// TRAP-NEXT: "line": 86
+// TRAP-NEXT: "c": 7,
+// TRAP-NEXT: "k": "null",
+// TRAP-NEXT: "l": 86
 // TRAP:      "by": "sanitizer",
-// TRAP-NEXT: "category": "null",
-// TRAP-NEXT: "column": 21,
-// TRAP-NEXT: "line": 87
-// TRAP:      "category": "null",
-// TRAP-NEXT: "column": 9,
-// TRAP-NEXT: "line": 88
+// TRAP-NEXT: "c": 21,
+// TRAP-NEXT: "k": "null",
+// TRAP-NEXT: "l": 87
+// TRAP:      "c": 9,
+// TRAP-NEXT: "k": "null",
+// TRAP-NEXT: "l": 88
 // The return, and the attribute's return.
 // TRAP:      "by": "sanitizer",
-// TRAP-NEXT: "category": "null",
-// TRAP-NEXT: "column": 36,
-// TRAP-NEXT: "line": 90
+// TRAP-NEXT: "c": 36,
+// TRAP-NEXT: "k": "null",
+// TRAP-NEXT: "l": 90
 // TRAP:      "by": "sanitizer",
-// TRAP-NEXT: "category": "null",
-// TRAP-NEXT: "column": 64,
-// TRAP-NEXT: "line": 91
+// TRAP-NEXT: "c": 64,
+// TRAP-NEXT: "k": "null",
+// TRAP-NEXT: "l": 91
 
 // RECOVER-NOT: "by": "sanitizer"
 // NONE-NOT:    "by": "sanitizer"
-// NONE-COUNT-8: "category": "null"
-// NONE-NOT:    "category": "null"
+// NONE-COUNT-8: "k": "null"
+// NONE-NOT:    "k": "null"
 
 // IR-LABEL: define {{.*}}@_Z11conversions{{.*}}(
 // IR-COUNT-4: call void @llvm.ubsantrap(

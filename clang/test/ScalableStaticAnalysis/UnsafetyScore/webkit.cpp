@@ -106,18 +106,18 @@ int guardianInOtherFile() {
 }
 
 // Decided.
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 60{{$}}
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 65{{$}}
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 49,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 67{{$}}
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 28,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 68{{$}}
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-checked": "trapped"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 71{{$}}
+// CHECK-DAG: "c": 13,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 60{{$}}
+// CHECK-DAG: "c": 10,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 65{{$}}
+// CHECK-DAG: "c": 49,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 67{{$}}
+// CHECK-DAG: "c": 28,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 68{{$}}
+// CHECK-DAG: "c": 10,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-checked": "trapped"{{[[:space:]]+}}},{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 71{{$}}
 // A suppression changes nothing.
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 50,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 73{{$}}
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 80{{$}}
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 24,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 84{{$}}
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 93{{$}}
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}{{("file": [0-9]+,[[:space:]]+)?}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 104{{$}}
+// CHECK-DAG: "c": 50,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 73{{$}}
+// CHECK-DAG: "c": 10,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 80{{$}}
+// CHECK-DAG: "c": 24,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 84{{$}}
+// CHECK-DAG: "c": 13,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 93{{$}}
+// CHECK-DAG: "c": 13,{{[[:space:]]+}}{{("fi": [0-9]+,[[:space:]]+)?}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 104{{$}}
 // The checkers accept a parameter because they check the callers'
 // arguments: it is exported to the callers (opaque without
 // -Wlifetime-safety).
-// CHECK-DAG: {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 28,{{[[:space:]]+}}"export": "opaque",{{[[:space:]]+}}"line": 86,{{[[:space:]]+}}"param": 0{{$}}
+// CHECK-DAG: {{[{][[:space:]]+}}"c": 28,{{[[:space:]]+}}"ex": "opaque",{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 86,{{[[:space:]]+}}"p": 0{{$}}

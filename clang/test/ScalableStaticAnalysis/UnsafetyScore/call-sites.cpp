@@ -50,7 +50,7 @@ int use(int *q) {
 }
 
 // In tu2, `deref` is not the first entity.
-// TU2:        "callee": {
+// TU2:        "f": {
 // TU2-NEXT:   "@": [[TU2_HELPER:[0-9]+]]
 // TU2:      "address_taken": [
 // TU2-NEXT:   {
@@ -67,26 +67,28 @@ int use(int *q) {
 // LU:      "translation_unit": {
 // LU:      "entity_id": [[DEREF:[0-9]+]],
 // LU-NEXT: "entity_summary": {
-// LU-NEXT:   "definition": {
-// LU-NEXT:     "column": 5,
-// LU-NEXT:     "line": 2,
+// LU-NEXT:   "d": {
+// LU-NEXT:     "c": 5,
+// LU-NEXT:     "l": 2,
 // LU-NEXT:     "visibility": "external"
 // LU-NEXT:   },
-// LU-NEXT:   "files": [
+// LU-NEXT:   "fs": [
 // LU-NEXT:     {
 // LU-NEXT:       "@": [[TU1:[0-9]+]]
 // LU-NEXT:     }
 // LU-NEXT:   ],
 // LU-NEXT:   "name": "deref",
 // LU-NEXT:   "name_file": 0,
-// LU-NEXT:   "obligations": [
+// LU-NEXT:   "o": [
 // LU-NEXT:     {
-// LU-NEXT:       "category": "null",
-// LU-NEXT:       "column": 28,
-// LU-NEXT:       "line": 2
+// LU-NEXT:       "c": 28,
+// LU-NEXT:       "k": "null",
+// LU-NEXT:       "l": 2
 // LU-NEXT:     },
 // LU-NEXT:     {
-// LU-NEXT:       "category": "lifetime",
+// LU-NEXT:       "c": 28,
+// LU-NEXT:       "ex": "opaque",
+// LU-NEXT:       "k": "lifetime",
 
 // `use` calls it twice: with the address of a local, about which nothing is
 // known here (whether it is null decides nothing the callee exports), and
@@ -95,31 +97,31 @@ int use(int *q) {
 // not define `deref`: it also records what its argument passes, a pointer,
 // for the whole-program step to charge if the link unit did not define it
 // either (it does: tu1).
-// LU:      "name": "other",
-// LU:      "calls": [
+// LU:      "name": "use",
+// LU:      "x": [
 // LU-NEXT:   {
-// LU-NEXT:     "args": [
+// LU-NEXT:     "a": [
 // LU-NEXT:       {
-// LU-NEXT:         "unknown": "pointer"
+// LU-NEXT:         "u": "pointer"
 // LU-NEXT:       }
 // LU-NEXT:     ],
-// LU-NEXT:     "callee": {
+// LU-NEXT:     "c": 10,
+// LU-NEXT:     "f": {
 // LU-NEXT:       "@": [[DEREF]]
 // LU-NEXT:     },
-// LU-NEXT:     "column": 10,
-// LU-NEXT:     "line": 7
+// LU-NEXT:     "l": 7
 // LU-NEXT:   },
 // LU-NEXT:   {
-// LU-NEXT:     "args": [
+// LU-NEXT:     "a": [
 // LU-NEXT:       {
-// LU-NEXT:         "forwards": 0,
-// LU-NEXT:         "unknown": "pointer"
+// LU-NEXT:         "fw": 0,
+// LU-NEXT:         "u": "pointer"
 // LU-NEXT:       }
 // LU-NEXT:     ],
-// LU-NEXT:     "callee": {
+// LU-NEXT:     "c": 22,
+// LU-NEXT:     "f": {
 // LU-NEXT:       "@": [[DEREF]]
 // LU-NEXT:     },
-// LU-NEXT:     "column": 22,
 
 // `pointer` takes its address.
 // LU:      "address_taken": [

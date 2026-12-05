@@ -24,9 +24,9 @@
 // define, what each argument passes, for the whole-program step to charge
 // if the link unit does not define the callee either.
 // RUN: FileCheck %s --check-prefix=TU --input-file=%t/inline.summary.pretty.json
-// TU:      "args": [
+// TU:      "a": [
 // TU-NEXT:   {
-// TU-NEXT:     "unknown": "pointer"
+// TU-NEXT:     "u": "pointer"
 
 // RUN: clang-ssaf-linker %t/lib.summary.json %t/inline.summary.json \
 // RUN:   -o %t/inline.lu.json

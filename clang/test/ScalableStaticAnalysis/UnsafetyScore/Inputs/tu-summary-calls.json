@@ -5,46 +5,46 @@
         {
           "entity_id": 0,
           "entity_summary": {
-            "files": [
+            "fs": [
               {
                 "@": 2
               }
             ],
-            "obligations": [
+            "o": [
               {
-                "category": "lifetime",
-                "column": 10,
-                "export": "opaque",
-                "line": 2,
-                "param": 0
+                "c": 10,
+                "ex": "opaque",
+                "k": "lifetime",
+                "l": 2,
+                "p": 0
               },
               {
-                "category": "cast",
-                "column": 10,
-                "line": 2,
-                "param": 0
+                "c": 10,
+                "k": "cast",
+                "l": 2,
+                "p": 0
               },
               {
-                "category": "bounds",
-                "column": 12,
-                "line": 3
+                "c": 12,
+                "k": "bounds",
+                "l": 3
               },
               {
-                "category": "lifetime",
-                "column": 10,
-                "export": "opaque",
-                "line": 4,
-                "params": [
+                "c": 10,
+                "ex": "opaque",
+                "k": "lifetime",
+                "l": 4,
+                "ps": [
                   0,
                   "this"
                 ]
               },
               {
-                "category": "escape",
-                "column": 7,
-                "export": "into",
-                "line": 5,
-                "param": "this"
+                "c": 7,
+                "ex": "into",
+                "k": "escape",
+                "l": 5,
+                "p": "this"
               }
             ]
           }
@@ -57,74 +57,74 @@
                 "@": 0
               }
             ],
-            "calls": [
+            "fs": [
               {
-                "args": [
+                "@": 2
+              }
+            ],
+            "o": [
+              {
+                "c": 3,
+                "k": "bounds",
+                "l": 6
+              }
+            ],
+            "x": [
+              {
+                "a": [
                   {
-                    "escape": "static-storage",
-                    "forwards": 1,
-                    "lifetime": "lifetime-safety",
-                    "noescape": {
+                    "es": "static-storage",
+                    "fw": 1,
+                    "lt": "lifetime-safety",
+                    "ne": {
                       "@": 0
                     },
-                    "opaque": true,
-                    "unknown": "pointer"
+                    "op": true,
+                    "u": "pointer"
                   },
                   {
                     "if": {
                       "webkit-ref-counted": "discharged"
                     },
-                    "param": 2
+                    "p": 2
                   },
                   {
-                    "into": "own-storage",
-                    "lifetime": "static-storage",
-                    "param": 3
+                    "in": "own-storage",
+                    "lt": "static-storage",
+                    "p": 3
                   }
                 ],
-                "callee": {
+                "c": 3,
+                "f": {
                   "@": 0
                 },
-                "column": 3,
-                "line": 6,
-                "ordinal": 1,
-                "this": {
-                  "forwards": "this",
-                  "lifetime": "lifetime-safety"
+                "l": 6,
+                "n": 1,
+                "t": {
+                  "fw": "this",
+                  "lt": "lifetime-safety"
                 }
               },
               {
-                "callee": {
+                "c": 5,
+                "f": {
                   "@": 0
                 },
-                "column": 5,
                 "kind": "virtual",
-                "line": 7
+                "l": 7
               },
               {
-                "args": [
+                "a": [
                   {
-                    "unknown": "pointer"
+                    "u": "pointer"
                   }
                 ],
-                "column": 4,
+                "c": 4,
                 "kind": "indirect",
-                "line": 8,
-                "this": {
-                  "unknown": "reference"
+                "l": 8,
+                "t": {
+                  "u": "reference"
                 }
-              }
-            ],
-            "files": [
-              {
-                "@": 2
-              }
-            ],
-            "obligations": [
-              {
-                "category": "bounds",
-                "column": 3,
-                "line": 6
               }
             ]
           }

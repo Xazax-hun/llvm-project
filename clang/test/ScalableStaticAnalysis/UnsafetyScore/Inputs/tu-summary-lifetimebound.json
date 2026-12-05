@@ -5,27 +5,27 @@
         {
           "entity_id": 1,
           "entity_summary": {
-            "definition": {
+            "d": {
               "annotations": [
                 {
                   "kind": "lifetimebound",
-                  "param": 4294967295
+                  "p": 4294967295
                 }
               ],
-              "column": 5,
-              "line": 2
+              "c": 5,
+              "l": 2
             },
-            "files": [
+            "fs": [
               {
                 "@": 2
               }
             ],
-            "obligations": [
+            "o": [
               {
-                "category": "lifetime",
-                "column": 30,
-                "line": 4,
-                "param": 0
+                "c": 30,
+                "k": "lifetime",
+                "l": 4,
+                "p": 0
               }
             ]
           }

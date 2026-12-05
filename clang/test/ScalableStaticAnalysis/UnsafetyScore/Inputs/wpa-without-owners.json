@@ -20,16 +20,16 @@
       "result": {
         "charges": [
           {
-            "category": "null",
-            "column": 26,
-            "file": 0,
-            "line": 2
+            "c": 26,
+            "fi": 0,
+            "k": "null",
+            "l": 2
           },
           {
-            "category": "lifetime",
-            "column": 26,
-            "file": 0,
-            "line": 2
+            "c": 26,
+            "fi": 0,
+            "k": "lifetime",
+            "l": 2
           }
         ],
         "counts": [],

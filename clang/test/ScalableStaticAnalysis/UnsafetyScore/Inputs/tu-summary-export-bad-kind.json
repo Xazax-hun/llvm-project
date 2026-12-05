@@ -5,34 +5,34 @@
         {
           "entity_id": 0,
           "entity_summary": {
-            "files": [
+            "fs": [
               {
                 "@": 2
               }
             ],
-            "obligations": [
+            "o": [
               {
                 "by": "exported",
-                "category": "cast",
-                "column": 10,
-                "file": 0,
-                "line": 2,
-                "param": 0
+                "c": 10,
+                "fi": 0,
+                "k": "cast",
+                "l": 2,
+                "p": 0
               },
               {
-                "category": "bounds",
-                "column": 12,
-                "file": 0,
-                "line": 3
+                "c": 12,
+                "fi": 0,
+                "k": "bounds",
+                "l": 3
               },
               {
                 "by": "exported",
-                "category": "lifetime",
-                "column": 10,
-                "export": "sideways",
-                "file": 0,
-                "line": 2,
-                "param": 0
+                "c": 10,
+                "ex": "sideways",
+                "fi": 0,
+                "k": "lifetime",
+                "l": 2,
+                "p": 0
               }
             ]
           }
@@ -45,56 +45,56 @@
                 "@": 0
               }
             ],
-            "calls": [
+            "fs": [
               {
-                "args": [
+                "@": 2
+              }
+            ],
+            "o": [
+              {
+                "c": 3,
+                "fi": 0,
+                "k": "bounds",
+                "l": 6
+              }
+            ],
+            "x": [
+              {
+                "a": [
                   {
-                    "forwards": 1,
-                    "lifetime": "lifetime-safety"
+                    "fw": 1,
+                    "lt": "lifetime-safety"
                   },
                   {
                     "if": {
                       "webkit-ref-counted": "discharged"
                     },
-                    "param": 2
+                    "p": 2
                   }
                 ],
-                "callee": {
+                "c": 3,
+                "f": {
                   "@": 0
                 },
-                "column": 3,
-                "file": 0,
+                "fi": 0,
                 "kind": "direct",
-                "line": 6,
-                "ordinal": 1
+                "l": 6,
+                "n": 1
               },
               {
-                "callee": {
+                "c": 5,
+                "f": {
                   "@": 0
                 },
-                "column": 5,
-                "file": 0,
+                "fi": 0,
                 "kind": "virtual",
-                "line": 7
+                "l": 7
               },
               {
-                "column": 4,
-                "file": 0,
+                "c": 4,
+                "fi": 0,
                 "kind": "indirect",
-                "line": 8
-              }
-            ],
-            "files": [
-              {
-                "@": 2
-              }
-            ],
-            "obligations": [
-              {
-                "category": "bounds",
-                "column": 3,
-                "file": 0,
-                "line": 6
+                "l": 8
               }
             ]
           }

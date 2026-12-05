@@ -45,19 +45,20 @@
 // The dereference names the class it trusts; the class says where it is.
 // SUMMARY:      "name": "Buf",
 // SUMMARY:      "owner_invariant": {
-// SUMMARY-NEXT:   "column": 29,
-// SUMMARY-NEXT:   "line": 3
+// SUMMARY-NEXT:   "c": 29,
+// SUMMARY-NEXT:   "l": 3
 // SUMMARY:      "name": "Buf::first",
 // SUMMARY:      "by": "owner-invariant",
-// SUMMARY-NEXT: "categories": [
+// SUMMARY-NEXT: "c": {{[0-9]+}},
+// SUMMARY-NEXT: "ks": [
 // SUMMARY-NEXT:   "null",
 // SUMMARY-NEXT:   "lifetime"
 // SUMMARY-NEXT: ],
 // SUMMARY:      "trusts": {
 // SUMMARY:      "name": "Vec",
 // SUMMARY:      "owner_invariant": {
-// SUMMARY-NEXT:   "column": 45,
-// SUMMARY-NEXT:   "line": 1
+// SUMMARY-NEXT:   "c": 45,
+// SUMMARY-NEXT:   "l": 1
 // SUMMARY:      "name": "Vec::front",
 // SUMMARY:      "by": "owner-invariant",
 // SUMMARY:      "name": "Vec::at",

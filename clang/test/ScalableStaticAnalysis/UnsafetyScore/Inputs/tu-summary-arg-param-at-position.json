@@ -5,26 +5,26 @@
         {
           "entity_id": 0,
           "entity_summary": {
-            "calls": [
-              {
-                "args": [
-                  {
-                    "param": 0
-                  }
-                ],
-                "callee": {
-                  "@": 0
-                },
-                "column": 3,
-                "line": 2
-              }
-            ],
-            "files": [
+            "fs": [
               {
                 "@": 1
               }
             ],
-            "obligations": []
+            "o": [],
+            "x": [
+              {
+                "a": [
+                  {
+                    "p": 0
+                  }
+                ],
+                "c": 3,
+                "f": {
+                  "@": 0
+                },
+                "l": 2
+              }
+            ]
           }
         },
         {

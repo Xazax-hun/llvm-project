@@ -5,8 +5,8 @@
         {
           "entity_id": 0,
           "entity_summary": {
-            "files": [],
-            "obligations": [],
+            "fs": [],
+            "o": [],
             "translation_unit": {
               "system_roots": [
                 {
