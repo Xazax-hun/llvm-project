@@ -1,0 +1,171 @@
+{
+  "data": [
+    {
+      "summary_data": [
+        {
+          "entity_id": 0,
+          "entity_summary": {
+            "ec": [
+              {
+                "cast": 1,
+                "p": 0
+              },
+              {
+                "lifetime": 1,
+                "p": 0
+              }
+            ],
+            "fs": [
+              {
+                "@": 2
+              }
+            ],
+            "o": [
+              {
+                "c": 12,
+                "k": "bounds",
+                "l": 3
+              }
+            ]
+          }
+        },
+        {
+          "entity_id": 1,
+          "entity_summary": {
+            "address_taken": [
+              {
+                "@": 0
+              }
+            ],
+            "fs": [
+              {
+                "@": 2
+              }
+            ],
+            "o": [
+              {
+                "c": 3,
+                "k": "bounds",
+                "l": 6
+              }
+            ],
+            "x": [
+              {
+                "a": [
+                  {
+                    "es": "static-storage",
+                    "fw": 1,
+                    "lt": "lifetime-safety",
+                    "ne": {
+                      "@": 0
+                    },
+                    "op": true,
+                    "u": "pointer"
+                  },
+                  {
+                    "if": {
+                      "webkit-ref-counted": "discharged"
+                    },
+                    "p": 2
+                  },
+                  {
+                    "in": "own-storage",
+                    "lt": "static-storage",
+                    "p": 3
+                  }
+                ],
+                "c": 3,
+                "f": {
+                  "@": 0
+                },
+                "l": 6,
+                "n": 1,
+                "t": {
+                  "fw": "this",
+                  "lt": "lifetime-safety"
+                }
+              },
+              {
+                "c": 5,
+                "f": {
+                  "@": 0
+                },
+                "kind": "virtual",
+                "l": 7
+              },
+              {
+                "a": [
+                  {
+                    "u": "pointer"
+                  }
+                ],
+                "c": 4,
+                "kind": "indirect",
+                "l": 8,
+                "t": {
+                  "u": "reference"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "entity_id": 2,
+          "entity_summary": {
+            "path": "/src/a.cpp"
+          }
+        }
+      ],
+      "summary_name": "UnsafetyScore"
+    }
+  ],
+  "id_table": [
+    {
+      "id": 2,
+      "name": {
+        "suffix": "",
+        "usr": "@ssaf@unsafety-score@file@a127165e4506bde40b3ff822db1265f8"
+      }
+    },
+    {
+      "id": 1,
+      "name": {
+        "suffix": "",
+        "usr": "c:@F@f#"
+      }
+    },
+    {
+      "id": 0,
+      "name": {
+        "suffix": "",
+        "usr": "c:@F@g#"
+      }
+    }
+  ],
+  "linkage_table": [
+    {
+      "id": 0,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 1,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 2,
+      "linkage": {
+        "type": "External"
+      }
+    }
+  ],
+  "target_triple": "arm64-apple-macosx",
+  "tu_namespace": {
+    "kind": "CompilationUnit",
+    "name": "tu"
+  },
+  "type": "TUSummary"
+}

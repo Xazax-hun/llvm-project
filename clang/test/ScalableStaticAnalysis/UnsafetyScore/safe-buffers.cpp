@@ -36,20 +36,21 @@ void f(char *d, const char *s, int i) {
   COPY_IN_REGION(d, s); // expected-warning{{function 'memcpy' is unsafe}}
 }
 
-// The obligations of `f`, sorted by location (after its calls of `memcpy`,
-// which is declared here, not in a system header, and defined nowhere: what
-// it may do with its arguments is recorded for the whole-program step).
+// The obligations of `f`: what `d[i]` exports (counted), then the others,
+// sorted by location (after its calls of `memcpy`, which is declared here,
+// not in a system header, and defined nowhere: what it may do with its
+// arguments is recorded for the whole-program step).
+// CHECK:       "ec": [
+// CHECK-NEXT:    {
+// CHECK-NEXT:      "bounds": 1,
+// CHECK-NEXT:      "lifetime-opaque": 1,
+// CHECK-NEXT:      "p": 0
 // CHECK:       "o": [
 // CHECK:       "c": 3,
 // CHECK-NEXT:  "k": "bounds",
 // CHECK-NEXT:  "l": 30
-// CHECK:       "k": "null",
 // CHECK:       "c": 6,
-// CHECK-NEXT:  "ex": "opaque",
-// CHECK-NEXT:  "k": "lifetime",
-// CHECK-NEXT:  "l": 31
-// CHECK:       "c": 6,
-// CHECK-NEXT:  "k": "bounds",
+// CHECK-NEXT:  "k": "null",
 // CHECK-NEXT:  "l": 31
 // CHECK:       "c": 3,
 // CHECK-NEXT:  "e": "{{[0-9a-f]+}}",

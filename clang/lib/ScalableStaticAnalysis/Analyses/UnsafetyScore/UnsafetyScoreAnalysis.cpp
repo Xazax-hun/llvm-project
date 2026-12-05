@@ -63,86 +63,6 @@ std::optional<ChargeOrigin> ssaf::chargeOriginFromString(llvm::StringRef Name) {
       .Default(std::nullopt);
 }
 
-ObligationCategory ExportCounts::getCategory(Slot S) {
-  switch (S) {
-  case LifetimeArgument:
-  case LifetimeOpaque:
-    return ObligationCategory::Lifetime;
-  case Bounds:
-    return ObligationCategory::Bounds;
-  case Cast:
-    return ObligationCategory::Cast;
-  case Union:
-    return ObligationCategory::Union;
-  case EscapeArgument:
-  case EscapeOpaque:
-  case EscapeInto:
-    return ObligationCategory::Escape;
-  case NumSlots:
-    break;
-  }
-  llvm_unreachable("unknown Slot");
-}
-
-std::optional<ExportCounts::Slot> ExportCounts::getSlot(ObligationCategory C,
-                                                        ExportKind K) {
-  bool Argument = K == ExportKind::Argument;
-  if (K == ExportKind::Into)
-    return C == ObligationCategory::Escape ? std::optional(EscapeInto)
-                                           : std::nullopt;
-  switch (C) {
-  case ObligationCategory::Lifetime:
-    return Argument ? LifetimeArgument : LifetimeOpaque;
-  case ObligationCategory::Bounds:
-    return Bounds;
-  case ObligationCategory::Cast:
-    return Cast;
-  case ObligationCategory::Union:
-    return Union;
-  case ObligationCategory::Escape:
-    return Argument ? EscapeArgument : EscapeOpaque;
-  default:
-    return std::nullopt;
-  }
-}
-
-llvm::StringRef ExportCounts::getName(Slot S) {
-  switch (S) {
-  case LifetimeArgument:
-    return "lifetime";
-  case LifetimeOpaque:
-    return "lifetime-opaque";
-  case Bounds:
-    return "bounds";
-  case Cast:
-    return "cast";
-  case Union:
-    return "union";
-  case EscapeArgument:
-    return "escape";
-  case EscapeOpaque:
-    return "escape-opaque";
-  case EscapeInto:
-    return "escape-into";
-  case NumSlots:
-    break;
-  }
-  llvm_unreachable("unknown Slot");
-}
-
-bool ExportCounts::isForObject(Slot S) {
-  return S == EscapeInto || isExportedForObject(getCategory(S));
-}
-
-bool ExportCounts::empty() const {
-  return llvm::all_of(Counts, [](uint64_t N) { return N == 0; });
-}
-
-void ExportCounts::add(const ExportCounts &Other) {
-  for (unsigned S = 0; S < NumSlots; ++S)
-    Counts[S] = llvm::SaturatingAdd(Counts[S], Other.Counts[S]);
-}
-
 const ChargedEntity *UnsafetyScoreResult::getEntity(EntityId Id) const {
   auto It =
       llvm::lower_bound(Entities, Id, [](const ChargedEntity &E, EntityId Id) {
@@ -568,6 +488,12 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       C.Owners = Owner;
       R.Body.push_back(std::move(C));
     }
+    // What summary files count of the exports (the located ones are
+    // counted above).
+    for (const auto &[Param, Row] : S->ExportedFor)
+      F.Own[Param].add(Row);
+    for (const auto &[Params, Row] : S->ExportedForSeveral)
+      F.NoParam[Params].add(Row);
     for (const CallSite &C : S->Calls) {
       F.Calls.push_back(
           Call{C.Kind, C.Callee,

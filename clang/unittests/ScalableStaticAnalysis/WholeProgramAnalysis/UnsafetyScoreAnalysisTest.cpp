@@ -1330,6 +1330,18 @@ TEST_F(UnsafetyScoreAnalysisTest, EveryChainOfForwardingCallsCounts) {
   EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=4,cast=1]"}));
 }
 
+TEST_F(UnsafetyScoreAnalysisTest, ExportCountsOfSummaryFiles) {
+  // What a summary file counts (ExportedFor, ExportedForSeveral) is
+  // charged as located exports are, and adds to them.
+  exported("deref", Lifetime, 1, 0);
+  summary("deref").ExportedFor[0][ExportCounts::LifetimeArgument] = 2;
+  summary("deref").ExportedFor[0][ExportCounts::Cast] = 1;
+  summary("deref").ExportedForSeveral[{0, 1}][ExportCounts::LifetimeOpaque] = 1;
+  call("use", "deref", 10);
+  EXPECT_EQ(charges(), (Charges{"call@10 [lifetime-opaque=1]",
+                                "call@10#0 [lifetime=3,cast=1]"}));
+}
+
 TEST_F(UnsafetyScoreAnalysisTest, CopiesTakeTheLargerCountOfEachSlot) {
   // template <class T> void t() { T::f(unknown()); }, instantiated for A,
   // whose f dereferences its parameter once and casts it twice, and for B,

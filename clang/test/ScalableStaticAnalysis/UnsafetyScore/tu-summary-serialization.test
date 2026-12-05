@@ -4,10 +4,11 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary.json --pretty -o %t/tu-summary.json
 // RUN: diff %S/Inputs/tu-summary.json %t/tu-summary.json
 
-// Exported obligations, calls and functions whose address is taken; the
-// arguments of a call (the parameter of one at its position omitted, the
-// implicit object's at key "this") and the implicit object parameter
-// ("this"); the summary of the file entity they refer to.
+// Exported obligations, counted for each parameter ("p", "this" for the
+// implicit object) or set of parameters ("ps"), calls and functions whose
+// address is taken; the arguments of a call (the parameter of one at its
+// position omitted, the implicit object's at key "t") and the implicit
+// object parameter ("this"); the summary of the file entity they refer to.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-calls.json --pretty -o %t/tu-summary-calls.json
 // RUN: diff %S/Inputs/tu-summary-calls.json %t/tu-summary-calls.json
 
@@ -20,7 +21,9 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit.json --pretty -o %t/tu-summary-translation-unit.json
 // RUN: diff %S/Inputs/tu-summary-translation-unit.json %t/tu-summary-translation-unit.json
 
-// The annotations of a definition, trusted or not and why.
+// The annotations of a definition, trusted or not and why. The escape of a
+// parameter declared `noescape` stays located: the whole-program step
+// charges it in the body if the annotation is trusted.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-annotations.json --pretty -o %t/tu-summary-annotations.json
 // RUN: diff %S/Inputs/tu-summary-annotations.json %t/tu-summary-annotations.json
 
@@ -37,12 +40,20 @@
 // Obligations are written as runs, whatever their order: those of each
 // category at one location with consecutive ordinals and the same verdict
 // (the escapes of a coroutine's parameters, say), joined across categories
-// with the same ordinals. Duplicates stay apart. Writing
-// what is read gives the same.
+// with the same ordinals. Duplicates stay apart; exported obligations are
+// counted. Writing what is read gives the same.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-runs.json --pretty -o %t/tu-summary-runs.json
 // RUN: FileCheck %s --check-prefix=RUNS --input-file=%t/tu-summary-runs.json
 // RUN: clang-ssaf-format --type tu %t/tu-summary-runs.json --pretty -o %t/tu-summary-runs.2.json
 // RUN: diff %t/tu-summary-runs.json %t/tu-summary-runs.2.json
+// RUNS:      "ec": [
+// RUNS-NEXT:   {
+// RUNS-NEXT:     "escape": 1,
+// RUNS-NEXT:     "lifetime": 1,
+// RUNS-NEXT:     "lifetime-opaque": 1,
+// RUNS-NEXT:     "p": 0
+// RUNS-NEXT:   }
+// RUNS-NEXT: ],
 // RUNS:      "o": [
 // RUNS-NEXT:   {
 // RUNS-NEXT:     "c": 7,
@@ -53,23 +64,6 @@
 // RUNS-NEXT:       "escape"
 // RUNS-NEXT:     ],
 // RUNS-NEXT:     "l": 5
-// RUNS-NEXT:   },
-// RUNS-NEXT:   {
-// RUNS-NEXT:     "c": 3,
-// RUNS-NEXT:     "ks": [
-// RUNS-NEXT:       "lifetime",
-// RUNS-NEXT:       "escape"
-// RUNS-NEXT:     ],
-// RUNS-NEXT:     "l": 6,
-// RUNS-NEXT:     "p": 0
-// RUNS-NEXT:   },
-// RUNS-NEXT:   {
-// RUNS-NEXT:     "c": 3,
-// RUNS-NEXT:     "ex": "opaque",
-// RUNS-NEXT:     "k": "lifetime",
-// RUNS-NEXT:     "l": 6,
-// RUNS-NEXT:     "n": 1,
-// RUNS-NEXT:     "p": 0
 // RUNS-NEXT:   },
 // RUNS-NEXT:   {
 // RUNS-NEXT:     "c": 1,
@@ -338,3 +332,18 @@
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-elsewhere-same-file.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ELSEWHERE-SAME-FILE
 // CHECK-ELSEWHERE-SAME-FILE: but expected locations in other files than the first, one per file, sorted by file
+
+// A row of export counts is for one parameter or one set, once, and counts
+// what can be exported.
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-export-counts-both-params.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-EXPORT-COUNTS-BOTH
+// CHECK-EXPORT-COUNTS-BOTH: but expected a row of export counts with a key 'p' or 'ps'
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-export-counts-duplicate.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-EXPORT-COUNTS-DUPLICATE
+// CHECK-EXPORT-COUNTS-DUPLICATE: but expected rows of export counts for different parameters
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-export-counts-bad-slot.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-EXPORT-COUNTS-BAD-SLOT
+// CHECK-EXPORT-COUNTS-BAD-SLOT: but expected a count of an export slot, not 'null'
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-export-counts-empty.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-EXPORT-COUNTS-EMPTY
+// CHECK-EXPORT-COUNTS-EMPTY: but expected a row of export counts with a count

@@ -21,7 +21,7 @@
 //   l     line             f     callee           lt    lifetime
 //   c     column           n     ordinal          es    escape
 //   e     expansion        cnt   count            in    into
-//   ne    noescape         nn    nonnull_result
+//   ne    noescape         nn    nonnull_result   ec    export counts
 //
 // The whole-program result uses the same keys for what it shares with
 // summaries (locations, "f", "p", "k", "fw", "lt", "es", "in"), and words
@@ -32,8 +32,10 @@
 //   {"fs": [<entity id>, <entity id>],
 //    "o": [{"k": "null", "l": 3, "c": 5, "n": 1, "by": "known-non-null"},
 //          {"k": "null", "fi": 1, "l": 4, "c": 9, "by": "sanitizer"},
-//          {"l": 6, "c": 7, "cnt": 3, "ex": "opaque", "p": 0},
-//          {"ks": ["lifetime", "escape"], "l": 8, "c": 3, "p": "this"}],
+//          {"k": "escape", "l": 6, "c": 7, "p": 0}],
+//    "ec": [{"p": 0, "lifetime": 2, "bounds": 1},
+//           {"p": "this", "escape-into": 1},
+//           {"ps": [0, 1], "lifetime-opaque": 1}],
 //    "x": [{"f": <entity id>, "l": 4, "c": 3, "n": 1,
 //           "a": [{"lt": "lifetime-safety", "es": "static-storage",
 //                  "in": "own-storage", "fw": 1},
@@ -101,6 +103,20 @@
 // Lifetime obligation decided by "owner-invariant" names the owner class it
 // trusts as "trusts" (Obligation::Trusts), and a Null obligation decided by
 // "unchecked-annotation" the declaration it trusts; nothing else has it.
+//
+// Exported obligations are counted rather than located, as the
+// whole-program step only counts them (the calls are where they are
+// charged): "ec" (omitted when empty) has a row for each parameter, "p",
+// and for each set of parameters an Opaque export without one depends on,
+// "ps" (sorted), with the count of each slot of ExportCounts by its name
+// ("lifetime", "lifetime-opaque", "bounds", "cast", "union", "escape",
+// "escape-opaque", "escape-into"; omitted when 0), the rows sorted by
+// parameter, then by set, and unique. An Escape obligation exported as the
+// very value of a parameter declared `noescape` (with an annotation in the
+// definition) stays located, an obligation with its param: the
+// whole-program step charges it in the body if the annotation is trusted.
+// Merged copies of an entity, which are the same code, keep the larger
+// count of each slot.
 //
 // Everything is located by its file, the index of a file in the files
 // (omitted when 0), line and column. A call is located as an obligation is.
@@ -171,10 +187,12 @@
 #include "clang/ScalableStaticAnalysis/Core/EntityLinker/EntitySummaryMerger.h"
 #include "clang/ScalableStaticAnalysis/Core/Serialization/JSONFormat.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/MathExtras.h"
 #include <cassert>
 #include <limits>
 #include <map>
@@ -213,6 +231,7 @@ constexpr llvm::StringLiteral Escape = "es";
 constexpr llvm::StringLiteral Into = "in";
 constexpr llvm::StringLiteral NoEscape = "ne";
 constexpr llvm::StringLiteral NonNullResult = "nn";
+constexpr llvm::StringLiteral ExportCounts = "ec";
 } // namespace keys
 
 static void serializeConditional(Object &Obj,
@@ -380,11 +399,14 @@ static Object serializeRun(const Obligation &First,
 /// the runs of several categories at one location with the same ordinals
 /// and verdict are one. Sorted by location, ordinal and categories; the
 /// order of \p Obligations does not matter.
-static Array serializeObligations(const std::vector<Obligation> &Obligations,
-                                  JSONFormat::EntityIdToJSONFn ToJSON) {
+static Array
+serializeObligations(const std::vector<Obligation> &Obligations,
+                     llvm::function_ref<bool(const Obligation &)> Counted,
+                     JSONFormat::EntityIdToJSONFn ToJSON) {
   std::vector<const Obligation *> Sorted;
   for (const Obligation &O : Obligations)
-    Sorted.push_back(&O);
+    if (!Counted(O))
+      Sorted.push_back(&O);
   llvm::stable_sort(Sorted, [](const Obligation *L, const Obligation *R) {
     return std::tie(L->File, L->Line, L->Column, L->Expansion, L->Category,
                     L->Ordinal) < std::tie(R->File, R->Line, R->Column,
@@ -445,6 +467,55 @@ static Array serializeObligations(const std::vector<Obligation> &Obligations,
   return Result;
 }
 
+static llvm::json::Value serializeCount(uint64_t N) {
+  constexpr uint64_t Exact = uint64_t(1) << 53;
+  if (N <= Exact)
+    return static_cast<int64_t>(N);
+  return std::to_string(N);
+}
+
+static llvm::Expected<uint64_t> readCount(const llvm::json::Value &V) {
+  if (std::optional<int64_t> Int = V.getAsInteger(); Int && *Int > 0)
+    return static_cast<uint64_t>(*Int);
+  uint64_t N = 0;
+  if (std::optional<llvm::StringRef> Str = V.getAsString();
+      Str && !Str->getAsInteger(10, N) && N > (uint64_t(1) << 53))
+    return N;
+  return makeSawButExpectedError(
+      V, "a positive count, as a string of digits above 2^53");
+}
+
+static std::optional<ExportCounts::Slot> slotFromName(llvm::StringRef Name) {
+  for (unsigned I = 0; I < ExportCounts::NumSlots; ++I)
+    if (ExportCounts::getName(static_cast<ExportCounts::Slot>(I)) == Name)
+      return static_cast<ExportCounts::Slot>(I);
+  return std::nullopt;
+}
+
+/// Reads a row of counts \p V, which maps the name of each slot of
+/// ExportCounts to its count, but for the keys \p Skip.
+static llvm::Expected<ExportCounts>
+readCounts(const llvm::json::Value &V,
+           llvm::ArrayRef<llvm::StringRef> Skip = {}) {
+  const Object *Obj = V.getAsObject();
+  if (!Obj)
+    return makeSawButExpectedError(V, "an object");
+  ExportCounts Row;
+  for (const auto &[Key, Value] : *Obj) {
+    if (llvm::is_contained(Skip, llvm::StringRef(Key)))
+      continue;
+    std::optional<ExportCounts::Slot> Slot = slotFromName(Key);
+    if (!Slot)
+      return makeSawButExpectedError(
+          *Obj, "a count of an export slot, not '%s'", Key.str().c_str());
+    llvm::Expected<uint64_t> N = readCount(Value);
+    if (!N)
+      return N.takeError();
+    Row[*Slot] = *N;
+  }
+  return Row;
+}
+
 /// Writes what a call knows about its argument \p A but its parameter.
 static Object serializeArgument(const CallArgument &A,
                                 JSONFormat::EntityIdToJSONFn ToJSON) {
@@ -467,6 +538,35 @@ static Object serializeArgument(const CallArgument &A,
   return Arg;
 }
 
+/// \returns the slot of ExportCounts that counts the obligation \p O
+/// exported by the function \p D, unless it is not exported or stays
+/// located: an Escape obligation exported as the very value of a parameter
+/// declared `noescape`, which the whole-program step charges in the body if
+/// the annotation is trusted.
+static std::optional<ExportCounts::Slot>
+getCountedSlot(const Obligation &O,
+               const std::optional<FunctionDefinition> &D) {
+  if (O.By != Mechanism::Exported)
+    return std::nullopt;
+  if (O.Category == ObligationCategory::Escape &&
+      O.Export == ExportKind::Argument && O.Param && D &&
+      llvm::any_of(D->Annotations, [&](const CheckedAnnotation &A) {
+        return A.Kind == AnnotationKind::NoEscape && A.Param == *O.Param;
+      }))
+    return std::nullopt;
+  return ExportCounts::getSlot(O.Category, O.Export);
+}
+
+/// Writes the row of counts \p Row into \p Obj, each slot by its name,
+/// omitted when 0.
+static void serializeCounts(Object &Obj, const ExportCounts &Row) {
+  for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
+    auto S = static_cast<ExportCounts::Slot>(I);
+    if (Row[S])
+      Obj[ExportCounts::getName(S)] = serializeCount(Row[S]);
+  }
+}
+
 static Object serialize(const EntitySummary &S,
                         JSONFormat::EntityIdToJSONFn ToJSON) {
   const auto &Summary = static_cast<const UnsafetyScoreEntitySummary &>(S);
@@ -475,9 +575,37 @@ static Object serialize(const EntitySummary &S,
   Array Files;
   for (EntityId F : Summary.Files)
     Files.push_back(ToJSON(F));
-  Object Result{
-      {keys::Files, std::move(Files)},
-      {keys::Obligations, serializeObligations(Summary.Obligations, ToJSON)}};
+  // The exported obligations, counted.
+  std::map<unsigned, ExportCounts> For = Summary.ExportedFor;
+  std::map<std::vector<unsigned>, ExportCounts> Several =
+      Summary.ExportedForSeveral;
+  for (const Obligation &O : Summary.Obligations)
+    if (std::optional<ExportCounts::Slot> Slot =
+            getCountedSlot(O, Summary.Definition)) {
+      ExportCounts &Row = O.Param ? For[*O.Param] : Several[O.Params];
+      Row[*Slot] = llvm::SaturatingAdd(Row[*Slot], uint64_t(1));
+    }
+  Object Result{{keys::Files, std::move(Files)},
+                {keys::Obligations,
+                 serializeObligations(
+                     Summary.Obligations,
+                     [&](const Obligation &O) {
+                       return getCountedSlot(O, Summary.Definition).has_value();
+                     },
+                     ToJSON)}};
+  Array Counts;
+  for (const auto &[Param, Row] : For) {
+    Object Obj{{keys::Param, serializeParam(Param)}};
+    serializeCounts(Obj, Row);
+    Counts.push_back(std::move(Obj));
+  }
+  for (const auto &[Params, Row] : Several) {
+    Object Obj{{keys::Params, serializeParams(Params)}};
+    serializeCounts(Obj, Row);
+    Counts.push_back(std::move(Obj));
+  }
+  if (!Counts.empty())
+    Result[keys::ExportCounts] = std::move(Counts);
 
   Array Calls;
   for (const CallSite &C : Summary.Calls) {
@@ -1187,6 +1315,41 @@ deserialize(const Object &Data, EntityIdTable &,
                                         FromJSON, Summary->Obligations))
     return std::move(Err);
 
+  if (const llvm::json::Value *CountsValue = Data.get(keys::ExportCounts)) {
+    const Array *Rows = CountsValue->getAsArray();
+    if (!Rows)
+      return makeSawButExpectedError(*CountsValue, "an array at key 'ec'");
+    for (const llvm::json::Value &V : *Rows) {
+      const Object *Obj = V.getAsObject();
+      if (!Obj || (Obj->get(keys::Param) != nullptr) ==
+                      (Obj->get(keys::Params) != nullptr))
+        return makeSawButExpectedError(
+            V, "a row of export counts with a key 'p' or 'ps'");
+      llvm::Expected<ExportCounts> Row =
+          readCounts(V, {keys::Param, keys::Params});
+      if (!Row)
+        return Row.takeError();
+      if (Row->empty())
+        return makeSawButExpectedError(V,
+                                       "a row of export counts with a count");
+      bool Inserted;
+      if (Obj->get(keys::Param)) {
+        std::optional<unsigned> Param;
+        if (llvm::Error Err = readOptionalParam(*Obj, keys::Param, Param))
+          return std::move(Err);
+        Inserted = Summary->ExportedFor.try_emplace(*Param, *Row).second;
+      } else {
+        std::vector<unsigned> Params;
+        if (llvm::Error Err = readParams(*Obj, keys::Params, Params))
+          return std::move(Err);
+        Inserted = Summary->ExportedForSeveral.try_emplace(Params, *Row).second;
+      }
+      if (!Inserted)
+        return makeSawButExpectedError(
+            V, "rows of export counts for different parameters");
+    }
+  }
+
   if (const llvm::json::Value *CallsValue = Data.get(keys::Calls)) {
     const Array *Calls = CallsValue->getAsArray();
     if (!Calls)
@@ -1445,13 +1608,6 @@ static void serializeLocation(Object &Obj, const ChargeLocation &L) {
     Obj[keys::Ordinal] = L.Ordinal;
 }
 
-static llvm::json::Value serializeCount(uint64_t N) {
-  constexpr uint64_t Exact = uint64_t(1) << 53;
-  if (N <= Exact)
-    return static_cast<int64_t>(N);
-  return std::to_string(N);
-}
-
 static Object serializeResult(const UnsafetyScoreResult &R,
                               JSONFormat::EntityIdToJSONFn ToJSON) {
   Array Files;
@@ -1564,42 +1720,6 @@ static Object serializeResult(const UnsafetyScoreResult &R,
   if (!Annotations.empty())
     Result["annotations"] = std::move(Annotations);
   return Result;
-}
-
-static llvm::Expected<uint64_t> readCount(const llvm::json::Value &V) {
-  if (std::optional<int64_t> Int = V.getAsInteger(); Int && *Int > 0)
-    return static_cast<uint64_t>(*Int);
-  uint64_t N = 0;
-  if (std::optional<llvm::StringRef> Str = V.getAsString();
-      Str && !Str->getAsInteger(10, N) && N > (uint64_t(1) << 53))
-    return N;
-  return makeSawButExpectedError(
-      V, "a positive count, as a string of digits above 2^53");
-}
-
-static std::optional<ExportCounts::Slot> slotFromName(llvm::StringRef Name) {
-  for (unsigned I = 0; I < ExportCounts::NumSlots; ++I)
-    if (ExportCounts::getName(static_cast<ExportCounts::Slot>(I)) == Name)
-      return static_cast<ExportCounts::Slot>(I);
-  return std::nullopt;
-}
-
-static llvm::Expected<ExportCounts> readCounts(const llvm::json::Value &V) {
-  const Object *Obj = V.getAsObject();
-  if (!Obj)
-    return makeSawButExpectedError(V, "an object");
-  ExportCounts Row;
-  for (const auto &[Key, Value] : *Obj) {
-    std::optional<ExportCounts::Slot> Slot = slotFromName(Key);
-    if (!Slot)
-      return makeSawButExpectedError(
-          *Obj, "a count of an export slot, not '%s'", Key.str().c_str());
-    llvm::Expected<uint64_t> N = readCount(Value);
-    if (!N)
-      return N.takeError();
-    Row[*Slot] = *N;
-  }
-  return Row;
 }
 
 /// Reads the location of a charge, written by serializeLocation.

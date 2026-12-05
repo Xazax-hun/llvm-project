@@ -26,15 +26,17 @@
 // Entities are emitted in the order they are first seen, each file the
 // first time a summary refers to it: an entity whose summary has its path.
 // CHECK:      "entity_id": 0,
-// CHECK:      "fs": [
+// CHECK:      "ec": [
+// CHECK-NEXT:   {
+// CHECK-NEXT:     "lifetime-opaque": 1,
+// CHECK-NEXT:     "p": 0
+// CHECK-NEXT:   }
+// CHECK-NEXT: ],
+// CHECK-NEXT: "fs": [
 // CHECK-NEXT:   {
 // CHECK-NEXT:     "@": 1
 // CHECK:      "c": 41,
 // CHECK-NEXT: "k": "null",
-// CHECK-NEXT: "l": 1
-// CHECK:      "c": 41,
-// CHECK-NEXT: "ex": "opaque",
-// CHECK-NEXT: "k": "lifetime",
 // CHECK-NEXT: "l": 1
 // CHECK:      "entity_id": 1,
 // CHECK-NEXT: "entity_summary": {

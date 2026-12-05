@@ -202,50 +202,6 @@ struct ChargeLocation {
   }
 };
 
-/// How many exported obligations a charge stands for, by category and, where
-/// a call may decide them (Lifetime and Escape), by how they are exported.
-/// Only caller-only categories (isCallerOnly) are exported.
-struct ExportCounts {
-  enum Slot : unsigned {
-    LifetimeArgument,
-    LifetimeOpaque,
-    /// Nothing at a call decides Bounds, Cast and Union exports: one slot
-    /// each, however they are exported.
-    Bounds,
-    Cast,
-    Union,
-    EscapeArgument,
-    EscapeOpaque,
-    /// Escapes into the object (ExportKind::Into), only exported for the
-    /// implicit object parameter, or for a parameter designating the object
-    /// a call forwarding it is made on.
-    EscapeInto,
-    NumSlots
-  };
-
-  std::array<uint64_t, NumSlots> Counts = {};
-
-  static ObligationCategory getCategory(Slot S);
-  /// \returns the slot of obligations of category \p C exported as \p K,
-  /// none if they cannot be exported (see isCallerOnly).
-  static std::optional<Slot> getSlot(ObligationCategory C, ExportKind K);
-  static llvm::StringRef getName(Slot S);
-  /// \returns whether the exports in slot \p S that a call forwarding its
-  /// caller's `this` brings are the caller's (exported for its implicit
-  /// object parameter): Cast and Union exports (isExportedForObject), and
-  /// escapes into the object. The others are charged at the call.
-  static bool isForObject(Slot S);
-
-  uint64_t &operator[](Slot S) { return Counts[S]; }
-  uint64_t operator[](Slot S) const { return Counts[S]; }
-  bool empty() const;
-  /// Adds \p Other, saturating.
-  void add(const ExportCounts &Other);
-
-  bool operator==(const ExportCounts &O) const { return Counts == O.Counts; }
-  bool operator<(const ExportCounts &O) const { return Counts < O.Counts; }
-};
-
 /// Why an obligation is charged where it is.
 enum class ChargeOrigin : uint8_t {
   /// An obligation of a body that is not exported.

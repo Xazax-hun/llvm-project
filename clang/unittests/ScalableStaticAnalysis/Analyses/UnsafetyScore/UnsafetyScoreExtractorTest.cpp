@@ -4436,6 +4436,29 @@ TEST(UnsafetyScoreSummaryMergeDeathTest, FileEntitiesWithDifferentPaths) {
   EXPECT_EQ(C, A);
 }
 
+TEST(UnsafetyScoreSummaryMergeTest, ExportCountsKeepTheLargerOfEachSlot) {
+  // The copies of a definition count the same exports; of copies that
+  // differ, the larger count of each slot, whatever the order.
+  UnsafetyScoreEntitySummary A, B;
+  A.ExportedFor[0][ExportCounts::LifetimeArgument] = 2;
+  A.ExportedFor[0][ExportCounts::Cast] = 1;
+  B.ExportedFor[0][ExportCounts::Cast] = 3;
+  B.ExportedFor[ImplicitObjectParam][ExportCounts::EscapeInto] = 1;
+  B.ExportedForSeveral[{0, 1}][ExportCounts::LifetimeOpaque] = 1;
+  UnsafetyScoreEntitySummary AB = A, BA = B;
+  mergeSummaries(AB, B);
+  mergeSummaries(BA, A);
+  EXPECT_EQ(AB, BA);
+  EXPECT_EQ(AB.ExportedFor[0][ExportCounts::LifetimeArgument], 2u);
+  EXPECT_EQ(AB.ExportedFor[0][ExportCounts::Cast], 3u);
+  EXPECT_EQ(AB.ExportedFor[ImplicitObjectParam][ExportCounts::EscapeInto], 1u);
+  EXPECT_EQ((AB.ExportedForSeveral[{0, 1}][ExportCounts::LifetimeOpaque]), 1u);
+  // Merging a copy again changes nothing.
+  UnsafetyScoreEntitySummary Again = AB;
+  mergeSummaries(Again, B);
+  EXPECT_EQ(Again, AB);
+}
+
 TEST(UnsafetyScoreSummaryMergeTest, CopiesInSeveralFilesKeepEveryCandidate) {
   // The copies of an inline function from x.h (defined on line 1) and y.h
   // (line 3, an ODR violation), whose file entities the linker numbers in
