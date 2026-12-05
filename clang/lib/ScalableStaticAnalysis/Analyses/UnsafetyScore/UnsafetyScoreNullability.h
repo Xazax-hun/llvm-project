@@ -25,11 +25,6 @@
 //    parameter it trusts or declares `_Nonnull` below the top level (`main`
 //    escapes to the runtime); what is read through a parameter of an
 //    Objective-C method is not trusted;
-//  - a value read through a member or returned by a function of system code
-//    (UnsafetyScoreSystem.h) whose type only became `_Nonnull` by
-//    instantiating a template
-//    (`std::vector<int *_Nonnull>::operator[]`) is not: the library may store
-//    null without a conversion the score sees;
 //  - an object holding a `_Nonnull` pointer that is zero- or
 //    default-initialized, and a conversion that lets one pointer write null
 //    where another trusts non-null (`int *_Nonnull *` to `int **` or to
@@ -213,9 +208,6 @@ private:
   /// pointers, in what it holds, or in the parameters and result of a
   /// function type).
   bool mentionsNonNull(QualType T, unsigned Depth);
-  /// \returns whether \p E, a member access or call, gets a type that is
-  /// only `_Nonnull` by instantiating a template of a system header.
-  bool nonNullByInstantiation(const Expr *E) const;
   /// Adds \p D to \p Assumes if other translation units see it. \returns
   /// false if they do but not as an entity, so it cannot be relied on.
   bool assume(const NamedDecl *D, Assumptions &Assumes) const;

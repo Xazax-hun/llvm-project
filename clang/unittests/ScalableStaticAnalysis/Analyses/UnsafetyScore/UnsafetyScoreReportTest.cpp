@@ -457,7 +457,6 @@ TEST_F(UnsafetyScoreReportFixture, WeighsVerdicts) {
   body("/p/a.cpp", Bounds, {F});
   body("/p/a.cpp", Null, {F}, Mechanism::KnownNonNull);
   body("/p/a.cpp", Null, {F}, Mechanism::Sanitizer);
-  body("/p/a.cpp", Bounds, {F}, Mechanism::SafeBuffersOptOut);
   ChargedObligation &Ind = R.Charges.emplace_back();
   Ind.Origin = ChargeOrigin::IndirectCall;
   Ind.At = {0, 99, 1, 0, 0};
@@ -468,22 +467,17 @@ weights:
   categories: { bounds: 1500 }
   indirect_call: { base: 100 }
 )");
-  // Null 1000 + Bounds 1500 + suppressed Bounds 1500 + the indirect call.
-  EXPECT_EQ(Rep.Total.Penalty, 4100u);
-  EXPECT_EQ(Rep.Total.Obligations, 5u);
-  EXPECT_EQ(Rep.Total.Unsafe, 3u);
-  EXPECT_EQ(Rep.Total.Suppressed, 1u);
+  // Null 1000 + Bounds 1500 + the indirect call.
+  EXPECT_EQ(Rep.Total.Penalty, 2600u);
+  EXPECT_EQ(Rep.Total.Obligations, 4u);
+  EXPECT_EQ(Rep.Total.Unsafe, 2u);
   EXPECT_EQ(Rep.Total.Indirect.Calls, 1u);
   EXPECT_EQ(Rep.Total.Indirect.Penalty, 100u);
   EXPECT_EQ(cell(Rep.Total, "null", "discharged:known-non-null").Credit, 1000u);
   EXPECT_EQ(cell(Rep.Total, "null", "trapped:sanitizer").Penalty, 0u);
-  EXPECT_EQ(
-      cell(Rep.Total, "bounds", "suppressed:safe-buffers-opt-out").Penalty,
-      1500u);
-  EXPECT_EQ(Rep.Total.Suppressions["safe-buffers-opt-out"].Penalty, 1500u);
   ASSERT_EQ(Rep.TopFunctions.size(), 1u);
   EXPECT_EQ(Rep.TopFunctions[0].Name, "f");
-  EXPECT_EQ(Rep.TopFunctions[0].Penalty, 4100u);
+  EXPECT_EQ(Rep.TopFunctions[0].Penalty, 2600u);
   // A weight of 0 still counts what costs.
   Rep = report("version: 1\nweights: { default: 0 }\n");
   EXPECT_EQ(Rep.Total.byCategory()["null"].Obligations, 1u);
@@ -503,11 +497,9 @@ TEST_F(UnsafetyScoreReportFixture, ConditionalMechanismsInForce) {
   EntityId F = entity("f");
   for (llvm::StringRef File :
        {"/p/in.cpp", "/p/excluded/Old.cpp", "/p/excluded/Glob.cpp"}) {
-    body(File, Lifetime, {F}).Conditional = {
-        {Mechanism::WebKitRefCounted, false},
-        {Mechanism::WebKitChecked, false}};
-    body(File, Lifetime, {F}).Conditional = {
-        {Mechanism::WebKitRefCounted, true}};
+    body(File, Lifetime, {F}).Conditional = {{Mechanism::WebKitRefCounted},
+                                             {Mechanism::WebKitChecked}};
+    body(File, Lifetime, {F});
   }
   UnsafetyScoreReport Rep = report(R"(
 version: 1
@@ -518,12 +510,11 @@ conditional:
     expectations: [ { file: expectations } ]
 )");
   EXPECT_EQ(Rep.InForce, std::vector<std::string>{"webkit-ref-counted"});
-  // In force in in.cpp only: one discharged, one suppressed; the other files
-  // are charged both.
+  // In force in in.cpp only: one discharged, one unsafe; the other files are
+  // charged both.
   EXPECT_EQ(
       cell(Rep.Total, "lifetime", "discharged:webkit-ref-counted").Obligations,
       1u);
-  EXPECT_EQ(Rep.Total.Suppressions["webkit-ref-counted"].Obligations, 1u);
   EXPECT_EQ(Rep.Total.Penalty, 5000u);
   EXPECT_EQ(Rep.Total.Counterfactuals["webkit-ref-counted"].Obligations, 2u);
   EXPECT_EQ(Rep.Total.Counterfactuals["webkit-checked"].Obligations, 2u);
@@ -877,16 +868,13 @@ TEST_F(UnsafetyScoreReportFixture, ComparesWithABaselineOfAnOlderAnalysis) {
 TEST_F(UnsafetyScoreReportFixture, ShowsTheSystemRoots) {
   body("/p/a.cpp", Null, {entity("use")});
   llvm::StringRef Config = "version: 1\nroot: /p\n";
-  SystemRoot SDK{"/sdk", SystemRootKind::Sysroot, "macosx27.0 27.0"};
-  SystemRoot LibCxx{"/tc/include/c++/v1", SystemRootKind::ToolchainLibcxx,
-                    "clang 24"};
+  SystemRoot SDK{"/sdk", SystemRootKind::Sysroot};
+  SystemRoot LibCxx{"/tc/include/c++/v1", SystemRootKind::ToolchainLibcxx};
   SystemRoot Given{"/p/third", SystemRootKind::Given};
   R.SystemRoots = {{{SDK, LibCxx, Given}, 2}};
   UnsafetyScoreReport One = report(Config);
   EXPECT_EQ(One.TranslationUnits, 2u);
   ASSERT_EQ(One.SystemRoots.size(), 1u);
-  // A given root is identified by its path relative to the root.
-  EXPECT_EQ(One.SystemRoots[0].Roots[2].Identity, "third");
   EXPECT_FALSE(warns(One, "system roots"));
   std::string Text;
   llvm::raw_string_ostream OS(Text);
@@ -905,40 +893,25 @@ TEST_F(UnsafetyScoreReportFixture, ShowsTheSystemRoots) {
       (*Sets)[0],
       llvm::json::Value(llvm::json::Object{
           {"translation_units", 2},
-          {"roots", llvm::json::Array{
-                        llvm::json::Object{{"path", "/sdk"},
-                                           {"kind", "sysroot"},
-                                           {"identity", "macosx27.0 27.0"}},
-                        llvm::json::Object{{"path", "/tc/include/c++/v1"},
-                                           {"kind", "toolchain-libcxx"},
-                                           {"identity", "clang 24"}},
-                        llvm::json::Object{{"path", "/p/third"},
-                                           {"kind", "given"},
-                                           {"identity", "third"}}}}}));
+          {"roots",
+           llvm::json::Array{
+               llvm::json::Object{{"path", "/sdk"}, {"kind", "sysroot"}},
+               llvm::json::Object{{"path", "/tc/include/c++/v1"},
+                                  {"kind", "toolchain-libcxx"}},
+               llvm::json::Object{{"path", "/p/third"}, {"kind", "given"}}}}}));
 
-  // The same roots elsewhere (another checkout, another place of the same
-  // SDK) change nothing.
-  R.SystemRoots = {{{{"/other/sdk", SystemRootKind::Sysroot, "macosx27.0 27.0"},
-                     {"/other/tc/include/c++/v1",
-                      SystemRootKind::ToolchainLibcxx, "clang 24"}},
-                    1},
-                   {{{"/other/sdk", SystemRootKind::Sysroot, "macosx27.0 27.0"},
-                     {"/other/tc/include/c++/v1",
-                      SystemRootKind::ToolchainLibcxx, "clang 24"},
-                     {"/q/third", SystemRootKind::Given}},
-                    1}};
-  UnsafetyScoreReport Moved = report("version: 1\nroot: /q\n");
-  // But not the same in every translation unit.
-  EXPECT_TRUE(warns(Moved, "2 different sets of system roots"));
+  // The same roots change nothing, but they must be the same in every
+  // translation unit.
+  R.SystemRoots = {{{SDK, LibCxx}, 1}, {{SDK, LibCxx, Given}, 1}};
+  UnsafetyScoreReport Same = report(Config);
+  EXPECT_TRUE(warns(Same, "2 different sets of system roots"));
   R.SystemRoots.erase(R.SystemRoots.begin());
-  Moved = report("version: 1\nroot: /q\n");
-  ASSERT_THAT_ERROR(compareWithBaseline(Moved, Baseline), llvm::Succeeded());
-  EXPECT_FALSE(Moved.Compared->SystemRootsChanged);
+  Same = report(Config);
+  ASSERT_THAT_ERROR(compareWithBaseline(Same, Baseline), llvm::Succeeded());
+  EXPECT_FALSE(Same.Compared->SystemRootsChanged);
 
   // Another SDK is a change of the environment, which explains the rest.
-  R.SystemRoots = {
-      {{{"/sdk", SystemRootKind::Sysroot, "macosx28.0 28.0"}, LibCxx, Given},
-       2}};
+  R.SystemRoots = {{{{"/sdk28", SystemRootKind::Sysroot}, LibCxx, Given}, 2}};
   UnsafetyScoreReport Two = report(Config);
   ASSERT_THAT_ERROR(compareWithBaseline(Two, Baseline), llvm::Succeeded());
   EXPECT_TRUE(Two.Compared->SystemRootsChanged);
@@ -949,16 +922,6 @@ TEST_F(UnsafetyScoreReportFixture, ShowsTheSystemRoots) {
   printText(OS, Two);
   EXPECT_NE(Text.find("the environment changed: other system roots\n"),
             std::string::npos);
-
-  // Roots that do not look like what their kind says are warned about.
-  R.SystemRoots = {{{{"/p", SystemRootKind::Sysroot, "", /*Unexpected=*/true},
-                     {"/p/inc", SystemRootKind::Builtin, "clang 24",
-                      /*Unexpected=*/true}},
-                    1}};
-  UnsafetyScoreReport Odd = report(Config);
-  EXPECT_TRUE(warns(Odd, "the sysroot '/p' has neither SDKSettings.json nor "
-                         "usr/include"));
-  EXPECT_TRUE(warns(Odd, "the builtin headers '/p/inc' have no stddef.h"));
 }
 
 TEST_F(UnsafetyScoreReportFixture, WritesAmountsAsStrings) {

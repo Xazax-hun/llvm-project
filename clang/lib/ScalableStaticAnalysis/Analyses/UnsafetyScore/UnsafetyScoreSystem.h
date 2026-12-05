@@ -30,12 +30,10 @@
 //  - A file under a root is system code even if it is not included as a
 //    system header (with `-I`, say): its path says which library it is, the
 //    flag only how it was found.
-//  - A file is only system code if its contents are those of the file at
-//    its real path: one that does not exist there (a name a virtual file
-//    system overlay makes up, a file `-remap-file` makes up), and one whose
-//    contents are replaced (by `-remap-file`, or by a module or precompiled
-//    header that embeds them, which may have been built with an overlay
-//    giving the project's files the names of system headers), are scored.
+//  - A file without a real path (a name a virtual file system overlay or
+//    `-remap-file` makes up) is scored. Contents a remapping, a module or a
+//    precompiled header substitutes for those of a file under a root are
+//    not told apart: the score is an estimate.
 // A declaration is tested at its location, as clang tests it: the expansion
 // location of where it is declared (the file containing the outermost macro
 // expansion), and an instantiation of a template at its pattern's location,
@@ -49,14 +47,8 @@
 // declaration names it, so that it is system code or not the same way
 // everywhere in the translation unit: one a system header declares and the
 // project defines is the project's. One the translation unit has no
-// definition of is system code if a declaration of it is; a function of
-// them may still be defined by the link unit (isDeclaredOnly), which the
-// extractor records its calls for, making what the model of the library
-// charges at them conditional on the link unit not defining it. Only what
-// is charged at the call is: what the extractor trusts about the function
-// elsewhere (the nullability its system declaration says, without checking
-// that other translation units see the same; what a value its constructor
-// makes holds) stays as for any system function.
+// definition of is system code if a declaration of it is, and gets the model
+// of the library, even if another translation unit defines it.
 // A location in no file (the predefines, a declaration clang makes
 // implicitly) is not system code.
 //
@@ -77,10 +69,9 @@
 //    be emitted), says most warnings are ignored in a system header (unless
 //    -Wsystem-headers) and in the expansion of a macro defined in one: the
 //    oracle then discharges nothing there;
-//  - Sema runs neither the lifetime safety analysis nor the Safe Buffers
-//    analysis it warns with on functions of system headers
-//    (LifetimeSafetyModel::semaAnalyzes and SafeBuffersModel::semaWarnsIn
-//    mirror that), so they discharge or suppress nothing there;
+//  - Sema does not run the lifetime safety analysis on functions of system
+//    headers (LifetimeSafetyModel::semaAnalyzes mirrors that), so it
+//    discharges nothing there;
 //  - the WebKit checkers skip calls in system headers (shouldSkipCallArgs),
 //    so the conditional WebKit mechanisms decide nothing there;
 //  - the extractor runs UnsafeBufferUsage itself on what it scores, whatever
@@ -105,7 +96,6 @@
 namespace clang {
 class Decl;
 class FileManager;
-class FunctionDecl;
 class HeaderSearchOptions;
 class SourceManager;
 
@@ -129,8 +119,6 @@ namespace ssaf {
 ///    specific directories of libc++ and `/usr/local/include`, which make
 ///    the same entries as `-isystem` on a directory of the project, so they
 ///    are not used.
-/// Each records what it is (SystemRoot::Identity) and whether it looks like
-/// what its kind says (SystemRoot::Unexpected).
 std::vector<SystemRoot> getDefaultSystemRoots(const HeaderSearchOptions &Opts,
                                               FileManager &FM);
 
@@ -144,18 +132,12 @@ public:
   SystemRoots(const SourceManager &SM, std::vector<SystemRoot> Derived,
               llvm::ArrayRef<std::string> Given);
 
-  /// \returns whether \p Loc, as its expansion location, is in a file under
-  /// a root whose contents are those of the file on disk.
+  /// \returns whether \p Loc, as its expansion location, is in a file whose
+  /// real path is under a root.
   bool isSystem(SourceLocation Loc) const;
   /// \returns whether the declaration \p D is system code: its definition,
   /// if the translation unit has one, otherwise any of its declarations.
   bool isSystem(const Decl *D) const;
-
-  /// \returns whether \p FD is system code only by a declaration: the
-  /// translation unit has no definition of it, which another translation
-  /// unit of the project may have. Not an instantiation of a template,
-  /// which is system code's wherever it is instantiated.
-  bool isDeclaredOnly(const FunctionDecl *FD) const;
 
   /// The roots, sorted by path and unique.
   llvm::ArrayRef<SystemRoot> roots() const { return Roots; }

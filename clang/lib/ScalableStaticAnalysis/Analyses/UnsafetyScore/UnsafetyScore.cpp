@@ -100,8 +100,6 @@ Verdict ssaf::getVerdict(Mechanism M) {
   case Mechanism::Trapv:
   case Mechanism::Hardening:
     return Verdict::Trapped;
-  case Mechanism::SafeBuffersOptOut:
-    return Verdict::Suppressed;
   case Mechanism::Exported:
     return Verdict::Exported;
   }
@@ -117,52 +115,37 @@ bool ssaf::isConditional(Mechanism M) {
   return llvm::is_contained(ConditionalMechanisms, M);
 }
 
-/// \returns how favorable \p V is to the code: a discharged or trapped
-/// obligation has no undefined behavior, a suppressed one is at least known.
-static unsigned rank(Verdict V) {
-  switch (V) {
-  case Verdict::Unsafe:
-  case Verdict::Exported:
-    return 0;
-  case Verdict::Suppressed:
-    return 1;
-  case Verdict::Trapped:
-  case Verdict::Discharged:
-    return 2;
-  }
-  llvm_unreachable("unknown Verdict");
-}
-
 Verdict
 Obligation::getVerdict(llvm::function_ref<bool(Mechanism)> InForce) const {
   Verdict Result = getVerdict();
   if (By != Mechanism::None)
     return Result;
+  // A discharged or trapped obligation has no undefined behavior.
   for (const ConditionalVerdict &C : Conditional)
-    if (InForce(C.By) && rank(C.getVerdict()) > rank(Result))
-      Result = C.getVerdict();
+    if (InForce(C.By))
+      return C.getVerdict();
   return Result;
 }
 
 /// Records in \p Conditional, sorted by mechanism, what the conditional
 /// mechanism \p M, not yet recorded, decides.
 static void addConditionalVerdict(std::vector<ConditionalVerdict> &Conditional,
-                                  Mechanism M, bool Suppressed) {
+                                  Mechanism M) {
   auto It = llvm::lower_bound(
       Conditional, M,
       [](const ConditionalVerdict &C, Mechanism M) { return C.By < M; });
   assert(isConditional(M) && "only conditional mechanisms are recorded");
   assert((It == Conditional.end() || It->By != M) &&
          "a mechanism decides an obligation once");
-  Conditional.insert(It, ConditionalVerdict{M, Suppressed});
+  Conditional.insert(It, ConditionalVerdict{M});
 }
 
-void Obligation::addConditional(Mechanism M, bool Suppressed) {
-  addConditionalVerdict(Conditional, M, Suppressed);
+void Obligation::addConditional(Mechanism M) {
+  addConditionalVerdict(Conditional, M);
 }
 
-void CallArgument::addConditional(Mechanism M, bool Suppressed) {
-  addConditionalVerdict(Conditional, M, Suppressed);
+void CallArgument::addConditional(Mechanism M) {
+  addConditionalVerdict(Conditional, M);
 }
 
 llvm::StringRef ssaf::toString(Verdict V) {
@@ -173,8 +156,6 @@ llvm::StringRef ssaf::toString(Verdict V) {
     return "discharged";
   case Verdict::Trapped:
     return "trapped";
-  case Verdict::Suppressed:
-    return "suppressed";
   case Verdict::Exported:
     return "exported";
   }
@@ -199,8 +180,6 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "trapv";
   case Mechanism::Hardening:
     return "hardening";
-  case Mechanism::SafeBuffersOptOut:
-    return "safe-buffers-opt-out";
   case Mechanism::LifetimeSafety:
     return "lifetime-safety";
   case Mechanism::WebKitRefCounted:
@@ -299,7 +278,6 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("sanitizer", Mechanism::Sanitizer)
       .Case("trapv", Mechanism::Trapv)
       .Case("hardening", Mechanism::Hardening)
-      .Case("safe-buffers-opt-out", Mechanism::SafeBuffersOptOut)
       .Case("lifetime-safety", Mechanism::LifetimeSafety)
       .Case("webkit-ref-counted", Mechanism::WebKitRefCounted)
       .Case("webkit-checked", Mechanism::WebKitChecked)
@@ -428,13 +406,11 @@ ssaf::getMergeRank(Mechanism By,
   switch (getVerdict(By)) {
   case Verdict::Unsafe:
   case Verdict::Exported:
-    return Conditional.empty() ? 0 : 2;
-  case Verdict::Suppressed:
-    return 1;
+    return Conditional.empty() ? 0 : 1;
   case Verdict::Trapped:
-    return 3;
+    return 2;
   case Verdict::Discharged:
-    return 4;
+    return 3;
   }
   llvm_unreachable("unknown Verdict");
 }
@@ -445,15 +421,6 @@ void ssaf::mergeVerdict(
     const std::vector<ConditionalVerdict> &OtherConditional) {
   unsigned Mine = getMergeRank(By, Conditional);
   unsigned Theirs = getMergeRank(OtherBy, OtherConditional);
-  if (std::min(Mine, Theirs) == 1 && std::max(Mine, Theirs) == 2) {
-    // Suppressed whatever is in force, unsafe unless the mechanisms are.
-    if (Mine == 1)
-      Conditional = OtherConditional;
-    for (ConditionalVerdict &C : Conditional)
-      C.Suppressed = true;
-    By = Mechanism::None;
-    return;
-  }
   if (Theirs < Mine) {
     By = OtherBy;
     Conditional = OtherConditional;
@@ -461,7 +428,7 @@ void ssaf::mergeVerdict(
   }
   if (Theirs > Mine)
     return;
-  if (Mine != 2) {
+  if (Mine != 1) {
     By = std::min(By, OtherBy);
     return;
   }
@@ -471,7 +438,7 @@ void ssaf::mergeVerdict(
       return O.By == C.By;
     });
     if (It != OtherConditional.end())
-      Both.push_back({C.By, C.Suppressed || It->Suppressed});
+      Both.push_back(C);
   }
   Conditional = std::move(Both);
 }

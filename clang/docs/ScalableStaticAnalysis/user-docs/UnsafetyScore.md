@@ -115,7 +115,7 @@ directory of the configuration file.
 | `conditional` | Where the WebKit mechanisms are in force: everywhere, except `excluded_files` and the files listed in expectations files. |
 | `open_api` | Whether `api-fallback` charges count. Closed (the default) trusts callers outside the link unit. |
 | `exclude` | Moves charges in matching files to the Excluded section. |
-| `allowlist` | Credits unsafe or suppressed parts in the listed categories (see below). |
+| `allowlist` | Credits unsafe parts in the listed categories (see below). |
 
 Patterns: `*` matches any characters except the separator (`/` in paths, `:`
 in names, so `mylib::*` matches `mylib::RefPtr` but not
@@ -146,7 +146,7 @@ the report fails: the `prefix` is probably wrong.
   force, whether the API is open, the number of translation units, and the
   system root sets.
 - **Total**: the penalty, the category × outcome matrix (penalty and credit in
-  each cell), suppressions, counterfactuals (what a family would save if it
+  each cell), counterfactuals (what a family would save if it
   were in force), and the cost by origin (`body`, `call`, `body-fallback`,
   `api-fallback`, `indirect-call`).
 - **Components**, **Top files** and **Top functions**: a charge is attributed
@@ -158,7 +158,7 @@ the report fails: the `prefix` is probably wrong.
   among the trusted ones with what they discharge.
 - **Excluded**: what `exclude` removed.
 - **Warnings**: configuration patterns that match nothing, differing system
-  root sets, unexpected roots, and deprecated configuration keys.
+  root sets, and deprecated configuration keys.
 - **Change from the baseline**: the delta, the changed configuration
   sections, and the attribution to config, weights, allowlist, open_api,
   conditional, exclude, code, analysis or environment. The attribution is

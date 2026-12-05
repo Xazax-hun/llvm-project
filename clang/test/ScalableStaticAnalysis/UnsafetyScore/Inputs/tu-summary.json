@@ -30,7 +30,7 @@
                 "line": 3
               },
               {
-                "by": "safe-buffers-opt-out",
+                "by": "hardening",
                 "category": "bounds",
                 "column": 3,
                 "line": 4
@@ -46,7 +46,7 @@
                 "column": 6,
                 "if": {
                   "webkit-checked": "trapped",
-                  "webkit-ref-counted": "suppressed"
+                  "webkit-ref-counted": "discharged"
                 },
                 "line": 6
               },

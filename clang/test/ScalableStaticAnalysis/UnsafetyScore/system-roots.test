@@ -39,9 +39,7 @@
 // TRUSTED-NOT: "name": "inDriverDir"
 
 // The roots, resolved and sorted by path, with their kinds, recorded once
-// for the translation unit, in the summary of its marker entity: the sysroot
-// is identified by its SDK; the builtin headers, which have no stddef.h, by
-// the version of the compiler, and they look unexpected.
+// for the translation unit, in the summary of its marker entity.
 // ONCE-COUNT-1: "system_roots"
 // ONCE-NOT:     "system_roots"
 // ROOTS:      "translation_unit": {
@@ -51,20 +49,16 @@
 // ROOTS-NEXT:       "path": "{{.*}}cinc"
 // ROOTS-NEXT:     },
 // ROOTS-NEXT:     {
-// ROOTS-NEXT:       "identity": "fakeos1.0 1.0",
 // ROOTS-NEXT:       "kind": "sysroot",
 // ROOTS-NEXT:       "path": "{{.*}}sdk"
 // ROOTS-NEXT:     },
 // ROOTS-NEXT:     {
-// ROOTS-NEXT:       "identity": "{{.*}}clang version {{.*}}",
 // ROOTS-NEXT:       "kind": "toolchain-libcxx",
 // ROOTS-NEXT:       "path": "{{.*}}tc/include/c++/v1"
 // ROOTS-NEXT:     },
 // ROOTS-NEXT:     {
-// ROOTS-NEXT:       "identity": "{{.*}}clang version {{.*}}",
 // ROOTS-NEXT:       "kind": "builtin",
-// ROOTS-NEXT:       "path": "{{.*}}tc/lib/clang/99/include",
-// ROOTS-NEXT:       "unexpected": true
+// ROOTS-NEXT:       "path": "{{.*}}tc/lib/clang/99/include"
 // ROOTS-NEXT:     },
 // ROOTS-NEXT:     {
 // ROOTS-NEXT:       "kind": "given",
@@ -106,7 +100,6 @@
 // REPORT-DAG:  system roots (1 translation unit): {{.*}}cinc (driver), {{.*}}sdk (sysroot), {{.*}}tc/include/c++/v1 (toolchain-libcxx), {{.*}}tc/lib/clang/99/include (builtin), {{.*}}third (given){{$}}
 // REPORT-DAG:  system roots (1 translation unit): {{.*}}/lib/clang/{{[0-9]+}}/include (builtin){{$}}
 // REPORT-DAG:  warning: the translation units trusted 2 different sets of system roots
-// REPORT-DAG:  warning: the builtin headers '{{.*}}tc/lib/clang/99/include' have no stddef.h
 
 // A translation unit whose code is all under a root (it has no other
 // summary) still counts: the mismatch is warned about.
@@ -125,54 +118,20 @@
 // HIDDEN-DAG:  system roots (1 translation unit): {{.*}}hidden (given)
 // HIDDEN-DAG:  warning: the translation units trusted 2 different sets of system roots
 
-// A sysroot with neither SDKSettings.json nor usr/include (the project's
-// own directory, say) is warned about.
-// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/hidden/hidden.cpp \
-// RUN:   -isysroot %t/hidden \
-// RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=odd \
-// RUN:   --ssaf-tu-summary-file=%t/odd.summary.json
-// RUN: clang-ssaf-linker %t/odd.summary.json -o %t/odd.lu.json
-// RUN: clang-ssaf-analyzer %t/odd.lu.json -o %t/odd.wpa.json \
-// RUN:   -a UnsafetyScoreResult
-// RUN: clang-ssaf-unsafety-report %t/odd.wpa.json --config %t/config.yaml \
-// RUN:   --format=text -o %t/odd.txt
-// RUN: FileCheck %s --check-prefix=ODD --input-file=%t/odd.txt
-// ODD: warning: the sysroot '{{.*}}hidden' has neither SDKSettings.json nor usr/include
-
-// A file under a root is only trusted if its contents are those of the file
-// at its real path: one -remap-file makes up, or whose contents it
-// replaces, is scored.
+// A file without a real path, which -remap-file makes up, is scored.
 // RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/remap.cpp -isysroot %t/sdk \
 // RUN:   -isystem %t/sdk/usr/include \
 // RUN:   -remap-file "%t/sdk/usr/include/madeup.h;%t/proj/evil.h" \
-// RUN:   -remap-file "%t/sdk/usr/include/sdk.h;%t/proj/evil2.h" \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=remap \
 // RUN:   --ssaf-tu-summary-file=%t/remap.summary.json
 // RUN: clang-ssaf-format --encoding --pretty %t/remap.summary.json -o %t/remap.summary.pretty.json
 // RUN: FileCheck %s --check-prefix=REMAP --input-file=%t/remap.summary.pretty.json
-// REMAP-DAG: "name": "viaMadeUp"
-// REMAP-DAG: "name": "viaReplaced"
+// REMAP: "name": "viaMadeUp"
 
-// So is one a precompiled header (or module) embeds, which it may have been
-// built with a virtual file system overlay giving it the name of a system
-// header for: here a file of the project named as the SDK's same.h (of the
-// same size, so that the precompiled header is valid), and one named as a
-// file the SDK does not have.
+// Compiled with a virtual file system overlay giving files of the project
+// the names of system headers, they are scored, and located where the
+// overlay maps them to, not by the names it makes up.
 // RUN: sed -e "s|DIR|%/t|g" %t/overlay.yaml.in > %t/overlay.yaml
-// RUN: %clang_cc1 -emit-pch -x c++-header -std=c++20 %t/pch.h -isysroot %t/sdk \
-// RUN:   -isystem %t/sdk/usr/include -ivfsoverlay %t/overlay.yaml \
-// RUN:   -fmodules-embed-all-files -fno-pch-timestamp -o %t/pch.pch
-// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/usepch.cpp -isysroot %t/sdk \
-// RUN:   -include-pch %t/pch.pch \
-// RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=pch \
-// RUN:   --ssaf-tu-summary-file=%t/pch.summary.json
-// RUN: clang-ssaf-format --encoding --pretty %t/pch.summary.json -o %t/pch.summary.pretty.json
-// RUN: FileCheck %s --check-prefix=PCH --input-file=%t/pch.summary.pretty.json
-// PCH-DAG: "name": "viaSame"
-// PCH-DAG: "name": "viaMadeUp"
-
-// Compiled with the overlay, the files are scored too, and located where
-// the overlay maps them to, not by the names it makes up.
 // RUN: %clang_cc1 -fsyntax-only -x c++ -std=c++20 %t/pch.h -isysroot %t/sdk \
 // RUN:   -isystem %t/sdk/usr/include -ivfsoverlay %t/overlay.yaml \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=vfs \
@@ -185,11 +144,11 @@
 
 // What clang's own analyses do not analyze or warn about in what clang
 // calls a system header is not credited there: in a header of the project
-// with `#pragma clang system_header`, Sema runs neither the lifetime safety
-// analysis nor the Safe Buffers analysis, and their warnings are ignored,
-// so nothing is discharged or suppressed (the same function in a plain
-// header has its Lifetime obligation discharged). A file under a root
-// included with -I is analyzed and warned about by Sema, but trusted.
+// with `#pragma clang system_header`, Sema does not run the lifetime safety
+// analysis, and its warnings are ignored, so nothing is discharged (the
+// same function in a plain header has its Lifetime obligation discharged).
+// A file under a root included with -I is analyzed and warned about by
+// Sema, but trusted.
 // RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/sema.cpp -I %t/proj \
 // RUN:   -I %t/third --ssaf-unsafety-system-root=%t/third \
 // RUN:   -Wunsafe-buffer-usage -Wlifetime-safety \
@@ -204,7 +163,6 @@
 // SEMA:      "by": "lifetime-safety"
 // SEMA:      "name": "localPragma"
 // SEMA-NOT:  "by": "lifetime-safety"
-// SEMA-NOT:  "by": "safe-buffers-opt-out"
 // SEMA:      "name": "semaUser"
 // RUN: FileCheck %s --check-prefix=SEMATRUSTED --input-file=%t/sema.summary.pretty.json
 // SEMATRUSTED-NOT: "name": "analyzedRoot"
@@ -219,14 +177,8 @@ inline int viaPragma(int *p) { return *p; }
 //--- proj/evil.h
 inline int viaMadeUp(int *p) { return p[3]; }
 
-//--- proj/evil2.h
-inline int viaReplaced(int *p) { return p[3]; }
-
 //--- usersys/isystem.h
 inline int viaIsystem(int *p) { return *p; }
-
-//--- sdk/SDKSettings.json
-{"CanonicalName": "fakeos1.0", "Version": "1.0"}
 
 //--- sdk/usr/include/sdk.h
 inline int inSysroot(int *p) { return *p; }
@@ -265,7 +217,7 @@ int hidden(int *p) { return p[5] + p[6]; }
 //--- remap.cpp
 #include <madeup.h>
 #include <sdk.h>
-int remapUser(int *p) { return viaMadeUp(p) + viaReplaced(p); }
+int remapUser(int *p) { return viaMadeUp(p) + inSysroot(p); }
 
 //--- overlay.yaml.in
 { 'version': 0, 'use-external-names': false,
@@ -278,9 +230,6 @@ int remapUser(int *p) { return viaMadeUp(p) + viaReplaced(p); }
 //--- pch.h
 #include <same.h>
 #include <madeup.h>
-
-//--- usepch.cpp
-int pchUser(int *p) { return viaSame(p) + viaMadeUp(p); }
 
 //--- sdk/usr/include/same.h
 inline int viaSame(int *p) { return p[0]; }

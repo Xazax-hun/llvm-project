@@ -1,10 +1,10 @@
 // WebKit's checkers keep raw pointers to ref-counted (and CheckedPtr-capable)
 // objects protected. Where the checkers would report a dereference, or accept
-// its pointer for a reason that keeps the object alive, its Lifetime
-// obligation is conditionally decided by "webkit-ref-counted" (discharged) or
-// "webkit-checked" (trapped): a report knows whether the checkers run on the
-// file and report nothing. Where they accept a pointer whose object may still
-// be freed, nothing is recorded. Null obligations are not affected.
+// its pointer, its Lifetime obligation is conditionally decided by
+// "webkit-ref-counted" (discharged) or "webkit-checked" (trapped): a report
+// knows whether the checkers run on the file and report nothing. What they
+// accept is trusted, even where the object may still be freed. Null
+// obligations are not affected.
 
 // RUN: rm -rf %t
 // RUN: mkdir -p %t
@@ -14,7 +14,7 @@
 // RUN: clang-ssaf-format --encoding --pretty %t/tu.json -o %t/tu.pretty.json
 // RUN: FileCheck %s --input-file=%t/tu.pretty.json
 // The checkers report exactly where the expected-warnings say: they are silent
-// about every use below that is not decided.
+// about every other use below.
 // RUN: %clang_analyze_cc1 -std=c++20 -I %S \
 // RUN:   -analyzer-checker=alpha.webkit.UncountedCallArgsChecker \
 // RUN:   -analyzer-checker=alpha.webkit.UncountedLocalVarsChecker \
@@ -72,9 +72,9 @@ void checked() {
 }
 void suppressed() { [[clang::suppress]] getNode()->update(); }
 
-// Not decided, though the checkers are silent: `clear` frees the object, the
-// callee may reset the member, and `clear` resets the guardian through a
-// reference. The callers protect the parameter: it is exported to them.
+// Decided too, as the checkers are silent, though `clear` frees the object,
+// the callee may reset the member, and `clear` resets the guardian through a
+// reference. The callers protect the parameter, which the checkers accept.
 void resetByArgument() {
   RefPtr<Node> p = getNode();
   p.get()->take(clear(p));
@@ -94,8 +94,8 @@ int aliasedGuardian() {
   }
 }
 
-// Not decided: the guardian is declared in another file, which an
-// expectations file could exclude on its own.
+// Decided too: the guardian declared in another file, which an expectations
+// file could exclude on its own, is the checker's business.
 int guardianInOtherFile() {
 #include "Inputs/webkit-guardian.inc"
   {
@@ -111,12 +111,11 @@ int guardianInOtherFile() {
 // CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 49,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 67{{$}}
 // CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 28,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 68{{$}}
 // CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-checked": "trapped"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 71{{$}}
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 50,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "suppressed"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 73{{$}}
-// Not decided.
-// CHECK-DAG: {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"line": 80{{$}}
-// CHECK-DAG: {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 24,{{[[:space:]]+}}"line": 84{{$}}
-// CHECK-DAG: {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}"line": 93{{$}}
-// CHECK-DAG: {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}{{("file": [0-9]+,[[:space:]]+)?}}"line": 104{{$}}
-// Exported; `update` may end the object, so what the callers know about
-// its lifetime does not decide it.
-// CHECK-DAG: {{[{][[:space:]]+}}"by": "exported",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 28,{{[[:space:]]+}}"export": "opaque",{{[[:space:]]+}}"line": 86,{{[[:space:]]+}}"param": 0{{$}}
+// A suppression changes nothing.
+// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 50,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 73{{$}}
+// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 80{{$}}
+// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 24,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 84{{$}}
+// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 93{{$}}
+// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}{{("file": [0-9]+,[[:space:]]+)?}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 104{{$}}
+// The checkers accept a parameter, which the callers protect.
+// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 28,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 86{{$}}

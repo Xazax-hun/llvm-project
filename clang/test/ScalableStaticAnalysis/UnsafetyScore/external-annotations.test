@@ -50,19 +50,6 @@
 // RUN: %{report} %t/off.wpa.json --format=text -o %t/off.txt
 // RUN: FileCheck %s --check-prefix=OFF --input-file=%t/off.txt
 
-// A declaration naming another symbol may reach a definition of the link
-// unit that the analysis does not match with it: no credit.
-// RUN: %{extract} %t/renamed-use.cpp --ssaf-compilation-unit-id=renamed-use \
-// RUN:   --ssaf-tu-summary-file=%t/renamed-use.json
-// RUN: %{extract} %t/renamed-def.cpp --ssaf-compilation-unit-id=renamed-def \
-// RUN:   --ssaf-tu-summary-file=%t/renamed-def.json
-// RUN: clang-ssaf-linker %t/renamed-use.json %t/renamed-def.json \
-// RUN:   -o %t/renamed.lu.json
-// RUN: clang-ssaf-analyzer %t/renamed.lu.json -o %t/renamed.wpa.json \
-// RUN:   -a UnsafetyScoreResult
-// RUN: %{report} %t/renamed.wpa.json --format=text -o %t/renamed.txt
-// RUN: FileCheck %s --check-prefix=RENAMED --input-file=%t/renamed.txt
-
 // The escapes of what is given to `ext` (twice), to `fp`, to `B::v` and to
 // the block are discharged by the annotations, and so are the Null
 // obligations of the results of `make` and `makeFp`; each annotation is
@@ -110,11 +97,6 @@
 // OFF-NEXT: Untrusted annotations (credit withdrawn)
 // OFF-NEXT:   noescape ext param 0 at {{.*}}defined.cpp:3:41: disabled
 
-// RENAMED:      escape                                          1.000  (1 unsafe)
-// RENAMED:      null                                            1.000  (1 unsafe)
-// RENAMED-NOT:  unchecked-annotation
-// RENAMED-NOT:  Trusted annotations
-
 // JSON:      "trusted": [
 // JSON-NEXT:   {
 // JSON-NEXT:     "check": "outside-link-unit",
@@ -153,17 +135,6 @@ void viaBlock(void (^b)(__attribute__((noescape)) int *)) { int x; b(&x); }
 void sink(int *);
 void ext(__attribute__((noescape)) int *p) { sink(p); }
 int *_Nonnull make(void) { static int z; return &z; }
-
-//--- renamed-use.cpp
-void g(__attribute__((noescape)) int *) __asm__("_esc2");
-int *_Nonnull mk(void) __asm__("_mk2");
-int use() { int x; g(&x); return *mk(); }
-
-//--- renamed-def.cpp
-extern "C" {
-int *gk;
-void esc2(int *p) { gk = p; }
-}
 
 //--- config.yaml
 version: 1

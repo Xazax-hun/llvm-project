@@ -9,8 +9,9 @@
 // Tells which obligations the compilation makes trap: a sanitizer that cannot
 // recover, or -ftrapv, stops the program before the undefined behavior.
 //
-// Whether code generation emits a check depends on many details, so the
-// answers err on the side of "not trapped". AddressSanitizer is not
+// The score is an estimate: a sanitizer that stops the program in a function
+// is taken to trap every operation of the function it covers, whatever
+// details of code generation may drop some checks. AddressSanitizer is not
 // considered: it misses some invalid accesses, e.g. to memory that is reused
 // after leaving its quarantine.
 //
@@ -19,17 +20,15 @@
 #ifndef LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORETOOLCHAIN_H
 #define LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORETOOLCHAIN_H
 
-#include "clang/AST/Mangle.h"
 #include "clang/Basic/Sanitizers.h"
 #include "clang/Basic/SourceLocation.h"
-#include <memory>
 #include <string>
-#include <vector>
 
 namespace clang {
 class ASTContext;
 class CodeGenOptions;
 class Decl;
+class FunctionDecl;
 
 namespace ssaf {
 
@@ -42,23 +41,15 @@ public:
   TrapOracle(ASTContext &Ctx, const CodeGenOptions *CodeGenOpts);
   ~TrapOracle();
 
-  /// Restricts the checks to those code generation emits in the function
-  /// \p D, e.g. not those its `no_sanitize` attribute or the ignorelist
-  /// disables. Other contributors (variables, records) are emitted in
-  /// functions of their own, so nothing traps in them.
+  /// Restricts the checks to those enabled in the function \p D, not those
+  /// its `no_sanitize` attribute disables. Other contributors (variables,
+  /// records) are emitted in functions of their own, so nothing traps in them.
   void enter(const Decl *D);
 
   /// \returns whether every check in \p Kinds stops the program at \p Loc in
-  /// the current contributor.
+  /// the current contributor, unless the ignorelist names the main file or
+  /// the location of the function or of \p Loc.
   bool trappedBySanitizer(SanitizerMask Kinds, SourceLocation Loc) const;
-
-  /// \returns whether every check in \p Kinds is enabled in the current
-  /// contributor, whether it stops the program or not. When a check is, code
-  /// generation may emit it instead of another (e.g. nonnull-attribute
-  /// instead of nullability-arg), so the other does not trap.
-  bool checksInContributor(SanitizerMask Kinds) const {
-    return Function && (EnabledInDecl & Kinds) == Kinds;
-  }
 
   /// \returns whether signed addition, subtraction, multiplication and
   /// negation trap on overflow because of -ftrapv in the current contributor.
@@ -66,7 +57,6 @@ public:
 
 private:
   ASTContext &Ctx;
-  std::unique_ptr<MangleContext> Mangler;
   /// The checks that stop the program, in the compilation and in the current
   /// contributor.
   SanitizerMask Stopping, StoppingInDecl;
@@ -74,10 +64,9 @@ private:
   SanitizerMask EnabledInDecl;
   /// Whether -ftrapv applies at all.
   bool Trapv = false;
-  /// The current function, its mangled names (one per constructor or
-  /// destructor variant) and the name of the main file, for the ignorelist.
-  const Decl *Function = nullptr;
-  std::vector<std::string> FunctionNames;
+  /// The current function, and the name of the main file, for the
+  /// ignorelist.
+  const FunctionDecl *Function = nullptr;
   std::string MainFile;
 };
 

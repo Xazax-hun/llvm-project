@@ -1,12 +1,7 @@
-// A function a system header declares is the project's if the project
-// defines it: in the translation unit that defines it, at every call, before
-// its definition as after; in another, which does not, its calls are
-// recorded as those of any function, so that the whole-program step charges
-// what its definition exports. What the model of the library charges at the
-// call of such a function (here, storing what `Holder::set` is given, which
-// may outlive it) only applies if the link unit does not define it: never
-// both. The same code costs the same whether the header is under a root or
-// not.
+// A function a system header declares is the project's if the translation
+// unit defines it: at every call, before its definition as after. One the
+// translation unit does not define gets the model of the library, even if
+// another translation unit defines it (the score is an estimate).
 
 // DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t/sys \
 // DEFINE:   --ssaf-extract-summaries=UnsafetyScore
@@ -35,47 +30,32 @@
 // ONE:      Unsafety score: 6.000 points
 // ONE:        bounds                                          2.000  (2 unsafe)
 
-// Two translation units: `two` does not define `libfn` nor `Holder::set`,
-// whose calls it records, with what the library model would charge at the
-// second.
+// Two translation units: `two` does not define `libfn` nor `Holder::set`.
+// Under the root, their calls there get the model of the library (what
+// `Holder::set` stores escapes), even though the link unit defines them: what
+// the definitions export is not charged, only the bodies' own obligations
+// are. Without the root, the calls are charged what the definitions export.
 // RUN: %{extract} %{root} %t/two.cpp --ssaf-compilation-unit-id=two \
 // RUN:   --ssaf-tu-summary-file=%t/tworoot.two.json
-// RUN: clang-ssaf-format --encoding --pretty %t/tworoot.two.json -o %t/tworoot-two.pretty.json
 // RUN: %{extract} %{root} %t/defs.cpp --ssaf-compilation-unit-id=defs \
 // RUN:   --ssaf-tu-summary-file=%t/tworoot.defs.json
 // RUN: %{extract} %t/two.cpp --ssaf-compilation-unit-id=two \
 // RUN:   --ssaf-tu-summary-file=%t/two.two.json
 // RUN: %{extract} %t/defs.cpp --ssaf-compilation-unit-id=defs \
 // RUN:   --ssaf-tu-summary-file=%t/two.defs.json
-// RUN: FileCheck %s --check-prefix=TU --input-file=%t/tworoot-two.pretty.json
-// TU:      "calls": [
-// TU-NEXT:   {
-// TU-NEXT:     "args": [
-// TU:          "callee": {
-// TU:          "column": 29,
-// TU-NEXT:     "line": 2
-// TU:          "name": "caller"
-// TU:          "calls": [
-// TU-NEXT:   {
-// TU-NEXT:     "callee": {
-// TU:          "if_unresolved": [
-// TU-NEXT:       {
-// TU-NEXT:         "category": "escape",
-// TU:          "name": "keep"
-// TU-NEXT:     "name_file": 0,
-// TU-NEXT:     "obligations": []
-
-// The link unit defines both: `top` is charged the Bounds and Lifetime
-// obligations `libfn` exports, and `keep` the escape `Holder::set` exports
-// (into a global), once.
 // RUN: clang-ssaf-linker %t/tworoot.*.json -o %t/tworoot.lu.json
 // RUN: %{analyze} %t/tworoot.lu.json -o %t/tworoot.wpa.json
 // RUN: %{report} %t/tworoot.wpa.json -o %t/tworoot.txt
+// RUN: FileCheck %s --check-prefix=TWOROOT --input-file=%t/tworoot.txt
 // RUN: clang-ssaf-linker %t/two.*.json -o %t/two.lu.json
 // RUN: %{analyze} %t/two.lu.json -o %t/two.wpa.json
 // RUN: %{report} %t/two.wpa.json -o %t/two.txt
-// RUN: FileCheck %s --check-prefix=TWO --input-file=%t/tworoot.txt
 // RUN: FileCheck %s --check-prefix=TWO --input-file=%t/two.txt
+// TWOROOT:      Unsafety score: 2.000 points
+// TWOROOT:        escape                                          1.000  (1 unsafe)
+// TWOROOT:        null                                            1.000  (1 unsafe)
+// TWOROOT:      by origin:
+// TWOROOT-NEXT:   body                                            2.000  (2 obligations)
 // TWO:      Unsafety score: 4.000 points
 // TWO:        bounds                                          1.000  (1 unsafe)
 // TWO:        escape                                          1.000  (1 unsafe)
@@ -84,18 +64,6 @@
 // TWO:      by origin:
 // TWO-NEXT:   body                                            1.000  (1 obligations)
 // TWO-NEXT:   call                                            3.000  (3 obligations)
-
-// Without the definitions, the functions are the library's: `libfn` is
-// trusted, and the library model charges what `Holder::set` stores.
-// RUN: cp %t/tworoot.two.json %t/lib.two.json
-// RUN: clang-ssaf-linker %t/lib.*.json -o %t/lib.lu.json
-// RUN: %{analyze} %t/lib.lu.json -o %t/lib.wpa.json
-// RUN: %{report} %t/lib.wpa.json -o %t/lib.txt
-// RUN: FileCheck %s --check-prefix=LIB --input-file=%t/lib.txt
-// LIB:      Unsafety score: 1.000 points
-// LIB:        escape                                          1.000  (1 unsafe)
-// LIB:      by origin:
-// LIB-NEXT:   body                                            1.000  (1 obligations)
 
 //--- config.yaml
 version: 1

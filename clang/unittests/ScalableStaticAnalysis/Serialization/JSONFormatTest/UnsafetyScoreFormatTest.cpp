@@ -88,14 +88,14 @@ protected:
     ChargedObligation Body;
     Body.At = {0, 3, 5, 0xabcdef0123456789, 1};
     Body.Category = ObligationCategory::Null;
-    Body.Conditional = {{Mechanism::WebKitRefCounted, true}};
+    Body.Conditional = {{Mechanism::WebKitRefCounted}};
     Body.Owners = 1;
     ChargedObligation Call;
     Call.Origin = ChargeOrigin::Call;
     Call.At = {1, 4, 1, 0, 0};
     Call.Param = 0;
     Call.Counts = 1;
-    Call.Conditional = {{Mechanism::WebKitChecked, false}};
+    Call.Conditional = {{Mechanism::WebKitChecked}};
     Call.EscapeBy = Mechanism::StaticStorage;
     Call.IntoBy = Mechanism::OwnStorage;
     Call.Forwards = 2;
