@@ -39,16 +39,17 @@
 // RUN: FileCheck %s --check-prefix=WARN --input-file=%t/warnings.txt
 // WARN: warning: allowlist entry 'Gone::Away' (owner: nobody) matches no function or class of the link unit
 
-// TEXT:      Unsafety score: 9.100 points
+// TEXT:      Unsafety score: 7.100 points
 // TEXT-NEXT:   configuration {{[0-9a-f]+}}, conditional mechanisms in force: webkit-ref-counted, exported API: closed
 // TEXT:      Total
-// TEXT-NEXT:   penalty 9.100 points: 7 of 20 obligations cost, 1 indirect calls
+// TEXT-NEXT:   penalty 7.100 points: 6 of 20 obligations cost, 1 indirect calls
 // The Lifetime obligation of `n->x` in guarded is discharged by the checkers
 // of webkit-ref-counted; in Legacy.cpp, which the expectations file lists,
 // they are not in force. The dereference in RefPtr::operator* is
 // allowlisted, so is the overflow in the clamp of Node.cpp, not that of
 // Legacy.cpp. What the WTF::Reader constructor forwards to WebCore::read is
-// not allowlisted: read is not trusted. The exported API (apiDeref,
+// allowlisted with the constructor, though read is not trusted: trusting a
+// callee trusts what it passes on. The exported API (apiDeref,
 // WebCore::read) is closed: the lifetime of what its callers pass is not
 // counted; whether they pass null, the functions check themselves, in their
 // bodies. What the callee of the indirect call in callIndirect may do with
@@ -62,11 +63,11 @@
 // TEXT-NEXT:     escape                                          0.000  (0 unsafe)
 // TEXT-NEXT:       discharged:own-storage                  3  credit 3.000
 // TEXT-NEXT:       not-counted                             1  credit 1.000
-// TEXT-NEXT:     lifetime                                        4.000  (2 unsafe)
-// TEXT-NEXT:       allowlisted                             1  credit 2.000
+// TEXT-NEXT:     lifetime                                        2.000  (1 unsafe)
+// TEXT-NEXT:       allowlisted                             2  credit 4.000
 // TEXT-NEXT:       discharged:webkit-ref-counted           1  credit 2.000
 // TEXT-NEXT:       not-counted                             4  credit 8.000
-// TEXT-NEXT:       unsafe                                  2
+// TEXT-NEXT:       unsafe                                  1
 // TEXT-NEXT:     null                                            4.000  (4 unsafe)
 // TEXT-NEXT:       allowlisted                             1  credit 1.000
 // TEXT-NEXT:       unsafe                                  4
@@ -78,7 +79,6 @@
 // TEXT-NEXT:     webkit-ref-counted                              2.000  (1 obligations)
 // TEXT-NEXT:   by origin:
 // TEXT-NEXT:     body                                            7.000  (6 obligations)
-// TEXT-NEXT:     call                                            2.000  (1 obligations)
 // TEXT-NEXT:     indirect-call                                   0.100  (1 obligations)
 // The indirect call itself costs its base weight.
 // TEXT-NEXT:   indirect calls: 1 (0 allowlisted), penalty 0.100
@@ -87,23 +87,22 @@
 // TEXT:      Components
 // TEXT-NEXT:   API                                             1.000  (1 unsafe)
 // TEXT-NEXT:   WTF                                             0.000  (0 unsafe)
-// TEXT-NEXT:   WebCore                                         8.100  (6 unsafe)
-// TEXT-NEXT:     WebCore/dom                                   4.100  (3 unsafe)
+// TEXT-NEXT:   WebCore                                         6.100  (5 unsafe)
+// TEXT-NEXT:     WebCore/dom                                   2.100  (2 unsafe)
 // TEXT:      Top files
-// TEXT-NEXT:   WebCore/dom/Node.cpp [WebCore/dom]              4.100  (3 unsafe)
 // TEXT-NEXT:   WebCore/page/Legacy.cpp [WebCore]               4.000  (3 unsafe)
+// TEXT-NEXT:   WebCore/dom/Node.cpp [WebCore/dom]              2.100  (2 unsafe)
 // TEXT-NEXT:   API/api.cpp [API]                               1.000  (1 unsafe)
 // An entity with internal linkage is named with its file.
 // TEXT:      Top functions
 // TEXT-NEXT:   legacy [WebCore]                                3.000  (2 unsafe)
-// TEXT-NEXT:   viaReader [WebCore/dom]                         2.000  (1 unsafe)
 // TEXT-NEXT:   WebCore::read [WebCore/dom]                     1.000  (1 unsafe)
 // TEXT-NEXT:   apiDeref [API]                                  1.000  (1 unsafe)
 // TEXT-NEXT:   clamp (WebCore/page/Legacy.cpp) [WebCore]        1.000  (1 unsafe)
 // TEXT-NEXT:   guarded [WebCore/dom]                           1.000  (1 unsafe)
 // TEXT-NEXT:   callIndirect [WebCore/dom]                      0.100  (0 unsafe)
 // TEXT:      Allowlist
-// TEXT-NEXT:   WTF [webkit-security]                           3.000  (2 discharged)
+// TEXT-NEXT:   WTF [webkit-security]                           5.000  (3 discharged)
 // TEXT-NEXT:     matches 3 entities in 1 files: WTF::Reader::Reader, WTF::RefPtr::RefPtr, WTF::RefPtr::operator*
 // TEXT-NEXT:   clamp @ WebCore/dom/Node.cpp [webkit-dom]        1.000  (1 discharged)
 // TEXT-NEXT:     matches 1 entities in 1 files: clamp (WebCore/dom/Node.cpp)
@@ -150,15 +149,16 @@
 // RUN:   | FileCheck %s --check-prefix=EXISTS
 // EXISTS: error: output file '{{.*}}report.json' already exists
 
-// With the exported API open, the Lifetime obligations apiDeref,
-// WebCore::read and the inline WTF::Reader constructor of a header export
-// count, and those callIndirect exports for what its indirect call passes.
+// With the exported API open, the Lifetime obligations apiDeref and
+// WebCore::read export count (that of the inline WTF::Reader constructor of
+// a header is allowlisted, what it forwards to read included), and those
+// callIndirect exports for what its indirect call passes.
 // RUN: clang-ssaf-unsafety-report %t/one/wpa.json \
 // RUN:   --config %t/one/config-open.yaml --text 2> /dev/null \
 // RUN:   | FileCheck %s --check-prefix=OPEN
-// OPEN:      Unsafety score: 19.100 points
+// OPEN:      Unsafety score: 15.100 points
 // OPEN-NEXT: configuration {{.*}}, exported API: open
-// OPEN:      api-fallback                                   10.000  (6 obligations)
+// OPEN:      api-fallback                                    8.000  (5 obligations)
 
 // Against a baseline without the allowlist: the drop is the allowlist's.
 // RUN: clang-ssaf-unsafety-report %t/one/wpa.json \
@@ -166,22 +166,22 @@
 // RUN: clang-ssaf-unsafety-report %t/one/wpa.json --config %t/one/config.yaml \
 // RUN:   --baseline %t/baseline.json --text 2> /dev/null \
 // RUN:   | FileCheck %s --check-prefix=DELTA
-// DELTA:      Change from the baseline: -4.000 points (13.100 -> 9.100)
+// DELTA:      Change from the baseline: -6.000 points (13.100 -> 7.100)
 // DELTA-NEXT:   the configuration changed: allowlist
 // DELTA-NEXT:   excluded penalty: +0.000
-// DELTA-NEXT:   allowlist credit: +4.000
-// DELTA-NEXT:   explained by allowlist            -4.000 (estimated)
+// DELTA-NEXT:   allowlist credit: +6.000
+// DELTA-NEXT:   explained by allowlist            -6.000 (estimated)
 // DELTA-NEXT:   explained by code                 +0.000 (estimated)
 // DELTA-NEXT:   components:
 // DELTA-NEXT:     WTF                            -3.000
-// DELTA-NEXT:     WebCore                        -1.000
-// DELTA-NEXT:     WebCore/dom                    -1.000
+// DELTA-NEXT:     WebCore                        -3.000
+// DELTA-NEXT:     WebCore/dom                    -3.000
 // DELTA-NEXT:   categories:
-// DELTA-NEXT:     lifetime                       -2.000
+// DELTA-NEXT:     lifetime                       -4.000
 // DELTA-NEXT:     null                           -1.000
 // DELTA-NEXT:     overflow                       -1.000
 // DELTA-NEXT:   allowlist credit:
-// DELTA-NEXT:     WTF                            +3.000
+// DELTA-NEXT:     WTF                            +5.000
 // DELTA-NEXT:     clamp @ WebCore/dom/Node.cpp   +1.000
 
 // Heavier Lifetime obligations as well: the costing obligations, rescored
@@ -189,14 +189,14 @@
 // RUN: clang-ssaf-unsafety-report %t/one/wpa.json \
 // RUN:   --config %t/one/config-weights.yaml --baseline %t/baseline.json \
 // RUN:   --text 2> /dev/null | FileCheck %s --check-prefix=WEIGHTS
-// WEIGHTS:      Change from the baseline: +0.000 points (13.100 -> 13.100)
+// WEIGHTS:      Change from the baseline: -4.000 points (13.100 -> 9.100)
 // WEIGHTS-NEXT:   the configuration changed: allowlist, weights
 // WEIGHTS-NEXT:   the weights changed
 // WEIGHTS-NEXT:   excluded penalty: +2.000
-// WEIGHTS-NEXT:   allowlist credit: +6.000
-// WEIGHTS-NEXT:   explained by allowlist            -4.000 (estimated)
+// WEIGHTS-NEXT:   allowlist credit: +10.000
+// WEIGHTS-NEXT:   explained by allowlist            -6.000 (estimated)
 // WEIGHTS-NEXT:   explained by code                 +0.000 (estimated)
-// WEIGHTS-NEXT:   explained by weights              +4.000 (estimated)
+// WEIGHTS-NEXT:   explained by weights              +2.000 (estimated)
 // With the configuration of the baseline, exactly.
 // RUN: clang-ssaf-unsafety-report %t/one/wpa.json \
 // RUN:   --config %t/one/config-weights.yaml --baseline %t/baseline.json \
@@ -207,7 +207,7 @@
 // EXACT-NEXT:   "allowlist": {
 // EXACT:        "attribution": {
 // EXACT-NEXT:     "code": "0",
-// EXACT-NEXT:     "config": "0"
+// EXACT-NEXT:     "config": "-4000"
 // EXACT-NEXT:   },
 // EXACT:        "exact": true,
 // EXACT-NEXT:   "excluded_penalty": {
@@ -244,7 +244,8 @@ template <typename T> struct RefPtr {
   T &operator*() const { return *t; }
   T *t;
 };
-// Forwards its parameter to WebCore::read, which is not trusted.
+// Forwards its parameter to WebCore::read, which is not trusted; an
+// allowlist entry for the constructor covers it all the same.
 struct Reader {
   Reader(WebCore::Node *n) : x(WebCore::read(n)) {}
   int x;

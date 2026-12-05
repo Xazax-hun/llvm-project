@@ -433,12 +433,11 @@ calls.
     same obligations, the score does not depend on which is chosen, but the
     method the charge records, and so the attribution, may depend on the link
     order.
-  - **Allowlists.** An allowlist entry for the callee the call names covers
-    the charge only if it also covers every method of the family, not just
-    the one chosen.
+  - **Allowlists.** An allowlist entry for the method the call names covers
+    the charge, whichever method was chosen.
   - **Where to see the choice.** The analysis result records the chosen method
-    on the charge (`override`), and the heat map traces the charge to that
-    method's obligations. The report itself lists no individual call charges.
+    on the charge (`override`). The report itself lists no individual call
+    charges.
 
   This assumes that the link unit has every overrider.
 - **Indirect calls** go through a function pointer, a member-function pointer,
@@ -916,7 +915,9 @@ delta against a baseline (see
 Notes:
 
 - **Allowlist.** The section lists the entities each entry matches and the
-  credit for each entry. Prefer a narrow name and a `file`.
+  credit for each entry. An entry for a function covers its calls entirely,
+  including what it forwards to other functions, so allowlisting a wrapper
+  also trusts what it wraps. Prefer a narrow name and a `file`.
 - **Conditional families.** The credit assumes that the WebKit checkers run
   and stay silent on those files.
 - **Owner annotations** (`[[gsl::Owner]]`, `SWIFT_SELF_CONTAINED`) appear in

@@ -55,13 +55,6 @@ protected:
         R.Entities[1].TrustedAt = DeclarationLocation{1, 6, 3, 0};
         R.Entities[1].TrustedHolder = true;
       }
-    // Sources: sorted by location, a count above 2^53 written as a string.
-    if (R.Sources.empty())
-      R.Sources = {{{{0, 2, 3, 0, 0}, ExportCounts::LifetimeArgument, F, 2},
-                    {{1, 7, 1, 0x1234, 1},
-                     ExportCounts::CastOpaque,
-                     G,
-                     (uint64_t(1) << 60) + 1}}};
     getData(Suite).emplace(UnsafetyScoreResult::analysisName(),
                            std::make_unique<UnsafetyScoreResult>(std::move(R)));
     PathString Path = makePath("wpa.json");
@@ -100,13 +93,8 @@ protected:
     Call.IntoBy = Mechanism::OwnStorage;
     Call.Forwards = 2;
     Call.Owners = 2;
-    Call.Own = 0;
-    Call.Through = 1;
-    Call.Sources = 0;
-    ChargedObligation Truncated = Call;
-    Truncated.At.Line = 5;
-    Truncated.Through = std::nullopt;
-    Truncated.ThroughTruncated = true;
+    ChargedObligation Second = Call;
+    Second.At.Line = 5;
     ChargedObligation Fallback;
     Fallback.Origin = ChargeOrigin::ApiFallback;
     Fallback.At = {0, 1, 5, 0, 0};
@@ -114,7 +102,7 @@ protected:
     Indirect.Origin = ChargeOrigin::IndirectCall;
     Indirect.At = {0, 9, 2, 0, 0};
     Indirect.Owners = 0;
-    R.Charges = {Body, Call, Truncated, Fallback, Indirect};
+    R.Charges = {Body, Call, Second, Fallback, Indirect};
     return R;
   }
 };
@@ -133,16 +121,6 @@ TEST_F(UnsafetyScoreFormatTest, RoundTrips) {
   EXPECT_EQ(Got->Entities[1].File, 1u);
   EXPECT_TRUE(Got->Entities[1].Internal);
   EXPECT_EQ(Got->Owners[1].size(), 2u);
-  ASSERT_EQ(Got->Sources.size(), 1u);
-  ASSERT_EQ(Got->Sources[0].size(), 2u);
-  EXPECT_EQ(Got->Sources[0][0].At, (ChargeLocation{0, 2, 3, 0, 0}));
-  EXPECT_EQ(Got->Sources[0][0].Slot, ExportCounts::LifetimeArgument);
-  EXPECT_EQ(Got->Sources[0][0].Count, 2u);
-  EXPECT_EQ(Got->Sources[0][1].At, (ChargeLocation{1, 7, 1, 0x1234, 1}));
-  EXPECT_EQ(Got->Sources[0][1].Slot, ExportCounts::CastOpaque);
-  EXPECT_EQ(Got->Sources[0][1].Count, (uint64_t(1) << 60) + 1);
-  EXPECT_EQ(Got->Sources[0][0].Function, Got->Entities[0].Id);
-  EXPECT_EQ(Got->Sources[0][1].Function, Got->Entities[1].Id);
   ASSERT_EQ(Got->Charges.size(), R.Charges.size());
   for (size_t I = 0; I < R.Charges.size(); ++I) {
     // roundTrip gives every charge but those of the body a callee.
@@ -158,10 +136,6 @@ TEST_F(UnsafetyScoreFormatTest, RoundTrips) {
     EXPECT_EQ(Got->Charges[I].EscapeBy, R.Charges[I].EscapeBy);
     EXPECT_EQ(Got->Charges[I].IntoBy, R.Charges[I].IntoBy);
     EXPECT_EQ(Got->Charges[I].Owners, R.Charges[I].Owners);
-    EXPECT_EQ(Got->Charges[I].Own, R.Charges[I].Own);
-    EXPECT_EQ(Got->Charges[I].Through, R.Charges[I].Through);
-    EXPECT_EQ(Got->Charges[I].ThroughTruncated, R.Charges[I].ThroughTruncated);
-    EXPECT_EQ(Got->Charges[I].Sources, R.Charges[I].Sources);
     EXPECT_EQ(Got->Charges[I].Callee.has_value(),
               R.Charges[I].Origin != ChargeOrigin::Body);
   }
@@ -276,35 +250,6 @@ TEST_F(UnsafetyScoreFormatTest, RejectsOwnersOutOfRange) {
   R.Charges[0].Owners = 3;
   auto Round = roundTrip(R);
   EXPECT_THAT_EXPECTED(Round, llvm::Failed());
-}
-
-TEST_F(UnsafetyScoreFormatTest, RejectsSourcesOutOfRange) {
-  UnsafetyScoreResult R = sample();
-  R.Charges[1].Sources = 1;
-  auto Round = roundTrip(R);
-  EXPECT_THAT_EXPECTED(Round, llvm::Failed());
-}
-
-TEST_F(UnsafetyScoreFormatTest, RejectsSourcesOfUnnamedFunctions) {
-  // The second source is g's: without g in "entities", it is rejected.
-  ASSERT_THAT_EXPECTED(roundTrip(sample()), llvm::Succeeded());
-  auto JSON = readJSONFromFile("wpa.json");
-  ASSERT_THAT_EXPECTED(JSON, llvm::Succeeded());
-  std::string Text;
-  llvm::raw_string_ostream(Text) << *JSON;
-  llvm::StringRef G = ",{\"file\":1,\"id\":";
-  size_t Begin = Text.find(G);
-  ASSERT_NE(Begin, std::string::npos) << Text;
-  llvm::StringRef End = "(anonymous namespace)::g\"}";
-  size_t Stop = Text.find(End, Begin);
-  ASSERT_NE(Stop, std::string::npos) << Text;
-  Text.erase(Begin, Stop + End.size() - Begin);
-  auto Bad = writeJSON(Text, "bad.json");
-  ASSERT_THAT_EXPECTED(Bad, llvm::Succeeded());
-  auto Read = JSONFormat().readWPASuite(*Bad);
-  ASSERT_FALSE(Read);
-  EXPECT_NE(llvm::toString(Read.takeError()).find("one of 'entities'"),
-            std::string::npos);
 }
 
 TEST_F(UnsafetyScoreFormatTest, RejectsNonBooleanInternal) {

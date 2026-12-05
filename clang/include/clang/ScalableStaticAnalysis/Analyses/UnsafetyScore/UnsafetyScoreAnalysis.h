@@ -120,8 +120,8 @@
 // component of the call graph, every virtual call reaching every method) is
 // charged every method too, as the component is one inlined body: a
 // recursion may dispatch to a different overrider each time. An allowlist
-// covers a virtual call only if it covers every method of the family
-// (Through). This assumes the link unit has every overrider. A virtual call
+// covers a virtual call if it covers the method the call names. This assumes
+// the link unit has every overrider. A virtual call
 // whose callee has no family, or whose family has no definition, is charged
 // as an indirect call.
 //
@@ -147,29 +147,9 @@
 // allowlist of trusted functions and classes:
 //  - The charges made in code (body obligations, calls, indirect calls)
 //    record the contributors whose copies of the code have them (Owners),
-//    the union over the copies merged.
-//  - The charges of exported obligations (calls, fallbacks) record which of
-//    their counts the callee exports itself (Own) and the functions the rest
-//    come from or passes through (Through): those that the parameter is
-//    forwarded to, transitively, and the methods of an override family a
-//    virtual call is charged (the worst, or every one). A
-//    report may then trust what a trusted callee exports without trusting
-//    what an untrusted function it forwards its parameter to exports. The
-//    set is bounded (MaxThrough); a charge whose set is larger only has
-//    ThroughTruncated.
-//  - The same charges record the exported obligations their counts come
-//    from (Sources): where each obligation that the callee exports, or that
-//    a function its parameter is forwarded to exports, is, and how many of
-//    the charged obligations it stands for (each chain of forwarding calls
-//    counts). A report can then show where what a call pays for comes from
-//    (a heat map). This is bounded too: the counts of a parameter are
-//    decomposed by at most MaxThrough origins (parameters of functions), and
-//    a charge lists at most MaxSources sources; past that, those with the
-//    largest counts are kept (the first in order on a tie), and the rest has
-//    no known origin, so the sources stand for fewer than the counts. Only
-//    the slots a charge pays for (see forEachPart) have sources; merged
-//    copies of a charge take, for each slot, the sources of the copy whose
-//    count they take.
+//    the union over the copies merged. The charges of exported obligations
+//    (calls, fallbacks) record their callee: a report trusting it trusts
+//    all they charge, what it forwards to other functions included.
 //  - The readable names (and files) the summaries give for those entities
 //    (Entities), for reports to match allowlists against.
 //  - The owner class whose annotation a body charge decided by
@@ -349,19 +329,6 @@ struct ChargedObligation {
   /// their Callee is the function.
   std::optional<unsigned> Owners;
 
-  /// Call and the fallbacks: the index in UnsafetyScoreResult::Counts of the
-  /// part of Counts that the callee exports itself, if not all of it.
-  std::optional<unsigned> Own;
-  /// Call and the fallbacks: the index in UnsafetyScoreResult::Owners of the
-  /// functions the rest of Counts comes from or passes through, if any.
-  std::optional<unsigned> Through;
-  /// Call and the fallbacks: there are more such functions than MaxThrough,
-  /// which Through does not list.
-  bool ThroughTruncated = false;
-  /// Call and the fallbacks: the index in UnsafetyScoreResult::Sources of
-  /// the exported obligations its counts come from, if known.
-  std::optional<unsigned> Sources;
-
   /// What identifies a charge. A fallback is that of its function: the
   /// specializations of a template, say, share their definition's location.
   auto key() const {
@@ -374,50 +341,21 @@ struct ChargedObligation {
   bool operator==(const ChargedObligation &O) const {
     return std::tie(Origin, At, Category, By, Conditional, Trusts, Callee,
                     Override, Param, Counts, LifetimeBy, EscapeBy, IntoBy,
-                    Forwards, Owners, Own, Through, ThroughTruncated,
-                    Sources) ==
+                    Forwards, Owners) ==
            std::tie(O.Origin, O.At, O.Category, O.By, O.Conditional, O.Trusts,
                     O.Callee, O.Override, O.Param, O.Counts, O.LifetimeBy,
-                    O.EscapeBy, O.IntoBy, O.Forwards, O.Owners, O.Own,
-                    O.Through, O.ThroughTruncated, O.Sources);
-  }
-};
-
-/// Where some of the obligations a call or a fallback charges come from: an
-/// obligation that a function exports.
-struct ChargeSource {
-  /// Where the exported obligation is, as in the summary of the function.
-  ChargeLocation At;
-  ExportCounts::Slot Slot = ExportCounts::LifetimeArgument;
-  /// The function that exports it.
-  EntityId Function;
-  /// How many of the obligations of the slot that the charge counts it
-  /// stands for: one per chain of forwarding calls from the charge to it.
-  /// Saturating, as the counts.
-  uint64_t Count = 0;
-
-  auto asTuple() const { return std::tie(At, Slot, Function, Count); }
-  bool operator==(const ChargeSource &O) const {
-    return asTuple() == O.asTuple();
-  }
-  bool operator<(const ChargeSource &O) const {
-    return asTuple() < O.asTuple();
+                    O.EscapeBy, O.IntoBy, O.Forwards, O.Owners);
   }
 };
 
 /// One part of a charge: obligations of one category with one verdict.
 struct ChargePart {
   uint64_t Count = 0;
-  /// How many of them the callee of a call or of a fallback exports itself;
-  /// all of them for a body obligation.
-  uint64_t Own = 0;
   ObligationCategory Category = ObligationCategory::Null;
   /// What decides them whatever the configuration and if conditional
   /// mechanisms are in force, as Obligation::By and Obligation::Conditional.
   Mechanism By = Mechanism::None;
   llvm::ArrayRef<ConditionalVerdict> Conditional;
-  /// The slot of the counts they are, for a call or a fallback.
-  std::optional<ExportCounts::Slot> Slot;
 };
 
 /// An entity the charges refer to, as its summary names it.
@@ -492,15 +430,10 @@ struct UnsafetyScoreResult final : AnalysisResult {
   /// each sorted, sorted and unique.
   std::vector<std::vector<EntityId>> Owners;
 
-  /// The entities that own charges, are their callees, are in their Through
-  /// sets, export their Sources, are trusted by them or have Annotations,
-  /// and that have a summary (or, trusted unchecked, a TrustedDeclaration),
-  /// sorted by id.
+  /// The entities that own charges, are their callees, are trusted by them
+  /// or have Annotations, and that have a summary (or, trusted unchecked, a
+  /// TrustedDeclaration), sorted by id.
   std::vector<ChargedEntity> Entities;
-
-  /// The sets of sources the charges share (ChargedObligation::Sources),
-  /// each sorted, sorted and unique.
-  std::vector<std::vector<ChargeSource>> Sources;
 
   /// Every charge once, sorted by key.
   std::vector<ChargedObligation> Charges;
@@ -517,33 +450,18 @@ struct UnsafetyScoreResult final : AnalysisResult {
   /// discharged is charged.
   std::vector<AnnotationRecord> Annotations;
 
-  /// The most functions a Through set lists, and the most origins the
-  /// counts of a parameter are decomposed by.
-  static constexpr unsigned MaxThrough = 64;
-  /// The most sources a charge lists.
-  static constexpr unsigned MaxSources = 256;
-
   /// Calls \p Fn for each part of \p C that counts in one category with one
   /// verdict. Nothing for an IndirectCall.
   void forEachPart(const ChargedObligation &C,
                    llvm::function_ref<void(const ChargePart &)> Fn) const;
-
-  /// Likewise, with the number of obligations, their category, and what
-  /// decides them.
-  void
-  forEachPart(const ChargedObligation &C,
-              llvm::function_ref<void(uint64_t, ObligationCategory, Mechanism,
-                                      llvm::ArrayRef<ConditionalVerdict>)>
-                  Fn) const;
 
   /// \returns the entity \p Id, if the result names it.
   const ChargedEntity *getEntity(EntityId Id) const;
 
   bool operator==(const UnsafetyScoreResult &O) const {
     return Files == O.Files && Counts == O.Counts && Owners == O.Owners &&
-           Entities == O.Entities && Sources == O.Sources &&
-           Charges == O.Charges && SystemRoots == O.SystemRoots &&
-           Annotations == O.Annotations;
+           Entities == O.Entities && Charges == O.Charges &&
+           SystemRoots == O.SystemRoots && Annotations == O.Annotations;
   }
 };
 

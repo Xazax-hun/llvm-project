@@ -330,17 +330,6 @@ private:
     return std::nullopt;
   }
 
-  /// \returns whether every function the part of \p Ch the callee does not
-  /// export itself comes from matches an entry that covers it.
-  bool coversThrough(const ChargedObligation &Ch, Covers Cover) const {
-    if (Ch.ThroughTruncated || !Ch.Through)
-      return false;
-    return llvm::all_of(R.Owners[*Ch.Through], [&](EntityId Id) {
-      return llvm::any_of(entriesOf(Id),
-                          [&](unsigned E) { return Cover(C.Allowlist[E]); });
-    });
-  }
-
   bool apiIsOpen(const ChargedObligation &Ch, const FileInfo &F) const {
     if (C.Api.All)
       return true;
@@ -371,11 +360,10 @@ private:
 
   void charge(const ChargedObligation &Ch);
   /// Adds to the heat map N obligations (or an indirect call) of \p Ch that
-  /// cost, of which \p CalleeTrusted more of the callee's own are trusted.
+  /// cost, weighing \p Weight each.
   void heat(const ChargedObligation &Ch, const FileInfo &F,
-            const std::string &Function, llvm::StringRef Category,
-            std::optional<ExportCounts::Slot> Slot, uint64_t N, uint64_t Weight,
-            uint64_t CalleeTrusted);
+            const std::string &Function, llvm::StringRef Category, uint64_t N,
+            uint64_t Weight);
   void rankCost(const FileInfo &F, const std::string &Function, uint64_t Unsafe,
                 uint64_t Penalty);
   void credit(unsigned Entry, const FileInfo &F, uint64_t N, uint64_t W) {
@@ -579,7 +567,7 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
     addTo(S.Penalty, W);
     S.Origins[Origin.str()].add(1, W);
     rankCost(F, Function, 0, W);
-    heat(Ch, F, Function, Origin, std::nullopt, 1, W, 0);
+    heat(Ch, F, Function, Origin, 1, W);
     return;
   }
 
@@ -622,33 +610,24 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
       return;
     }
 
-    // Allowlisted: all of it, if its code is in trusted functions; what the
-    // callee exports itself, and the rest if what it comes from is trusted
-    // too, if the callee is.
+    // Allowlisted: all of it, if its code is in trusted functions or its
+    // callee is trusted (what the callee forwards to included).
     auto Cover = [&](const UnsafetyScoreConfig::AllowlistEntry &E) {
       return E.Categories[static_cast<unsigned>(P.Category)];
     };
-    uint64_t Allowed = 0;
     std::optional<unsigned> Entry = ownersEntry(Ch, Cover);
-    if (Entry) {
-      Allowed = P.Count;
-    } else if (HasCallee) {
-      uint64_t All =
-          P.Count > P.Own && coversThrough(Ch, Cover) ? P.Count : P.Own;
+    if (!Entry && HasCallee)
       for (unsigned E : entriesOf(*Ch.Callee))
         if (Cover(C.Allowlist[E])) {
           Entry = E;
-          Allowed = All;
           break;
         }
-    }
-    if (Entry && Allowed) {
-      Row["allowlisted"].add({Allowed, 0, WeightOf(Allowed)});
-      credit(*Entry, F, Allowed, WeightOf(Allowed));
-    }
-    uint64_t N = P.Count - Allowed;
-    if (!N)
+    if (Entry) {
+      Row["allowlisted"].add({P.Count, 0, WeightOf(P.Count)});
+      credit(*Entry, F, P.Count, WeightOf(P.Count));
       return;
+    }
+    uint64_t N = P.Count;
     uint64_t W = WeightOf(N);
     addTo(S.Unsafe, N);
     Row["unsafe"].add({N, W, 0});
@@ -665,59 +644,18 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
     addTo(S.Penalty, W);
     S.Origins[Origin.str()].add(N, W);
     rankCost(F, Function, N, W);
-    // What the callee exports itself is trusted, the rest costs.
-    heat(Ch, F, Function, toString(P.Category), P.Slot, N, Weight, Allowed);
+    heat(Ch, F, Function, toString(P.Category), N, Weight);
   });
 }
 
 void ReportBuilder::heat(const ChargedObligation &Ch, const FileInfo &F,
                          const std::string &Function, llvm::StringRef Category,
-                         std::optional<ExportCounts::Slot> Slot, uint64_t N,
-                         uint64_t Weight, uint64_t CalleeTrusted) {
+                         uint64_t N, uint64_t Weight) {
   if (!Heat || F.Excluded)
     return;
-  auto Add = [&](UnsafetyScoreHeatMap::View V, const FileInfo &At,
-                 unsigned Line, const std::string &Fn, uint64_t Count) {
-    uint64_t P = llvm::SaturatingMultiply(Weight, Count);
-    if (At.Excluded) {
-      addTo(Heat->ExcludedSources, P);
-      return;
-    }
-    UnsafetyScoreHeatMap::ViewData &D = Heat->Views[V];
-    D.Lines[{At.Rel, Line}].add(Category, Count, P);
-    D.Functions[{At.Rel, Fn}].add(Category, Count, P);
-  };
-  Add(UnsafetyScoreHeatMap::Paid, F, Ch.At.Line, Function, N);
-  // The obligations of a call or a fallback come from its sources, in
-  // order, as many as each stands for; the first CalleeTrusted of those of
-  // the callee are trusted (the callee may bring more of its own, through
-  // its other parameters).
-  uint64_t Rest = N;
-  if (Slot && Ch.Sources) {
-    for (const ChargeSource &S : R.Sources[*Ch.Sources]) {
-      if (!Rest)
-        break;
-      if (S.Slot != *Slot)
-        continue;
-      uint64_t Count = S.Count;
-      if (Ch.Callee && S.Function == *Ch.Callee) {
-        uint64_t Trusted = std::min(Count, CalleeTrusted);
-        CalleeTrusted -= Trusted;
-        Count -= Trusted;
-      }
-      uint64_t Take = std::min(Count, Rest);
-      if (!Take)
-        continue;
-      Rest -= Take;
-      Add(UnsafetyScoreHeatMap::ComesFrom, Files[S.At.File], S.At.Line,
-          displayName(S.Function), Take);
-    }
-  }
-  if (!Rest)
-    return;
-  Add(UnsafetyScoreHeatMap::ComesFrom, F, Ch.At.Line, Function, Rest);
-  if (Slot)
-    addTo(Heat->Unattributed, llvm::SaturatingMultiply(Weight, Rest));
+  uint64_t P = llvm::SaturatingMultiply(Weight, N);
+  Heat->Lines[{F.Rel, Ch.At.Line}].add(Category, N, P);
+  Heat->Functions[{F.Rel, Function}].add(Category, N, P);
 }
 
 llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
