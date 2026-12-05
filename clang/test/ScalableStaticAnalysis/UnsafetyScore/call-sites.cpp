@@ -72,6 +72,12 @@ int use(int *q) {
 // LU-NEXT:     "l": 2,
 // LU-NEXT:     "visibility": "external"
 // LU-NEXT:   },
+// LU-NEXT:   "ec": [
+// LU-NEXT:     {
+// LU-NEXT:       "lifetime-opaque": 1,
+// LU-NEXT:       "p": 0
+// LU-NEXT:     }
+// LU-NEXT:   ],
 // LU-NEXT:   "fs": [
 // LU-NEXT:     {
 // LU-NEXT:       "@": [[TU1:[0-9]+]]
@@ -82,11 +88,8 @@ int use(int *q) {
 // LU-NEXT:       "c": 28,
 // LU-NEXT:       "k": "null",
 // LU-NEXT:       "l": 2
-// LU-NEXT:     },
-// LU-NEXT:     {
-// LU-NEXT:       "c": 28,
-// LU-NEXT:       "ex": "opaque",
-// LU-NEXT:       "k": "lifetime",
+// LU-NEXT:     }
+// LU-NEXT:   ]
 
 // `use` calls it twice: with the address of a local, about which nothing is
 // known here (whether it is null decides nothing the callee exports), and

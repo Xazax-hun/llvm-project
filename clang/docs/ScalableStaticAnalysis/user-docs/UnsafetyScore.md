@@ -218,10 +218,16 @@ mechanisms, kinds) and rare keys keep their names:
 | `l` | line | `f` | callee | `lt` | lifetime |
 | `c` | column | `n` | ordinal | `es` | escape |
 | `e` | expansion | `cnt` | count | `in` | into |
-| `ne` | noescape | `nn` | nonnull_result | | |
+| `ne` | noescape | `nn` | nonnull_result | `ec` | export counts |
 
 A summary does not name its entity: the id table of the summary file has
-its USR, from which reports decode the name.
+its USR, from which reports decode the name. What a function exports to its
+callers is counted, not located: `ec` has a row for each parameter (`p`) or
+set of parameters (`ps`) with the count of each kind of export (`lifetime`,
+`lifetime-opaque`, `bounds`, `cast`, `union`, `escape`, `escape-opaque`,
+`escape-into`), as the calls are where exports are charged (and where the
+heat map shows them). Only the escapes of a `noescape` parameter stay
+located obligations.
 
 The whole-program result (`wpa.json`) uses the same short keys for
 locations, `f`, `p`, `k`, `fw`, `lt`, `es` and `in`. The format is

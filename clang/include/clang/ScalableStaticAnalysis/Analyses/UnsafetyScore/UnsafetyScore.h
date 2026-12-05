@@ -455,7 +455,9 @@
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/EntitySummary.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringRef.h"
+#include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -924,6 +926,52 @@ struct CallSite {
   }
 };
 
+/// How many exported obligations there are, by category and, where a call
+/// may decide them (Lifetime and Escape), by how they are exported: those a
+/// function exports for a parameter, and those a charge of the whole-program
+/// step stands for (UnsafetyScoreAnalysis.h). Only caller-only categories
+/// (isCallerOnly) are exported.
+struct ExportCounts {
+  enum Slot : unsigned {
+    LifetimeArgument,
+    LifetimeOpaque,
+    /// Nothing at a call decides Bounds, Cast and Union exports: one slot
+    /// each, however they are exported.
+    Bounds,
+    Cast,
+    Union,
+    EscapeArgument,
+    EscapeOpaque,
+    /// Escapes into the object (ExportKind::Into), only exported for the
+    /// implicit object parameter, or for a parameter designating the object
+    /// a call forwarding it is made on.
+    EscapeInto,
+    NumSlots
+  };
+
+  std::array<uint64_t, NumSlots> Counts = {};
+
+  static ObligationCategory getCategory(Slot S);
+  /// \returns the slot of obligations of category \p C exported as \p K,
+  /// none if they cannot be exported (see isCallerOnly).
+  static std::optional<Slot> getSlot(ObligationCategory C, ExportKind K);
+  static llvm::StringRef getName(Slot S);
+  /// \returns whether the exports in slot \p S that a call forwarding its
+  /// caller's `this` brings are the caller's (exported for its implicit
+  /// object parameter): Cast and Union exports (isExportedForObject), and
+  /// escapes into the object. The others are charged at the call.
+  static bool isForObject(Slot S);
+
+  uint64_t &operator[](Slot S) { return Counts[S]; }
+  uint64_t operator[](Slot S) const { return Counts[S]; }
+  bool empty() const;
+  /// Adds \p Other, saturating.
+  void add(const ExportCounts &Other);
+
+  bool operator==(const ExportCounts &O) const { return Counts == O.Counts; }
+  bool operator<(const ExportCounts &O) const { return Counts < O.Counts; }
+};
+
 /// Who may call a function, as far as its linkage says.
 enum class FunctionVisibility : uint8_t {
   /// Only its translation unit: internal linkage, or no linkage (a lambda).
@@ -1143,7 +1191,22 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// entity merged by linking refer to the same entities for the same files.
   std::vector<EntityId> Files;
 
+  /// The obligations of the contributor, but those it exports for one
+  /// parameter or several (Mechanism::Exported) as read from a summary file:
+  /// the whole-program step only counts those (ExportedFor,
+  /// ExportedForSeveral). The extractor records every exported obligation
+  /// here, located; the writer counts them, but the Escape obligations
+  /// exported as the very value of a parameter declared `noescape`
+  /// (ExportKind::Argument), which the whole-program step charges in the
+  /// body where the annotation is trusted, and keeps located.
   std::vector<Obligation> Obligations;
+
+  /// The counts of the obligations exported for each parameter
+  /// (Obligation::Param, ImplicitObjectParam for `this`), and for each set
+  /// of parameters an Opaque export without one depends on
+  /// (Obligation::Params), as summary files record them. Rows are not empty.
+  std::map<unsigned, ExportCounts> ExportedFor;
+  std::map<std::vector<unsigned>, ExportCounts> ExportedForSeveral;
 
   /// The calls the contributor makes, in traversal order: only those whose
   /// callee may export obligations, or that are virtual or indirect. A
@@ -1215,22 +1278,25 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   std::optional<std::string> FilePath;
 
   bool empty() const {
-    return Obligations.empty() && Calls.empty() && AddressTaken.empty() &&
-           !OwnerInvariant && TrustedDeclarations.empty() &&
+    return Obligations.empty() && ExportedFor.empty() &&
+           ExportedForSeveral.empty() && Calls.empty() &&
+           AddressTaken.empty() && !OwnerInvariant &&
+           TrustedDeclarations.empty() &&
            !(Definition &&
              (Definition->Virtual || !Definition->Annotations.empty())) &&
            !TranslationUnit && !FilePath;
   }
 
   bool operator==(const UnsafetyScoreEntitySummary &Other) const {
-    return std::tie(Files, Obligations, Calls, AddressTaken, OwnerInvariant,
-                    OwnerInvariantElsewhere, TrustedDeclarations, Definition,
-                    Internal, TranslationUnit, FilePath) ==
-           std::tie(Other.Files, Other.Obligations, Other.Calls,
-                    Other.AddressTaken, Other.OwnerInvariant,
-                    Other.OwnerInvariantElsewhere, Other.TrustedDeclarations,
-                    Other.Definition, Other.Internal, Other.TranslationUnit,
-                    Other.FilePath);
+    return std::tie(Files, Obligations, ExportedFor, ExportedForSeveral, Calls,
+                    AddressTaken, OwnerInvariant, OwnerInvariantElsewhere,
+                    TrustedDeclarations, Definition, Internal, TranslationUnit,
+                    FilePath) ==
+           std::tie(Other.Files, Other.Obligations, Other.ExportedFor,
+                    Other.ExportedForSeveral, Other.Calls, Other.AddressTaken,
+                    Other.OwnerInvariant, Other.OwnerInvariantElsewhere,
+                    Other.TrustedDeclarations, Other.Definition, Other.Internal,
+                    Other.TranslationUnit, Other.FilePath);
   }
 };
 
@@ -1272,6 +1338,8 @@ std::optional<EntityId> mergeTrusts(Mechanism By, Mechanism IntoBy,
 /// and of the functions whose address they take, the declarations they
 /// trust unchecked (TrustedDeclarations, each where each copy sees it), and
 /// the annotations of their definitions, trusted if any copy trusts them.
+/// The counts of what they export (ExportedFor, ExportedForSeveral), the
+/// same for copies of the same code, keep the larger of each slot.
 /// The result is sorted, so it does not depend on the
 /// order of the merges. Files are ordered by their entities, whose ids depend
 /// on the order of linking, so where the copies of an entity are located in

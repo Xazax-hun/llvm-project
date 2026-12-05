@@ -5,6 +5,24 @@
         {
           "entity_id": 0,
           "entity_summary": {
+            "ec": [
+              {
+                "cast": 1,
+                "lifetime-opaque": 1,
+                "p": 0
+              },
+              {
+                "escape-into": 1,
+                "p": "this"
+              },
+              {
+                "lifetime-opaque": 1,
+                "ps": [
+                  0,
+                  "this"
+                ]
+              }
+            ],
             "fs": [
               {
                 "@": 2
@@ -12,39 +30,9 @@
             ],
             "o": [
               {
-                "c": 10,
-                "ex": "opaque",
-                "k": "lifetime",
-                "l": 2,
-                "p": 0
-              },
-              {
-                "c": 10,
-                "k": "cast",
-                "l": 2,
-                "p": 0
-              },
-              {
                 "c": 12,
                 "k": "bounds",
                 "l": 3
-              },
-              {
-                "c": 10,
-                "ex": "opaque",
-                "k": "lifetime",
-                "l": 4,
-                "ps": [
-                  0,
-                  "this"
-                ]
-              },
-              {
-                "c": 7,
-                "ex": "into",
-                "k": "escape",
-                "l": 5,
-                "p": "this"
               }
             ]
           }

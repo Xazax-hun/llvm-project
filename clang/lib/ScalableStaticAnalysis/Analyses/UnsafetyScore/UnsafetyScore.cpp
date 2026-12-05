@@ -11,7 +11,9 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SHA256.h"
+#include <algorithm>
 #include <cassert>
 #include <map>
 #include <tuple>
@@ -400,6 +402,86 @@ void ssaf::mergeVerdict(
   Conditional = std::move(Both);
 }
 
+ObligationCategory ExportCounts::getCategory(Slot S) {
+  switch (S) {
+  case LifetimeArgument:
+  case LifetimeOpaque:
+    return ObligationCategory::Lifetime;
+  case Bounds:
+    return ObligationCategory::Bounds;
+  case Cast:
+    return ObligationCategory::Cast;
+  case Union:
+    return ObligationCategory::Union;
+  case EscapeArgument:
+  case EscapeOpaque:
+  case EscapeInto:
+    return ObligationCategory::Escape;
+  case NumSlots:
+    break;
+  }
+  llvm_unreachable("unknown Slot");
+}
+
+std::optional<ExportCounts::Slot> ExportCounts::getSlot(ObligationCategory C,
+                                                        ExportKind K) {
+  bool Argument = K == ExportKind::Argument;
+  if (K == ExportKind::Into)
+    return C == ObligationCategory::Escape ? std::optional(EscapeInto)
+                                           : std::nullopt;
+  switch (C) {
+  case ObligationCategory::Lifetime:
+    return Argument ? LifetimeArgument : LifetimeOpaque;
+  case ObligationCategory::Bounds:
+    return Bounds;
+  case ObligationCategory::Cast:
+    return Cast;
+  case ObligationCategory::Union:
+    return Union;
+  case ObligationCategory::Escape:
+    return Argument ? EscapeArgument : EscapeOpaque;
+  default:
+    return std::nullopt;
+  }
+}
+
+llvm::StringRef ExportCounts::getName(Slot S) {
+  switch (S) {
+  case LifetimeArgument:
+    return "lifetime";
+  case LifetimeOpaque:
+    return "lifetime-opaque";
+  case Bounds:
+    return "bounds";
+  case Cast:
+    return "cast";
+  case Union:
+    return "union";
+  case EscapeArgument:
+    return "escape";
+  case EscapeOpaque:
+    return "escape-opaque";
+  case EscapeInto:
+    return "escape-into";
+  case NumSlots:
+    break;
+  }
+  llvm_unreachable("unknown Slot");
+}
+
+bool ExportCounts::isForObject(Slot S) {
+  return S == EscapeInto || isExportedForObject(getCategory(S));
+}
+
+bool ExportCounts::empty() const {
+  return llvm::all_of(Counts, [](uint64_t N) { return N == 0; });
+}
+
+void ExportCounts::add(const ExportCounts &Other) {
+  for (unsigned S = 0; S < NumSlots; ++S)
+    Counts[S] = llvm::SaturatingAdd(Counts[S], Other.Counts[S]);
+}
+
 std::optional<EntityId> ssaf::mergeTrusts(Mechanism By, Mechanism IntoBy,
                                           std::optional<EntityId> Into,
                                           Mechanism FromBy,
@@ -668,6 +750,18 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
     I.Annotations = std::move(Annotations);
   }
 
+  // The copies of a definition are the same code, which exports the same
+  // obligations: of copies that differ, the larger count of each slot, so
+  // that the result does not depend on the order of the merges.
+  auto MergeCounts = [](auto &IntoRows, const auto &FromRows) {
+    for (const auto &[Key, Row] : FromRows) {
+      ExportCounts &Merged = IntoRows[Key];
+      for (unsigned S = 0; S < ExportCounts::NumSlots; ++S)
+        Merged.Counts[S] = std::max(Merged.Counts[S], Row.Counts[S]);
+    }
+  };
+  MergeCounts(Into.ExportedFor, From.ExportedFor);
+  MergeCounts(Into.ExportedForSeveral, From.ExportedForSeveral);
   Into.Internal |= From.Internal;
   // TranslationUnit is that of a marker entity, which has internal linkage:
   // each translation unit's is its own, never merged. FilePath is the same
