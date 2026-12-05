@@ -25,10 +25,12 @@
 // RUN: FileCheck %s --input-file=%t/mismatch.txt
 
 // The one Null obligation is def.cpp's conversion initializing `gp`, known
-// non-null.
+// non-null. use.cpp defines `r` (its summary is kept for its pointer result),
+// so def.cpp's trust in its result is not listed as outside the link unit.
 // CHECK:      null                                            0.000  (0 unsafe)
 // CHECK-NEXT:   discharged:known-non-null               1  credit 1.000
 // CHECK-NEXT: by origin:
+// CHECK-NOT:  Trusted annotations
 
 //--- def.cpp
 int f(int *_Nonnull p) { return *p; }

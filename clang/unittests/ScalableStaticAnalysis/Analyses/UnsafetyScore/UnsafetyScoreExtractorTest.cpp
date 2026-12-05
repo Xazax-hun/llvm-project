@@ -3678,6 +3678,11 @@ void left() {
 }
 int none(int *p) { return 0; }
 static int internal(int *p) { return 0; }
+inline int inl(int *p) { return 0; }
+template <class T> int tmpl(T *p) { return 0; }
+int useTmpl() { return tmpl<int>(nullptr) + inl(nullptr); }
+int variadic(int, ...) { return 0; }
+int noParams() { return 0; }
 )cpp");
   // A value declared non-null is trusted, however it got there: only
   // conversions are charged, not zero- or default-initialization, nor
@@ -3689,10 +3694,18 @@ static int internal(int *p) { return 0; }
                                    "lifetime@6:58"));
   EXPECT_THAT(obligationsOf("left"), IsEmpty());
   // A definition other translation units may call says the link unit
-  // defines it.
+  // defines it: one with a parameter that may carry something, or variadic
+  // arguments.
   ASSERT_NE(summaryOf(declNamed("none")), nullptr);
   EXPECT_TRUE(summaryOf(declNamed("none"))->Definition);
+  ASSERT_NE(summaryOf(declNamed("variadic")), nullptr);
+  EXPECT_TRUE(summaryOf(declNamed("variadic"))->Definition);
+  EXPECT_EQ(summaryOf(declNamed("noParams")), nullptr);
   EXPECT_EQ(summaryOf(declNamed("internal")), nullptr);
+  // Code calling an inline function or an implicit instantiation has a
+  // copy of its own.
+  EXPECT_EQ(summaryOf(declNamed("inl")), nullptr);
+  EXPECT_EQ(summaryOf(declNamed("tmpl")), nullptr);
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NonNullPointerArithmetic) {
@@ -5357,11 +5370,20 @@ int use() { return *declared() + *attributed() + *nullable() + *fp(); }
 )cpp");
   // What a callee declares it returns is trusted, whether or not the link
   // unit defines it (whose returns are converted then), and through a
-  // pointer as well; it is not listed.
-  EXPECT_THAT(unresolvedOf("use"), IsEmpty());
-  EXPECT_THAT(trustsOf("use"), IsEmpty());
-  EXPECT_THAT(ofCategory(obligationsOf("use"), "null"),
-              ElementsAre("null@6:50"));
+  // pointer as well. Each call relying on it is one Null obligation the
+  // declaration discharges, so that reports list it: with the call, applying
+  // only if the link unit does not define the callee, or, through a pointer,
+  // naming what holds it.
+  EXPECT_THAT(unresolvedOf("use"),
+              ElementsAre("declared:null@6:21=unchecked-annotation",
+                          "attributed:null@6:35=unchecked-annotation"));
+  EXPECT_THAT(trustsOf("use"),
+              UnorderedElementsAre("null@6:65 fp@5:17",
+                                   "null@6:21 declared@2:15",
+                                   "null@6:35 attributed@3:6"));
+  EXPECT_THAT(
+      ofCategory(obligationsOf("use"), "null"),
+      UnorderedElementsAre("null@6:50", "null@6:65=unchecked-annotation"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NoEscapeOfLargeFunctionsIsNotAnalyzed) {

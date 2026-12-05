@@ -112,20 +112,13 @@ bool ssaf::isDeclaredNonNull(const Expr *E) {
          FD->hasAttr<ReturnsNonNullAttr>();
 }
 
-/// \returns whether the declaration \p FD declares its parameter \p Index
-/// non-null, by its type or an attribute.
-static bool declaresNonNull(const FunctionDecl &FD, unsigned Index) {
-  if (Index >= FD.getNumParams())
-    return false;
-  const ParmVarDecl *P = FD.getParamDecl(Index);
-  if (!P->getType()->isObjectPointerType())
-    return false;
-  return isNonNullPointer(P->getType()) || hasNonNullAttribute(FD, Index);
-}
-
 bool ssaf::requiresNonNullArgument(const FunctionDecl &FD, unsigned Index) {
   return llvm::any_of(FD.redecls(), [&](const FunctionDecl *R) {
-    return declaresNonNull(*R, Index);
+    if (Index >= R->getNumParams())
+      return false;
+    QualType T = R->getParamDecl(Index)->getType();
+    return T->isObjectPointerType() &&
+           (isNonNullPointer(T) || hasNonNullAttribute(*R, Index));
   });
 }
 
