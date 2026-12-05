@@ -28,7 +28,7 @@ expressions or lines.
 | `bounds` | Raw pointer arithmetic or indexing, unless the index is a constant inside the array. Element access of standard containers (`operator[]`, `front`, `back`, `pop_back`, `subspan`, ...). Arithmetic and dereference of standard library iterators. Operations that `-Wunsafe-buffer-usage` reports (`memcpy`, ...). Calls of system functions annotated `[[clang::unsafe_buffer_usage]]` (a function of the scored code so annotated is scored as any other, and its calls are charged what it exports: the annotation costs nothing more). One per level of each argument of an indirect or unresolved call. | caller-only |
 | `cast` | A cast that the type system does not check (see [Casts](#casts)). | caller-only |
 | `union` | Accessing a union member that may not be active (`u.i`, `p->s`, `u.*m`): one obligation per access, whatever was stored before, unless it is stored to (by `=`, or a trivial `operator=`, also to a part of it: `u.s.a = 1`). Reading it, copying it, binding a reference to it, taking its address, calling its member functions, a compound assignment and constructing an object in it all count. In C, only loads of values of a type that [may hold invalid values](#types-that-may-hold-invalid-values) count. | caller-only |
-| `escape` | Storing a pointer, or an object that holds pointers, where it outlives the function. One per level of indirection (see [Escapes](#escapes)). | caller-only |
+| `escape` | Storing a pointer, or an object that holds pointers, where it outlives the function. One per store (see [Escapes](#escapes)). | caller-only |
 | `overflow` | Signed integer arithmetic that may overflow, after promotion. | callee-checkable |
 | `div-by-zero` | Integer division or remainder by a value that is not a nonzero constant. | callee-checkable |
 | `shift` | A shift whose amount may be negative or too large. | callee-checkable |
@@ -362,7 +362,8 @@ What a call can decide about each kind:
 - `opaque`: nothing. The call is charged unless it forwards a parameter that
   the obligation depends on. Values loaded through a parameter, values that
   depend on several parameters, and lambda captures are opaque. So are a
-  Lifetime obligation in a coroutine, every escape below the outer level,
+  Lifetime obligation in a coroutine, an escape of a value holding pointers
+  (a struct, or several values stored at once),
   what an unannotated call returns, and fields of parameters (see
   [Fields of by-value parameters](#fields-of-by-value-parameters)).
 - `into`: `own-storage`, when the call's object is a local or a temporary.
@@ -473,16 +474,36 @@ calls.
 A pointer, or an object holding pointers (a view, a struct, a closure, a
 block), escapes when it is stored somewhere that outlives the call: a global
 or thread-local variable, through a pointer or reference, the heap (`new`), an
-exception, a coroutine frame, or a system function that keeps it. The system
-function models are `push_back`/`insert`/`reset`-style members,
-`lifetime_capture_by`, algorithms with output ranges, smart pointer adoption,
-`std::thread`, `dispatch_async` blocks, `pthread_create`, and a few others.
-One Escape obligation is created per level of indirection. The outer level is
-decided if the value points only to static storage or is null. Escapes that
-depend on a parameter are exported.
+exception, a coroutine frame, or a system function that keeps it. Each store
+is one Escape obligation, however many pointers it stores (a struct holding
+two, a braced list, a pointer to pointers). It is decided if all it stores
+points only to static storage or is null. Escapes that depend on a parameter
+are exported.
 
-Returning a pointer is not an escape. Returning a closure that captures a
-local by reference is one escape per such capture.
+The system function models are deliberately coarse:
+
+- a non-const member function (not a lookup such as `find` or `erase`) of a
+  standard holder that may keep pointers: a smart pointer, `std::function`,
+  `std::any`, or a container or `std::optional` one of whose type arguments
+  holds pointers (`std::vector<int *>`, not `std::string`). The call is one
+  escape, whatever it is given: `gv.push_back(Rec{&x, &c})` and
+  `gv.emplace_back(p, q)` into a global vector cost one each, and so does an
+  lvalue the container may keep by reference (`emplace_back(x)` into a vector
+  of `std::reference_wrapper`);
+- `lifetime_capture_by` parameters;
+- assignment operators of system types;
+- `memcpy` and `memmove` into a destination that is not the function's own;
+- smart pointer adoption and aliasing `std::shared_ptr`;
+- `std::thread`, `std::async`, `dispatch_async` blocks, `pthread_create`, and
+  `dispatch_async_f`-like contexts.
+
+The algorithms (`std::copy` into a global array), `std::swap` and other C
+functions that keep pointers are not modeled.
+
+Returning a pointer is not an escape. Returning a lambda (possibly converted
+to `std::function`) that captures a local by reference is one escape. Only the
+returned expression itself is looked at, and the initializer of a local
+variable it names (`auto l = [&x] {...}; return l;`).
 
 ### Nullability
 

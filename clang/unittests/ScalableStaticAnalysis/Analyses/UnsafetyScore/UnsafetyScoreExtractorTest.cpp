@@ -5227,13 +5227,12 @@ View g;
 void copy(View v) { g = v; }
 void build(int *p) { g = View{"s", p}; }
 )cpp");
-  // A class assigned is each of its pointers: what a by-value parameter
-  // holds is up to the callers, opaquely.
-  EXPECT_THAT(obligationsOf("copy"),
-              ElementsAre("escape@4:23=opaque:0", "escape@4:23#1=opaque:0"));
-  EXPECT_THAT(
-      ofCategory(obligationsOf("build"), "escape"),
-      ElementsAre("escape@5:24=static-storage", "escape@5:24#1=opaque:0"));
+  // A class holding pointers assigned is one escape, however many it holds:
+  // what a by-value parameter holds is up to the callers, opaquely, and so is
+  // a braced list one of whose elements is a parameter.
+  EXPECT_THAT(obligationsOf("copy"), ElementsAre("escape@4:23=opaque:0"));
+  EXPECT_THAT(ofCategory(obligationsOf("build"), "escape"),
+              ElementsAre("escape@5:24=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, EscapesThroughLambdasInFunctions) {
@@ -5467,19 +5466,21 @@ void print(int *p) { std::cout << p << "x"; }
 void blocks() { int x = 0; int *p = &x; dispatch(^{ (void)*p; }); dispatchNow(^{ (void)*p; }); }
 )cpp",
           {"-std=c++20", "-fblocks"});
-  // What a container, an atomic, a swapped or exchanged object of static
-  // storage duration is given escapes; a lookup stores nothing.
+  // What a container of static storage duration is given escapes; a lookup
+  // stores nothing. Only the holders of the standard library (containers,
+  // smart pointers, `std::function`, `std::optional`, `std::any`) are
+  // modeled: not an atomic, nor the free functions (`std::swap`,
+  // `std::exchange`, the algorithms).
   EXPECT_THAT(ofCategory(obligationsOf("stores"), "escape"),
-              ElementsAre("escape@29:30", "escape@29:58", "escape@29:79"));
+              ElementsAre("escape@29:30", "escape@29:58"));
   EXPECT_THAT(ofCategory(obligationsOf("lookup"), "escape"), IsEmpty());
   EXPECT_THAT(ofCategory(obligationsOf("local"), "escape"), IsEmpty());
   EXPECT_THAT(obligationsOf("S::add"), ElementsAre("escape@28:65=into:this"));
-  EXPECT_THAT(ofCategory(obligationsOf("swaps"), "escape"),
-              ElementsAre("escape@32:49", "escape@32:70"));
-  // A copy of a buffer or a range into storage of static storage duration
-  // stores the pointers the source holds.
+  EXPECT_THAT(ofCategory(obligationsOf("swaps"), "escape"), IsEmpty());
+  // A byte copy into storage of static storage duration stores the pointers
+  // the source holds.
   EXPECT_THAT(ofCategory(obligationsOf("copies"), "escape"),
-              ElementsAre("escape@33:48", "escape@33:73"));
+              ElementsAre("escape@33:48"));
   EXPECT_THAT(ofCategory(obligationsOf("ownCopies"), "escape"), IsEmpty());
   // A stream holds nothing it prints.
   EXPECT_THAT(ofCategory(obligationsOf("print"), "escape"), IsEmpty());
@@ -5505,12 +5506,9 @@ void f(int *p) { static S s{p}; static S z{}; }
   // What a constant initializer stores only points to static storage; null
   // and zero store nothing, and an aggregate only what its elements store.
   EXPECT_THAT(obligationsOf("names"),
-              ElementsAre("escape@4:13=static-storage",
-                          "escape@4:13#1=static-storage"));
+              ElementsAre("escape@4:13=static-storage"));
   EXPECT_THAT(obligationsOf("zero"), IsEmpty());
-  EXPECT_THAT(
-      obligationsOf("both"),
-      ElementsAre("escape@6:3=static-storage", "escape@6:3#1=static-storage"));
+  EXPECT_THAT(obligationsOf("both"), ElementsAre("escape@6:3=static-storage"));
   EXPECT_THAT(obligationsOf("none"), IsEmpty());
   EXPECT_THAT(obligationsOf("partial"), ElementsAre("escape@9:3"));
   EXPECT_THAT(obligationsOf("f"), ElementsAre("escape@10:27=opaque:0"));
@@ -5529,10 +5527,9 @@ void erased() { gv = make(); }
 void passed() { callback(make()); }
 void laundered() { gi = (uintptr_t)unknown(); }
 )cpp");
-  // A conversion to `void *` hides none of the three levels of an `S *`; an
-  // integer a pointer is converted to still holds it.
-  EXPECT_THAT(obligationsOf("erased"),
-              ElementsAre("escape@9:20", "escape@9:20#1", "escape@9:20#2"));
+  // A conversion to `void *` hides no escape; an integer a pointer is
+  // converted to still holds it.
+  EXPECT_THAT(obligationsOf("erased"), ElementsAre("escape@9:20"));
   EXPECT_THAT(ofCategory(obligationsOf("passed"), "escape"),
               ElementsAre("escape@10:26", "escape@10:26#1", "escape@10:26#2"));
   EXPECT_THAT(obligationsOf("laundered"), ElementsAre("escape@11:23"));
@@ -5658,7 +5655,7 @@ void shares() { __block int x = 0; gb = ^{ x++; }; }
 void nothing() { gb = ^{}; }
 )cpp",
           {"-std=c++20", "-fblocks"});
-  // One level per pointer a block copies, and per variable it shares.
+  // A block copying a pointer, or sharing a variable, is one escape.
   EXPECT_THAT(ofCategory(obligationsOf("copies"), "escape"),
               ElementsAre("escape@4:40"));
   EXPECT_THAT(ofCategory(obligationsOf("shares"), "escape"),
@@ -5744,6 +5741,30 @@ void calls(int *q, O &o, O *po) {
   EXPECT_THAT(callsOf("calls"), testing::Contains("direct:defined@14:3"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, OneEscapePerStore) {
+  extract(R"cpp(
+# 1 "system.h" 3
+namespace std {
+template <class T> struct vector { void push_back(T &&); };
+template <class C> struct basic_string { void append(const C *); };
+} // namespace std
+# 7 "input.cc"
+struct Rec { int *a; const char *b; };
+std::vector<Rec> gv;
+std::basic_string<char> gs;
+Rec gr;
+void push() { int x; char c; gv.push_back(Rec{&x, &c}); }
+void assign() { int x; char c; gr = Rec{&x, &c}; }
+void append() { char buf[4] = {}; gs.append(buf); }
+)cpp");
+  // Storing a struct holding two pointers is one escape, into a container
+  // of the library or not; a container holding no pointers (a string) keeps
+  // none of what it is given.
+  EXPECT_THAT(obligationsOf("push"), ElementsAre("escape@12:43"));
+  EXPECT_THAT(obligationsOf("assign"), ElementsAre("escape@13:35"));
+  EXPECT_THAT(obligationsOf("append"), IsEmpty());
+}
+
 TEST_F(UnsafetyScoreExtractorTest, ForwardedStoresInSystemContainers) {
   extract(R"cpp(
 # 1 "system.h" 3
@@ -5776,9 +5797,9 @@ void ref() { int x; gvr.emplace_back(x); }
 void aggregate() { int x; gvp.emplace_back(&x, &x); }
 void range() { int x; int *a[1] = {&x}; gv.assign(a, a + 1); }
 )cpp");
-  // What a container constructs its element from escapes if the element may
-  // hold pointers: a derived pointer, a closure, an lvalue kept by
-  // reference, the members of an aggregate; and the elements of a range.
+  // What a container that may hold pointers is given escapes, one per call
+  // whatever it is given: a derived pointer, a closure, the members of an
+  // aggregate, a range, or an lvalue it may keep by reference.
   EXPECT_THAT(ofCategory(obligationsOf("derived"), "escape"),
               ElementsAre("escape@26:42"));
   EXPECT_THAT(ofCategory(obligationsOf("lambda"), "escape"),
@@ -5786,7 +5807,7 @@ void range() { int x; int *a[1] = {&x}; gv.assign(a, a + 1); }
   EXPECT_THAT(ofCategory(obligationsOf("ref"), "escape"),
               ElementsAre("escape@28:38"));
   EXPECT_THAT(ofCategory(obligationsOf("aggregate"), "escape"),
-              ElementsAre("escape@29:44", "escape@29:48"));
+              ElementsAre("escape@29:44"));
   EXPECT_THAT(ofCategory(obligationsOf("range"), "escape"),
               ElementsAre("escape@30:51"));
 }
@@ -5828,52 +5849,6 @@ void alias() { int x; std::shared_ptr<int> l(gs, &x); }
               ElementsAre("escape@24:50"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, AlgorithmsStoreIntoTheirOutputs) {
-  extract(R"cpp(
-# 1 "system.h" 3
-namespace std {
-template <class _InputIterator, class _OutputIterator, class _Predicate>
-_OutputIterator copy_if(_InputIterator, _InputIterator, _OutputIterator,
-                        _Predicate);
-template <class _ForwardIterator, class _Tp>
-void replace(_ForwardIterator, _ForwardIterator, const _Tp &, const _Tp &);
-template <class _ForwardIterator, class _Generator>
-void generate(_ForwardIterator, _ForwardIterator, _Generator);
-template <class _ForwardIterator, class _Tp>
-void iota(_ForwardIterator, _ForwardIterator, _Tp);
-template <class _RandomAccessIterator>
-void sort(_RandomAccessIterator, _RandomAccessIterator);
-template <class _InputIterator, class _Tp>
-_InputIterator find(_InputIterator, _InputIterator, const _Tp &);
-template <class _InputIterator, class _Function>
-_Function for_each(_InputIterator, _InputIterator, _Function);
-} // namespace std
-# 20 "input.cc"
-int *garr[4];
-void copyIf() { int x; int *a[1] = {&x}; std::copy_if(a, a + 1, garr, [](int *) { return true; }); }
-void useReplace() { int x; std::replace(garr, garr + 4, (int *)nullptr, &x); }
-void useGenerate() { int x; std::generate(garr, garr + 4, [&x] { return &x; }); }
-void useIota() { int x; std::iota(garr, garr + 1, &x); }
-void useSort() { std::sort(garr, garr + 4); }
-void useFind() { int x; std::find(garr, garr + 4, &x); }
-void forEach() { int x; std::for_each(garr, garr + 4, [&x](int *) { ++x; }); }
-void local() { int x; int *a[1] = {&x}; int *b[1]; std::copy_if(a, a + 1, b, [](int *) { return true; }); }
-)cpp");
-  // An algorithm stores in the elements of its outputs the elements of its
-  // inputs, the values it is given, and what a callable it calls returns; a
-  // range is not its own destination; lookups store nothing.
-  EXPECT_THAT(ofCategory(obligationsOf("copyIf"), "escape"),
-              ElementsAre("escape@22:55"));
-  EXPECT_THAT(ofCategory(obligationsOf("useReplace"), "escape"),
-              ElementsAre("escape@23:73"));
-  EXPECT_THAT(ofCategory(obligationsOf("useGenerate"), "escape"),
-              ElementsAre("escape@24:59"));
-  EXPECT_THAT(ofCategory(obligationsOf("useIota"), "escape"),
-              ElementsAre("escape@25:51"));
-  for (const char *Fn : {"useSort", "useFind", "forEach", "local"})
-    EXPECT_THAT(ofCategory(obligationsOf(Fn), "escape"), IsEmpty()) << Fn;
-}
-
 TEST_F(UnsafetyScoreExtractorTest, LocalViewsAreNotOwnStorage) {
   extract(R"cpp(
 # 1 "system.h" 3
@@ -5900,10 +5875,10 @@ void viaSpan() { int x; std::span<int *> s(garr, 4); std::fill(s.begin(), s.end(
 void viaTuple() { int x; int *p = &x; std::tuple<int *&> t(g1); t = std::tuple<int *&>(p); }
 void rebind() { int x; int *a[1] = {&x}; std::span<int *> s(garr, 4); s = std::span<int *>(a, 1); }
 )cpp");
-  // The elements of a view are elsewhere; storing in an object holding
-  // references stores through them; rebinding a view stores nothing.
-  EXPECT_THAT(ofCategory(obligationsOf("viaSpan"), "escape"),
-              ElementsAre("escape@22:84"));
+  // Storing in an object holding references stores through them; rebinding
+  // a view stores nothing. (What the algorithms store, through a view or
+  // not, is not looked for.)
+  EXPECT_THAT(ofCategory(obligationsOf("viaSpan"), "escape"), IsEmpty());
   EXPECT_THAT(ofCategory(obligationsOf("viaTuple"), "escape"),
               testing::Not(IsEmpty()));
   EXPECT_THAT(ofCategory(obligationsOf("rebind"), "escape"), IsEmpty());
@@ -5928,12 +5903,14 @@ W aggregate() { int x = 0; return W{[&x] { ++x; }}; }
 auto initCapture() { int x = 0; return [&r = x] { ++r; }; }
 int computed() { int x = 0; auto l = [&x](int) { return x; }; return l(0); }
 )cpp");
-  // A closure capturing a local by reference dangles once returned, through
-  // a variable, a wrapper or an aggregate; not what a call of it computes.
+  // A lambda returned, or the initializer of a local variable returned
+  // (a lambda, or a wrapper constructed from one), is looked at: not what is
+  // assigned to the variable, what an aggregate returned holds, nor what a
+  // call of it computes.
   EXPECT_THAT(obligationsOf("local"), ElementsAre("escape@12:38"));
   EXPECT_THAT(obligationsOf("wrapped"), ElementsAre("escape@13:74"));
-  EXPECT_THAT(obligationsOf("assigned"), ElementsAre("escape@14:78"));
-  EXPECT_THAT(obligationsOf("aggregate"), ElementsAre("escape@15:39"));
+  for (const char *Fn : {"assigned", "aggregate"})
+    EXPECT_THAT(ofCategory(obligationsOf(Fn), "escape"), IsEmpty()) << Fn;
   EXPECT_THAT(obligationsOf("initCapture"), ElementsAre("escape@16:42"));
   EXPECT_THAT(ofCategory(obligationsOf("computed"), "escape"), IsEmpty());
 }
@@ -5960,14 +5937,13 @@ void buffer() { char buf[64]; setvbuf(stdout, buf, 0, sizeof buf); }
 void specific(pthread_key_t k) { int x; pthread_setspecific(k, &x); }
 void thread() { int x; pthread_t t; pthread_create(&t, nullptr, run, &x); }
 )cpp");
-  // Only what the function keeps, or gives another thread, escapes: not the
-  // thread handle it writes, nor the function it runs.
+  // Only what the function gives another thread escapes: not the thread
+  // handle it writes, nor the function it runs. What other C functions keep
+  // (a stream's buffer, a thread's value) is not looked for.
   EXPECT_THAT(ofCategory(obligationsOf("async"), "escape"),
               ElementsAre("escape@17:61"));
-  EXPECT_THAT(ofCategory(obligationsOf("buffer"), "escape"),
-              ElementsAre("escape@18:47"));
-  EXPECT_THAT(ofCategory(obligationsOf("specific"), "escape"),
-              ElementsAre("escape@19:64"));
+  EXPECT_THAT(ofCategory(obligationsOf("buffer"), "escape"), IsEmpty());
+  EXPECT_THAT(ofCategory(obligationsOf("specific"), "escape"), IsEmpty());
   EXPECT_THAT(ofCategory(obligationsOf("thread"), "escape"),
               ElementsAre("escape@20:70"));
 }
@@ -6849,7 +6825,8 @@ TEST_F(UnsafetyScoreExtractorTest,
   // `/sys/lib.h` declares `libfn`, which the project defines: it is the
   // project's at every call, before its definition as after. `Holder::set`
   // it declares and this translation unit does not define is modeled as the
-  // library: storing `p` in a global, exported to the callers.
+  // library, which only models what the holders of the standard library
+  // store: nothing.
   AST = tooling::buildASTFromCodeWithArgs(
       R"cpp(
 #include "lib.h"
@@ -6873,7 +6850,7 @@ void keep(int *p) { g.set(p); }
       UnorderedElementsAre("null", "bounds=exported:0", "lifetime=opaque:0"));
   EXPECT_THAT(callsOf("before"), ElementsAre("direct:libfn@3:29 0:forwards=0"));
   EXPECT_THAT(callsOf("after"), ElementsAre("direct:libfn@5:28 0:forwards=0"));
-  EXPECT_THAT(obligationsOf("keep"), ElementsAre("escape@7:27=exported:0"));
+  EXPECT_THAT(obligationsOf("keep"), IsEmpty());
   EXPECT_THAT(callsOf("keep"), IsEmpty());
 }
 

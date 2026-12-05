@@ -135,19 +135,21 @@
 // not own), on the heap (the initializer of a `new`), in an exception, in
 // the frame of a coroutine (its parameters), or given to a system function
 // that stores it (see below). Whoever uses it later cannot know whether what
-// it points to is still alive, so each level of indirection of what is
-// stored (as for indirect calls) is an Escape obligation where it is stored:
-// exported if what is stored depends on a parameter (unless the parameter is
-// declared `noescape`, which promises the callers it does not escape: if the
-// annotation is checked, the function is charged its escapes, see Checked
-// annotations), decided for the outer level of a pointer
-// if it only points to objects of static storage duration, or is null
-// (Mechanism::StaticStorage), at the store or, for an exported one, at the
-// call by what the argument is. A null pointer constant, and a
-// value-initialization, store nothing; a braced list stores its elements;
-// what a constant initializer stores only points to static storage; what a
-// `new` allocates escapes with its pointer only (what it holds escapes
-// where it is initialized).
+// it points to is still alive, so each such store is one Escape obligation,
+// however many pointers it stores (a struct of two, a braced list of
+// several, a pointer to pointers: the score is an estimate, and one per
+// level of indirection counted dozens for one store of an object rich in
+// pointers): exported if what is stored depends on a parameter (unless the
+// parameter is declared `noescape`, which promises the callers it does not
+// escape: if the annotation is checked, the function is charged its escapes,
+// see Checked annotations), as an Argument export if it stores exactly one
+// pointer that is a parameter, and decided if all it stores only points to
+// objects of static storage duration, or is null (Mechanism::StaticStorage),
+// at the store or, for an exported one, at the call by what the argument
+// is. A null pointer constant, and a value-initialization, store nothing; a
+// braced list stores its elements; what a constant initializer stores only
+// points to static storage; what a `new` allocates escapes with its pointer
+// only (what it holds escapes where it is initialized).
 //
 // A store in the object a member function is called on (a field of `this`,
 // or what it holds by value, as a member initializer or a setter stores) is
@@ -161,58 +163,48 @@
 // constructor stores.
 //
 // A system function has no summary saying what it stores, so the extractor
-// models it where it is called (addSystemStoreEscapes):
+// models it where it is called (addSystemStoreEscapes), deliberately
+// coarsely:
 //  - a parameter declared `lifetime_capture_by` stores its argument in the
 //    target (as Sema declares for the standard containers storing views);
 //  - a member function that is not `const` and not a lookup (`find`,
-//    `count`, `erase`, ...) stores in its object, and a function stores in
-//    the arguments of its non-const lvalue reference parameters (`swap`,
-//    `exchange`), what the other arguments pass by value or by reference
-//    (`push_back(p)`, `store(p)`, `insert(it, p)`, `reset(p)`), if the
-//    object may hold it (the same type, a pointer to a base of it, one of the
-//    type arguments of the class template, a `T *` for a smart pointer to
-//    T, or any class that is not a template holding pointers): a stream
-//    printing a view holds none of it. What a parameter whose type is
-//    deduced from its argument forwards (`emplace_back(Args &&...)`) is
-//    stored if the object holds pointers at all (an lvalue holding none
-//    is kept by reference, as by `std::reference_wrapper`). An argument of
-//    class type passed by value (an iterator, an allocator) stores nothing
-//    but an initializer list, and the elements of a pair of iterators
-//    (`insert(pos, b, e)`, `assign(b, e)`);
-//  - a free function that is not a lookup (the non-modifying algorithms:
-//    `find`, `count`, `accumulate`, `for_each`, ...), and the call operator
-//    of a function object (`std::ranges::copy`), store in the elements of
-//    the non-const pointers, iterators and ranges they are given (not those
-//    their template names input iterators) the elements of the others (the
-//    first of each pair, not those it names output iterators), the values
-//    they are given, and what a callable they are given returns, its
-//    captures (`std::generate`); a range is not its own destination
-//    (`std::sort(a, a + n)`), and an element type must be able to hold
-//    what is stored (writing a buffer to a `FILE *` stores none of it);
-//    `memcpy` and `memmove` (which may be builtins) store the elements of
-//    their source in their destination;
+//    `count`, `erase`, ...) of a holder of the standard library that may
+//    keep pointers (a smart pointer, `std::function`, `std::any`, or a
+//    container, `std::optional` and the like one of whose type arguments
+//    holds pointers: `std::vector<int *>`, not `std::string`) stores in its
+//    object the arguments holding pointers (`push_back(p)`,
+//    `push_back(Rec{&x, &y})`, `emplace_back(p, q)`, `reset(p)`), one
+//    escape for the call, and an lvalue given to a non-const lvalue
+//    reference, which it may keep by reference (`emplace_back(x)` into a
+//    container of `std::reference_wrapper`); an argument of class type
+//    passed by value (an iterator, an allocator) stores nothing but an
+//    initializer list;
+//  - an assignment operator of a system header (or a trivial or defaulted
+//    one) stores what it assigns, as a built-in assignment does;
+//  - `memcpy` and `memmove` (which may be builtins) store what their source
+//    points to in their destination, if that holds pointers;
 //  - a smart pointer adopts the raw pointer it is constructed from (its type
 //    does not show it); an aliasing `std::shared_ptr` (`shared_ptr(owner,
 //    p)`) does not keep what it points to alive, wherever it is: an escape;
 //  - a block given to a parameter not declared `noescape` may be called once
 //    the function returns (`dispatch_async`), and so do the threads that
-//    `std::thread` and `std::jthread` start with what they are given; a C++
-//    callable given to a system function is otherwise assumed to be called
-//    during the call, as the standard algorithms do;
-//  - a small table (getKeptArguments; the C headers have no attribute for
-//    it) names the arguments some C functions keep past the call or give
-//    another thread: the argument of `pthread_create`, the context of
-//    `dispatch_async_f` and the like, the buffer of `setvbuf`, the value of
-//    `pthread_setspecific`, and everything `std::async` is given.
-// Each is an escape where its target is not storage of the caller's own (an
-// Into export where it is the object a member function is called on). A
-// view (a `gsl::Pointer` type, `std::span`, `std::string_view`,
-// `std::reference_wrapper`) has its elements elsewhere, and an object
-// holding references (`std::tuple<int *&>`) stores through them when
-// assigned: neither is storage of the caller's own, though rebinding a local
-// view stores nothing. A free function setting what a reference to a local
-// object designates (`set(local, p)`) is charged as if the object escaped
-// (only member functions have Into exports).
+//    `std::thread` and `std::jthread` start with what they are given, those
+//    a few C functions start with it (the argument of `pthread_create`, the
+//    context of `dispatch_async_f` and the like), and what `std::async` is
+//    given.
+// What the free functions of the library store (the algorithms,
+// `std::swap`, `std::exchange`) is not looked for, nor what other C
+// functions keep (a stream's buffer); a C++ callable given to a system
+// function is assumed to be called during the call. Each is an escape where
+// its target is not storage of the caller's own (an Into export where it is
+// the object a member function is called on). A view (a `gsl::Pointer` type,
+// `std::span`, `std::string_view`, `std::reference_wrapper`) has its
+// elements elsewhere, and an object holding references
+// (`std::tuple<int *&>`) stores through them when assigned: neither is
+// storage of the caller's own, though rebinding a local view stores nothing.
+// A free function setting what a reference to a local object designates
+// (`set(local, p)`) is charged as if the object escaped (only member
+// functions have Into exports).
 //
 // They are recognized syntactically: the escape facts of the lifetime safety
 // analysis (OriginEscapesFact) are only computed where Sema runs it (a
@@ -224,14 +216,14 @@
 // function the link unit does not define, an escape of what it is given
 // (see Unresolved calls). Returning a pointer is not an escape: the caller
 // receives it and is charged where it uses (a call result is only proven
-// alive through `lifetimebound`, see Lifetimebound) or stores it; but a closure
-// that captures a local by reference (or binds an init-capture by reference to
-// one) is charged one Escape obligation per such capture if the function may
-// return it, as it dangles whoever calls it (the use of a capture in its body
-// is no dereference): the lambdas in a returned value, through what may hold
-// one (`std::function`, a struct, a smart pointer; not what a call computes
-// from a lambda, as an algorithm's result), and those of the local variables it
-// names, through their initializers and what is assigned to them. A store of a
+// alive through `lifetimebound`, see Lifetimebound) or stores it; but a
+// lambda returned (possibly converted, to a `std::function` say) that
+// captures a local by reference (or binds an init-capture by reference to
+// one) is charged one Escape obligation, as it dangles whoever calls it (the
+// use of a capture in its body is no dereference). Only what the return
+// statement itself names is looked at, and the initializer of a local
+// variable it names, not what is assigned to the variable or what a struct
+// returned holds. A store of a
 // pointer computed from what is stored already
 // (`g += n`, `g = g + n`) is not seen as one either; an integer a pointer is
 // converted to (`(uintptr_t)p`) is stored as the pointer (converting it back
@@ -512,7 +504,7 @@ enum class ObligationCategory : uint8_t {
   Union,
   /// Storing a pointer where it outlives the function, or passing it to a
   /// callee that may: what it points to must outlive where it is stored (see
-  /// the file comment). One per level of indirection of what escapes.
+  /// the file comment). One per store.
   Escape,
 };
 
