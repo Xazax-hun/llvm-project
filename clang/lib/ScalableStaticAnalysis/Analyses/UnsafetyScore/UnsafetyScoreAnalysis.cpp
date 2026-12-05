@@ -288,11 +288,10 @@ struct Function {
   /// Those that depend on several parameters, or on none.
   NoParamExports NoParam;
   std::vector<Call> Calls;
-  /// As the summary names it, with NameFile an index into the files of the
-  /// link unit.
-  std::string Name;
-  std::optional<unsigned> NameFile;
   bool Internal = false;
+  /// For a function without a definition, the first by path of the files
+  /// its summary refers to (where its fallback is charged), if any.
+  std::optional<unsigned> FirstFile;
   /// UnsafetyScoreEntitySummary::OwnerInvariant, located in the link unit.
   std::optional<DeclarationLocation> OwnerInvariant;
 };
@@ -516,15 +515,6 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
     unsigned Owner = R.Functions.size();
     Function &F = R.Functions.emplace_back(Id);
     R.Owners.push_back({Id});
-    F.Name = S->ReadableName;
-    // Where copies in several files are located, the first by path (the
-    // files of the result are sorted by path), as the copies were merged
-    // before files were entities (see mergeSummaries).
-    if (S->NameFile) {
-      F.NameFile = FileMap[*S->NameFile];
-      for (unsigned File : S->NameFilesElsewhere)
-        F.NameFile = std::min(*F.NameFile, FileMap[File]);
-    }
     F.Internal = S->Internal;
     if (const std::optional<DeclarationLocation> &D = S->OwnerInvariant)
       F.OwnerInvariant = firstByPath(*D, S->OwnerInvariantElsewhere, FileMap);
@@ -533,6 +523,8 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       F.Definition->setLocation(firstByPath(S->Definition->getLocation(),
                                             S->Definition->Elsewhere, FileMap));
       F.Definition->Elsewhere.clear();
+    } else if (!FileMap.empty()) {
+      F.FirstFile = *llvm::min_element(FileMap);
     }
     llvm::SmallVector<unsigned, 2> NoEscape = getTrustedNoEscape(F.Definition);
     for (TrustedDeclaration D : S->TrustedDeclarations) {
@@ -944,7 +936,13 @@ void Charger::run(UnsafetyScoreResult &Out) {
     std::optional<ChargedEntity> E;
     if (auto It = FunctionIndex.find(Id); It != FunctionIndex.end()) {
       const Function &F = Graph.Functions[It->second];
-      E = ChargedEntity{Id, F.Name, F.NameFile, F.Internal, F.OwnerInvariant};
+      // Named by reports, from the USR. Its file is that of its definition.
+      std::optional<unsigned> File;
+      if (F.Definition)
+        File = F.Definition->File;
+      else if (F.OwnerInvariant)
+        File = F.OwnerInvariant->File;
+      E = ChargedEntity{Id, "", File, F.Internal, F.OwnerInvariant};
     }
     if (TrustedUnchecked.contains(Id)) {
       const TrustedDeclaration &D = Graph.Trusted.at(Id);
@@ -1147,7 +1145,8 @@ uint64_t Charger::exportedTotal(unsigned Method) const {
 
 void Charger::chooseOverrides() {
   // Whatever the link order: by what the method exports, then where it is
-  // defined (the files are sorted by path), then its name.
+  // defined (the files are sorted by path). (Methods defined at one place,
+  // the specializations of a template's, are the same code.)
   using Candidate = std::pair<unsigned, uint64_t>;
   auto Worse = [&](const Candidate &L, const Candidate &R) {
     if (L.second != R.second)
@@ -1157,9 +1156,7 @@ void Charger::chooseOverrides() {
     auto At = [](const FunctionDefinition &D) {
       return std::tie(D.File, D.Line, D.Column, D.Expansion);
     };
-    if (At(*LF.Definition) != At(*RF.Definition))
-      return At(*LF.Definition) < At(*RF.Definition);
-    return LF.Name < RF.Name;
+    return At(*LF.Definition) < At(*RF.Definition);
   };
   std::map<EntityId, unsigned> Chosen;
   for (const auto &[Family, Methods] : Members) {
@@ -1463,13 +1460,13 @@ void Charger::chargeFallbacks() {
     ChargedObligation Charge;
     Charge.Origin = Origin;
     Charge.Callee = F.Id;
-    // A function without a definition (that has no location) is charged
-    // in the file naming it.
+    // A function without a definition (that has no location) is charged in
+    // the first file its summary refers to.
     if (F.Definition)
       Charge.At = {F.Definition->File, F.Definition->Line, F.Definition->Column,
                    F.Definition->Expansion, 0};
-    else if (F.NameFile)
-      Charge.At = {*F.NameFile, 0, 0, 0, 0};
+    else if (F.FirstFile)
+      Charge.At = {*F.FirstFile, 0, 0, 0, 0};
     else
       continue;
     ExportCounts NoParamRow;

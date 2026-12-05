@@ -1428,3 +1428,81 @@ TEST_F(UnsafetyScoreHeatMapFixture, Formats) {
 }
 
 } // namespace
+
+TEST(UnsafetyScoreNamesTest, NamesFromUSRs) {
+  // Qualified names without template arguments, parameters or the
+  // library's inline namespace, as allowlists match them.
+  std::pair<const char *, const char *> Cases[] = {
+      {"c:@F@cfun", "cfun"},
+      {"c:@N@llvm@F@succ_size#*1$@N@llvm@S@BasicBlock#", "llvm::succ_size"},
+      {"c:@N@llvm@S@ValueHandleBase@F@clearValPtr#",
+       "llvm::ValueHandleBase::clearValPtr"},
+      {"c:@N@llvm@S@ECError@F@setErrorCode#$@N@std@N@__1@S@error_code#",
+       "llvm::ECError::setErrorCode"},
+      // Constructors, destructors and operators.
+      {"c:@N@llvm@S@PHINode@F@PHINode#*$@N@llvm@S@Type#i#",
+       "llvm::PHINode::PHINode"},
+      {"c:@N@llvm@S@Box@F@~Box#", "llvm::Box::~Box"},
+      {"c:@N@llvm@S@ArrayRef>#$@N@llvm@S@Rec@F@operator[]#l#1",
+       "llvm::ArrayRef::operator[]"},
+      {"c:@N@llvm@S@FenceInst@F@operator delete#*v#S",
+       "llvm::FenceInst::operator delete"},
+      {"c:@N@llvm@S@CallbackVH@F@operator llvm::Value *#1",
+       "llvm::CallbackVH::operator (conversion)"},
+      {"c:@N@llvm@F@operator<<<#p1c>#&$@N@llvm@S@raw_ostream#",
+       "llvm::operator<<"},
+      // Templates: arguments of the classes, of the function, and records
+      // in them.
+      {"c:@N@llvm@F@isa<#p1$@N@llvm@S@DISubprogram#*$@N@llvm@S@Metadata>#&1S1_"
+       "#",
+       "llvm::isa"},
+      {"c:@N@llvm@S@isa_impl_wrap>#$@N@llvm@S@FuncletPadInst#1*1$@N@llvm@S@"
+       "Instruction#S1_@F@doit#&1S1_#S",
+       "llvm::isa_impl_wrap::doit"},
+      {"c:@N@llvm@S@iterator_range>#$@N@llvm@S@SplittingIterator@F@begin#1",
+       "llvm::iterator_range::begin"},
+      {"c:@N@llvm@S@ValueMapCallbackVH>#*1$@N@llvm@S@Value#k#$@N@llvm@S@"
+       "Module@S@GUIDMapConfig@F@Unwrap#1",
+       "llvm::ValueMapCallbackVH::Unwrap"},
+      {"c:@N@llvm@S@Value@S@use_iterator_impl>#1$@N@llvm@S@Use@F@operator++#",
+       "llvm::Value::use_iterator_impl::operator++"},
+      {"c:@N@llvm@S@IntervalMap>#k#k#Vi4#$@N@llvm@S@IntervalMapHalfOpenInfo>#"
+       "k@S@const_iterator@F@valid#1",
+       "llvm::IntervalMap::const_iterator::valid"},
+      {"c:@N@llvm@S@PointerUnion>#p2*$@N@llvm@S@ValueAsMetadata*S0_@F@"
+       "getOpaqueValue#1",
+       "llvm::PointerUnion::getOpaqueValue"},
+      // Lambdas, in a function and as template arguments.
+      {"c:@N@llvm@S@MDNodeKeyImpl>#$@N@llvm@S@DISubrange@F@isKeyOf#*1S0_#1@Sa"
+       "@F@operator()#*$@N@llvm@S@Metadata#S2_#1",
+       "llvm::MDNodeKeyImpl::isKeyOf::(lambda)::operator()"},
+      {"c:@N@llvm@S@function_ref>#Fb(#C)@F@callback_fn<#$@N@llvm@S@StringRef@"
+       "F@find_if_not#$@N@llvm@S@function_ref>#S0_#l#1@Sa>#L#C#S",
+       "llvm::function_ref::callback_fn"},
+      // Internal linkage: the file is dropped.
+      {"c:Verifier.cpp@aN@S@Verifier@F@verifyCompileUnits#",
+       "(anonymous namespace)::Verifier::verifyCompileUnits"},
+      {"c:a.cpp@F@sh#*I#", "sh"},
+      // Variables, and Objective-C.
+      {"c:@N@llvm@S@Foo@Count", "llvm::Foo::Count"},
+      {"c:a.cpp@gCounter", "gCounter"},
+      {"c:objc(cs)Foo(im)bar:", "Foo::bar:"},
+      {"", ""},
+  };
+  for (auto [USR, Name] : Cases)
+    EXPECT_EQ(getReadableNameFromUSR(USR), Name) << USR;
+}
+
+TEST(UnsafetyScoreNamesTest, NamesEntitiesWithoutNames) {
+  UnsafetyScoreResult R;
+  EntityIdTable Ids;
+  EntityId F = Ids.getId(EntityName("c:@N@ns@F@f#", "", {}));
+  EntityId T = Ids.getId(EntityName("c:@N@ns@F@g#", "", {}));
+  R.Entities = {ChargedEntity{F, "", std::nullopt, false},
+                ChargedEntity{T, "trusted", std::nullopt, false}};
+  nameEntitiesFromUSRs(R, [&](EntityId Id) -> llvm::StringRef {
+    return Id == F ? "c:@N@ns@F@f#" : "c:@N@ns@F@g#";
+  });
+  EXPECT_EQ(R.Entities[0].Name, "ns::f");
+  EXPECT_EQ(R.Entities[1].Name, "trusted");
+}

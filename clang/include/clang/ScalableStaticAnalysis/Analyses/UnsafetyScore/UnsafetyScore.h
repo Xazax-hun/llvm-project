@@ -1046,7 +1046,9 @@ struct FunctionDefinition {
 /// locate what they credit it.
 struct TrustedDeclaration {
   EntityId Decl;
-  /// Its readable name, as UnsafetyScoreEntitySummary::ReadableName.
+  /// Its readable name, as reports name entities (getReadableNameFromUSR in
+  /// UnsafetyScoreReport.h; a declaration whose entity is not a USR alone,
+  /// such as a parameter, has no USR of its own).
   std::string Name;
   /// As UnsafetyScoreEntitySummary::Internal.
   bool Internal = false;
@@ -1193,24 +1195,14 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// For a contributor that is a function with a body.
   std::optional<FunctionDefinition> Definition;
 
-  /// The name of the contributor for reports, which match allowlists of
-  /// trusted functions and classes against it: its enclosing namespaces,
-  /// classes and functions and its own name, separated by "::", without
-  /// template arguments, parameters or inline namespaces, so that every
-  /// specialization and overload of a function shares it (getReadableName).
-  /// Unnamed scopes are "(anonymous namespace)", "(lambda)", "(anonymous)".
-  std::string ReadableName;
-  /// The file the contributor is declared in (for a function, defined in),
-  /// an index into Files.
-  std::optional<unsigned> NameFile;
-  /// The files copies of the contributor are declared in besides NameFile
-  /// (see mergeSummaries), sorted. The whole-program step takes the first
-  /// by path.
-  std::vector<unsigned> NameFilesElsewhere;
+  /// The name of the contributor is not recorded: reports decode it from
+  /// its USR (getReadableNameFromUSR in UnsafetyScoreReport.h), and its file
+  /// is that of its definition.
+  ///
   /// Whether the contributor, or a scope enclosing it, has internal linkage
   /// (a static function, an anonymous namespace): other translation units
-  /// may have other entities of the same name, which only NameFile tells
-  /// apart.
+  /// may have other entities of the same name, which only the file of its
+  /// definition tells apart.
   bool Internal = false;
 
   /// For the marker entity of a translation unit only
@@ -1233,14 +1225,12 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   bool operator==(const UnsafetyScoreEntitySummary &Other) const {
     return std::tie(Files, Obligations, Calls, AddressTaken, OwnerInvariant,
                     OwnerInvariantElsewhere, TrustedDeclarations, Definition,
-                    ReadableName, NameFile, NameFilesElsewhere, Internal,
-                    TranslationUnit, FilePath) ==
+                    Internal, TranslationUnit, FilePath) ==
            std::tie(Other.Files, Other.Obligations, Other.Calls,
                     Other.AddressTaken, Other.OwnerInvariant,
                     Other.OwnerInvariantElsewhere, Other.TrustedDeclarations,
-                    Other.Definition, Other.ReadableName, Other.NameFile,
-                    Other.NameFilesElsewhere, Other.Internal,
-                    Other.TranslationUnit, Other.FilePath);
+                    Other.Definition, Other.Internal, Other.TranslationUnit,
+                    Other.FilePath);
   }
 };
 
@@ -1285,11 +1275,10 @@ std::optional<EntityId> mergeTrusts(Mechanism By, Mechanism IntoBy,
 /// The result is sorted, so it does not depend on the
 /// order of the merges. Files are ordered by their entities, whose ids depend
 /// on the order of linking, so where the copies of an entity are located in
-/// different files (the file it is named in, its definition, an owner
-/// class; only for the file it is named in or with an ODR
+/// different files (its definition, an owner class; only with an ODR
 /// violation), the merged summary keeps the first location in each file (by
-/// line, column and expansion) as a candidate (NameFilesElsewhere,
-/// FunctionDefinition::Elsewhere, OwnerInvariantElsewhere), and the
+/// line, column and expansion) as a candidate (FunctionDefinition::Elsewhere,
+/// OwnerInvariantElsewhere), and the
 /// whole-program step, which knows the paths, takes the first by path, line,
 /// column and expansion. Summaries of a file entity must have the same path:
 /// different paths are a hash collision, a fatal error.

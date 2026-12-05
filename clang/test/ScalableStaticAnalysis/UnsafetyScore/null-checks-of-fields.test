@@ -21,9 +21,8 @@
 // RUN: clang-ssaf-unsafety-report %t/a.wpa.json --text -o %t/a.txt
 // RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/a.txt
 
-// SUMMARY:      "name": "Holder::checked",
-// SUMMARY-NEXT: "name_file": 0,
-// SUMMARY-NEXT: "o": [
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 7[,[:space:]]}}
+// SUMMARY:      "o": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "by": "known-non-null",
 // SUMMARY-NEXT:     "c": 31,
@@ -36,9 +35,8 @@
 // SUMMARY-NEXT:     "k": "lifetime",
 
 // The call may change `m`.
-// SUMMARY:      "name": "Holder::called",
-// SUMMARY-NEXT: "name_file": 0,
-// SUMMARY-NEXT: "o": [
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 8[,[:space:]]}}
+// SUMMARY:      "o": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "by": "owner-invariant",
 // SUMMARY-NEXT:     "c": 53,
@@ -48,9 +46,8 @@
 // SUMMARY-NEXT:     ],
 // SUMMARY-NEXT:     "l": 8
 
-// SUMMARY:      "name": "Holder::smart",
-// SUMMARY-NEXT: "name_file": 0,
-// SUMMARY-NEXT: "o": [
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 9[,[:space:]]}}
+// SUMMARY:      "o": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "by": "known-non-null",
 // SUMMARY-NEXT:     "c": 43,
@@ -59,26 +56,23 @@
 
 // An owner class is not trusted for a field its member function may make
 // null, wherever it does (here, after the check).
-// SUMMARY:      "name": "Holder::resetOwned",
-// SUMMARY-NEXT: "name_file": 0,
-// SUMMARY-NEXT: "o": [
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 10[,[:space:]]}}
+// SUMMARY:      "o": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "c": 59,
 // SUMMARY-NEXT:     "k": "null",
 // SUMMARY-NEXT:     "l": 10
 
 // Resetting the smart pointer forgets the check.
-// PLAIN:      "name": "Plain::reset",
-// PLAIN-NEXT: "name_file": 0,
-// PLAIN-NEXT: "o": [
+// PLAIN:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 23[,[:space:]]}}
+// PLAIN:      "o": [
 // PLAIN-NEXT:   {
 // PLAIN-NEXT:     "c": 54,
 // PLAIN-NEXT:     "k": "null",
 // PLAIN-NEXT:     "l": 23
 
-// SUMMARY:      "name": "fields",
-// SUMMARY-NEXT: "name_file": 0,
-// SUMMARY-NEXT: "o": [
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 5,([^}]|[[:space:]])*"l": 13[,[:space:]]}}
+// SUMMARY:      "o": [
 // `p->` in the condition, then `p->`, `p->next->` and `r.next->` after it.
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "c": 8,
@@ -109,9 +103,8 @@
 // SUMMARY-NEXT:     "k": "null",
 // SUMMARY-NEXT:     "l": 17
 
-// SUMMARY:      "name": "global",
-// SUMMARY-NEXT: "name_file": 0,
-// SUMMARY-NEXT: "o": [
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 5,([^}]|[[:space:]])*"l": 20[,[:space:]]}}
+// SUMMARY:      "o": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "by": "known-non-null",
 // SUMMARY-NEXT:     "c": 28,

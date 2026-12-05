@@ -14,7 +14,6 @@
 #include "llvm/Support/SHA256.h"
 #include <cassert>
 #include <map>
-#include <set>
 #include <tuple>
 
 using namespace clang;
@@ -669,27 +668,6 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
     I.Annotations = std::move(Annotations);
   }
 
-  // The copies of one entity have the same name; keep the smaller if they
-  // do not, so the result does not depend on the order, and the files they
-  // are named in.
-  std::set<unsigned> NameFiles;
-  for (auto [S, Map] : {std::pair{&std::as_const(Into), &Files.IntoMap},
-                        std::pair{&From, &Files.FromMap}}) {
-    if (S->NameFile)
-      NameFiles.insert((*Map)[*S->NameFile]);
-    for (unsigned F : S->NameFilesElsewhere)
-      NameFiles.insert((*Map)[F]);
-  }
-  if (Into.ReadableName.empty() ||
-      (!From.ReadableName.empty() && From.ReadableName < Into.ReadableName))
-    Into.ReadableName = From.ReadableName;
-  Into.NameFile = std::nullopt;
-  Into.NameFilesElsewhere.clear();
-  if (!NameFiles.empty()) {
-    Into.NameFile = *NameFiles.begin();
-    Into.NameFilesElsewhere.assign(std::next(NameFiles.begin()),
-                                   NameFiles.end());
-  }
   Into.Internal |= From.Internal;
   // TranslationUnit is that of a marker entity, which has internal linkage:
   // each translation unit's is its own, never merged. FilePath is the same

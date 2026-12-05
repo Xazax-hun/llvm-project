@@ -14,6 +14,7 @@
 #include "clang/Frontend/ASTUnit.h"
 #include "clang/Frontend/SSAFOptions.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
+#include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreReport.h"
 #include "clang/ScalableStaticAnalysis/Core/ASTEntityMapping.h"
 #include "clang/ScalableStaticAnalysis/Core/Model/EntityIdTable.h"
 #include "clang/ScalableStaticAnalysis/Core/Model/EntityName.h"
@@ -144,6 +145,15 @@ struct UnsafetyScoreExtractorTest : TestFixture {
     const auto &S =
         static_cast<const UnsafetyScoreEntitySummary &>(*It->second);
     return S.TranslationUnit ? &*S.TranslationUnit : nullptr;
+  }
+
+  /// \returns the name reports give the entity \p Id, decoded from its USR.
+  std::string readableNameOf(EntityId Id) {
+    for (const auto &[Name, EntityIdOfName] : getEntities(getIdTable(Summary)))
+      if (EntityIdOfName == Id)
+        return getReadableNameFromUSR(Name.getUSR());
+    ADD_FAILURE() << "no entity name";
+    return "";
   }
 
   const UnsafetyScoreEntitySummary *summaryOf(const NamedDecl *D) {
@@ -741,11 +751,10 @@ int use(int *p) { return shared(p) + hidden(p) + local(p) + tmpl(p) +
   for (const auto &[Id, S] :
        getData(Summary)[UnsafetyScoreEntitySummary::summaryName()]) {
     const auto &U = static_cast<const UnsafetyScoreEntitySummary &>(*S);
-    if ((U.ReadableName == "tmpl" || U.ReadableName == "Box::get") &&
-        U.Definition)
-      Visibilities.insert(U.ReadableName + "@" +
-                          std::to_string(U.Definition->Line) + " " +
-                          toString(U.Definition->Vis).str());
+    std::string Name = readableNameOf(Id);
+    if ((Name == "tmpl" || Name == "Box::get") && U.Definition)
+      Visibilities.insert(Name + "@" + std::to_string(U.Definition->Line) +
+                          " " + toString(U.Definition->Vis).str());
   }
   EXPECT_EQ(Visibilities, (std::multiset<std::string>{"Box::get@6 discardable",
                                                       "tmpl@3 discardable",
@@ -753,8 +762,8 @@ int use(int *p) { return shared(p) + hidden(p) + local(p) + tmpl(p) +
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ReadableNames) {
-  // Names without template arguments (even nested classes) or parameters,
-  // with the file of entities with internal linkage.
+  // Names, decoded from the USRs, without template arguments (even nested
+  // classes) or parameters; whether entities have internal linkage.
   extract(R"cpp(
 namespace WebCore {
 struct Outer { struct Inner { int x; }; };
@@ -779,9 +788,8 @@ extern "C" int cfun(int *p) { return *p; }
     const auto &U = static_cast<const UnsafetyScoreEntitySummary &>(*S);
     if (U.TranslationUnit || U.FilePath)
       continue;
-    std::string &Info = Names[U.ReadableName];
+    std::string &Info = Names[readableNameOf(Id)];
     Info = U.Internal ? "internal" : "external";
-    EXPECT_TRUE(U.NameFile) << U.ReadableName;
   }
   EXPECT_EQ(Names,
             (std::map<std::string, std::string>{
@@ -794,7 +802,8 @@ extern "C" int cfun(int *p) { return *p; }
                 {"WebCore::useAll", "external"},
                 {"WebCore::useStatic", "external"},
                 {"WebCore::useV", "external"},
-                {"WebCore::versioned", "external"},
+                // A USR does not say which namespaces are inline.
+                {"WebCore::v1::versioned", "external"},
                 {"WebCore::viaBox", "external"},
                 {"WebCore::withNested", "external"},
                 {"WebCore::(anonymous namespace)::helper", "internal"},
@@ -4441,7 +4450,6 @@ TEST(UnsafetyScoreSummaryMergeTest, CopiesInSeveralFilesKeepEveryCandidate) {
     auto Copy = [](EntityId File, unsigned Line) {
       UnsafetyScoreEntitySummary S;
       S.Files = {File};
-      S.NameFile = 0;
       S.Definition = FunctionDefinition();
       S.Definition->setLocation({0, Line, 5, 0});
       S.Definition->Annotations = {CheckedAnnotation()};
@@ -4458,9 +4466,6 @@ TEST(UnsafetyScoreSummaryMergeTest, CopiesInSeveralFilesKeepEveryCandidate) {
               (std::vector<EntityId>{std::min(X, Y), std::max(X, Y)}));
     unsigned XIndex = X < Y ? 0 : 1;
     std::map<unsigned, unsigned> LineOf{{XIndex, 1}, {1 - XIndex, 3}};
-    ASSERT_TRUE(AB.NameFile);
-    EXPECT_EQ(*AB.NameFile, 0u);
-    EXPECT_EQ(AB.NameFilesElsewhere, (std::vector<unsigned>{1}));
     EXPECT_EQ(AB.Definition->getLocation(),
               (DeclarationLocation{0, LineOf[0], 5, 0}));
     EXPECT_EQ(AB.Definition->Elsewhere,
@@ -5990,7 +5995,7 @@ int *use(WTF::RefPtr<int> r) { return r; }
        getData(Summary)[UnsafetyScoreEntitySummary::summaryName()]) {
     const auto &U = static_cast<const UnsafetyScoreEntitySummary &>(*S);
     if (!U.TranslationUnit && !U.FilePath)
-      Names[U.ReadableName] = U.Internal ? "internal" : "external";
+      Names[readableNameOf(Id)] = U.Internal ? "internal" : "external";
   }
   // A function of a type of the translation unit is local to it; the type
   // a conversion function converts to is not part of its name.

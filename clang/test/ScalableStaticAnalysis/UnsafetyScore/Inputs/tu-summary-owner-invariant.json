@@ -10,8 +10,6 @@
                 "@": 2
               }
             ],
-            "name": "Box",
-            "name_file": 0,
             "o": [],
             "owner_invariant": {
               "c": 23,
@@ -31,8 +29,6 @@
                 "@": 2
               }
             ],
-            "name": "Box::get",
-            "name_file": 0,
             "o": [
               {
                 "by": "owner-invariant",

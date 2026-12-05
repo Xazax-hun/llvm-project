@@ -125,7 +125,17 @@ An allowlist entry matches a charge if it matches every owner of the charge,
 or the callee of a call or fallback (the function the call names). Matching
 the callee covers all of the charge, including what the callee forwards its
 parameters to: allowlisting a wrapper also trusts what it passes on.
-Entities with internal linkage need `file`.
+Entities with internal linkage need `file`, which an entity matches by the
+file of its definition (a function or class without a definition in the
+link unit has no file).
+
+The names are decoded from the USRs of the entities (summaries do not
+record them): their enclosing namespaces, classes and functions and their
+own name, without template arguments, parameters or `std::__1`. A USR does
+not say which namespaces are inline, so other inline namespaces stay in the
+name (`ns::v1::f`), and where a template is specialized with a member class
+of another specialization or with a lambda, the name may have an extra
+scope.
 
 An expectations file lists one path per line under its `prefix`; `#` starts a
 comment. Set `optional: true` on an expectations file that a configuration
@@ -209,6 +219,9 @@ mechanisms, kinds) and rare keys keep their names:
 | `c` | column | `n` | ordinal | `es` | escape |
 | `e` | expansion | `cnt` | count | `in` | into |
 | `ne` | noescape | `nn` | nonnull_result | | |
+
+A summary does not name its entity: the id table of the summary file has
+its USR, from which reports decode the name.
 
 The whole-program result (`wpa.json`) uses the same short keys for
 locations, `f`, `p`, `k`, `fw`, `lt`, `es` and `in`. The format is

@@ -16,8 +16,6 @@
                 "@": 2
               }
             ],
-            "name": "Box::get",
-            "name_file": 0,
             "o": [
               {
                 "by": "owner-invariant",

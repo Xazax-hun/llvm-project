@@ -71,10 +71,10 @@ int use() { return g(unknown(), unknown()); }
 // SAME-NEXT:       "lifetime": 1
 // SAME-NEXT:     }
 // SAME-NEXT:   ],
-// The names the summaries give.
+// The entities the charges refer to, which reports name from their USRs.
 // SAME:        "entities": [
-// HELPER:        "name": "deref"
-// INLINE:        "name": "f"
+// SAME-NEXT:     {
+// SAME-NEXT:       "fi": 0,
 // The roots the translation units trusted as system code, and how many
 // did: the compiler's builtin headers.
 // HELPER:      "system_roots": [
@@ -225,11 +225,10 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // static function is dead: nothing refers to its line.
 // LU:        "counts": [
 // LU:          "lifetime": [[#]]
-// The method the virtual call is charged is named.
+// The method the virtual call is charged is listed.
 // LU:        "entities": [
 // LU:            "@": [[DERIVED]]
-// LU-NEXT:     },
-// LU-NEXT:     "name": "Derived::get"
+// LU-NEXT:     }
 // LU:        "files": [
 // LU-NEXT:     "{{.*}}shared.h",
 // LU-NEXT:     "{{.*}}tu1.cpp",

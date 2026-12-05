@@ -19,6 +19,7 @@
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreAnalysis.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreHeatMap.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreReport.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityName.h"
 #include "clang/ScalableStaticAnalysis/Core/Serialization/SerializationFormat.h"
 #include "clang/ScalableStaticAnalysis/Core/WholeProgramAnalysis/WPASuite.h"
 #include "clang/ScalableStaticAnalysis/SSAFForceLinker.h" // IWYU pragma: keep
@@ -31,6 +32,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/WithColor.h"
 #include "llvm/Support/raw_ostream.h"
+#include <map>
 #include <string>
 
 using namespace llvm;
@@ -142,9 +144,25 @@ int main(int argc, const char **argv) {
   if (!Result)
     fail(Result.takeError());
 
+  // Summaries do not name their entities: the names are decoded from their
+  // USRs.
+  UnsafetyScoreResult Named = *Result;
+  std::map<EntityId, std::string> USRs;
+  for (const ChargedEntity &E : Named.Entities)
+    if (E.Name.empty())
+      USRs.try_emplace(E.Id);
+  Suite->getIdTable().forEach([&](const EntityName &Name, EntityId Id) {
+    if (auto It = USRs.find(Id); It != USRs.end())
+      It->second = Name.getUSR().str();
+  });
+  nameEntitiesFromUSRs(Named, [&](EntityId Id) -> StringRef {
+    auto It = USRs.find(Id);
+    return It != USRs.end() ? StringRef(It->second) : StringRef();
+  });
+
   UnsafetyScoreHeatMap HeatMap;
   Expected<UnsafetyScoreReport> Report = computeUnsafetyScoreReport(
-      *Result, Config, Top, HeatMapDir.empty() ? nullptr : &HeatMap);
+      Named, Config, Top, HeatMapDir.empty() ? nullptr : &HeatMap);
   if (!Report)
     fail(Report.takeError());
   Report->LinkUnit = LinkUnitName.empty() ? sys::path::stem(InputPath).str()
