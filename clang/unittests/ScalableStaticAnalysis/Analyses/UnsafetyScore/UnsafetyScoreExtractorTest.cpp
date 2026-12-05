@@ -4021,14 +4021,13 @@ void forwardedArg(Node *n) { callee(n); }
 void plainArg(Plain *p) { plain(p); }
 )cpp");
   // The CallArgs checker protects arguments as it protects the object of a
-  // member call, a parameter included (the callers protect it).
+  // member call, a parameter included (the callers protect it). The calls
+  // of `get`, which carries nothing, are not recorded.
   EXPECT_THAT(callsOf("protectedArg"),
               ElementsAre("constructor:RefPtr<Node>::RefPtr@45:23 this:own",
-                          "direct:callee@46:3 0:if:webkit-ref-counted",
-                          "direct:RefPtr<Node>::get@46:15"));
+                          "direct:callee@46:3 0:if:webkit-ref-counted"));
   EXPECT_THAT(callsOf("temporaryArg"),
               ElementsAre("direct:callee@48:23 0:if:webkit-ref-counted",
-                          "direct:RefPtr<Node>::get@48:54",
                           "constructor:RefPtr<Node>::RefPtr@48:30 this:own"));
   // If the checker would report it, it is in an excluded file.
   EXPECT_THAT(callsOf("reportedArg"),
@@ -5680,14 +5679,47 @@ void calls(int *q, O &o, O *po) {
   // annotation decides, trusted unchecked: the call is only charged if no
   // definition is in the link unit), the address of a global (alive and
   // outliving anything), the object of a member function (only its escape).
-  // Nothing for a callee defined here, nor for a system one, nor for null.
+  // Nothing for a callee defined here (whose call, carrying nothing, is not
+  // even recorded), nor for a system one, nor for null.
   EXPECT_THAT(unresolvedOf("calls"),
               ElementsAre("declared:0=pointer", "declared:1=reference",
                           "declared:2=pointer,noescape",
                           "declared:0=pointer,live:static,static",
                           "declared:1=reference", "O::m:0=pointer",
                           "O::m:this=reference", "O::v:this=reference"));
-  EXPECT_THAT(callsOf("calls"), testing::Contains("direct:defined@14:3"));
+  EXPECT_THAT(callsOf("calls"),
+              testing::Not(Contains(testing::StartsWith("direct:defined"))));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, CallsThatCarryNothingAreDropped) {
+  extract(R"cpp(
+void declared(int *);
+int exports(int *p) { return *p; }
+int forwardsExport(int *p) { return exports(p); }
+void nothing(int *p) {}
+void forwardsNothing(int *p) { nothing(p); }
+void cycleB(int *p);
+void cycleA(int *p) { cycleB(p); }
+void cycleB(int *p) { cycleA(p); }
+void forwardsDeclared(int *p) { declared(p); }
+void caller(int *q) {
+  exports(q);
+  forwardsExport(q);
+  nothing(q);
+  forwardsNothing(q);
+  cycleA(q);
+  forwardsDeclared(q);
+}
+)cpp");
+  // A call of a function defined here is dropped unless the callee exports
+  // something, or forwards a parameter to a call that carries something
+  // (one of a callee not defined here among them), transitively.
+  EXPECT_THAT(callsOf("caller"),
+              ElementsAre("direct:exports@12:3 0:forwards=0",
+                          "direct:forwardsExport@13:3 0:forwards=0",
+                          "direct:forwardsDeclared@17:3 0:forwards=0"));
+  EXPECT_THAT(callsOf("forwardsNothing"), IsEmpty());
+  EXPECT_THAT(callsOf("cycleA"), IsEmpty());
 }
 
 TEST_F(UnsafetyScoreExtractorTest, OneEscapePerStore) {
