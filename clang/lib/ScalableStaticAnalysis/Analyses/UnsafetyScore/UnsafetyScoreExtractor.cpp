@@ -4505,6 +4505,75 @@ private:
       CallOrdinals;
 };
 
+/// Drops the calls of the functions the translation unit defines (not
+/// virtual ones) that carry nothing: that export no obligation and forward
+/// no parameter to a call that carries something, transitively. Such a call
+/// is charged nothing and forwards nothing, and the definition is the same
+/// in every translation unit. (A function that only such calls reach is
+/// found dead rather than called, which charges it nothing either.)
+/// \p Summaries are those of the translation unit, by entity;
+/// \p IsEmptyDefinition tells the functions it defines whose summary is
+/// empty, and so not added.
+void dropCallsCarryingNothing(
+    llvm::ArrayRef<std::pair<EntityId, UnsafetyScoreEntitySummary *>> Summaries,
+    llvm::function_ref<bool(EntityId)> IsEmptyDefinition) {
+  llvm::DenseMap<EntityId, unsigned> IndexOf;
+  for (auto [I, Entry] : llvm::enumerate(Summaries))
+    IndexOf.try_emplace(Entry.first, I);
+  // The summary of the callee of a call that may carry nothing; past the
+  // last for a function with an empty summary.
+  unsigned Empty = Summaries.size();
+  auto CalleeOf = [&](const CallSite &C) -> std::optional<unsigned> {
+    if (C.Kind == CallKind::Virtual || C.Kind == CallKind::Indirect ||
+        !C.Callee || C.NonNullResult ||
+        llvm::any_of(C.Arguments,
+                     [](const CallArgument &A) { return A.IfUnknown; }))
+      return std::nullopt;
+    auto It = IndexOf.find(*C.Callee);
+    if (It == IndexOf.end())
+      return IsEmptyDefinition(*C.Callee) ? std::optional<unsigned>(Empty)
+                                          : std::nullopt;
+    const std::optional<FunctionDefinition> &D =
+        Summaries[It->second].second->Definition;
+    return D && !D->Virtual ? std::optional<unsigned>(It->second)
+                            : std::nullopt;
+  };
+  std::vector<bool> Carries(Summaries.size() + 1);
+  std::vector<llvm::SmallVector<unsigned, 2>> ForwardingCallers(
+      Summaries.size() + 1);
+  llvm::SmallVector<unsigned, 16> Worklist;
+  for (auto [I, Entry] : llvm::enumerate(Summaries)) {
+    const UnsafetyScoreEntitySummary &S = *Entry.second;
+    bool Carry = llvm::any_of(S.Obligations, [](const Obligation &O) {
+      return O.By == Mechanism::Exported;
+    });
+    for (const CallSite &C : S.Calls) {
+      if (llvm::none_of(C.Arguments,
+                        [](const CallArgument &A) { return A.Forwards; }))
+        continue;
+      if (std::optional<unsigned> Callee = CalleeOf(C))
+        ForwardingCallers[*Callee].push_back(I);
+      else
+        Carry = true;
+    }
+    if (Carry) {
+      Carries[I] = true;
+      Worklist.push_back(I);
+    }
+  }
+  while (!Worklist.empty())
+    for (unsigned Caller : ForwardingCallers[Worklist.pop_back_val()])
+      if (!Carries[Caller]) {
+        Carries[Caller] = true;
+        Worklist.push_back(Caller);
+      }
+  for (auto [Id, S] : Summaries)
+    llvm::erase_if(S->Calls, [&](const CallSite &C) {
+      std::optional<unsigned> Callee = CalleeOf(C);
+      return Callee && !Carries[*Callee];
+    });
+}
+
 class UnsafetyScoreExtractor final : public TUSummaryExtractor {
 public:
   using TUSummaryExtractor::TUSummaryExtractor;
@@ -4544,12 +4613,22 @@ private:
                      /*ExtractFromSystemHeaders=*/false,
                      [&](const Decl *D) { return Roots.isSystem(D); });
     std::set<EntityName> Claimed;
+    std::vector<std::pair<EntityId, UnsafetyScoreEntitySummary *>> Extracted;
+    // The canonical declaration of each entity the summaries refer to, and
+    // the functions defined here whose summary is empty.
+    llvm::DenseMap<EntityId, const Decl *> EntityDecls;
+    llvm::DenseSet<const Decl *> EmptyDefinitions;
+    auto AddEntity = [&](const NamedDecl *D) {
+      std::optional<EntityId> Id = addEntity(D);
+      if (Id)
+        EntityDecls.try_emplace(*Id, D->getCanonicalDecl());
+      return Id;
+    };
     for (const auto &[Canonical, Decls] : Contributors) {
       // Templates are skipped, but their instantiations are handled.
       if (Decls[0]->isTemplated())
         continue;
       auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
-      auto AddEntity = [this](const NamedDecl *D) { return addEntity(D); };
       ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers, Lifetimes,
                                     SaferCpp, System, Holders, AddEntity,
                                     *Summary);
@@ -4568,8 +4647,11 @@ private:
           !(Summary->Definition &&
             Summary->Definition->Vis == FunctionVisibility::External && FD &&
             (mayExport(FD) || FD->isVariadic() ||
-             FD->getReturnType()->isObjectPointerType())))
+             FD->getReturnType()->isObjectPointerType()))) {
+        if (Summary->Definition)
+          EmptyDefinitions.insert(Canonical);
         continue;
+      }
       std::optional<EntityName> Name = getEntityName(Decls[0]);
       if (!Name) {
         logWarningFromError(makeEntityNameErr(Ctx, Decls[0]));
@@ -4585,9 +4667,16 @@ private:
       if (std::optional<EntityId> Id = addEntity(Decls[0])) {
         for (const std::string &Path : Collector.getFiles())
           Summary->Files.push_back(addFileEntity(Path));
-        SummaryBuilder.addSummary(*Id, std::move(Summary));
+        auto *Stored = static_cast<UnsafetyScoreEntitySummary *>(
+            SummaryBuilder.addSummary(*Id, std::move(Summary)).first);
+        Extracted.emplace_back(*Id, Stored);
       }
     }
+    // A summary this leaves empty is still kept, naming its entity.
+    dropCallsCarryingNothing(Extracted, [&](EntityId Id) {
+      auto It = EntityDecls.find(Id);
+      return It != EntityDecls.end() && EmptyDefinitions.contains(It->second);
+    });
     // What the translation unit records once, even if it has no contributor
     // (all its code may be system code).
     auto Marker = std::make_unique<UnsafetyScoreEntitySummary>();

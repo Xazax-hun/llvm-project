@@ -1151,7 +1151,10 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// reference, a class or union, or an integer or enumeration as wide as a
   /// pointer),
   /// is a method or constructor (about the object, ImplicitObjectParam), or
-  /// is the call operator of a lambda.
+  /// is the call operator of a lambda. Not those of a function the
+  /// translation unit defines (not virtual) that carries nothing: that
+  /// exports no obligation and forwards no parameter to a call that does,
+  /// transitively.
   std::vector<CallSite> Calls;
 
   /// The functions that may export obligations and that may be called where
