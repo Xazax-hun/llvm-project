@@ -55,13 +55,9 @@ int use() { return g(unknown(), unknown()); }
 // HELPER-NEXT:   "file": 0,
 // HELPER-NEXT:   "line": 4,
 // SAME-NEXT:     "origin": "call",
-// g exports nothing itself: what its calls are charged comes from deref,
-// which a report trusting g does not trust.
-// HELPER-NEXT:   "own": [[#]],
 // SAME-NEXT:     "owners": [[#]],
-// SAME-NEXT:     "param": 0,
-// SAME-NEXT:     "sources": [[#]]
-// HELPER-NEXT:   "through": [[#]]
+// SAME-NEXT:     "param": 0
+// SAME-NEXT:   },
 // SAME:          "callee": {
 // SAME:          "column": 20,
 // SAME-NEXT:     "counts": [[ROW]],
@@ -72,7 +68,6 @@ int use() { return g(unknown(), unknown()); }
 // charged, a report may count.
 // SAME:          "origin": "api-fallback",
 // SAME:        "counts": [
-// HELPER-NEXT:   {},
 // SAME-NEXT:     {
 // SAME-NEXT:       "lifetime": 1
 // SAME-NEXT:     }
@@ -81,30 +76,9 @@ int use() { return g(unknown(), unknown()); }
 // SAME:        "entities": [
 // HELPER:        "name": "deref"
 // INLINE:        "name": "f"
-// Where what the calls are charged comes from: the dereference of p in f,
-// or that in deref, for both calls of g.
-// SAME:        "sources": [
-// SAME-NEXT:     [
-// SAME-NEXT:       {
-// INLINE-NEXT:       "column": 32,
-// HELPER-NEXT:       "column": 28,
-// SAME-NEXT:         "count": 1,
-// SAME-NEXT:         "file": 0,
-// SAME-NEXT:         "function": {
-// SAME-NEXT:           "@": [[#]]
-// SAME-NEXT:         },
-// SAME-NEXT:         "line": 2,
-// SAME-NEXT:         "slot": "lifetime"
-// SAME-NEXT:       }
-// INLINE-NEXT:   ],
-// INLINE-NEXT:   [
-// INLINE-NEXT:     {
-// INLINE-NEXT:       "column": 37,
-// HELPER-NEXT:   ]{{$}}
-// HELPER-NEXT: ],
 // The roots the translation units trusted as system code, and how many
 // did: the compiler's builtin headers.
-// HELPER-NEXT: "system_roots": [
+// HELPER:      "system_roots": [
 // HELPER-NEXT:   {
 // HELPER-NEXT:     "roots": [
 // HELPER-NEXT:       {
@@ -202,11 +176,9 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "file": 2,
 // LU-NEXT:     "line": 4,
 // LU-NEXT:     "origin": "call",
-// LU-NEXT:     "own": [[#]],
 // LU-NEXT:     "owners": [[#]],
-// LU-NEXT:     "param": 0,
-// LU-NEXT:     "sources": [[#]],
-// LU-NEXT:     "through": [[#]]
+// LU-NEXT:     "param": 0
+// LU-NEXT:   },
 
 // The virtual call is charged what the worst method of the family of
 // Base::get exports, Derived::get's dereference, and records that method.
@@ -218,11 +190,9 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "override": {
 // LU-NEXT:       "@": [[DERIVED:[0-9]+]]
 // LU-NEXT:     },
-// LU-NEXT:     "own": [[#]],
 // LU-NEXT:     "owners": [[#]],
-// LU-NEXT:     "param": 0,
-// LU-NEXT:     "sources": [[#]],
-// LU-NEXT:     "through": [[#]]
+// LU-NEXT:     "param": 0
+// LU-NEXT:   },
 
 // The indirect call; what its callee may do with the pointer it passes
 // (dereference, index or store it) is charged to the caller, at the argument.
@@ -261,16 +231,6 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "{{.*}}tu3.cpp"
 // LU-NEXT:   ]
 // LU-NOT:    "line": 9,
-// What the call of twice is charged comes from the dereference in deref
-// (shared.h:3), once per call of deref in twice.
-// LU:        "sources": [
-// LU:          "count": 2,
-// LU-NEXT:     "file": 0,
-// LU-NEXT:     "function": {
-// LU-NEXT:       "@": [[#]]
-// LU-NEXT:     },
-// LU-NEXT:     "line": 3,
-// LU-NEXT:     "slot": "lifetime"
 
 // The same inline function compiled with a check that stops the program in
 // one translation unit only: whatever the link order, the copy without the

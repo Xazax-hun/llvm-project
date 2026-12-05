@@ -93,12 +93,9 @@
 //  4. An unsafe part is "allowlisted" by the first entry that
 //     lists its category and matches
 //      - every owner of the charge (its code is in trusted functions), or
-//      - for a call or a fallback, its callee: the part the callee exports
-//        itself (ChargePart::Own), and the rest only if the entry also
-//        matches every function it comes from or passes through
-//        (ChargedObligation::Through; never if there are too many to list).
-//        Trusting a callee does not trust an untrusted function it
-//        forwards its parameter to.
+//      - for a call or a fallback, its callee (the function the call names):
+//        all of it, what the callee forwards its parameters to included.
+//        Trusting a wrapper trusts what it passes on.
 //  5. An unsafe part costs the weight of its category per
 //     obligation; discharged, trapped, allowlisted and not counted parts cost
 //     nothing (their weight is reported as credit). An indirect call costs
@@ -106,7 +103,7 @@
 //     charged as Lifetime, Bounds and Escape obligations.
 //
 // What costs can also be laid out by line, file and function, where it is
-// charged and where it comes from: the heat map (UnsafetyScoreHeatMap.h).
+// charged: the heat map (UnsafetyScoreHeatMap.h).
 //
 // Owner invariants: what owner classes discharge (Mechanism::
 // OwnerInvariant) is trusted as an annotation is, so the report lists, for

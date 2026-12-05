@@ -1,6 +1,5 @@
 // The heat map of the report (--heatmap): where the penalty is charged
-// ("paid"), and where the obligations it stands for are ("comes-from"), as
-// LCOV tracefiles, SARIF and a treemap.
+// ("paid"), as an LCOV tracefile, SARIF and a treemap.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -20,9 +19,9 @@
 // TEXT: Unsafety score: 13.100 points
 
 // The call of twice in use (use.cpp:3) is charged two Lifetime obligations
-// (2 points each): each comes from the dereference in deref (util.h:1), once
-// per call of deref in twice. The obligations of the bodies are where they
-// are in both views: the two expansions of LOAD on line 4 add up, and the
+// (2 points each), at the call: each comes from the dereference in deref
+// (util.h:1), once per call of deref in twice. The obligations of the bodies
+// are where they are: the two expansions of LOAD on line 4 add up, and the
 // indirect call costs 0.100 points on line 5. Hits are points, rounded up.
 // Nothing of the excluded file is shown, nor what is not counted (the
 // exported API is closed: no fallback costs, including that of what the
@@ -43,24 +42,10 @@
 // PAID-NEXT: LH:2
 // PAID-NEXT: end_of_record
 // PAID-NOT:  ThirdParty
-// RUN: FileCheck %s --check-prefix=FROM --input-file=%t/heat/comes-from.info
-// FROM:      TN:comes_from
-// FROM-NEXT: SF:WebCore/use.cpp
-// FROM-NEXT: DA:4,7
-// FROM-NEXT: DA:5,1
-// FROM-NEXT: LF:2
-// FROM-NEXT: LH:2
-// FROM-NEXT: end_of_record
-// FROM-NEXT: SF:WebCore/util.h
-// FROM-NEXT: DA:1,5
-// FROM-NEXT: DA:2,1
-// FROM-NEXT: LF:2
-// FROM-NEXT: LH:2
-// FROM-NEXT: end_of_record
-// FROM-NOT:  ThirdParty
+// RUN: not ls %t/heat/comes-from.info
 
-// In SARIF, a run per view, a result per line, its rule the category that
-// costs the most there, its level by penalty.
+// In SARIF, one run, a result per line, its rule the category that costs
+// the most there, its level by penalty.
 // RUN: FileCheck %s --check-prefix=SARIF --input-file=%t/heat/heatmap.sarif
 // SARIF:      "$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/cos02/schemas/sarif-schema-2.1.0.json",
 // SARIF:      "id": "unsafety-heatmap/paid/"
@@ -76,8 +61,7 @@
 // SARIF:      "counts": {
 // SARIF-NEXT:   "lifetime": 2
 // SARIF-NEXT: },
-// SARIF-NEXT: "penalty": "4000",
-// SARIF-NEXT: "view": "paid"
+// SARIF-NEXT: "penalty": "4000"
 // SARIF:      "ruleId": "unsafety/lifetime",
 // SARIF-NEXT: "ruleIndex": 1
 // SARIF:      "text": "7.000 points of unsafety charged here: null x2, lifetime x2, overflow x1"
@@ -87,24 +71,14 @@
 // SARIF-NEXT: "ruleIndex": 11
 // SARIF:      "name": "clang-ssaf-unsafety-report",
 // SARIF:      "id": "unsafety/null",
-// SARIF:      "id": "unsafety-heatmap/comes-from/"
-// SARIF:        "uri": "WebCore/util.h",
-// SARIF:        "startLine": 1
-// SARIF:      "text": "5.000 points of unsafety coming from here: null x1, lifetime x2"
+// SARIF-NOT:  "unsafety-heatmap/comes-from/"
 // SARIF:      "version": "2.1.0"
 
 // The treemap: directories, files and functions (children first, as keys are
-// sorted), both views, which add up to the score. In the comes-from view,
-// what use pays is deref's.
+// sorted), which add up to the score.
 // RUN: FileCheck %s --check-prefix=TREE --input-file=%t/heat/treemap.json
-// TREE:      "excluded_sources": 0,
 // TREE:      "root": {
-// TREE:          "counts": {},
-// TREE-NEXT:     "penalty": 0,
-// TREE-NEXT:     "unsafe": 0
-// TREE-NEXT:   },
-// TREE-NEXT:   "kind": "function",
-// TREE-NEXT:   "name": "use",
+// TREE:          "name": "use",
 // TREE-NEXT:   "paid": {
 // TREE-NEXT:     "counts": {
 // TREE-NEXT:       "lifetime": 2
@@ -115,45 +89,27 @@
 // TREE-NEXT:   "path": "WebCore/use.cpp"
 // TREE:        "kind": "file",
 // TREE-NEXT:   "name": "use.cpp",
-// TREE:        "comes-from": {
-// TREE-NEXT:     "counts": {
-// TREE-NEXT:       "lifetime": 2,
-// TREE-NEXT:       "null": 1
-// TREE-NEXT:     },
-// TREE-NEXT:     "penalty": 5000,
-// TREE-NEXT:     "unsafe": 3
-// TREE-NEXT:   },
-// TREE-NEXT:   "kind": "function",
-// TREE-NEXT:   "name": "deref",
 // TREE:        "kind": "file",
 // TREE-NEXT:   "name": "util.h",
 // TREE:        "kind": "directory",
 // TREE-NEXT:   "name": "WebCore",
-// TREE:          "penalty": 13100,
 // TREE:          "penalty": 13100,
 // TREE:        "kind": "directory",
 // TREE-NEXT:   "name": "",
 // TREE:          "penalty": 13100,
 // TREE:        "path": ""
 // TREE-NEXT: },
-// TREE-NEXT: "unattributed": 0,
 // TREE-NEXT: "unit": "millipoints",
 // TREE-NEXT: "version": 1
 
 // With the exported API open, the fallbacks of deref (util.h:1) and of
-// twice (util.h:2) cost, for unknown callers: in the comes-from view, both
-// come from the dereference in deref.
+// twice (util.h:2) cost, for unknown callers.
 // RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config-open.yaml \
 // RUN:   -o %t/open.json --heatmap=%t/open
 // RUN: FileCheck %s --check-prefix=OPEN-PAID --input-file=%t/open/paid.info
 // OPEN-PAID:      SF:WebCore/util.h
 // OPEN-PAID-NEXT: DA:1,3
 // OPEN-PAID-NEXT: DA:2,5
-// RUN: FileCheck %s --check-prefix=OPEN-FROM \
-// RUN:   --input-file=%t/open/comes-from.info
-// OPEN-FROM:      SF:WebCore/util.h
-// OPEN-FROM-NEXT: DA:1,11
-// OPEN-FROM-NEXT: DA:2,1
 
 // The output is the same twice.
 // RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \

@@ -1,8 +1,7 @@
 // A virtual call is charged what the worst method of the override family
 // exports, by count of obligations, as if only that one were inlined; the
-// charge records it ("override") and the heat map traces the charge to it.
-// Ties go to the method defined first by path, line and column, whatever
-// the link order.
+// charge records it ("override"). Ties go to the method defined first by
+// path, line and column, whatever the link order.
 
 // DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t/src \
 // DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
@@ -34,35 +33,21 @@
 // RUN: %{link}
 // RUN: diff %t/forward.txt %t/backward.txt
 // RUN: diff %t/forward.heat/paid.info %t/backward.heat/paid.info
-// RUN: diff %t/forward.heat/comes-from.info %t/backward.heat/comes-from.info
 // RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/forward.txt
 // RUN: FileCheck %s --check-prefix=PAID \
 // RUN:   --input-file=%t/forward.heat/paid.info
-// RUN: FileCheck %s --check-prefix=FROM \
-// RUN:   --input-file=%t/forward.heat/comes-from.info
 // RUN: FileCheck %s --check-prefix=WPA --input-file=%t/forward.wpa.json
 
 // The call of area is charged Circle::area's two Lifetime and two Bounds
 // obligations, not those of every method (one more Lifetime obligation, of
-// Square::area); the call of same one Lifetime obligation, not three.
+// Square::area); the call of same one Lifetime obligation, not three (all
+// the methods of same tie).
 // TEXT:      Unsafety score: 11.000 points
 // TEXT:      by origin:
 // TEXT:        call 5.000 (5 obligations)
 // PAID:      SF:use.cpp
 // PAID-NEXT: DA:2,4
 // PAID-NEXT: DA:3,1
-
-// All the methods of same tie: the call is charged that of circle.cpp, the
-// first by path, whose dereference has the call's Lifetime obligation on top
-// of its own Null obligation; the others only their own.
-// FROM:      SF:circle.cpp
-// FROM-NEXT: DA:2,6
-// FROM-NEXT: DA:3,2
-// FROM:      SF:shape.cpp
-// FROM-NEXT: DA:3,1
-// FROM:      SF:square.cpp
-// FROM-NEXT: DA:2,1
-// FROM-NEXT: DA:3,1
 
 // Both calls record their method.
 // WPA-COUNT-2: "override":

@@ -1408,8 +1408,6 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 //    "owners": [[<entity id>], [<entity id>, <entity id>]],
 //    "entities": [{"id": <entity id>, "name": "WTF::RefPtr::get",
 //                  "file": 0, "internal": true}],
-//    "sources": [[{"file": 0, "line": 9, "column": 3, "slot": "lifetime",
-//                  "function": <entity id>, "count": 2}]],
 //    "charges": [
 //      {"category": "null", "file": 0, "line": 3, "column": 5,
 //       "by": "known-non-null", "owners": 0},
@@ -1417,10 +1415,9 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 //       "callee": <entity id>, "param": 0, "counts": 0,
 //       "lifetime": "lifetime-safety", "if": {...},
 //       "escape": "static-storage", "forwards": 1, "override": <entity id>,
-//       "owners": 1, "sources": 0},
+//       "owners": 1},
 //      {"origin": "body-fallback", "file": 0, "line": 1, "column": 5,
-//       "callee": <entity id>, "param": 0, "counts": 0, "own": 1,
-//       "through": 1},
+//       "callee": <entity id>, "param": 0, "counts": 0},
 //      {"origin": "indirect-call", "file": 0, "line": 6, "column": 3,
 //       "owners": 2}]}
 //
@@ -1437,14 +1434,8 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // represent exactly everywhere. A call has what its argument knows as an
 // argument of a summary does, and, for a virtual call charged one method of
 // the family, that method as "override" (one of "entities"). The charges in
-// code have the index of the set
-// of their owners in "owners"; the calls and fallbacks the row of what their
-// callee exports itself as "own" (when not all of "counts"), and the set of
-// the functions the rest comes from as "through" in "owners", or
-// "through_truncated": true, and the index of the set of their sources in
-// "sources", if known: each source is located as an obligation, with the
-// name of its slot, the function exporting it (one of "entities") and its
-// count (as in "counts"). "entities" names the entities with a summary
+// code have the index of the set of their owners in "owners". "entities"
+// names the entities with a summary
 // that the charges refer to, sorted by id ("file" and "internal" omitted when
 // unknown and false; an owner class that charges trust has where it is
 // defined as "owner_invariant", and a declaration they trust unchecked where
@@ -1458,9 +1449,9 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // (UnsafetyScoreResult::Annotations, omitted when none) lists each as a
 // definition of a summary does, with the function it annotates (one of
 // "entities") as "function", sorted by function, kind and parameter. Old
-// results without "owners", "entities", "sources", "system_roots" or
+// results without "owners", "entities", "system_roots" or
 // "annotations" are read as having none. Keys with their default value are
-// omitted. The rows, the sets of owners and the sets of sources are sorted and
+// omitted. The rows and the sets of owners are sorted and
 // unique, and the charges sorted by key and unique.
 
 static void serializeLocation(Object &Obj, const ChargeLocation &L) {
@@ -1527,14 +1518,6 @@ static Object serializeResult(const UnsafetyScoreResult &R,
       if (C.Param)
         Obj["param"] = *C.Param;
       Obj["counts"] = C.Counts;
-      if (C.Own)
-        Obj["own"] = *C.Own;
-      if (C.Through)
-        Obj["through"] = *C.Through;
-      if (C.ThroughTruncated)
-        Obj["through_truncated"] = true;
-      if (C.Sources)
-        Obj["sources"] = *C.Sources;
       break;
     case ChargeOrigin::IndirectCall:
       break;
@@ -1573,23 +1556,11 @@ static Object serializeResult(const UnsafetyScoreResult &R,
     }
     Entities.push_back(std::move(Obj));
   }
-  Array Sources;
-  for (const std::vector<ChargeSource> &Set : R.Sources) {
-    Array Items;
-    for (const ChargeSource &S : Set) {
-      Object Obj;
-      serializeLocation(Obj, S.At);
-      Obj["slot"] = ExportCounts::getName(S.Slot);
-      Obj["function"] = ToJSON(S.Function);
-      Obj["count"] = serializeCount(S.Count);
-      Items.push_back(std::move(Obj));
-    }
-    Sources.push_back(std::move(Items));
-  }
-  Object Result{
-      {"files", std::move(Files)},     {"counts", std::move(Counts)},
-      {"owners", std::move(Owners)},   {"entities", std::move(Entities)},
-      {"sources", std::move(Sources)}, {"charges", std::move(Charges)}};
+  Object Result{{"files", std::move(Files)},
+                {"counts", std::move(Counts)},
+                {"owners", std::move(Owners)},
+                {"entities", std::move(Entities)},
+                {"charges", std::move(Charges)}};
   if (!R.SystemRoots.empty()) {
     Array Sets;
     for (const SystemRootSet &S : R.SystemRoots)
@@ -1644,8 +1615,7 @@ static llvm::Expected<ExportCounts> readCounts(const llvm::json::Value &V) {
   return Row;
 }
 
-/// Reads the location of a charge or of a source, written by
-/// serializeLocation.
+/// Reads the location of a charge, written by serializeLocation.
 static llvm::Error readLocation(const Object &Obj, size_t NumFiles,
                                 ChargeLocation &At) {
   for (auto [Field, Key] :
@@ -1668,45 +1638,9 @@ static llvm::Error readLocation(const Object &Obj, size_t NumFiles,
   return llvm::Error::success();
 }
 
-static llvm::Expected<ChargeSource>
-readSource(const llvm::json::Value &V, size_t NumFiles,
-           JSONFormat::EntityIdFromJSONFn FromJSON) {
-  const Object *Obj = V.getAsObject();
-  if (!Obj)
-    return makeSawButExpectedError(V, "an object");
-  for (const auto &[Key, Value] : *Obj)
-    if (!llvm::is_contained({"file", "line", "column", "expansion", "ordinal",
-                             "slot", "function", "count"},
-                            llvm::StringRef(Key)))
-      return makeSawButExpectedError(*Obj, "no key '%s' in a source",
-                                     Key.str().c_str());
-  ChargeLocation At;
-  if (llvm::Error Err = readLocation(*Obj, NumFiles, At))
-    return std::move(Err);
-  std::optional<llvm::StringRef> SlotName = Obj->getString("slot");
-  std::optional<ExportCounts::Slot> Slot =
-      SlotName ? slotFromName(*SlotName) : std::nullopt;
-  if (!Slot)
-    return makeSawButExpectedError(*Obj, "an export slot at key 'slot'");
-  const Object *Function = Obj->getObject("function");
-  if (!Function)
-    return makeSawButExpectedError(*Obj, "an entity id at key 'function'");
-  llvm::Expected<EntityId> Id = FromJSON(*Function);
-  if (!Id)
-    return Id.takeError();
-  const llvm::json::Value *Count = Obj->get("count");
-  if (!Count)
-    return makeSawButExpectedError(*Obj, "a count at key 'count'");
-  llvm::Expected<uint64_t> N = readCount(*Count);
-  if (!N)
-    return N.takeError();
-  return ChargeSource{At, *Slot, *Id, *N};
-}
-
 static llvm::Expected<ChargedObligation>
 readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
-           size_t NumOwners, size_t NumSources,
-           JSONFormat::EntityIdFromJSONFn FromJSON) {
+           size_t NumOwners, JSONFormat::EntityIdFromJSONFn FromJSON) {
   const Object *Obj = V.getAsObject();
   if (!Obj)
     return makeSawButExpectedError(V, "an object");
@@ -1794,8 +1728,7 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
   }
   case ChargeOrigin::BodyFallback:
   case ChargeOrigin::ApiFallback: {
-    Allowed.append(
-        {"param", "counts", "own", "through", "through_truncated", "sources"});
+    Allowed.append({"param", "counts"});
     if (llvm::Error Err = readOptionalUnsigned(*Obj, "param", C.Param))
       return std::move(Err);
     llvm::Expected<unsigned> Row = readUnsigned(*Obj, "counts");
@@ -1805,27 +1738,6 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
       return makeSawButExpectedError(*Obj->get("counts"),
                                      "a row of counts less than %zu", NumRows);
     C.Counts = *Row;
-    if (llvm::Error Err = readOptionalUnsigned(*Obj, "own", C.Own))
-      return std::move(Err);
-    if (C.Own && *C.Own >= NumRows)
-      return makeSawButExpectedError(*Obj->get("own"),
-                                     "a row of counts less than %zu", NumRows);
-    if (llvm::Error Err = readOptionalUnsigned(*Obj, "through", C.Through))
-      return std::move(Err);
-    if (C.Through && *C.Through >= NumOwners)
-      return makeSawButExpectedError(
-          *Obj->get("through"), "a set of owners less than %zu", NumOwners);
-    if (const llvm::json::Value *T = Obj->get("through_truncated")) {
-      if (T->getAsBoolean() != true || C.Through)
-        return makeSawButExpectedError(
-            *T, "'through_truncated': true, without 'through'");
-      C.ThroughTruncated = true;
-    }
-    if (llvm::Error Err = readOptionalUnsigned(*Obj, "sources", C.Sources))
-      return std::move(Err);
-    if (C.Sources && *C.Sources >= NumSources)
-      return makeSawButExpectedError(
-          *Obj->get("sources"), "a set of sources less than %zu", NumSources);
     break;
   }
   case ChargeOrigin::IndirectCall:
@@ -1956,37 +1868,13 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
       return makeSawButExpectedError(V, "entities sorted by id and unique");
     Result->Entities.push_back(std::move(Entity));
   }
-  const Array *Sources = Obj.getArray("sources");
-  if (!Sources && Obj.get("sources"))
-    return makeSawButExpectedError(Obj, "an array at key 'sources'");
-  for (const llvm::json::Value &V : Sources ? *Sources : NoOwners) {
-    const Array *Items = V.getAsArray();
-    if (!Items || Items->empty())
-      return makeSawButExpectedError(V, "a non-empty array of sources");
-    std::vector<ChargeSource> Set;
-    for (const llvm::json::Value &Item : *Items) {
-      llvm::Expected<ChargeSource> S =
-          readSource(Item, Result->Files.size(), FromJSON);
-      if (!S)
-        return S.takeError();
-      if (!Result->getEntity(S->Function))
-        return makeSawButExpectedError(
-            Item, "a source whose 'function' is one of 'entities'");
-      if (!Set.empty() && !(Set.back() < *S))
-        return makeSawButExpectedError(Item, "sources sorted and unique");
-      Set.push_back(*S);
-    }
-    if (!Result->Sources.empty() && !(Result->Sources.back() < Set))
-      return makeSawButExpectedError(V, "sets of sources sorted and unique");
-    Result->Sources.push_back(std::move(Set));
-  }
   const Array *Charges = Obj.getArray("charges");
   if (!Charges)
     return makeSawButExpectedError(Obj, "an array at key 'charges'");
   for (const llvm::json::Value &V : *Charges) {
     llvm::Expected<ChargedObligation> C =
         readCharge(V, Result->Files.size(), Result->Counts.size(),
-                   Result->Owners.size(), Result->Sources.size(), FromJSON);
+                   Result->Owners.size(), FromJSON);
     if (!C)
       return C.takeError();
     if (C->Trusts) {

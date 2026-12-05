@@ -91,10 +91,9 @@ cl::opt<unsigned> Top("top",
 
 cl::opt<std::string> HeatMapDir(
     "heatmap",
-    cl::desc("Also write a heat map of where the penalty concentrates in "
-             "this directory: paid.info and comes-from.info (LCOV, by where "
-             "it is charged and by where the obligations it stands for "
-             "are), heatmap.sarif (SARIF 2.1.0) and treemap.json"),
+    cl::desc("Also write a heat map of where the penalty is charged in "
+             "this directory: paid.info (LCOV), heatmap.sarif (SARIF 2.1.0) "
+             "and treemap.json"),
     cl::value_desc("dir"), cl::cat(ReportCategory));
 
 Expected<std::string> readFile(StringRef Path) {

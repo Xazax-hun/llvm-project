@@ -123,9 +123,10 @@ in names, so `mylib::*` matches `mylib::RefPtr` but not
 except the separator, and `\` escapes. Nothing else is special.
 
 An allowlist entry matches a charge if it matches every owner of the charge,
-or the callee of a call or fallback. For a callee, an entry covers what the
-callee exports itself, and the rest only if it also matches every function
-the charge passes through. Entities with internal linkage need `file`.
+or the callee of a call or fallback (the function the call names). Matching
+the callee covers all of the charge, including what the callee forwards its
+parameters to: allowlisting a wrapper also trusts what it passes on.
+Entities with internal linkage need `file`.
 
 An expectations file lists one path per line under its `prefix`; `#` starts a
 comment. Set `optional: true` on an expectations file that a configuration
@@ -170,22 +171,11 @@ report.
 
 ### Heat map
 
-`--heatmap=<dir>` writes `paid.info` and `comes-from.info` (LCOV, where hits
-are points rounded up), `heatmap.sarif`, and `treemap.json`. These contain
-exactly what costs in the score.
-
-- **paid** shows each charge where it is charged: a body obligation where it
-  is, a call at the call, a fallback at the definition. Use it to find where
-  to add checks or annotations.
-- **comes-from** shows each charge where the exported obligation it stands for
-  is: in the callee, or further down a chain of forwarding calls. Use it to
-  find the helper whose interface is unsafe (for example, the cast helper
-  that every call pays for).
-
-At the treemap root, `paid = comes-from + excluded_sources`. The value
-`unattributed` is the part of comes-from with no known source. Sources are
-capped at 64 origins per parameter and 256 per charge, keeping the largest.
-The caps affect only attribution, never the score.
+`--heatmap=<dir>` writes `paid.info` (LCOV, where hits are points rounded
+up), `heatmap.sarif`, and `treemap.json`. These contain exactly what costs in
+the score, where it is charged: a body obligation where it is, a call at the
+call, a fallback at the definition. Use it to find where to add checks or
+annotations.
 
 ### Baselines
 
