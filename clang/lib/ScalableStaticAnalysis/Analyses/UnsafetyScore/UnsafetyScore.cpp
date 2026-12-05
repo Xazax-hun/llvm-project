@@ -29,6 +29,14 @@ std::string ssaf::getFileEntityUSR(llvm::StringRef Path) {
       .str();
 }
 
+std::string ssaf::getCodeEntityUSR(llvm::StringRef Where) {
+  std::array<uint8_t, 32> Hash =
+      llvm::SHA256::hash(llvm::arrayRefFromStringRef(Where));
+  return (CodeEntityUSRPrefix +
+          llvm::toHex(llvm::ArrayRef(Hash).take_front(16), /*LowerCase=*/true))
+      .str();
+}
+
 llvm::StringRef ssaf::toString(ObligationCategory C) {
   switch (C) {
   case ObligationCategory::Null:
@@ -564,10 +572,14 @@ auto obligationKey(const Obligation &O) {
 
 /// The callee is part of the key: copies of a call of a function with
 /// internal linkage call different entities, which stay separate calls so
-/// that the result does not depend on which is linked first.
+/// that the result does not depend on which is linked first. A call of a
+/// metric-only summary is located by its position alone: its file is that
+/// of the contributor, which copies that do not see its definition (only a
+/// declaration whose default arguments make calls) do not know.
 auto callKey(const CallSite &C) {
-  return std::make_tuple(C.File, C.Line, C.Column, C.Expansion, C.Ordinal,
-                         C.Callee);
+  bool Located = C.Line || C.Column;
+  return std::make_tuple(Located ? C.File : 0, C.Line, C.Column, C.Expansion,
+                         C.Ordinal, C.Callee);
 }
 
 void mergeObligation(Obligation &Into, const Obligation &From) {
@@ -640,6 +652,8 @@ void mergeCall(CallSite &Into, const CallSite &From) {
   // A copy that knows the callee less (a virtual call, an indirect one
   // still less, as CallKind orders them) is the worse.
   Into.Kind = std::max(Into.Kind, From.Kind);
+  // Unlocated copies (see callKey): the first file.
+  Into.File = std::min(Into.File, From.File);
   // Both are sorted by parameter; an argument only one copy knows something
   // about is merged with nothing known.
   std::vector<CallArgument> Merged;
@@ -763,6 +777,24 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
   MergeCounts(Into.ExportedFor, From.ExportedFor);
   MergeCounts(Into.ExportedForSeveral, From.ExportedForSeveral);
   Into.Internal |= From.Internal;
+  // The copies of a body are the same code: of copies that differ, the
+  // larger count of each.
+  std::map<ObligationTally::Key, uint64_t> Tally;
+  for (const std::vector<ObligationTally> *Side :
+       {&std::as_const(Into.Tally), &From.Tally})
+    for (const ObligationTally &T : *Side) {
+      uint64_t &N = Tally[ObligationTally::Key(T.key())];
+      N = std::max(N, T.Count);
+    }
+  Into.Tally.clear();
+  for (const auto &[Key, N] : Tally) {
+    const auto &[Category, By, Conditional, Trusts, Param] = Key;
+    Into.Tally.push_back({Category, By, Conditional, Trusts, Param, N});
+  }
+  // Their code is the same, so is its entity: the smaller if not, for a
+  // deterministic merge.
+  if (From.Group && (!Into.Group || *From.Group < *Into.Group))
+    Into.Group = From.Group;
   // TranslationUnit is that of a marker entity, which has internal linkage:
   // each translation unit's is its own, never merged. FilePath is the same
   // (checked above).
@@ -803,4 +835,95 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
     setCandidates(*Into.OwnerInvariant, Into.OwnerInvariantElsewhere,
                   std::move(Owners));
   }
+}
+
+std::optional<ExportCounts::Slot>
+ssaf::getCountedSlot(const Obligation &O,
+                     const std::optional<FunctionDefinition> &D) {
+  if (O.By != Mechanism::Exported)
+    return std::nullopt;
+  if (O.Category == ObligationCategory::Escape &&
+      O.Export == ExportKind::Argument && O.Param && D &&
+      llvm::any_of(D->Annotations, [&](const CheckedAnnotation &A) {
+        return A.Kind == AnnotationKind::NoEscape && A.Param == *O.Param;
+      }))
+    return std::nullopt;
+  return ExportCounts::getSlot(O.Category, O.Export);
+}
+
+std::vector<unsigned> ssaf::makeMetricOnly(UnsafetyScoreEntitySummary &S) {
+  // The file of the contributor, which its calls are in.
+  std::optional<unsigned> Home;
+  if (S.Definition)
+    Home = S.Definition->File;
+  else if (S.OwnerInvariant)
+    Home = S.OwnerInvariant->File;
+  else if (!S.Obligations.empty())
+    Home = S.Obligations.front().File;
+  else if (!S.Calls.empty())
+    Home = S.Calls.front().File;
+
+  std::map<ObligationTally::Key, uint64_t> Tally;
+  for (const ObligationTally &T : S.Tally)
+    Tally[ObligationTally::Key(T.key())] += T.Count;
+  for (const Obligation &O : S.Obligations) {
+    if (std::optional<ExportCounts::Slot> Slot =
+            getCountedSlot(O, S.Definition)) {
+      ExportCounts &Row =
+          O.Param ? S.ExportedFor[*O.Param] : S.ExportedForSeveral[O.Params];
+      Row[*Slot] = llvm::SaturatingAdd(Row[*Slot], uint64_t(1));
+      continue;
+    }
+    std::optional<unsigned> Param =
+        O.By == Mechanism::Exported ? O.Param : std::nullopt;
+    ++Tally[{O.Category, O.By, O.Conditional, O.Trusts, Param}];
+  }
+  S.Obligations.clear();
+  S.Tally.clear();
+  for (const auto &[Key, N] : Tally) {
+    const auto &[Category, By, Conditional, Trusts, Param] = Key;
+    S.Tally.push_back({Category, By, Conditional, Trusts, Param, N});
+  }
+
+  std::vector<unsigned> Kept;
+  std::map<unsigned, unsigned> NewIndex;
+  auto Keep = [&](unsigned &File) {
+    auto [It, Inserted] = NewIndex.try_emplace(File, Kept.size());
+    if (Inserted)
+      Kept.push_back(File);
+    File = It->second;
+  };
+  auto KeepFileOnly = [&](DeclarationLocation &L) {
+    Keep(L.File);
+    L.Line = L.Column = 0;
+    L.Expansion = 0;
+  };
+  if (Home)
+    Keep(*Home);
+  for (CallSite &C : S.Calls) {
+    C.File = 0;
+    C.Line = C.Column = 0;
+    C.Expansion = 0;
+  }
+  if (S.Definition) {
+    DeclarationLocation L = S.Definition->getLocation();
+    KeepFileOnly(L);
+    S.Definition->setLocation(L);
+    llvm::for_each(S.Definition->Elsewhere, KeepFileOnly);
+  }
+  if (S.OwnerInvariant)
+    KeepFileOnly(*S.OwnerInvariant);
+  llvm::for_each(S.OwnerInvariantElsewhere, KeepFileOnly);
+  for (TrustedDeclaration &D : S.TrustedDeclarations)
+    KeepFileOnly(D.At);
+  llvm::sort(S.TrustedDeclarations);
+  S.TrustedDeclarations.erase(llvm::unique(S.TrustedDeclarations),
+                              S.TrustedDeclarations.end());
+  if (!S.Files.empty()) {
+    std::vector<EntityId> Files;
+    for (unsigned F : Kept)
+      Files.push_back(S.Files[F]);
+    S.Files = std::move(Files);
+  }
+  return Kept;
 }

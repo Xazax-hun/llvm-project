@@ -141,6 +141,26 @@ TEST_F(UnsafetyScoreFormatTest, RoundTrips) {
   }
 }
 
+TEST_F(UnsafetyScoreFormatTest, RoundTripsMetricOnly) {
+  // Located by file only, a body charge counting several obligations.
+  UnsafetyScoreResult R = sample();
+  R.MetricOnly = true;
+  for (ChargedObligation &C : R.Charges)
+    C.At = {C.At.File, 0, 0, 0, C.At.Ordinal};
+  // The two calls are told apart by their positions.
+  R.Charges[2].At.Ordinal = 1;
+  R.Charges[0].Count = 7;
+  auto Round = roundTrip(R);
+  ASSERT_THAT_EXPECTED(Round, llvm::Succeeded());
+  auto Got = Round->get<UnsafetyScoreResult>();
+  ASSERT_THAT_EXPECTED(Got, llvm::Succeeded());
+  EXPECT_TRUE(Got->MetricOnly);
+  ASSERT_EQ(Got->Charges.size(), R.Charges.size());
+  EXPECT_EQ(Got->Charges[0].Count, 7u);
+  for (size_t I = 0; I < R.Charges.size(); ++I)
+    EXPECT_EQ(Got->Charges[I].At, R.Charges[I].At);
+}
+
 TEST_F(UnsafetyScoreFormatTest, RoundTripsAnnotations) {
   UnsafetyScoreResult R = sample();
   CheckedAnnotation Checked{AnnotationKind::NoEscape, 0};

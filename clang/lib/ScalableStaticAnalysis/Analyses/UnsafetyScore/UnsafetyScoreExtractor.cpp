@@ -58,6 +58,7 @@
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <tuple>
 
@@ -749,6 +750,24 @@ bool hasInternalLinkage(const NamedDecl *D) {
   return false;
 }
 
+/// \returns whether \p D is, or is in, an instantiation of a template (a
+/// function, a class or a variable), whose code is that of the template.
+bool isInInstantiation(const Decl *D) {
+  for (const Decl *X = D; X && !isa<TranslationUnitDecl>(X);
+       X = cast_or_null<Decl>(X->getDeclContext())) {
+    TemplateSpecializationKind K = TSK_Undeclared;
+    if (const auto *FD = dyn_cast<FunctionDecl>(X))
+      K = FD->getTemplateSpecializationKind();
+    else if (const auto *RD = dyn_cast<CXXRecordDecl>(X))
+      K = RD->getTemplateSpecializationKind();
+    else if (const auto *VD = dyn_cast<VarDecl>(X))
+      K = VD->getTemplateSpecializationKind();
+    if (isTemplateInstantiation(K))
+      return true;
+  }
+  return false;
+}
+
 /// Finds the functions named in code that is not evaluated at run time, e.g.
 /// the initializer of a constexpr variable, where they may still be named
 /// to take their address.
@@ -1078,6 +1097,22 @@ public:
   /// \returns the paths of the files the summary refers to by index, whose
   /// entities its Files are to be.
   llvm::ArrayRef<std::string> getFiles() const { return Files; }
+
+  /// \returns where the code of \p D is defined, as a path, line, column and
+  /// expansion key: the same for every contributor that has the code (see
+  /// UnsafetyScoreEntitySummary::Group), as for every copy of an obligation.
+  std::optional<std::string> getCodeLocation(const NamedDecl *D) {
+    std::optional<FileLocation> L;
+    if (const std::optional<FunctionDefinition> &Def = Out.Definition)
+      L = FileLocation{Def->File, Def->Line, Def->Column, Def->Expansion};
+    else
+      L = locate(D->getLocation());
+    if (!L)
+      return std::nullopt;
+    return (Files[L->File] + ":" + llvm::Twine(L->Line) + ":" +
+            llvm::Twine(L->Column) + ":" + llvm::Twine(L->Expansion))
+        .str();
+  }
 
   void collect(const NamedDecl *Contributor) {
     // The standard library and other system code are not the code being
@@ -4527,9 +4562,15 @@ void dropCallsCarryingNothing(
   llvm::SmallVector<unsigned, 16> Worklist;
   for (auto [I, Entry] : llvm::enumerate(Summaries)) {
     const UnsafetyScoreEntitySummary &S = *Entry.second;
-    bool Carry = llvm::any_of(S.Obligations, [](const Obligation &O) {
-      return O.By == Mechanism::Exported;
-    });
+    // A metric-only summary counts its exports.
+    bool Carry = llvm::any_of(S.Obligations,
+                              [](const Obligation &O) {
+                                return O.By == Mechanism::Exported;
+                              }) ||
+                 !S.ExportedFor.empty() || !S.ExportedForSeveral.empty() ||
+                 llvm::any_of(S.Tally, [](const ObligationTally &T) {
+                   return T.By == Mechanism::Exported;
+                 });
     for (const CallSite &C : S.Calls) {
       if (llvm::none_of(C.Arguments,
                         [](const CallArgument &A) { return A.Forwards; }))
@@ -4564,6 +4605,7 @@ public:
 private:
   void HandleTranslationUnit(ASTContext &Ctx) override {
     const SourceManager &SM = Ctx.getSourceManager();
+    bool MetricOnly = getOptions().UnsafetyMetricOnly;
     // The roots the compilation implies, and those the project trusts.
     std::vector<SystemRoot> Derived;
     if (const Preprocessor *PP = SummaryBuilder.getPreprocessor())
@@ -4648,8 +4690,30 @@ private:
         continue;
       }
       if (std::optional<EntityId> Id = addEntity(Decls[0])) {
-        for (const std::string &Path : Collector.getFiles())
-          Summary->Files.push_back(addFileEntity(Path));
+        std::vector<unsigned> Kept;
+        if (MetricOnly) {
+          // The code several contributors have: that of a template, which
+          // its instantiations have, or a function with internal linkage of
+          // a header, which each translation unit including it has.
+          if (isInInstantiation(Decls[0]) ||
+              (getLinkageForDecl(Decls[0]) != EntityLinkageType::External &&
+               !SM.isInMainFile(SM.getExpansionLoc(Decls[0]->getLocation()))))
+            if (std::optional<std::string> Where =
+                    Collector.getCodeLocation(Decls[0]))
+              Summary->Group = SummaryBuilder.addEntity(
+                  EntityName(getCodeEntityUSR(*Where), "", {}),
+                  EntityLinkageType::External);
+          // Their positions, kept when calls are dropped, tell the copies of
+          // a call apart.
+          for (auto [I, C] : llvm::enumerate(Summary->Calls))
+            C.Ordinal = I;
+          Kept = makeMetricOnly(*Summary);
+        } else {
+          Kept.resize(Collector.getFiles().size());
+          std::iota(Kept.begin(), Kept.end(), 0);
+        }
+        for (unsigned File : Kept)
+          Summary->Files.push_back(addFileEntity(Collector.getFiles()[File]));
         auto *Stored = static_cast<UnsafetyScoreEntitySummary *>(
             SummaryBuilder.addSummary(*Id, std::move(Summary)).first);
         Extracted.emplace_back(*Id, Stored);
@@ -4665,6 +4729,7 @@ private:
     auto Marker = std::make_unique<UnsafetyScoreEntitySummary>();
     Marker->TranslationUnit.emplace();
     llvm::append_range(Marker->TranslationUnit->SystemRoots, Roots.roots());
+    Marker->TranslationUnit->MetricOnly = MetricOnly;
     SummaryBuilder.addSummary(
         SummaryBuilder.addEntity(EntityName(TranslationUnitMarkerUSR, "", {}),
                                  EntityLinkageType::Internal),
