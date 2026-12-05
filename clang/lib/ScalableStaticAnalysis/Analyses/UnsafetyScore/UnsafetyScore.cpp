@@ -487,6 +487,11 @@ void ExportCounts::add(const ExportCounts &Other) {
     Counts[S] = llvm::SaturatingAdd(Counts[S], Other.Counts[S]);
 }
 
+void ExportCounts::max(const ExportCounts &Other) {
+  for (unsigned S = 0; S < NumSlots; ++S)
+    Counts[S] = std::max(Counts[S], Other.Counts[S]);
+}
+
 std::optional<EntityId> ssaf::mergeTrusts(Mechanism By, Mechanism IntoBy,
                                           std::optional<EntityId> Into,
                                           Mechanism FromBy,

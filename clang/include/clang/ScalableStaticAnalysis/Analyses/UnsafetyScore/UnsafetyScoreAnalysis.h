@@ -86,27 +86,25 @@
 // (UnsafetyScoreResult::Annotations) for reports.
 //
 // Virtual calls: a call that may reach the overriders of the method it names
-// charges what the worst method of its override family
-// (VirtualMethodFamilyAnalysisResult::MethodFamilies) that has a definition
-// exports, as if that one were inlined, and is a call of it (Override). The
-// worst is the one exporting the most obligations in total (for all its
-// parameters), whatever the arguments of the
-// call decide: it is the same for every call into the family. Obligations
-// are counted, not weighed: the weights are a report's. The methods are
-// costed once with no virtual call charged anything (by what they export
-// but through virtual calls: a decorator forwarding to its own family would
-// otherwise be costed at least as the worst method, be chosen, and make its
-// family a cycle exporting nothing), then the exports are computed again
-// with each call charged the method chosen. What a call may reach but is
-// not charged stays under-charged: the other methods, what a chosen method
-// brings only through its own virtual calls, and the other overriders a
-// recursion may dispatch to. Ties go to
-// the method defined first by path, line and column, then by name; only
-// methods alike in these (specializations of a template) may be chosen by
-// link order. An allowlist covers a virtual call if it covers the method the
-// call names. This assumes the link unit has every overrider. A virtual call
-// whose callee has no family, or whose family has no definition, is charged
-// as an indirect call.
+// charges, for each parameter, the per-slot maximum of what the methods of
+// its override family (VirtualMethodFamilyAnalysisResult::MethodFamilies)
+// with a summary export for it, each counted with its own calls (virtual
+// ones included), as if the worst of them for each slot were inlined; so
+// for what depends on no single parameter. It is computed with the other
+// counts: the node of a parameter of the family joins those of the methods.
+// Where that makes a cycle (a method calling its own family, a decorator, a
+// composite), the component is one inlined body, as for a direct
+// recursion: each of its nodes gets what its nodes export, once, what the
+// calls leaving it bring, and, for each family node in it, the per-slot
+// maximum of what the methods outside the component bring. So a method
+// that only delegates to its family costs what the family does, and a
+// method that discharges what others export does not lower what the call
+// is charged.
+// Obligations are counted, not weighed: the weights are a report's. An
+// allowlist covers a virtual call if it covers the method the call names.
+// This assumes the link unit has every overrider. A virtual call whose
+// callee has no family, or whose family has no definition, is charged as
+// an indirect call.
 //
 // Indirect calls charge an IndirectCall record, which the report weighs as
 // one call whose callee is not known.
@@ -250,10 +248,6 @@ struct ChargedObligation {
   /// Call: the callee the call names; the fallbacks: the function. Left out
   /// when copies of the charge disagree.
   std::optional<EntityId> Callee;
-  /// Call: for a virtual call charged what one method of the override family
-  /// exports, that method, the worst. Left out when copies of the charge
-  /// disagree.
-  std::optional<EntityId> Override;
   /// Call and the fallbacks: the parameter the counts are for; none for the
   /// exports that depend on no single parameter.
   std::optional<unsigned> Param;
@@ -290,11 +284,11 @@ struct ChargedObligation {
 
   bool operator==(const ChargedObligation &O) const {
     return std::tie(Origin, At, Category, By, Conditional, Trusts, Callee,
-                    Override, Param, Counts, LifetimeBy, EscapeBy, IntoBy,
-                    Forwards, Owners) ==
+                    Param, Counts, LifetimeBy, EscapeBy, IntoBy, Forwards,
+                    Owners) ==
            std::tie(O.Origin, O.At, O.Category, O.By, O.Conditional, O.Trusts,
-                    O.Callee, O.Override, O.Param, O.Counts, O.LifetimeBy,
-                    O.EscapeBy, O.IntoBy, O.Forwards, O.Owners);
+                    O.Callee, O.Param, O.Counts, O.LifetimeBy, O.EscapeBy,
+                    O.IntoBy, O.Forwards, O.Owners);
   }
 };
 

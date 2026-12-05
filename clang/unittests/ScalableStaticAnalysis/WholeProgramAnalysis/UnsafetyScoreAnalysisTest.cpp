@@ -627,7 +627,7 @@ TEST_F(UnsafetyScoreAnalysisTest, ExternalRecursionWithoutCallers) {
 // Virtual and indirect calls
 //===----------------------------------------------------------------------===//
 
-TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsChargeTheWorstMethod) {
+TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsChargeTheMaximumOfEachSlot) {
   virtualMethod("Base::f");
   virtualMethod("Derived::f", {"Base::f"});
   virtualMethod("Other::f");
@@ -639,15 +639,11 @@ TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsChargeTheWorstMethod) {
   // A method without overriders: a call of it.
   call("use", "Other::f", 11, {}, CallKind::Virtual);
   EXPECT_EQ(charges(),
-            (Charges{"call@10#0 [lifetime=2]", "call@11#0 [cast=1]"}));
-  EXPECT_EQ(calleeOf("call@10#0 [lifetime=2]"), entity("Base::f"));
-  EXPECT_EQ(R.Charges[0].Override, entity("Derived::f"));
-  EXPECT_EQ(R.Charges[1].Override, entity("Other::f"));
-  // The method charged is named.
-  EXPECT_TRUE(R.getEntity(entity("Derived::f")));
+            (Charges{"call@10#0 [lifetime=2,cast=1]", "call@11#0 [cast=1]"}));
+  EXPECT_EQ(calleeOf("call@10#0 [lifetime=2,cast=1]"), entity("Base::f"));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsChargeTheWorstForwardedOrNot) {
+TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsChargeTheMaximumForwardedOrNot) {
   // B::get(p) { d(p); }, D::get(p) { d(p) + d(p); }: as if inlined, a call
   // of the family reaches D::get's two dereferences, forwarded or not.
   virtualMethod("B::get");
@@ -660,44 +656,27 @@ TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsChargeTheWorstForwardedOrNot) {
   call("mid", "B::get", 11, {forwards(0, 0)}, CallKind::Virtual);
   call("use", "mid", 12);
   EXPECT_EQ(charges(), (Charges{"call@10#0 [cast=2]", "call@12#0 [cast=2]"}));
-  EXPECT_EQ(R.Charges[0].Override, entity("D::get"));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, WorstMethodWhateverTheArguments) {
-  // B::f(p) { *p; *p; *p; }, D::f(p) { (T *)p; }: B::f exports the most,
-  // and every call is charged it, also one proving the lifetime of what it
-  // passes.
+TEST_F(UnsafetyScoreAnalysisTest, DecoyCannotHideACast) {
+  // B::f(p) { (T *)p; }, Decoy::f(p) { *p; *p; *p; }: a call whose argument
+  // decides the dereferences is still charged B::f's cast.
   virtualMethod("B::f");
-  virtualMethod("D::f", {"B::f"});
+  virtualMethod("Decoy::f", {"B::f"});
   for (unsigned Line : {1, 2, 3})
-    exported("B::f", Lifetime, Line, 0);
-  exported("D::f", Cast, 4, 0);
+    exported("Decoy::f", Lifetime, Line, 0);
+  exported("B::f", Cast, 4, 0);
   call("a", "B::f", 10, {known(0, Mechanism::LifetimeSafety)},
        CallKind::Virtual);
   call("b", "B::f", 20, {}, CallKind::Virtual);
   EXPECT_EQ(charges(),
-            (Charges{"call@10#0 [lifetime=3] lifetime=lifetime-safety",
-                     "call@20#0 [lifetime=3]"}));
-  EXPECT_EQ(R.Charges[0].Override, entity("B::f"));
-  EXPECT_EQ(R.Charges[1].Override, entity("B::f"));
+            (Charges{"call@10#0 [lifetime=3,cast=1] lifetime=lifetime-safety",
+                     "call@20#0 [lifetime=3,cast=1]"}));
+  EXPECT_EQ(unsafe(Cast, AtCall), 2u);
+  EXPECT_EQ(unsafe(Lifetime, AtCall), 3u);
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, TiesGoToTheFirstDefinition) {
-  // As many obligations each, in categories weighed differently: the
-  // method defined first is charged, not the first entity.
-  entity("D::f");
-  virtualMethod("B::f");
-  virtualMethod("D::f", {"B::f"});
-  define("D::f", 20, FunctionVisibility::Discardable);
-  define("B::f", 10, FunctionVisibility::Discardable);
-  exported("D::f", Bounds, 1, 0);
-  exported("B::f", Lifetime, 2, 0);
-  call("use", "B::f", 30, {}, CallKind::Virtual);
-  EXPECT_EQ(charges(), (Charges{"call@30#0 [lifetime=1]"}));
-  EXPECT_EQ(R.Charges[0].Override, entity("B::f"));
-}
-
-TEST_F(UnsafetyScoreAnalysisTest, TiesAtOneDefinitionGoToTheFirstEntity) {
+TEST_F(UnsafetyScoreAnalysisTest, SpecializationsOfOneDefinition) {
   // Two specializations of a template: the same definition, the same code.
   virtualMethod("B::f");
   for (llvm::StringRef M : {"T<long>::f", "T<int>::f"}) {
@@ -707,37 +686,31 @@ TEST_F(UnsafetyScoreAnalysisTest, TiesAtOneDefinitionGoToTheFirstEntity) {
   }
   call("use", "B::f", 30, {}, CallKind::Virtual);
   EXPECT_EQ(charges(), (Charges{"call@30#0 [cast=1]"}));
-  EXPECT_EQ(R.Charges[0].Override,
-            std::min(entity("T<int>::f"), entity("T<long>::f")));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, MethodsAreCostedWithoutTheirVirtualCalls) {
-  // X::f(p) { g->h(p); } calls a family of three methods dereferencing p
-  // once each, Y::f(p) { *p; *p; } dereferences it twice. The methods are
-  // costed by what they export but through virtual calls, so Y::f (2) is
-  // chosen over X::f (0, one through its call).
+TEST_F(UnsafetyScoreAnalysisTest, MethodsCountTheirVirtualCalls) {
+  // X::f(p) { g->h(p); } calls a family whose worst method casts p three
+  // times; Y::f(p) casts it twice. X::f is the worst.
   virtualMethod("B::f");
   virtualMethod("X::f", {"B::f"});
   virtualMethod("Y::f", {"B::f"});
   virtualMethod("G::h");
-  for (llvm::StringRef M : {"G1::h", "G2::h", "G3::h"}) {
-    virtualMethod(M, {"G::h"});
-    exported(M, Cast, 1, 0);
-  }
+  virtualMethod("G1::h", {"G::h"});
+  virtualMethod("G2::h", {"G::h"});
+  exported("G1::h", Cast, 1, 0);
+  for (unsigned Line : {5, 6, 7})
+    exported("G2::h", Cast, Line, 0);
   call("X::f", "G::h", 2, {forwards(0, 0)}, CallKind::Virtual);
   exported("Y::f", Cast, 3, 0);
   exported("Y::f", Cast, 4, 0);
   call("use", "B::f", 10, {}, CallKind::Virtual);
-  EXPECT_EQ(charges(), (Charges{"call@10#0 [cast=2]"}));
-  EXPECT_EQ(R.Charges[0].Override, entity("Y::f"));
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [cast=3]"}));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, DecoratorsDoNotZeroTheirFamily) {
+TEST_F(UnsafetyScoreAnalysisTest, DecoratorsCostWhatTheirFamilyCosts) {
   // D::f(p) { inner->f(p); } forwards to its own family, C::f(p) indexes p
-  // three times. Costed through its virtual call, the decorator would be
-  // the worst, and then a cycle exporting nothing: every call of the family
-  // would cost nothing. Costed without it, C::f is chosen, and the
-  // decorator's call is charged C::f too.
+  // three times: a call of the family, the decorator's included, costs
+  // C::f's.
   virtualMethod("B::f");
   virtualMethod("C::f", {"B::f"});
   virtualMethod("D::f", {"B::f"});
@@ -746,16 +719,29 @@ TEST_F(UnsafetyScoreAnalysisTest, DecoratorsDoNotZeroTheirFamily) {
   call("D::f", "B::f", 4, {forwards(0, 0)}, CallKind::Virtual);
   call("use", "B::f", 10, {}, CallKind::Virtual);
   EXPECT_EQ(charges(), (Charges{"call@10#0 [bounds=3]"}));
-  EXPECT_EQ(R.Charges[0].Override, entity("C::f"));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, RecursiveVirtualCallsChargeOneMethod) {
-  // Composite::draw(p) { *p; for (c : children) c->draw(p); } may reach
-  // either leaf, but, as every call of the family, its call is charged the
-  // method chosen for the family: Leaf2::draw, which exports the most
-  // (Composite::draw is costed without its virtual call). The call in use
-  // does not get Composite's own dereference, nor the recursion: what
-  // remains under-charged.
+TEST_F(UnsafetyScoreAnalysisTest, DelegatingOverrideIsNotZero) {
+  // Deleg::f(p) { inner->f(p); }, defined first, only delegates; Impl::f(p)
+  // { g->h(p); } only costs through its own virtual call. The family costs
+  // what Impl::f brings, not nothing.
+  virtualMethod("B::f");
+  virtualMethod("Deleg::f", {"B::f"});
+  virtualMethod("Impl::f", {"B::f"});
+  define("Deleg::f", 1, FunctionVisibility::Discardable);
+  define("Impl::f", 2, FunctionVisibility::Discardable);
+  virtualMethod("H::h");
+  exported("H::h", Cast, 3, 0);
+  call("Deleg::f", "B::f", 4, {forwards(0, 0)}, CallKind::Virtual);
+  call("Impl::f", "H::h", 5, {forwards(0, 0)}, CallKind::Virtual);
+  call("use", "B::f", 10, {}, CallKind::Virtual);
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [cast=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, RecursionThroughAFamilyIsOneInlinedBody) {
+  // Composite::draw(p) { (T *)p; for (c : children) c->draw(p); } may reach
+  // either leaf, or itself: as a direct recursion, the cycle is one inlined
+  // body, charged the composite's cast once on top of the worst leaf's.
   virtualMethod("Shape::draw");
   virtualMethod("Composite::draw", {"Shape::draw"});
   virtualMethod("Leaf1::draw", {"Shape::draw"});
@@ -764,18 +750,45 @@ TEST_F(UnsafetyScoreAnalysisTest, RecursiveVirtualCallsChargeOneMethod) {
   exported("Leaf1::draw", Cast, 2, 0);
   exported("Leaf2::draw", Cast, 3, 0);
   exported("Leaf2::draw", Cast, 4, 0);
+  exported("Leaf1::draw", Bounds, 6, 0);
   call("Composite::draw", "Shape::draw", 5, {forwards(0, 0)},
        CallKind::Virtual);
   call("use", "Shape::draw", 10, {}, CallKind::Virtual);
-  EXPECT_EQ(charges(), (Charges{"call@10#0 [cast=2]"}));
-  EXPECT_EQ(R.Charges[0].Override, entity("Leaf2::draw"));
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [bounds=1,cast=3]"}));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, ForwardedChoicesAreNotRevisited) {
-  // E::f(p) stores p twice, N::f(p) indexes it; fwd(p) { b->f(p); }. E::f
-  // exports the most and is charged, even where a caller passing static
-  // storage decides its escapes (inline, N::f's index would cost): the
-  // choice is an estimate.
+TEST_F(UnsafetyScoreAnalysisTest, MutualRecursionThroughFamiliesIsLinear) {
+  // Comp::m_i(p) { a->m_{i+1}(p) + b->m_i(p) + *p; } for N families, each
+  // of one method: the cycle is one inlined body, charged each dereference
+  // once, however many calls go round it.
+  for (unsigned N : {8u, 16u}) {
+    LU = std::make_unique<LUSummary>(
+        llvm::Triple("arm64-apple-macosx"),
+        NestedBuildNamespace(
+            {BuildNamespace(BuildNamespaceKind::LinkUnit, "TestLU")}));
+    Entities.clear();
+    NumSummaries = 0;
+    auto Name = [](llvm::StringRef Class, unsigned I) {
+      return (Class + "::m" + llvm::Twine(I)).str();
+    };
+    for (unsigned I = 0; I < N; ++I) {
+      virtualMethod(Name("Node", I), {}, /*Defined=*/false);
+      virtualMethod(Name("Comp", I), {Name("Node", I)});
+      exported(Name("Comp", I), Lifetime, I + 1, 0);
+      call(Name("Comp", I), Name("Node", (I + 1) % N), 100 + I,
+           {forwards(0, 0)}, CallKind::Virtual);
+      call(Name("Comp", I), Name("Node", I), 200 + I, {forwards(0, 0)},
+           CallKind::Virtual);
+    }
+    call("use", Name("Node", 0), 300, {}, CallKind::Virtual);
+    EXPECT_EQ(charges(),
+              (Charges{"call@300#0 [lifetime=" + std::to_string(N) + "]"}));
+  }
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, EachSlotOfTheWorstMethods) {
+  // E::f(p) stores p twice, N::f(p) indexes it; fwd(p) { b->f(p); }. A
+  // caller passing static storage decides E::f's escapes, not N::f's index.
   virtualMethod("B::f");
   virtualMethod("E::f", {"B::f"});
   virtualMethod("N::f", {"B::f"});
@@ -786,34 +799,26 @@ TEST_F(UnsafetyScoreAnalysisTest, ForwardedChoicesAreNotRevisited) {
   CallArgument Static{0};
   Static.Escape = Mechanism::StaticStorage;
   call("use", "fwd", 20, {Static});
-  EXPECT_EQ(charges(), (Charges{"call@20#0 [escape=2] escape=static-storage"}));
-  EXPECT_EQ(unsafe(Escape, AtCall), 0u);
-  EXPECT_EQ(unsafe(Bounds, AtCall), 0u);
-}
-
-TEST_F(UnsafetyScoreAnalysisTest, ForwardedChoicesThatHold) {
-  // E::f(p) indexes and stores p, N::f(p) only indexes it: E::f is the
-  // worst whatever the callers of fwd decide.
-  virtualMethod("B::f");
-  virtualMethod("E::f", {"B::f"});
-  virtualMethod("N::f", {"B::f"});
-  exported("E::f", Bounds, 1, 0);
-  exported("E::f", Escape, 2, 0);
-  exported("N::f", Bounds, 3, 0);
-  call("fwd", "B::f", 10, {forwards(0, 0)}, CallKind::Virtual);
-  CallArgument Static{0};
-  Static.Escape = Mechanism::StaticStorage;
-  call("use", "fwd", 20, {Static});
-  call("use", "fwd", 30);
   EXPECT_EQ(charges(),
-            (Charges{"call@20#0 [bounds=1,escape=1] escape=static-storage",
-                     "call@30#0 [bounds=1,escape=1]"}));
+            (Charges{"call@20#0 [bounds=1,escape=2] escape=static-storage"}));
+  EXPECT_EQ(unsafe(Escape, AtCall), 0u);
+  EXPECT_EQ(unsafe(Bounds, AtCall), 1u);
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, ConditionalMechanismsDoNotChangeAChoice) {
-  // B::f's two dereferences make it the worst; a guardian of what the call
-  // passes may decide them where the WebKit rules are in force (the report
-  // says), and B::f is charged all the same.
+TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsTakeTheMaximumOfNoParamExports) {
+  // Opaque exports of B::f and D::f that depend on both parameters.
+  virtualMethod("B::f");
+  virtualMethod("D::f", {"B::f"});
+  exported("B::f", Lifetime, 1, std::nullopt, ExportKind::Opaque);
+  exported("D::f", Lifetime, 2, std::nullopt, ExportKind::Opaque);
+  exported("D::f", Lifetime, 3, std::nullopt, ExportKind::Opaque);
+  call("use", "B::f", 10, {}, CallKind::Virtual);
+  EXPECT_EQ(charges(), (Charges{"call@10 [lifetime-opaque=2]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, ConditionalMechanismsDecideTheMaximum) {
+  // A guardian of what the call passes may decide B::f's dereferences where
+  // the WebKit rules are in force (the report says); D::f's index stays.
   virtualMethod("B::f");
   virtualMethod("D::f", {"B::f"});
   exported("B::f", Lifetime, 1, 0);
@@ -822,8 +827,8 @@ TEST_F(UnsafetyScoreAnalysisTest, ConditionalMechanismsDoNotChangeAChoice) {
   CallArgument Guarded{0};
   Guarded.addConditional(Mechanism::WebKitRefCounted);
   call("use", "B::f", 10, {Guarded}, CallKind::Virtual);
-  EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=2] ?webkit-ref-counted"}));
-  EXPECT_EQ(R.Charges[0].Override, entity("B::f"));
+  EXPECT_EQ(charges(),
+            (Charges{"call@10#0 [lifetime=2,bounds=1] ?webkit-ref-counted"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsWithoutDefinitionsAreIndirect) {

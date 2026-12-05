@@ -187,8 +187,8 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "p": 0
 // LU-NEXT:   },
 
-// The virtual call is charged what the worst method of the family of
-// Base::get exports, Derived::get's dereference, and records that method.
+// The virtual call is charged the per-slot maximum of what the methods of
+// the family of Base::get export: Derived::get's dereference.
 // LU:          "c": 31,
 // LU-NEXT:     "counts": [[ROW1]],
 // LU-NEXT:     "f": {
@@ -197,9 +197,6 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "fi": 3,
 // LU-NEXT:     "l": 5,
 // LU-NEXT:     "origin": "call",
-// LU-NEXT:     "override": {
-// LU-NEXT:       "@": [[DERIVED:[0-9]+]]
-// LU-NEXT:     },
 // LU-NEXT:     "owners": [[#]],
 // LU-NEXT:     "p": 0
 // LU-NEXT:   },
@@ -225,10 +222,6 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // static function is dead: nothing refers to its line.
 // LU:        "counts": [
 // LU:          "lifetime": [[#]]
-// The method the virtual call is charged is listed.
-// LU:        "entities": [
-// LU:            "@": [[DERIVED]]
-// LU-NEXT:     }
 // LU:        "files": [
 // LU-NEXT:     "{{.*}}shared.h",
 // LU-NEXT:     "{{.*}}tu1.cpp",
