@@ -74,7 +74,7 @@ void suppressed() { [[clang::suppress]] getNode()->update(); }
 
 // Decided too, as the checkers are silent, though `clear` frees the object,
 // the callee may reset the member, and `clear` resets the guardian through a
-// reference. The callers protect the parameter, which the checkers accept.
+// reference. The parameter is the callers' (exported).
 void resetByArgument() {
   RefPtr<Node> p = getNode();
   p.get()->take(clear(p));
@@ -117,5 +117,7 @@ int guardianInOtherFile() {
 // CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 24,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 84{{$}}
 // CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 93{{$}}
 // CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 13,{{[[:space:]]+}}{{("file": [0-9]+,[[:space:]]+)?}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 104{{$}}
-// The checkers accept a parameter, which the callers protect.
-// CHECK-DAG: "category": "lifetime",{{[[:space:]]+}}"column": 28,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"line": 86{{$}}
+// The checkers accept a parameter because they check the callers'
+// arguments: it is exported to the callers. `update` may end the object, so
+// what the callers know about its lifetime does not decide it.
+// CHECK-DAG: {{[{][[:space:]]+}}"by": "exported",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 28,{{[[:space:]]+}}"export": "opaque",{{[[:space:]]+}}"line": 86,{{[[:space:]]+}}"param": 0{{$}}

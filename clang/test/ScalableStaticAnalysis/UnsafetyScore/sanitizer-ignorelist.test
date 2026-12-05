@@ -1,0 +1,89 @@
+// A sanitizer ignorelist drops the checks of what it names: the main file
+// (mainfile:), the file an operation or its function is written in (src:),
+// or the function by its mangled name (fun:; the complete variant names a
+// constructor or destructor). What it drops is not trapped. Checks that may
+// be dropped from hot code (-fsanitize-skip-hot-cutoff) trap nothing.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{v} = all
+// DEFINE: %{flags} =
+// DEFINE: %{extract} = \
+// DEFINE:   %clang_cc1 -fsyntax-only -I %t %t/main.cpp -fsanitize=null \
+// DEFINE:     -fsanitize-trap=null %{flags} \
+// DEFINE:     --ssaf-extract-summaries=UnsafetyScore \
+// DEFINE:     --ssaf-compilation-unit-id=cu --ssaf-tu-summary-file=%t/%{v}.json && \
+// DEFINE:   clang-ssaf-format --encoding --pretty %t/%{v}.json -o %t/%{v}.pretty.json
+// RUN: %{extract}
+// RUN: FileCheck %s --check-prefixes=ALL --input-file=%t/all.pretty.json
+// REDEFINE: %{v} = fun
+// REDEFINE: %{flags} = -fsanitize-ignorelist=%t/fun.txt
+// RUN: %{extract}
+// RUN: FileCheck %s --check-prefixes=FUN --input-file=%t/fun.pretty.json
+// REDEFINE: %{v} = src
+// REDEFINE: %{flags} = -fsanitize-ignorelist=%t/src.txt
+// RUN: %{extract}
+// RUN: FileCheck %s --check-prefixes=SRC --input-file=%t/src.pretty.json
+// REDEFINE: %{v} = mainfile
+// REDEFINE: %{flags} = -fsanitize-ignorelist=%t/mainfile.txt
+// RUN: %{extract}
+// RUN: FileCheck %s --check-prefixes=NONE --input-file=%t/mainfile.pretty.json
+// REDEFINE: %{v} = hot
+// REDEFINE: %{flags} = -fsanitize-skip-hot-cutoff=null=0.5
+// RUN: %{extract}
+// RUN: FileCheck %s --check-prefixes=NONE --input-file=%t/hot.pretty.json
+// Code generation agrees for the function names.
+// RUN: %clang_cc1 -emit-llvm -o - -I %t %t/main.cpp -fsanitize=null \
+// RUN:   -fsanitize-trap=null -fsanitize-ignorelist=%t/fun.txt \
+// RUN:   | FileCheck %s --check-prefix=IR
+
+// Each dereference is trapped without an ignorelist.
+// ALL-COUNT-5: "by": "sanitizer"
+// ALL-NOT:     "by": "sanitizer"
+
+// fun: names load and the constructor and destructor of S, not get or
+// inHeader.
+// FUN-COUNT-2: "by": "sanitizer"
+// FUN-NOT:     "by": "sanitizer"
+
+// src: names the header: inHeader is not trapped, the rest is.
+// SRC-COUNT-4: "by": "sanitizer"
+// SRC-NOT:     "by": "sanitizer"
+
+// NONE-NOT: "by": "sanitizer"
+
+// IR-LABEL: define {{.*}}@_Z4loadPi(
+// IR-NOT:     call void @llvm.ubsantrap(
+// IR:         ret i32
+// IR-LABEL: define {{.*}}@_ZN1S3getEv(
+// IR:         call void @llvm.ubsantrap(
+
+//--- header.h
+inline int inHeader(int *p) { return *p; }
+
+//--- main.cpp
+#include "header.h"
+int load(int *p) { return *p; }
+struct S {
+  int *p;
+  int v;
+  S(int *q) : p(q), v(*q) {}
+  ~S() { *p = 0; }
+  int get();
+};
+int S::get() { return *p; }
+int use(int *p) { return inHeader(p) + S(p).get(); }
+
+//--- fun.txt
+[null]
+fun:_Z4loadPi
+fun:_ZN1SC1EPi
+fun:_ZN1SD1Ev
+
+//--- src.txt
+[null]
+src:*header.h
+
+//--- mainfile.txt
+[null]
+mainfile:*main.cpp

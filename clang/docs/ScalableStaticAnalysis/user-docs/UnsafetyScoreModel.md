@@ -245,12 +245,17 @@ give the conditions.
   where the checkers would report it (the object of a call they check) or
   where every origin of its pointer is one their rules accept; an argument of
   a call they check is decided for the Lifetime obligations its callee
-  exports. What the checkers accept is trusted to keep the object alive, and
+  exports. A dereference whose Lifetime obligation is exported (its pointer
+  comes from a parameter) is not decided in the body: the checkers accept a
+  parameter because they check the callers' arguments. What the checkers
+  accept is trusted to keep the object alive, and
   `[[clang::suppress]]` changes nothing.
 - `sanitizer`: a UBSan check that cannot recover (trapping, or not in
   `-fsanitize-recover`), enabled in the function (not disabled by
-  `no_sanitize`, nor by the ignorelist for the main file, the function's
-  location or the operation's). Every operation of the function the check
+  `no_sanitize`, nor by the ignorelist for the main file, the function (its
+  mangled name, the complete variant for constructors and destructors), the
+  function's location or the operation's), with no
+  `-fsanitize-skip-hot-cutoff`. Every operation of the function the check
   covers is taken to be trapped, whatever details of code generation may
   drop some checks. AddressSanitizer does not count.
 - `trapv`: `-ftrapv` (not for division).

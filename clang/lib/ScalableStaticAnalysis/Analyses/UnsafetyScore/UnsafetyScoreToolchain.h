@@ -20,8 +20,10 @@
 #ifndef LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORETOOLCHAIN_H
 #define LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCORETOOLCHAIN_H
 
+#include "clang/AST/Mangle.h"
 #include "clang/Basic/Sanitizers.h"
 #include "clang/Basic/SourceLocation.h"
+#include <memory>
 #include <string>
 
 namespace clang {
@@ -47,8 +49,9 @@ public:
   void enter(const Decl *D);
 
   /// \returns whether every check in \p Kinds stops the program at \p Loc in
-  /// the current contributor, unless the ignorelist names the main file or
-  /// the location of the function or of \p Loc.
+  /// the current contributor, unless the ignorelist names the main file, the
+  /// function (by its mangled name), or the location of the function or of
+  /// \p Loc.
   bool trappedBySanitizer(SanitizerMask Kinds, SourceLocation Loc) const;
 
   /// \returns whether signed addition, subtraction, multiplication and
@@ -57,6 +60,7 @@ public:
 
 private:
   ASTContext &Ctx;
+  std::unique_ptr<MangleContext> Mangler;
   /// The checks that stop the program, in the compilation and in the current
   /// contributor.
   SanitizerMask Stopping, StoppingInDecl;
@@ -64,9 +68,10 @@ private:
   SanitizerMask EnabledInDecl;
   /// Whether -ftrapv applies at all.
   bool Trapv = false;
-  /// The current function, and the name of the main file, for the
-  /// ignorelist.
+  /// The current function, its mangled name and the name of the main file,
+  /// for the ignorelist.
   const FunctionDecl *Function = nullptr;
+  std::string FunctionName;
   std::string MainFile;
 };
 

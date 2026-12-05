@@ -3085,9 +3085,11 @@ void parameterCall(Node *n) { n->update(); }
               ElementsAre("null", "lifetime"));
   EXPECT_THAT(withoutLocations(obligationsOf("trivialCall")),
               ElementsAre("null", "lifetime"));
-  // It accepts a parameter, which the callers protect.
+  // It accepts a parameter because it checks the callers' arguments: the
+  // obligation is exported to them. `update` may end the object, so what the
+  // callers know about its lifetime does not decide it.
   EXPECT_THAT(withoutLocations(obligationsOf("parameterCall")),
-              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
+              ElementsAre("null", "lifetime=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, WebKitFamilies) {

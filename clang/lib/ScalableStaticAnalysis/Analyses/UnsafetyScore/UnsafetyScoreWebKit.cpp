@@ -58,8 +58,7 @@ public:
     FileID File = fileOf(D.Site->getBeginLoc());
     const auto *MemberCall = dyn_cast_or_null<CXXMemberCallExpr>(D.Call);
     for (const Family *F : Applicable) {
-      if (QualType ThisType;
-          MemberCall && callArgsChecksThis(MemberCall, *F, ThisType)) {
+      if (MemberCall && callArgsChecksThis(MemberCall, *F)) {
         // The checker reports the object of the call unless it accepts it,
         // there, in the file of the obligation.
         if (fileOf(MemberCall->getImplicitObjectArgument()->getBeginLoc()) ==
@@ -128,16 +127,15 @@ private:
   }
 
   /// \returns whether RawPtrRefCallArgsChecker checks the object of \p Call
-  /// for \p F, setting \p ThisType to the type it checks it as.
-  bool callArgsChecksThis(const CXXMemberCallExpr *Call, const Family &F,
-                          QualType &ThisType) {
+  /// for \p F.
+  bool callArgsChecksThis(const CXXMemberCallExpr *Call, const Family &F) {
     if (!callArgsCheckerVisitsCall(Call) ||
         isRefCountingOperation(Call->getMethodDecl()) ||
         shouldSkipCallArgs(Call, Call->getNumArgs(), Call->getDirectCallee(),
                            *F.Model, TFA, SM))
       return false;
     // The checker synthesizes `T &` for the implicit object parameter.
-    ThisType =
+    QualType ThisType =
         Ctx.getLValueReferenceType(Call->getObjectType().getCanonicalType());
     return F.Model->isUnsafePtr(ThisType).value_or(false);
   }
