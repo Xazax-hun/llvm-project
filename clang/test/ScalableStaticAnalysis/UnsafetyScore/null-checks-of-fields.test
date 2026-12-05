@@ -3,8 +3,8 @@
 // `this->m`, `p->a`, `r.a`), globals and standard smart pointers, as long as
 // nothing that may change the pointer comes between: a call, a store to a
 // field, a global or through a pointer, reassigning what holds it, resetting
-// or assigning the smart pointer. The owner invariant still vouches for the lifetime of what
-// an owner's checked field points to.
+// or assigning the smart pointer. The owner invariant still vouches for the
+// lifetime of what an owner's checked field points to.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t

@@ -410,7 +410,9 @@ LifetimeSafetyModel::whyNoEscapeUntrusted(const FunctionDecl &FD,
                     const ReportRecorder &Reports) {
                   It->second = Reports.NoEscapeViolations;
                 });
-  if (It->second.contains(&P))
+  if (!It->second)
+    return llvm::StringRef("not analyzed");
+  if (It->second->contains(&P))
     return llvm::StringRef("fired");
   return std::nullopt;
 }

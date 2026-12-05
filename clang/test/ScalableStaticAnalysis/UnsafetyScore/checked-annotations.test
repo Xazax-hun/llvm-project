@@ -59,6 +59,18 @@
 // RUN: %{report} %t/unchecked.wpa.json -o %t/unchecked.txt
 // RUN: FileCheck %s --check-prefix=UNCHECKED --input-file=%t/unchecked.txt
 
+// Where the analysis does not run (a CFG too large), the warning is silent:
+// the annotations are trusted, but listed as not analyzed.
+// RUN: %{extract} -Wlifetime-safety-noescape -lifetime-safety-max-cfg-blocks=2 \
+// RUN:   %t/one.cpp --ssaf-compilation-unit-id=one \
+// RUN:   --ssaf-tu-summary-file=%t/one-not-analyzed.json
+// RUN: clang-ssaf-linker %t/one-not-analyzed.json -o %t/not-analyzed.lu.json
+// RUN: clang-ssaf-analyzer %t/not-analyzed.lu.json \
+// RUN:   -o %t/not-analyzed.wpa.json -a UnsafetyScoreResult
+// RUN: %{report} %t/not-analyzed.wpa.json -o %t/not-analyzed.txt
+// RUN: FileCheck %s --check-prefix=NOT-ANALYZED \
+// RUN:   --input-file=%t/not-analyzed.txt
+
 // What escapes through a callee costs the same whether the link unit defines
 // it or not.
 // RUN: %{extract} -Wlifetime-safety-noescape %t/defined.cpp \
@@ -90,14 +102,14 @@
 // (3). Annotations are located where their function is defined.
 // CHECKED:      escape 6.000 (6 unsafe)
 // CHECKED:      Trusted annotations
-// CHECKED-NEXT:   noescape keepInline param 0 at {{.*}}noescape.h:3:13: checked
-// CHECKED-NEXT:   noescape passes param 0 at {{.*}}one.cpp:3:6: checked
-// CHECKED-NEXT:   noescape out param 0 at {{.*}}one.cpp:5:6: checked
+// CHECKED-NEXT:   noescape keepInline param 0 (p) at {{.*}}noescape.h:3:13: checked
+// CHECKED-NEXT:   noescape passes param 0 (p) at {{.*}}one.cpp:3:6: checked
+// CHECKED-NEXT:   noescape out param 0 (p) at {{.*}}one.cpp:5:6: checked
 // CHECKED-EMPTY:
 // CHECKED-NEXT: Untrusted annotations (credit withdrawn)
-// CHECKED-NEXT:   noescape stores param 0 at {{.*}}one.cpp:4:6: fired
-// CHECKED-NEXT:   noescape ignored param 0 at {{.*}}one.cpp:8:6: disabled
-// CHECKED-NEXT:   noescape sysLike param 0 at {{.*}}sys_like.h:2:13: disabled
+// CHECKED-NEXT:   noescape stores param 0 (p) at {{.*}}one.cpp:4:6: fired
+// CHECKED-NEXT:   noescape ignored param 0 (p) at {{.*}}one.cpp:8:6: disabled
+// CHECKED-NEXT:   noescape sysLike param 0 (p) at {{.*}}sys_like.h:2:13: disabled
 // CHECKED-EMPTY:
 
 // Nothing is trusted without the warning: every escape is charged at the
@@ -105,17 +117,27 @@
 // UNCHECKED:      escape 7.000 (7 unsafe)
 // UNCHECKED-NOT:  Trusted annotations
 // UNCHECKED:      Untrusted annotations (credit withdrawn)
-// UNCHECKED-NEXT:   noescape keepInline param 0 at {{.*}}noescape.h:3:13: disabled
-// UNCHECKED-NEXT:   noescape passes param 0 at {{.*}}one.cpp:3:6: disabled
-// UNCHECKED-NEXT:   noescape stores param 0 at {{.*}}one.cpp:4:6: disabled
-// UNCHECKED-NEXT:   noescape out param 0 at {{.*}}one.cpp:5:6: disabled
-// UNCHECKED-NEXT:   noescape ignored param 0 at {{.*}}one.cpp:8:6: disabled
-// UNCHECKED-NEXT:   noescape sysLike param 0 at {{.*}}sys_like.h:2:13: disabled
+// UNCHECKED-NEXT:   noescape keepInline param 0 (p) at {{.*}}noescape.h:3:13: disabled
+// UNCHECKED-NEXT:   noescape passes param 0 (p) at {{.*}}one.cpp:3:6: disabled
+// UNCHECKED-NEXT:   noescape stores param 0 (p) at {{.*}}one.cpp:4:6: disabled
+// UNCHECKED-NEXT:   noescape out param 0 (p) at {{.*}}one.cpp:5:6: disabled
+// UNCHECKED-NEXT:   noescape ignored param 0 (p) at {{.*}}one.cpp:8:6: disabled
+// UNCHECKED-NEXT:   noescape sysLike param 0 (p) at {{.*}}sys_like.h:2:13: disabled
+
+// NOT-ANALYZED:      Trusted annotations
+// NOT-ANALYZED-NEXT:   noescape keepInline param 0 (p) at {{.*}}noescape.h:3:13: trusted (not analyzed)
+// NOT-ANALYZED-NEXT:   noescape passes param 0 (p) at {{.*}}one.cpp:3:6: trusted (not analyzed)
+// NOT-ANALYZED-NEXT:   noescape stores param 0 (p) at {{.*}}one.cpp:4:6: trusted (not analyzed)
+// NOT-ANALYZED-NEXT:   noescape out param 0 (p) at {{.*}}one.cpp:5:6: trusted (not analyzed)
+// NOT-ANALYZED-EMPTY:
+// NOT-ANALYZED-NEXT: Untrusted annotations (credit withdrawn)
+// NOT-ANALYZED-NEXT:   noescape ignored param 0 (p) at {{.*}}one.cpp:8:6: disabled
+// NOT-ANALYZED-NEXT:   noescape sysLike param 0 (p) at {{.*}}sys_like.h:2:13: disabled
 
 // Once, in `f`: at its call of `keep`, or for the call it may not reach.
 // CALLEE:      escape 1.000 (1 unsafe)
 // CALLEE:      Trusted annotations
-// CALLEE-NEXT:   noescape f param 0 at {{.*}}.cpp:3:6: checked
+// CALLEE-NEXT:   noescape f param 0 (p) at {{.*}}.cpp:3:6: checked
 
 //--- noescape.h
 int *ext(int *);

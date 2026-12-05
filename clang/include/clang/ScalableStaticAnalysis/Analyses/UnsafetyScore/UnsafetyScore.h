@@ -500,11 +500,11 @@ enum class ObligationCategory : uint8_t {
   /// A library operation whose other precondition may not hold, e.g.
   /// accessing the value of an empty `std::optional`.
   Precondition,
-  /// Reading a member of a union that may not be its active member: every
-  /// load of a member (or of a part of one), whatever was stored before;
-  /// stores cost nothing (in C, where reading another member reinterprets
-  /// its bytes, only a value that may have a trap representation, e.g. a
-  /// pointer).
+  /// Accessing a member of a union that may not be its active member: every
+  /// access to a member that is not stored to (by a built-in or trivial
+  /// assignment), whatever was stored before (in C, where reading another
+  /// member reinterprets its bytes, only a load of a value that may have a
+  /// trap representation, e.g. a pointer).
   Union,
   /// Storing a pointer where it outlives the function, or passing it to a
   /// callee that may: what it points to must outlive where it is stored (see
@@ -987,14 +987,16 @@ struct CheckedAnnotation {
   /// they are the same code.
   bool Trusted = true;
   /// If not trusted, why (a short word, such as "disabled" or "fired"), if
-  /// known.
+  /// known; if trusted without a check, why ("not analyzed").
   std::string Reason = {};
+  /// The name of the parameter, if it has one, for reports.
+  std::string ParamName = {};
 
   /// The copies of a definition have one annotation per key.
   auto key() const { return std::make_tuple(Kind, Param); }
   bool operator==(const CheckedAnnotation &O) const {
-    return std::tie(Kind, Param, Trusted, Reason) ==
-           std::tie(O.Kind, O.Param, O.Trusted, O.Reason);
+    return std::tie(Kind, Param, Trusted, Reason, ParamName) ==
+           std::tie(O.Kind, O.Param, O.Trusted, O.Reason, O.ParamName);
   }
 };
 

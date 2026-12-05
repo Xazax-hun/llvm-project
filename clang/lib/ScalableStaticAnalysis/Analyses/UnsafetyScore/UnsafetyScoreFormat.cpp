@@ -35,8 +35,7 @@
 //    "definition": {"line": 1, "column": 5, "visibility": "external",
 //                   "virtual": true,
 //                   "annotations": [{"kind": "noescape", "param": 0,
-//                                    "line": 1, "column": 12,
-//                                    "check": "checked"}]},
+//                                    "param_name": "p"}]},
 //    "name": "WebCore::Node::ref", "name_file": 0, "internal": true}
 //
 // and the summary of the marker entity of a translation unit
@@ -223,6 +222,8 @@ static Object serializeAnnotation(const CheckedAnnotation &A) {
     Obj["trusted"] = false;
   if (!A.Reason.empty())
     Obj["reason"] = A.Reason;
+  if (!A.ParamName.empty())
+    Obj["param_name"] = A.ParamName;
   return Obj;
 }
 
@@ -649,11 +650,17 @@ readAnnotation(const llvm::json::Value &V) {
   }
   if (const llvm::json::Value *Reason = Obj->get("reason")) {
     std::optional<llvm::StringRef> R = Reason->getAsString();
-    if (!R || R->empty() || A.Trusted)
-      return makeSawButExpectedError(
-          *Reason, "a non-empty string at key 'reason' of an untrusted "
-                   "annotation");
+    if (!R || R->empty())
+      return makeSawButExpectedError(*Reason,
+                                     "a non-empty string at key 'reason'");
     A.Reason = R->str();
+  }
+  if (const llvm::json::Value *Name = Obj->get("param_name")) {
+    std::optional<llvm::StringRef> N = Name->getAsString();
+    if (!N || N->empty())
+      return makeSawButExpectedError(*Name,
+                                     "a non-empty string at key 'param_name'");
+    A.ParamName = N->str();
   }
   return A;
 }

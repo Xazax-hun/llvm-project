@@ -1243,6 +1243,7 @@ public:
     NotOwnConstructions.clear();
     ReturnedValues.clear();
     LocalAssignments.clear();
+    UnionWrites.clear();
     CallOn.clear();
     PendingCalls.clear();
     ThisConstructions.clear();
@@ -1598,6 +1599,7 @@ public:
     // arithmetic conversions.
     QualType Computation = BO->getType();
     if (BO->getOpcode() == BO_Assign) {
+      noteUnionWrite(LHS);
       noteLocalAssignment(LHS, RHS);
       StoreTarget Target = classifyStorage(LHS);
       if (Target != StoreTarget::Own && !storesOffsetOf(LHS, RHS))
@@ -1691,6 +1693,13 @@ public:
     case BO_PtrMemD: {
       // The member pointer may be null.
       add(ObligationCategory::Null, Loc);
+      QualType Object = BO->getOpcode() == BO_PtrMemI
+                            ? LHS->getType()->getPointeeType()
+                            : LHS->getType();
+      if (const auto *MPT = RHS->getType()->getAs<MemberPointerType>();
+          Ctx.getLangOpts().CPlusPlus && MPT && MPT->isMemberDataPointer() &&
+          Object->isUnionType())
+        addUnionAccess(BO, Loc);
       break;
     }
     default:
@@ -1727,6 +1736,9 @@ public:
     const auto *Method = dyn_cast<CXXMethodDecl>(Member);
     bool IsField = isa<FieldDecl, IndirectFieldDecl>(Member);
     noteFunctionReference(E);
+    if (const auto *Field = dyn_cast<FieldDecl>(Member);
+        Field && Field->getParent()->isUnion() && Ctx.getLangOpts().CPlusPlus)
+      addUnionAccess(E, E->getMemberLoc());
     if (!E->isArrow())
       return true;
     if ((IsField || (Method && Method->isInstance())) &&
@@ -1766,6 +1778,12 @@ public:
     addArgumentConversions(Call);
     const FunctionDecl *Direct = Call->getDirectCallee();
     addCallEscapes(Call);
+    // A trivial assignment of a union member of class type stores to it, as
+    // a built-in assignment does.
+    if (Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2)
+      if (const auto *MD = dyn_cast_or_null<CXXMethodDecl>(Direct);
+          MD && MD->isTrivial())
+        noteUnionWrite(Op->getArg(0));
     addLibraryCast(Call, Loc);
     bool AddedBounds = addLibraryPrecondition(Call, Loc);
     // The views of the library are not scored: accessing an element through
@@ -2410,18 +2428,48 @@ private:
     return Out.Obligations.back().Ordinal;
   }
 
-  /// Adds the Union obligation of the load \p Load if it reads a member of a
-  /// union, or a part of one (through `.` and array indexing): `u.i`,
-  /// `p->s.a`, `u.*m`. Only a load reads: storing to a member costs nothing,
-  /// nor does taking its address, binding a reference to it, or calling its
-  /// member functions. In C, where reading another member than the last one
-  /// stored reinterprets its bytes (C11 6.5.2.3p3), only a value that may
-  /// have a trap representation counts.
+  /// Adds the Union obligation of \p E, an access to a member of a union (a
+  /// member access, or `.*` or `->*`) at \p Loc, unless it is stored to.
+  /// Everything else counts as reading it, including taking its address,
+  /// binding a reference to it, calling its member functions and
+  /// constructing an object in its storage: what is done with it is not
+  /// followed.
+  void addUnionAccess(const Expr *E, SourceLocation Loc) {
+    if (!UnionWrites.contains(E) && add(ObligationCategory::Union, Loc))
+      UnionObligations.push_back({E, Out.Obligations.size() - 1});
+  }
+
+  /// Notes that the glvalue \p E is stored to by a built-in or trivial
+  /// assignment: the union members it is, or is part of, are not read.
+  void noteUnionWrite(const Expr *E) {
+    forEachUnionAccess(E, [&](const Expr *Member, SourceLocation) {
+      UnionWrites.insert(Member);
+      return true;
+    });
+  }
+
+  /// In C, adds the Union obligation of the load \p Load if it reads a member
+  /// of a union, or a part of one: where reading another member than the
+  /// last one stored reinterprets its bytes (C11 6.5.2.3p3), only a value
+  /// that may have a trap representation counts.
   void addUnionRead(const CastExpr *Load) {
-    if (!Ctx.getLangOpts().CPlusPlus &&
+    if (Ctx.getLangOpts().CPlusPlus ||
         !mayHaveTrapRepresentation(Load->getType(), Ctx, /*Enums=*/false))
       return;
-    const Expr *E = Load->getSubExpr();
+    forEachUnionAccess(Load->getSubExpr(),
+                       [&](const Expr *Member, SourceLocation Loc) {
+                         addUnionAccess(Member, Loc);
+                         return false;
+                       });
+  }
+
+  /// Calls \p Visit with each access to a member of a union (a member access,
+  /// or `.*` or `->*`) and its location that the glvalue \p E is, or is a part
+  /// of through `.` and array indexing (`u.i`, `p->s.a`, `u.*m`), innermost
+  /// first, while it returns true.
+  static void forEachUnionAccess(
+      const Expr *E,
+      llvm::function_ref<bool(const Expr *, SourceLocation)> Visit) {
     while (true) {
       E = E->IgnoreParens();
       if (const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
@@ -2453,11 +2501,8 @@ private:
         E = ASE->getBase()->IgnoreParenImpCasts();
         continue;
       }
-      if (Member) {
-        if (add(ObligationCategory::Union, Loc))
-          UnionObligations.push_back({Member, Out.Obligations.size() - 1});
+      if (Member && !Visit(Member, Loc))
         return;
-      }
       if (!Base || IsArrow)
         return;
       E = Base;
@@ -4192,9 +4237,10 @@ private:
            })))
         continue;
       CheckedAnnotation A{AnnotationKind::NoEscape, I};
+      A.ParamName = P->getName().str();
       if (std::optional<llvm::StringRef> Why =
               Lifetimes.whyNoEscapeUntrusted(FD, *P)) {
-        A.Trusted = false;
+        A.Trusted = *Why == "not analyzed";
         A.Reason = Why->str();
       }
       insertAnnotation(Annotations, A);
@@ -4204,9 +4250,12 @@ private:
     if (isa<CXXConstructorDecl>(FD))
       return;
     for (const ParmVarDecl *P : FD.parameters())
-      if (P->hasAttr<LifetimeBoundAttr>())
-        insertAnnotation(Annotations, {AnnotationKind::LifetimeBound,
-                                       P->getFunctionScopeIndex()});
+      if (P->hasAttr<LifetimeBoundAttr>()) {
+        CheckedAnnotation A{AnnotationKind::LifetimeBound,
+                            P->getFunctionScopeIndex()};
+        A.ParamName = P->getName().str();
+        insertAnnotation(Annotations, A);
+      }
     if (const auto *MD = dyn_cast<CXXMethodDecl>(&FD);
         MD && lifetimes::getImplicitObjectParamLifetimeBoundAttr(MD))
       insertAnnotation(Annotations,
@@ -5152,6 +5201,9 @@ private:
   /// The constructions of objects that are not storage of the current
   /// contributor's own (noteNotOwnConstructions).
   llvm::DenseSet<const CXXConstructExpr *> NotOwnConstructions;
+  /// The union member accesses that are stored to, which do not read them
+  /// (noteUnionWrite).
+  llvm::DenseSet<const Expr *> UnionWrites;
   /// The constructions of the bases and members of the object the current
   /// contributor, a constructor, constructs (and of the object itself, by a
   /// delegating constructor).

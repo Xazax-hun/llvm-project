@@ -27,7 +27,7 @@ expressions or lines.
 | `lifetime` | Dereferencing a raw pointer. Accessing an element through a view (`s[i]`, `s.front()`, `*it`; see [Views](#views)). One per level of indirection of each argument of an indirect or unresolved call. | caller-only |
 | `bounds` | Raw pointer arithmetic or indexing, unless the index is a constant inside the array. Element access of standard containers (`operator[]`, `front`, `back`, `pop_back`, `subspan`, ...). Arithmetic and dereference of standard library iterators. Operations that `-Wunsafe-buffer-usage` reports (`memcpy`, ...). Calls of `[[clang::unsafe_buffer_usage]]` functions. One per level of each argument of an indirect or unresolved call. | caller-only |
 | `cast` | A cast that the type system does not check (see [Casts](#casts)). | caller-only |
-| `union` | Reading (loading) a union member, or a part of one, that may not be active: one obligation per read, whatever was stored before. Stores, taking an address or binding a reference cost nothing. In C, only values of a type that [may hold invalid values](#types-that-may-hold-invalid-values) count. | caller-only |
+| `union` | Accessing a union member that may not be active (`u.i`, `p->s`, `u.*m`): one obligation per access, whatever was stored before, unless it is stored to (by `=`, or a trivial `operator=`, also to a part of it: `u.s.a = 1`). Reading it, copying it, binding a reference to it, taking its address, calling its member functions, a compound assignment and constructing an object in it all count. In C, only loads of values of a type that [may hold invalid values](#types-that-may-hold-invalid-values) count. | caller-only |
 | `escape` | Storing a pointer, or an object that holds pointers, where it outlives the function. One per level of indirection (see [Escapes](#escapes)). | caller-only |
 | `overflow` | Signed integer arithmetic that may overflow, after promotion. | callee-checkable |
 | `div-by-zero` | Integer division or remainder by a value that is not a nonzero constant. | callee-checkable |
@@ -542,8 +542,12 @@ Baselines compare roots by kind and path.
   parameter's own value are charged in the body (and at calls that forward
   it) instead of at its callers. Other annotations are listed as untrusted,
   with why (`fired`: the warning reported it; `disabled`: the warning was
-  off), and their escapes stay exported. Annotations are listed where their
-  function is defined.
+  off), and their escapes stay exported. When the analysis does not run on
+  the function (no CFG, or a CFG larger than
+  `-lifetime-safety-max-cfg-blocks`), the warning is silent and the
+  annotation is trusted, but listed as `trusted (not analyzed)`. Annotations
+  are listed where their function is defined, with the parameter's index
+  (from 0) and name.
 - **Outside the link unit.** An annotation of code that the link unit does not
   have cannot be checked. Since the score is an estimate, it is trusted, and
   every such annotation is listed as trusted, with the declaration, its
@@ -621,6 +625,13 @@ lists each `lifetimebound` annotation of a definition in the link unit as
 `unchecked`. The credit of an `argument` export that the callers decide is
 reported where it is decided (`lifetime-safety` at the call), not with the
 annotation.
+
+This credit is trusted and invisible: a `lifetimebound` helper that lies (it
+returns something other than what it borrows from the annotated parameter,
+e.g. a pointer to a global or to the heap) launders the credit of its callers,
+and the report shows only that the annotation exists, not what it credits.
+This is accepted: the annotation is cheap to audit where it is listed, and
+the score is an estimate.
 
 ### Views
 

@@ -675,7 +675,7 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
       CheckedAnnotation A = *DI++;
       if (II != IE && II->key() == A.key()) {
         const CheckedAnnotation &B = *II++;
-        if (B.Trusted || (!A.Trusted && B.Reason < A.Reason))
+        if (B.Trusted != A.Trusted ? B.Trusted : B.Reason < A.Reason)
           A = B;
       }
       Annotations.push_back(std::move(A));
