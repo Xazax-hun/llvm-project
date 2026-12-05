@@ -3194,11 +3194,12 @@ int sum(C &c) {
 }
 void assign(S &a, const S &b) { a = b; }
 )cpp");
-  // The calls a range-based for makes, and those of a defaulted assignment,
-  // are not recorded: what they call may be called where no call shows it.
+  // The calls a range-based for makes are not recorded: what they call may
+  // be called where no call shows it. What a defaulted assignment calls is
+  // not looked into.
   EXPECT_THAT(addressTakenOf("sum"),
               UnorderedElementsAre("C::begin", "C::end"));
-  EXPECT_THAT(addressTakenOf("assign"), ElementsAre("M::operator="));
+  EXPECT_THAT(addressTakenOf("assign"), IsEmpty());
 }
 
 TEST_F(UnsafetyScoreExtractorTest, UnionMembersInC) {
@@ -4157,10 +4158,13 @@ void lambdas(int *p) {
   void (*fp)(int *) = +[](int *q) { (void)*q; };
 }
 )cpp");
+  // The call operators of what a system function is given may be called
+  // where no call shows it. The code of a system function is not looked
+  // into: what it calls without being given it (a specialization of
+  // `std::hash`, a function found by argument-dependent lookup) is not seen.
   EXPECT_THAT(addressTakenOf("sorted"), ElementsAre("Cmp::operator()"));
-  EXPECT_THAT(addressTakenOf("hashed"),
-              ElementsAre("std::hash<Key>::operator()"));
-  EXPECT_THAT(addressTakenOf("adl"), ElementsAre("process"));
+  EXPECT_THAT(addressTakenOf("hashed"), IsEmpty());
+  EXPECT_THAT(addressTakenOf("adl"), IsEmpty());
   EXPECT_THAT(addressTakenOf("stored"), ElementsAre("Fn::operator()"));
   // A lambda called at once does not escape.
   std::vector<std::string> Taken = addressTakenOf("lambdas");
