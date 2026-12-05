@@ -1313,10 +1313,9 @@ int escaped(Node *pp) {
   return pp->next->v;
 }
 )cpp");
-  // A call, a store to a field of the same type (of any class) or through a
-  // pointer, and reassigning the base forget the check of `pp->next`; a
-  // store of an `int` and a call of a `const` function do not. A store to a
-  // field does not change a variable.
+  // A call (even of a `const` function), any store to a field or through a
+  // pointer, and reassigning the base forget the check of `pp->next`. A
+  // store to a field does not change a local variable.
   std::vector<std::string> Credited;
   for (const std::string &O : nullObligations(obligationsOf("written")))
     if (StringRef(O).ends_with("=known-non-null"))
@@ -1328,11 +1327,7 @@ int escaped(Node *pp) {
                   "null@10:39=known-non-null", "null@11:9=known-non-null",
                   "null@11:39=known-non-null", "null@12:9=known-non-null",
                   "null@12:38=known-non-null", "null@13:9=known-non-null",
-                  "null@17:9=known-non-null",
-                  // `pp->next->`.
-                  "null@13:55=known-non-null", "null@13:61=known-non-null",
-                  // `g->` after `q->next = q`.
-                  "null@16:31=known-non-null"));
+                  "null@13:55=known-non-null", "null@17:9=known-non-null"));
   // Its address was taken before the check, and a store through it changed
   // it.
   EXPECT_THAT(nullObligations(obligationsOf("escaped")),
@@ -1385,8 +1380,7 @@ int lambda(Node *pp) {
     EXPECT_THAT(O, testing::Not(testing::HasSubstr("known-non-null")));
 }
 
-TEST_F(UnsafetyScoreExtractorTest,
-       NullChecksForgetStoresThroughReferenceFields) {
+TEST_F(UnsafetyScoreExtractorTest, NullChecksForgetStoresToFields) {
   extract(R"cpp(
 struct S { int *p; };
 struct R { int *&r; };
@@ -1397,17 +1391,17 @@ int e2(R &o) { if (g) { o.r = nullptr; return *g; } return 0; }
 int e3(S *s, R *o) { if (s->p) { o->r = nullptr; return *s->p; } return 0; }
 int ints(S &s, I &o) { if (s.p) { o.i = 0; return *s.p; } return 0; }
 )cpp");
-  // A reference field may designate any pointer; but an `int` is no pointer.
+  // Any store to a field forgets what is known of memory, whatever its
+  // type.
   EXPECT_THAT(nullObligations(obligationsOf("e1")), ElementsAre("null@6:55"));
   EXPECT_THAT(nullObligations(obligationsOf("e2")), ElementsAre("null@7:47"));
   EXPECT_THAT(nullObligations(obligationsOf("e3")),
               UnorderedElementsAre("null@8:27", "null@8:35", "null@8:57",
                                    "null@8:59=known-non-null"));
-  EXPECT_THAT(nullObligations(obligationsOf("ints")),
-              ElementsAre("null@9:51=known-non-null"));
+  EXPECT_THAT(nullObligations(obligationsOf("ints")), ElementsAre("null@9:51"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, NullChecksForgetAtomicAndVolatileAccesses) {
+TEST_F(UnsafetyScoreExtractorTest, NullChecksForgetStoresAndBuiltinEffects) {
   AST = tooling::buildASTFromCodeWithArgs(
       R"c(
 struct S { int *p; };
@@ -1422,54 +1416,29 @@ int v1(void) { if (g) { vflag = 1; return *g; } return 0; }
 int v2(void) { if (g) { while (!vflag) {} return *g; } return 0; }
 int dmb(void) { if (g) { __builtin_arm_dmb(11); return *g; } return 0; }
 int fetch(void) { if (g) { __builtin_prefetch(g); return *g; } return 0; }
-int plain(int *ip) { if (g) { *ip = 1; return *g + __builtin_expect(*ip, 1); } return 0; }
+int plain(int *ip) { if (g) { return __builtin_expect(*ip, 1) + *g; } return 0; }
 )c",
       {"-std=c11", "--target=aarch64-apple-macos"}, "input.c");
   ASSERT_TRUE(AST);
   auto Extractor =
       makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
   Extractor->HandleTranslationUnit(AST->getASTContext());
-  // Another thread may have changed the pointers before an atomic access (the
-  // analysis is sound for programs without data races), a device or a
-  // handler before a volatile one; a barrier and a builtin called for its
-  // effect may matter too. Only the base `s->` of f2 is known.
-  for (StringRef F : {"f1", "f4", "load", "v1", "v2", "dmb", "fetch"})
+  // A store to a global (atomic or volatile, or not) forgets memory; so do a
+  // barrier and a builtin called for its effect, but not a builtin computing
+  // a value. Loads are not stores: `load` and `v2` keep what they know. Only
+  // the base `s->` of f2 is known.
+  for (StringRef F : {"f1", "f4", "v1", "dmb", "fetch"})
     for (const std::string &O : nullObligations(obligationsOf(F)))
       EXPECT_THAT(O, testing::Not(testing::HasSubstr("known-non-null"))) << F;
   EXPECT_THAT(nullObligations(obligationsOf("f2")),
               UnorderedElementsAre("null@7:28", "null@7:68",
                                    "null@7:70=known-non-null"));
+  for (StringRef F : {"load", "v2"})
+    EXPECT_THAT(nullObligations(obligationsOf(F)),
+                ElementsAre(testing::EndsWith("=known-non-null")))
+        << F;
   EXPECT_THAT(nullObligations(obligationsOf("plain")),
-              UnorderedElementsAre("null@14:31", "null@14:47=known-non-null",
-                                   "null@14:69=known-non-null"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, NullChecksWithoutStrictAliasing) {
-  CodeGenOpts.RelaxedAliasing = true;
-  compiled();
-  extract(R"cpp(
-struct S { int *p; };
-struct W { void *v; };
-int *g;
-int t4(S *s) { if (s->p) { *(long *)&s->p = 0; return *s->p; } return 0; }
-int t17(int *ip) { if (g) { *ip = 0; return *g; } return 0; }
-int t19(S *s, W *w) { if (s->p) { w->v = nullptr; return *s->p; } return 0; }
-long l;
-int scalar() { if (g) { l = 0; return *g; } return 0; }
-)cpp");
-  // With -fno-strict-aliasing, a store of any type may change a pointer: only
-  // the bases `s->` are known.
-  EXPECT_THAT(nullObligations(obligationsOf("t4")),
-              UnorderedElementsAre("null@5:21", "null@5:28",
-                                   "null@5:39=known-non-null", "null@5:55",
-                                   "null@5:57=known-non-null"));
-  EXPECT_THAT(nullObligations(obligationsOf("t17")),
-              UnorderedElementsAre("null@6:29", "null@6:45"));
-  EXPECT_THAT(nullObligations(obligationsOf("t19")),
-              UnorderedElementsAre("null@7:28", "null@7:36", "null@7:58",
-                                   "null@7:60=known-non-null"));
-  EXPECT_THAT(nullObligations(obligationsOf("scalar")),
-              ElementsAre("null@9:39"));
+              UnorderedElementsAre("null@14:55", "null@14:65=known-non-null"));
 }
 
 constexpr StringRef SmartPointers = R"cpp(

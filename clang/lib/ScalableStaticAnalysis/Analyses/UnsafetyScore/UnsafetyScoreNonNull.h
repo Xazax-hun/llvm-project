@@ -60,15 +60,11 @@ struct NonNullResults {
 ///    analyzed if a dereference or value depends on a pointer it tracks.
 /// A site that converts a variable to a pointer declared non-null makes it
 /// non-null after it, as a dereference does: had it been null, that
-/// obligation would have been violated. \p StrictAliasing is whether code
-/// generation assumes the strict aliasing rules (no -fno-strict-aliasing),
-/// under which a store of an `int`, say, does not change a pointer.
-/// The analysis is sound for programs without data races.
+/// obligation would have been violated.
 NonNullResults
 analyzeNonNull(const FunctionDecl *FD, const DereferenceSites &Sites,
                llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx,
-               llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull,
-               bool StrictAliasing);
+               llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull);
 
 /// \returns whether \p T is a standard smart pointer whose null checks the
 /// analysis follows: a `std::shared_ptr`, or a `std::unique_ptr` holding a

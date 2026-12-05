@@ -1,9 +1,9 @@
 // A null check discharges the Null obligation of the dereferences it
 // protects not only for local pointers, but also for fields (`m`,
 // `this->m`, `p->a`, `r.a`), globals and standard smart pointers, as long as
-// nothing that may change the pointer comes between: a call, a store that
-// may overlap it, reassigning what holds it, resetting or assigning the
-// smart pointer. The owner invariant still vouches for the lifetime of what
+// nothing that may change the pointer comes between: a call, a store to a
+// field, a global or through a pointer, reassigning what holds it, resetting
+// or assigning the smart pointer. The owner invariant still vouches for the lifetime of what
 // an owner's checked field points to.
 
 // RUN: rm -rf %t
@@ -20,21 +20,6 @@
 // RUN:   -a UnsafetyScoreResult
 // RUN: clang-ssaf-unsafety-report %t/a.wpa.json --text -o %t/a.txt
 // RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/a.txt
-
-// Under the strict aliasing rules a store of a `long` changes no pointer; with
-// -fno-strict-aliasing it may, and only the base `p->` stays known.
-// RUN: %clang_cc1 -fsyntax-only -std=c++20 \
-// RUN:   --ssaf-extract-summaries=UnsafetyScore %t/b.cpp \
-// RUN:   --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/strict.json
-// RUN: %clang_cc1 -fsyntax-only -std=c++20 -relaxed-aliasing \
-// RUN:   --ssaf-extract-summaries=UnsafetyScore %t/b.cpp \
-// RUN:   --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/relaxed.json
-// RUN: clang-ssaf-format --encoding --pretty %t/strict.json -o %t/strict.pretty.json
-// RUN: clang-ssaf-format --encoding --pretty %t/relaxed.json -o %t/relaxed.pretty.json
-// RUN: grep -c known-non-null %t/strict.pretty.json | FileCheck %s --check-prefix=STRICT
-// RUN: grep -c known-non-null %t/relaxed.pretty.json | FileCheck %s --check-prefix=RELAXED
-// STRICT: 2
-// RELAXED: 1
 
 // SUMMARY:      "name": "Holder::checked",
 // SUMMARY-NEXT: "name_file": 0,
@@ -173,10 +158,3 @@ struct Plain {
   std::unique_ptr<Node> u;
   int reset() { if (!u) return 0; u.reset(); return u->v; }
 };
-
-//--- b.cpp
-struct Node { int v; Node *next; };
-int stores(Node *p, long *l) {
-  if (p->next) { *l = 0; return p->next->v; }
-  return 0;
-}

@@ -34,7 +34,6 @@
 #include "clang/AST/TypeLoc.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/Basic/Builtins.h"
-#include "clang/Basic/CodeGenOptions.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Lex/HeaderSearch.h"
@@ -1267,11 +1266,11 @@ public:
       SaferCppModel &SaferCpp, SystemCodeScanner &System,
       IndirectionCounter &Indirection,
       llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity,
-      bool StrictAliasing, UnsafetyScoreEntitySummary &Out)
+      UnsafetyScoreEntitySummary &Out)
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
         SafeBuffers(SafeBuffers), Lifetimes(Lifetimes), SaferCpp(SaferCpp),
         System(System), Indirection(Indirection), AddEntity(AddEntity),
-        StrictAliasing(StrictAliasing), Out(Out) {
+        Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
   }
@@ -1421,8 +1420,8 @@ public:
     }
     for (auto [Site, Pointer, Index] : NullObligations)
       Values.push_back(Pointer);
-    NonNullResults NonNull = analyzeNonNull(FD, Sites, Values, Ctx,
-                                            isDeclaredNonNull, StrictAliasing);
+    NonNullResults NonNull =
+        analyzeNonNull(FD, Sites, Values, Ctx, isDeclaredNonNull);
     for (auto [Site, Pointer, Index] : NullObligations) {
       Obligation &O = Out.Obligations[Index];
       if (NonNull.Dereferences.contains(Site) ||
@@ -5236,8 +5235,6 @@ private:
   SystemCodeScanner &System;
   IndirectionCounter &Indirection;
   llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity;
-  /// Whether code generation assumes the strict aliasing rules.
-  bool StrictAliasing;
   UnsafetyScoreEntitySummary &Out;
   const NamedDecl *Root = nullptr;
   /// See UnsafetyScoreEntitySummary::TrustedDeclarations: those trusted,
@@ -5358,9 +5355,6 @@ private:
                              "unsafety score; its code is not scored"));
     }
     TrapOracle Traps(Ctx, SummaryBuilder.getCodeGenOptions());
-    // Without code generation options, clang's default.
-    const CodeGenOptions *CodeGenOpts = SummaryBuilder.getCodeGenOptions();
-    bool StrictAliasing = !CodeGenOpts || !CodeGenOpts->RelaxedAliasing;
     LibraryChecks Library(Ctx, Roots);
     SafeBuffersModel SafeBuffers;
     LifetimeSafetyModel Lifetimes(Ctx);
@@ -5384,7 +5378,7 @@ private:
       auto AddEntity = [this](const NamedDecl *D) { return addEntity(D); };
       ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers, Lifetimes,
                                     SaferCpp, System, Indirection, AddEntity,
-                                    StrictAliasing, *Summary);
+                                    *Summary);
       for (const NamedDecl *D : Decls)
         Collector.collect(D);
       Collector.finish();

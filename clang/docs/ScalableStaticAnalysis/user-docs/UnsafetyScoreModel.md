@@ -192,30 +192,24 @@ give the conditions.
   - Values in memory: fields (`m` and `this->m` in a member function,
     `p->a`, `r.a` through a reference, `s.a` of a parameter passed by value,
     `p->a->b`), global and static variables, and other local variables. The
-    check is forgotten at any call (except to functions declared `const` or
-    `pure`, target-independent builtins that write no memory and return a
-    value, and the observers of standard smart pointers listed above),
-    destructor, `new` or `delete`, inline assembly, atomic operation or
-    access to an `_Atomic` object, or volatile access. A store to a field of
-    the same type in any class forgets it. So does a store to the variable
-    it is rooted at, or any other store that may write a pointer, such as
-    `*pp = q` or a store through a reference field. Under the strict aliasing
-    rules a store of an `int`, say, cannot write a pointer; with
-    `-fno-strict-aliasing` any store except to a followed local variable
-    forgets every value in memory. Stores to union members, and to objects of
-    class or array type, forget every value in memory. Volatile and atomic
-    pointers, union members, and a `std::unique_ptr` whose deleter names
-    another `pointer` type are not followed. Neither are values in memory in
-    coroutines, or in Objective-C functions where automatic reference
+    check is forgotten at any call (except target-independent builtins that
+    write no memory and return a value, and the observers of standard smart
+    pointers listed above), destructor (but that of a temporary smart
+    pointer), `new` or `delete`, inline assembly or atomic operation, and at
+    any store but one to a local variable (which forgets what is rooted at
+    it): a store to a field, a global, or through a pointer or a reference
+    forgets every value in memory, whatever its type. That is coarse but
+    simple: checking a pointer right before using it is credited. Volatile
+    and atomic pointers, union members, and a `std::unique_ptr` whose
+    deleter names another `pointer` type are not followed. Neither are
+    values in memory in Objective-C functions where automatic reference
     counting releases objects.
 
-  The analysis is sound for programs without data races: there, another
-  thread changes a value the function reads only across a synchronization
-  (an atomic access or a call), which forgets it. Code in lambdas, blocks, and default
-  arguments is analyzed separately or not at all. Exceptions reset what is
-  known. A check discharges the Null obligation of a smart pointer's
-  dereference even where `hardening` would also trap it, and that of an
-  owner's field, which `owner-invariant` would otherwise discharge.
+  Code in lambdas, blocks, and default arguments is analyzed separately or
+  not at all. Exceptions reset what is known. A check discharges the Null
+  obligation of a smart pointer's dereference even where `hardening` would
+  also trap it, and that of an owner's field, which `owner-invariant` would
+  otherwise discharge.
 - `constant-index`: a constant index inside a known array bound.
 - `lifetime-safety`: the lifetime safety analysis vouches for the pointer
   (or the view). See [Lifetime safety](#lifetime-safety). If the warning is

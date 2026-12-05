@@ -16,24 +16,16 @@
 //
 //  - Values in memory: a variable whose address may be known elsewhere (a
 //    global, a static, an aliased local, what a reference designates), or a
-//    chain of fields of one (`v.a.b`, `p->a`, `this->a->b`). Anything that
-//    may write memory forgets them: any call but a few known not to write
-//    memory, a destructor, an inline assembly statement, an atomic or
-//    volatile access (another thread or a handler may have written; the
-//    analysis is sound for programs without data races), or a store that
-//    may overlap them. Assigning one a non-null value (a store, assigning or
-//    resetting a smart pointer) makes it known to be non-null. A store to a
-//    field only overlaps the places whose
-//    chain has a field of its type (unless it is a union member, a
-//    reference, or of class or array type, which may contain other fields);
-//    one to a variable, the places rooted at it; any other store (through a
-//    pointer, say) every place, unless its type cannot designate a pointer
-//    under the aliasing rules (an `int` cannot). Without them
-//    (-fno-strict-aliasing), any store but to a tracked local variable
-//    overlaps every place. A pointer a reference designates may be in any
-//    field or variable. They are not
-//    tracked in a coroutine, which may be suspended, nor where automatic
-//    reference counting releases objects where the CFG does not show it.
+//    chain of fields of one (`v.a.b`, `p->a`, `this->a->b`). They are all
+//    forgotten at any call (but builtins that write nothing, and the
+//    observers of standard smart pointers), destructor, inline assembly
+//    statement, and any store but one to a local variable (which forgets
+//    the places rooted at it): a store to a field, a global, or through a
+//    pointer or a reference. That is simple and close enough: an estimate
+//    that rewards checking a pointer right before using it. Assigning one a
+//    non-null value (a store, assigning or resetting a smart pointer) makes
+//    it known to be non-null. They are not tracked where automatic reference
+//    counting releases objects where the CFG does not show it.
 //
 // The CFG has no exception edges: catch handlers are not reachable from the
 // entry, so they are analyzed as if reached in any state, and what follows a
@@ -133,22 +125,6 @@ const Expr *ignoreParenNoOpCasts(const Expr *E) {
       return E;
     E = ICE->getSubExpr();
   }
-}
-
-/// \returns whether a store of type \p T may change a pointer: what it
-/// writes is not an object whose type the aliasing rules forbid to access a
-/// pointer through (an integer, a floating-point value, an enumeration, a
-/// member pointer); character types and `std::byte` may access anything.
-bool mayStorePointer(QualType T) {
-  T = T.getCanonicalType().getUnqualifiedType();
-  if (const auto *AT = T->getAs<AtomicType>())
-    T = AT->getValueType().getCanonicalType();
-  if (T->isEnumeralType())
-    return T->isStdByteType();
-  if (T->isAnyCharacterType())
-    return true;
-  return !(T->isArithmeticType() || T->isMemberPointerType() ||
-           T->isNullPtrType() || T->isComplexType());
 }
 
 /// Finds the automatic object pointers whose every reference reads them or is
@@ -294,9 +270,6 @@ struct Place {
   /// Whether it is a variable the analysis sees every use of
   /// (TrackableVariableFinder), which only its assignments change.
   bool Private = false;
-  /// Whether it is a pointer that a reference designates, which may be any
-  /// pointer, so that a store to a field or variable may change it.
-  bool Anywhere = false;
 
   std::vector<const void *> key() const {
     std::vector<const void *> Key{Root};
@@ -309,10 +282,9 @@ class NonNullAnalysis {
 public:
   NonNullAnalysis(const FunctionDecl *FD, const DereferenceSites &Sites,
                   llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx,
-                  llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull,
-                  bool StrictAliasing)
+                  llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull)
       : FD(FD), Sites(Sites), Values(Values.begin(), Values.end()), Ctx(Ctx),
-        IsDeclaredNonNull(IsDeclaredNonNull), StrictAliasing(StrictAliasing) {}
+        IsDeclaredNonNull(IsDeclaredNonNull) {}
 
   NonNullResults run() {
     if (FD && FD->doesThisDeclarationHaveABody()) {
@@ -355,13 +327,10 @@ private:
 
   /// Adds the places in memory the body names more than once: one named
   /// only once (where it is dereferenced) is never known to be non-null.
-  /// Adds none if something the CFG does not show may write memory: a
-  /// coroutine may be suspended, and the release of an object by automatic
-  /// reference counting may run any code.
+  /// Adds none if something the CFG does not show may write memory: the
+  /// release of an object by automatic reference counting may run any code.
   void findPlacesInMemory() {
     const Stmt *Body = FD->getBody();
-    if (isa_and_nonnull<CoroutineBodyStmt>(Body))
-      return;
     std::map<std::vector<const void *>, std::pair<Place, unsigned>> Named;
     llvm::SmallVector<const Stmt *, 32> Worklist{Body};
     while (!Worklist.empty()) {
@@ -402,30 +371,21 @@ private:
       return;
 
     Memory.resize(Places.size());
-    Anywhere.resize(Places.size());
-    auto AddTo = [this](llvm::BitVector &Mask, unsigned I) {
-      Mask.resize(Places.size());
-      Mask.set(I);
-    };
     for (auto [I, P] : llvm::enumerate(Places)) {
-      if (P.Root)
-        AddTo(OfRoot[P.Root], I);
-      if (P.Private)
-        continue;
-      Memory.set(I);
-      if (P.Anywhere)
-        Anywhere.set(I);
-      for (const FieldDecl *F : P.Fields)
-        AddTo(OfFieldType[fieldType(F)], I);
+      if (P.Root) {
+        llvm::BitVector &Rooted = OfRoot[P.Root];
+        Rooted.resize(Places.size());
+        Rooted.set(I);
+      }
+      if (!P.Private)
+        Memory.set(I);
     }
 
     CFG::BuildOptions Options;
     Options.setAllAlwaysAdd();
     // Destructors may write memory.
-    if (Memory.any()) {
+    if (Memory.any())
       Options.AddImplicitDtors = Options.AddTemporaryDtors = true;
-      findMovedFromTemporaries();
-    }
     std::unique_ptr<CFG> Graph =
         CFG::buildCFG(FD, FD->getBody(), &Ctx, Options);
     if (!Graph)
@@ -470,47 +430,6 @@ private:
     }
   }
 
-  /// Finds the temporary standard smart pointers that a standard smart
-  /// pointer is assigned or constructed from by a move (MovedFrom), which
-  /// hold null when they are destroyed.
-  void findMovedFromTemporaries() {
-    auto Note = [this](const FunctionDecl *Callee, unsigned Param,
-                       const Expr *Arg) {
-      if (Param >= Callee->getNumParams() ||
-          !Callee->getParamDecl(Param)->getType()->isRValueReferenceType() ||
-          !isSmartPointer(Arg->getType()))
-        return;
-      while (true) {
-        Arg = ignoreParenNoOpCasts(Arg);
-        if (const auto *Temporary = dyn_cast<MaterializeTemporaryExpr>(Arg))
-          Arg = Temporary->getSubExpr();
-        else if (const auto *Cast = dyn_cast<CXXFunctionalCastExpr>(Arg))
-          Arg = Cast->getSubExpr();
-        else
-          break;
-      }
-      if (const auto *Bind = dyn_cast<CXXBindTemporaryExpr>(Arg))
-        MovedFrom.insert(Bind);
-    };
-    llvm::SmallVector<const Stmt *, 32> Worklist{FD ? FD->getBody() : nullptr};
-    while (!Worklist.empty()) {
-      const Stmt *S = Worklist.pop_back_val();
-      if (!S)
-        continue;
-      llvm::append_range(Worklist, S->children());
-      if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(S)) {
-        const auto *MD = dyn_cast_or_null<CXXMethodDecl>(Op->getDirectCallee());
-        if (MD && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2 &&
-            isSmartPointer(MD->getParent()))
-          Note(MD, 0, Op->getArg(1));
-      } else if (const auto *Construct = dyn_cast<CXXConstructExpr>(S)) {
-        if (Construct->getNumArgs() >= 1 &&
-            isSmartPointer(Construct->getConstructor()->getParent()))
-          Note(Construct->getConstructor(), 0, Construct->getArg(0));
-      }
-    }
-  }
-
   /// \returns whether whether \p E is non-null may depend on the state: it
   /// names a tracked place.
   bool mentionsPlace(const Expr *E) const {
@@ -540,7 +459,6 @@ private:
         T.isVolatileQualified())
       return std::nullopt;
     Place P;
-    bool ThroughPointer = false;
     while (const auto *ME = dyn_cast<MemberExpr>(E)) {
       const auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl());
       if (!F || ME->getType().isVolatileQualified() ||
@@ -548,13 +466,10 @@ private:
         return std::nullopt;
       P.Fields.push_back(F);
       E = ME->getBase()->IgnoreParenImpCasts();
-      ThroughPointer = ME->isArrow();
       // `(*p).m` is `p->m`.
       if (const auto *UO = dyn_cast<UnaryOperator>(E);
-          !ThroughPointer && UO && UO->getOpcode() == UO_Deref) {
+          !ME->isArrow() && UO && UO->getOpcode() == UO_Deref)
         E = UO->getSubExpr()->IgnoreParenImpCasts();
-        ThroughPointer = true;
-      }
     }
     if (isa<CXXThisExpr>(E)) {
       if (P.Fields.empty())
@@ -568,10 +483,6 @@ private:
       return std::nullopt;
     P.Root = VD;
     P.Private = P.Fields.empty() && PrivateVariables.contains(VD);
-    // A reference may designate any pointer: one in a field or variable a
-    // store names otherwise.
-    P.Anywhere = VD->getType()->isReferenceType() &&
-                 (P.Fields.empty() || ThroughPointer);
     return P;
   }
 
@@ -631,13 +542,12 @@ private:
   void transfer(llvm::BitVector &State, const CFGElement &Elem, bool Record) {
     std::optional<CFGStmt> CS = Elem.getAs<CFGStmt>();
     // The other elements the CFG has (destructors, cleanup functions) run
-    // code; but destroying a smart pointer moved from (the temporary of
-    // `u = std::make_unique<T>()`) does nothing.
+    // code; but a temporary smart pointer is mostly one moved from (that of
+    // `u = std::make_unique<T>()`), whose destructor does nothing.
     if (!CS) {
       if (std::optional<CFGTemporaryDtor> Dtor = Elem.getAs<CFGTemporaryDtor>();
-          Dtor && MovedFrom.contains(Dtor->getBindTemporaryExpr()))
-        return;
-      State.reset(Memory);
+          !Dtor || !isSmartPointer(Dtor->getBindTemporaryExpr()->getType()))
+        State.reset(Memory);
       return;
     }
     const Stmt *S = CS->getStmt();
@@ -739,15 +649,6 @@ private:
   /// Forgets what \p S may change: what a call, or a store, may write, or the
   /// variable it assigns or declares.
   void forgetWritten(llvm::BitVector &State, const Stmt *S) const {
-    // An atomic access may synchronize with another thread, which may have
-    // changed anything (the analysis is sound for programs without data
-    // races); a volatile access may be a signal to some device or handler.
-    if (const auto *Cast = dyn_cast<ImplicitCastExpr>(S);
-        Cast && Cast->getCastKind() == CK_LValueToRValue &&
-        isAtomicOrVolatile(Cast->getSubExpr()->getType())) {
-      State.reset(Memory);
-      return;
-    }
     if (const auto *Call = dyn_cast<CallExpr>(S)) {
       if (!writesNoMemory(Call))
         State.reset(Memory);
@@ -780,10 +681,14 @@ private:
              UO && UO->isIncrementDecrementOp())
       Target = UO->getSubExpr();
     if (Target) {
-      if (isAtomicOrVolatile(Target->getType()))
+      // A store to a local variable only changes the places rooted at it;
+      // any other may change any place in memory.
+      const auto *DRE = dyn_cast<DeclRefExpr>(ignoreParenNoOpCasts(Target));
+      const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
+      if (VD)
+        forgetRootedAt(State, VD);
+      if (!VD || !VD->hasLocalStorage() || VD->getType()->isReferenceType())
         State.reset(Memory);
-      else
-        forgetStored(State, Target);
       return;
     }
     if (const auto *DS = dyn_cast<DeclStmt>(S))
@@ -792,92 +697,25 @@ private:
           forgetRootedAt(State, VD);
   }
 
-  /// Forgets what a store to \p Target may change.
-  void forgetStored(llvm::BitVector &State, const Expr *Target) const {
-    Target = ignoreParenNoOpCasts(Target);
-    QualType T = Target->getType();
-    bool MayHoldFields = T->isRecordType() || T->isArrayType();
-    if (const auto *DRE = dyn_cast<DeclRefExpr>(Target))
-      if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl())) {
-        forgetRootedAt(State, VD);
-        if (PrivateVariables.contains(VD))
-          return;
-        if (!VD->getType()->isReferenceType() && !MayHoldFields &&
-            StrictAliasing) {
-          if (mayStorePointer(T))
-            State.reset(Anywhere);
-          return;
-        }
-      }
-    // A field of a type may be accessed as a field of another class, as in
-    // the common initial sequence of the members of a union.
-    if (const auto *ME = dyn_cast<MemberExpr>(Target))
-      if (const auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl())) {
-        // A reference may designate any object; another member of a union
-        // may be any type.
-        if (F->getType()->isReferenceType() || F->getParent()->isUnion() ||
-            !StrictAliasing) {
-          if (mayStore(T) || F->getParent()->isUnion())
-            State.reset(Memory);
-          return;
-        }
-        if (!MayHoldFields) {
-          if (auto It = OfFieldType.find(fieldType(F)); It != OfFieldType.end())
-            State.reset(It->second);
-          if (mayStorePointer(T))
-            State.reset(Anywhere);
-          return;
-        }
-      }
-    if (mayStore(T))
-      State.reset(Memory);
-  }
-
-  /// \returns whether a store of type \p T may change a pointer; any may
-  /// without the strict aliasing rules (-fno-strict-aliasing).
-  bool mayStore(QualType T) const {
-    return !StrictAliasing || mayStorePointer(T);
-  }
-
-  static bool isAtomicOrVolatile(QualType T) {
-    return T->isAtomicType() || T.isVolatileQualified();
-  }
-
   void forgetRootedAt(llvm::BitVector &State, const VarDecl *VD) const {
     if (auto It = OfRoot.find(VD); It != OfRoot.end())
       State.reset(It->second);
   }
 
-  static const Type *fieldType(const FieldDecl *F) {
-    return F->getType().getCanonicalType().getUnqualifiedType().getTypePtr();
-  }
-
   /// \returns whether \p Call is known not to write memory: a builtin that
-  /// does not (`__builtin_expect`, `std::move`), a function declared `const`
-  /// or `pure` (whose calls the compiler assumes do not either), or an
-  /// observer of a standard smart pointer.
+  /// does not (`__builtin_expect`, `std::move`), or an observer or a
+  /// comparison of standard smart pointers.
   bool writesNoMemory(const CallExpr *Call) const {
-    if (llvm::any_of(Call->arguments(), [](const Expr *Arg) {
-          return isa<CXXDefaultArgExpr>(Arg->IgnoreImplicit());
-        }))
-      return false;
     // A builtin returning nothing only matters for an effect (a memory
     // barrier, say), as may those of a target.
     if (unsigned ID = Call->getBuiltinCallee())
       return !Ctx.BuiltinInfo.isTSBuiltin(ID) &&
              !Call->getType()->isVoidType() &&
              (Ctx.BuiltinInfo.isConst(ID) || Ctx.BuiltinInfo.isPure(ID));
-    const FunctionDecl *Callee = Call->getDirectCallee();
-    if (!Callee)
-      return false;
-    const auto *MD = dyn_cast<CXXMethodDecl>(Callee);
-    if ((Callee->hasAttr<ConstAttr>() || Callee->hasAttr<PureAttr>()) &&
-        !(MD && MD->isVirtual()))
-      return true;
-    if (isSmartPointerObserver(MD))
-      return true;
     const auto *Op = dyn_cast<CXXOperatorCallExpr>(Call);
-    return Op && isSmartPointerComparison(Op);
+    return isSmartPointerObserver(
+               dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee())) ||
+           (Op && isSmartPointerComparison(Op));
   }
 
   /// Applies what taking the true or false branch of \p B tells about the
@@ -953,24 +791,19 @@ private:
   llvm::SmallSetVector<const Expr *, 8> Values;
   ASTContext &Ctx;
   llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull;
-  bool StrictAliasing;
   llvm::DenseSet<const VarDecl *> PrivateVariables;
   /// See TrackableVariableFinder::FullExpressions.
   llvm::DenseSet<const Expr *> FullExpressions;
   std::vector<Place> Places;
   std::map<std::vector<const void *>, unsigned> Index;
-  /// The places in memory; those a reference designates; those with a
-  /// field of a type; those rooted at a variable.
-  llvm::BitVector Memory, Anywhere;
-  llvm::DenseMap<const Type *, llvm::BitVector> OfFieldType;
+  /// The places in memory, and those rooted at each variable.
+  llvm::BitVector Memory;
   llvm::DenseMap<const VarDecl *, llvm::BitVector> OfRoot;
   NonNullResults Result;
   llvm::DenseSet<const Expr *> MaybeNull;
   llvm::DenseSet<const Expr *> MaybeNullValues;
   /// The values evaluated in the body analyzed.
   llvm::DenseSet<const Expr *> Evaluated;
-  /// See findMovedFromTemporaries.
-  llvm::DenseSet<const CXXBindTemporaryExpr *> MovedFrom;
 };
 
 } // namespace
@@ -998,9 +831,6 @@ bool ssaf::refersToWeak(const Expr *E) {
 NonNullResults
 ssaf::analyzeNonNull(const FunctionDecl *FD, const DereferenceSites &Sites,
                      llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx,
-                     llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull,
-                     bool StrictAliasing) {
-  return NonNullAnalysis(FD, Sites, Values, Ctx, IsDeclaredNonNull,
-                         StrictAliasing)
-      .run();
+                     llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull) {
+  return NonNullAnalysis(FD, Sites, Values, Ctx, IsDeclaredNonNull).run();
 }
