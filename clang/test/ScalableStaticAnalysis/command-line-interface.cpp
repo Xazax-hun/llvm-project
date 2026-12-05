@@ -30,11 +30,6 @@
 // RUN: %clang -### -fsyntax-only %s --ssaf-unsafety-system-root=/a --ssaf-unsafety-system-root=/b 2>&1 | FileCheck %s --check-prefix=DRIVER-FORWARDS-ROOTS
 // DRIVER-FORWARDS-ROOTS: "-cc1"{{.+}}"--ssaf-unsafety-system-root=/a" "--ssaf-unsafety-system-root=/b"
 
-// Verify the driver forwards the last --ssaf-unsafety-detail=.
-// RUN: %clang -### -fsyntax-only %s --ssaf-unsafety-detail=full --ssaf-unsafety-detail=metric 2>&1 | FileCheck %s --check-prefix=DRIVER-FORWARDS-DETAIL
-// DRIVER-FORWARDS-DETAIL: "-cc1"{{.+}}"--ssaf-unsafety-detail=metric"
-// DRIVER-FORWARDS-DETAIL-NOT: --ssaf-unsafety-detail=full
-
 void empty() {}
 
 // NOT-MATCHING-THE-PATTERN: error: failed to parse the value of '--ssaf-tu-summary-file=foobar' the value must follow the '<path>.<format>' pattern [-Wscalable-static-analysis-framework]

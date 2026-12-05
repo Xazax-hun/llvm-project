@@ -229,42 +229,6 @@
 // when linking (mergeSummaries), so the result does not depend on the link
 // order.
 //
-// Metric-only summaries (`--ssaf-unsafety-detail=metric`; the default,
-// `full`, is the above): the score without where it comes from, for link
-// units too large to keep every location. A contributor's body is a tally
-// (Tally): how many obligations of each category it has with each verdict
-// (what decides it, what conditional mechanisms would, what it trusts),
-// with no location; what it exports is counted as in any summary file
-// (ExportedFor). Nothing else is located but by file: its calls (in
-// traversal order, each with its position among the calls of its body as
-// its Ordinal, kept when calls carrying nothing are dropped; their file is
-// that of the definition, and copies merge by position), its definition,
-// the owner class and the declarations it trusts keep their file, not their
-// lines. Without locations, copies
-// of the same code are told apart from code that only looks alike by what
-// contributor has them:
-//  - the copies of one entity in several translation units are merged when
-//    linking, each count of the tally being the larger;
-//  - the contributors that have the same code (the instantiations of a
-//    template, which have the code of its definition, the lambdas and
-//    member functions they define, and the copies of a function with
-//    internal linkage defined in a header, which each translation unit
-//    including it has) name it (Group: an entity named by a hash of where
-//    the code is defined, CodeEntityUSRPrefix), and the whole-program step
-//    counts it once: each count of their tallies is the largest of theirs,
-//    and their calls at the same position are one call (merged as the
-//    copies of a call are). So how many times a template is instantiated
-//    does not change the score; an instantiation that has more of some
-//    obligations (a branch of `if constexpr`, a call only some
-//    instantiations make, which moves the positions of the calls after it)
-//    makes the count the larger, not the sum.
-// A macro expanded several times in one body counts each time, as it does
-// with locations. The whole-program step rejects a link unit mixing
-// metric-only and full summaries (TranslationUnitFacts::MetricOnly).
-// Reports have the same totals (bar the differences above: an instantiation
-// that has an obligation another decides otherwise counts both, where with
-// locations the worse is kept) but no heat map.
-//
 // Objective-C message sends are not recorded as calls; methods are not
 // contributors whose obligations are exported.
 //
@@ -725,9 +689,6 @@ struct ConditionalVerdict {
   bool operator==(const ConditionalVerdict &Other) const {
     return By == Other.By;
   }
-  bool operator<(const ConditionalVerdict &Other) const {
-    return By < Other.By;
-  }
 };
 
 /// One obligation: a category at the location of an operation.
@@ -793,34 +754,6 @@ struct Obligation {
            std::tie(Other.Category, Other.File, Other.Line, Other.Column,
                     Other.Ordinal, Other.By, Other.Conditional, Other.Export,
                     Other.Param, Other.Params, Other.Expansion, Other.Trusts);
-  }
-};
-
-/// Obligations of a contributor that only differ by where they are, counted,
-/// as a metric-only summary records its body (see Metric-only summaries in
-/// the file comment).
-struct ObligationTally {
-  ObligationCategory Category = ObligationCategory::Null;
-  /// As Obligation::By, Conditional and Trusts. Exported only for the
-  /// Escape obligations exported as the very value of the parameter Param,
-  /// declared `noescape` (which the whole-program step charges in the body
-  /// if the annotation is trusted); the other exports are counted
-  /// (UnsafetyScoreEntitySummary::ExportedFor).
-  Mechanism By = Mechanism::None;
-  std::vector<ConditionalVerdict> Conditional = {};
-  std::optional<EntityId> Trusts = std::nullopt;
-  std::optional<unsigned> Param = std::nullopt;
-  uint64_t Count = 0;
-
-  auto key() const {
-    return std::tie(Category, By, Conditional, Trusts, Param);
-  }
-  /// What key() refers to, as values.
-  using Key =
-      std::tuple<ObligationCategory, Mechanism, std::vector<ConditionalVerdict>,
-                 std::optional<EntityId>, std::optional<unsigned>>;
-  bool operator==(const ObligationTally &O) const {
-    return key() == O.key() && Count == O.Count;
   }
 };
 
@@ -1221,12 +1154,9 @@ struct SystemRoot {
 struct TranslationUnitFacts {
   /// The system roots of the translation unit, sorted by path and unique.
   std::vector<SystemRoot> SystemRoots;
-  /// Whether its summaries are metric-only (`--ssaf-unsafety-detail=metric`,
-  /// see Metric-only summaries in the file comment).
-  bool MetricOnly = false;
 
   bool operator==(const TranslationUnitFacts &O) const {
-    return SystemRoots == O.SystemRoots && MetricOnly == O.MetricOnly;
+    return SystemRoots == O.SystemRoots;
   }
 };
 
@@ -1247,18 +1177,6 @@ constexpr llvm::StringLiteral FileEntityUSRPrefix =
 /// followed by the first 128 bits of the SHA-256 of the path, in lowercase
 /// hexadecimal.
 std::string getFileEntityUSR(llvm::StringRef Path);
-
-/// The prefix of the USRs of the entities that stand for code that several
-/// contributors have (UnsafetyScoreEntitySummary::Group): the definition of a
-/// template, say, which each of its instantiations has. They have no
-/// summary, and external linkage, so that linking keeps one for the link
-/// unit.
-constexpr llvm::StringLiteral CodeEntityUSRPrefix =
-    "@ssaf@unsafety-score@code@";
-
-/// \returns the USR of the entity of the code defined at \p Where (a path,
-/// line, column and expansion key), hashed as getFileEntityUSR hashes paths.
-std::string getCodeEntityUSR(llvm::StringRef Where);
 
 struct UnsafetyScoreEntitySummary final : public EntitySummary {
   static constexpr llvm::StringLiteral Name = "UnsafetyScore";
@@ -1282,18 +1200,6 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// (ExportKind::Argument), which the whole-program step charges in the
   /// body where the annotation is trusted, and keeps located.
   std::vector<Obligation> Obligations;
-
-  /// In a metric-only summary, the obligations of the body instead of
-  /// Obligations, counted by what they are but where (see Metric-only
-  /// summaries in the file comment), sorted by key and unique.
-  std::vector<ObligationTally> Tally;
-
-  /// In a metric-only summary, for a contributor whose code other
-  /// contributors have too (an instantiation of a template, a function with
-  /// internal linkage defined in a header): the entity of that code
-  /// (CodeEntityUSRPrefix). The whole-program step counts the code once,
-  /// whichever contributors have it. None for code of its own.
-  std::optional<EntityId> Group;
 
   /// The counts of the obligations exported for each parameter
   /// (Obligation::Param, ImplicitObjectParam for `this`), and for each set
@@ -1372,7 +1278,7 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   std::optional<std::string> FilePath;
 
   bool empty() const {
-    return Obligations.empty() && Tally.empty() && ExportedFor.empty() &&
+    return Obligations.empty() && ExportedFor.empty() &&
            ExportedForSeveral.empty() && Calls.empty() &&
            AddressTaken.empty() && !OwnerInvariant &&
            TrustedDeclarations.empty() &&
@@ -1382,36 +1288,17 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   }
 
   bool operator==(const UnsafetyScoreEntitySummary &Other) const {
-    return std::tie(Files, Obligations, Tally, Group, ExportedFor,
-                    ExportedForSeveral, Calls, AddressTaken, OwnerInvariant,
-                    OwnerInvariantElsewhere, TrustedDeclarations, Definition,
-                    Internal, TranslationUnit, FilePath) ==
-           std::tie(Other.Files, Other.Obligations, Other.Tally, Other.Group,
-                    Other.ExportedFor, Other.ExportedForSeveral, Other.Calls,
-                    Other.AddressTaken, Other.OwnerInvariant,
-                    Other.OwnerInvariantElsewhere, Other.TrustedDeclarations,
-                    Other.Definition, Other.Internal, Other.TranslationUnit,
-                    Other.FilePath);
+    return std::tie(Files, Obligations, ExportedFor, ExportedForSeveral, Calls,
+                    AddressTaken, OwnerInvariant, OwnerInvariantElsewhere,
+                    TrustedDeclarations, Definition, Internal, TranslationUnit,
+                    FilePath) ==
+           std::tie(Other.Files, Other.Obligations, Other.ExportedFor,
+                    Other.ExportedForSeveral, Other.Calls, Other.AddressTaken,
+                    Other.OwnerInvariant, Other.OwnerInvariantElsewhere,
+                    Other.TrustedDeclarations, Other.Definition, Other.Internal,
+                    Other.TranslationUnit, Other.FilePath);
   }
 };
-
-/// \returns the slot of ExportCounts that counts the obligation \p O
-/// exported by the function \p D, unless it is not exported or stays
-/// located: an Escape obligation exported as the very value of a parameter
-/// declared `noescape`, which the whole-program step charges in the body if
-/// the annotation is trusted.
-std::optional<ExportCounts::Slot>
-getCountedSlot(const Obligation &O, const std::optional<FunctionDefinition> &D);
-
-/// Makes \p S, as extracted, a metric-only summary (see Metric-only
-/// summaries in the file comment): its exported obligations counted, the
-/// others tallied, and nothing located but by file. The calls keep their
-/// ordinals, which the extractor sets to their positions. Only the files the
-/// summary still refers to are kept, that of the definition (or of the owner
-/// class, or else that of the first obligation or call) first.
-/// \returns the indices the files kept had, in their new order; Files, if
-/// set, is rewritten.
-std::vector<unsigned> makeMetricOnly(UnsafetyScoreEntitySummary &S);
 
 /// Merges into the verdict \p By, \p Conditional of a copy of an obligation
 /// (the same operation seen in another translation unit or instantiation)

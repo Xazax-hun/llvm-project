@@ -1,0 +1,34 @@
+// The calls of a default argument on a declaration in a header are recorded
+// by every translation unit that includes it, located where the default
+// argument is written: the copies merge into one call, charged once.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -I %t %t/a.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: %clang_cc1 -fsyntax-only -I %t %t/b.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore \
+// RUN:   --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/b.json
+// RUN: clang-ssaf-linker %t/a.json %t/b.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -a UnsafetyScoreResult -o %t/wpa.json
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --top=0 --text -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+
+// CHECK: Unsafety score: 1.000 points
+// CHECK: translation units: 2
+// CHECK: Top functions
+// CHECK-NEXT: use {{.*}} 1.000 (1 unsafe)
+
+//--- h.h
+int *mk(int *p);
+inline int *bad(int *p) { return p + 1; }
+void use(int *p = bad(mk(nullptr)));
+
+//--- a.cpp
+#include "h.h"
+void a() {}
+
+//--- b.cpp
+#include "h.h"
+void b() {}

@@ -607,11 +607,6 @@ void ReportBuilder::heat(const ChargedObligation &Ch, const FileInfo &F,
 }
 
 llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
-  if (Heat && R.MetricOnly)
-    return llvm::createStringError(
-        "a heat map needs the lines of the charges, which metric-only "
-        "summaries (--ssaf-unsafety-detail=metric) do not record; extract "
-        "with --ssaf-unsafety-detail=full");
   UnsafetyScoreReport Out;
   if (Heat)
     Heat->Root = C.Root;
@@ -1251,17 +1246,6 @@ void printSection(llvm::raw_ostream &OS, const ScoreSection &S,
 
 } // namespace
 
-/// \returns where a declaration is, for the text report: its file, line and
-/// column, or only its file in a metric-only report.
-static std::string placeOf(const std::string &File, unsigned Line,
-                           unsigned Column) {
-  if (File.empty())
-    return "(unknown)";
-  if (!Line && !Column)
-    return File;
-  return File + ":" + std::to_string(Line) + ":" + std::to_string(Column);
-}
-
 void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
   OS << "Unsafety score: " << Points{R.Total.Penalty} << " points\n";
   OS << "  configuration " << llvm::StringRef(R.Fingerprint).take_front(16)
@@ -1323,7 +1307,11 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
     for (const UnsafetyScoreReport::OwnerInvariantCredit &O :
          R.OwnerInvariants) {
       printTally(OS, "  ", O.Name, O.Obligations, O.Penalty, "discharged");
-      OS << "    defined at " << placeOf(O.File, O.Line, O.Column) << "\n";
+      OS << "    defined at "
+         << (O.File.empty() ? std::string("(unknown)")
+                            : O.File + ":" + std::to_string(O.Line) + ":" +
+                                  std::to_string(O.Column))
+         << "\n";
     }
   }
 
@@ -1342,7 +1330,11 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
         OS << " param " << *A.Param;
       if (!A.ParamName.empty())
         OS << " (" << A.ParamName << ")";
-      OS << " at " << placeOf(A.File, A.Line, A.Column) << ": ";
+      OS << " at "
+         << (A.File.empty() ? std::string("(unknown)")
+                            : A.File + ":" + std::to_string(A.Line) + ":" +
+                                  std::to_string(A.Column))
+         << ": ";
       if (std::optional<llvm::StringRef> Label = uncheckedLabel(A.Check))
         OS << *Label << ", " << Points{A.Credit} << " points (" << A.Obligations
            << (A.Obligations == 1 ? " obligation)" : " obligations)");

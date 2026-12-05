@@ -127,13 +127,9 @@
 // RUN:   | FileCheck %s --check-prefix=CHECK-BAD-FILE
 // CHECK-BAD-FILE: saw 7 but expected the entity id of a file
 
-// A summary without obligations has none (a metric-only summary omits
-// them); it is written with an empty list, located as it is.
-// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-no-obligations.json \
-// RUN:   --pretty -o %t/tu-summary-no-obligations.json
-// RUN: FileCheck %s --check-prefix=CHECK-NO-OBLIGATIONS \
-// RUN:   --input-file=%t/tu-summary-no-obligations.json
-// CHECK-NO-OBLIGATIONS: "o": []
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-obligations.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-NO-OBLIGATIONS
+// CHECK-NO-OBLIGATIONS: saw an object of 1 key(s) but expected an array at key 'o'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-not-object.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NOT-OBJECT

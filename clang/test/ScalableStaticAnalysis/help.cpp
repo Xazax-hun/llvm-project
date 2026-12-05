@@ -25,8 +25,6 @@
 // HELP-NEXT:    Output file for the transformation report produced by the source transformation. The output is a SARIF JSON document.
 // HELP-NEXT:  --ssaf-tu-summary-file=<path>.<format>
 // HELP-NEXT:    The output file for the extracted summaries. The extension selects which file format to use.
-// HELP-NEXT:  --ssaf-unsafety-detail=<detail>
-// HELP-NEXT:    What the UnsafetyScore summaries record: 'full' (the default), every obligation where it is, or 'metric', counts of the obligations of each function without their locations, enough for the score but not for a heat map
 // HELP-NEXT:  --ssaf-unsafety-system-root=<dir>
 // HELP-NEXT:    Trust the files under <dir> as system code in the UnsafetyScore summaries, in addition to the sysroot and the compiler's own headers. May be repeated.
 
