@@ -889,41 +889,6 @@ TEST_F(UnsafetyScoreAnalysisTest,
   EXPECT_FALSE(R.getEntity(entity("nowhere")));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, LifetimeBoundIsTrustedIfChecked) {
-  auto Annotate = [&](llvm::StringRef Fn, AnnotationCheck Check) {
-    CheckedAnnotation A;
-    A.Kind = AnnotationKind::LifetimeBound;
-    A.Param = 0;
-    A.At = {0, summary(Fn).Definition->Line, 10, 0};
-    A.Check = Check;
-    summary(Fn).Definition->Annotations.push_back(A);
-  };
-  // An argument export relying on the annotations of a callee is opaque
-  // unless they are trusted: only what is trusted decides it at the call.
-  auto Via = [&](llvm::StringRef Fn, unsigned Line, llvm::StringRef Callee) {
-    exported(Fn, Lifetime, Line, 0);
-    summary(Fn).Obligations.back().Trusts = entity(Callee);
-    summary(Fn).TrustedDeclarations.push_back(
-        {entity(Callee), Callee.str(), false, {0, Line + 100, 6, 0}});
-    call("user", Fn, Line + 1, {known(0, Mechanism::LifetimeSafety)});
-  };
-  // `checked` is defined, its annotation checked; `unchecked` defined, not
-  // checked; `plain` defined without any; `ext` is not defined, and trusted
-  // unchecked.
-  Annotate("checked", AnnotationCheck::Checked);
-  Annotate("unchecked", AnnotationCheck::Disabled);
-  summary("plain");
-  Via("viaChecked", 10, "checked");
-  Via("viaUnchecked", 20, "unchecked");
-  Via("viaPlain", 30, "plain");
-  Via("viaExt", 40, "ext");
-  EXPECT_EQ(charges(),
-            (Charges{"call@11#0 [lifetime=1] lifetime=lifetime-safety",
-                     "call@21#0 [lifetime-opaque=1] lifetime=lifetime-safety",
-                     "call@31#0 [lifetime-opaque=1] lifetime=lifetime-safety",
-                     "call@41#0 [lifetime=1] lifetime=lifetime-safety"}));
-}
-
 TEST_F(UnsafetyScoreAnalysisTest, MemberPointerTakesTheFamily) {
   virtualMethod("B::get");
   virtualMethod("D::get", {"B::get"});
@@ -1010,24 +975,21 @@ TEST_F(UnsafetyScoreAnalysisTest, EscapesIntoTheObjectAreDecidedByItsStorage) {
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, CheckedNoEscapeKeepsEscapesInTheBody) {
-  auto Annotate = [&](llvm::StringRef Fn, unsigned Param,
-                      AnnotationCheck Check) {
-    CheckedAnnotation A;
-    A.Param = Param;
-    A.At = {0, 50, 1, 0};
-    A.Check = Check;
-    summary(Fn).Definition->Annotations.push_back(A);
+  auto Annotate = [&](llvm::StringRef Fn, unsigned Param, bool Trusted,
+                      llvm::StringRef Reason = "") {
+    summary(Fn).Definition->Annotations.push_back(
+        {AnnotationKind::NoEscape, Param, Trusted, Reason.str()});
   };
   // checked(noescape p, q), unchecked(noescape p) and fired(noescape p)
   // store p; checked also stores what it computes from p and q.
   exported("checked", Escape, 1, 0);
   exported("checked", Escape, 2, std::nullopt, ExportKind::Opaque, {0, 1});
   exported("checked", Lifetime, 3, 0);
-  Annotate("checked", 0, AnnotationCheck::Checked);
+  Annotate("checked", 0, true);
   exported("unchecked", Escape, 4, 0);
-  Annotate("unchecked", 0, AnnotationCheck::Disabled);
+  Annotate("unchecked", 0, false, "disabled");
   exported("fired", Escape, 5, 0);
-  Annotate("fired", 0, AnnotationCheck::Fired);
+  Annotate("fired", 0, false, "fired");
   for (llvm::StringRef Callee : {"checked", "unchecked", "fired"})
     call("use", Callee, 10 + Callee.size());
   // The promise kept, the escape of p itself is the body's; what is
@@ -1040,13 +1002,13 @@ TEST_F(UnsafetyScoreAnalysisTest, CheckedNoEscapeKeepsEscapesInTheBody) {
                      "call@19#0 [escape=1]"}));
   ASSERT_EQ(R.Annotations.size(), 3u);
   EXPECT_EQ(R.Annotations[0].Function, entity("checked"));
-  EXPECT_EQ(R.Annotations[1].Annotation.Check, AnnotationCheck::Disabled);
+  EXPECT_FALSE(R.Annotations[1].Annotation.Trusted);
+  EXPECT_EQ(R.Annotations[1].Annotation.Reason, "disabled");
   EXPECT_NE(R.getEntity(entity("fired")), nullptr);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, CheckedNoEscapeKeepsEscapesOfItsCallees) {
   CheckedAnnotation A;
-  A.At = {0, 50, 1, 0};
   // defined(noescape p) { keep(p); }, keep storing its parameter and
   // dereferencing it; undefined(noescape p) { unknown(p); }, whose call
   // records the escape as the caller's export in case unknown has no
@@ -1072,16 +1034,30 @@ TEST_F(UnsafetyScoreAnalysisTest, CheckedNoEscapeKeepsEscapesOfItsCallees) {
   EXPECT_EQ(unsafe(Escape, AtCall) + unsafe(Escape, ChargeOrigin::Body), 2u);
 }
 
-TEST(UnsafetyScoreResultTest, AnnotationChecksOfCopiesMerge) {
-  using C = AnnotationCheck;
-  // A violation anywhere withdraws the credit; otherwise a check anywhere
-  // gives it (an Objective-C++ translation unit never runs the analysis).
-  EXPECT_EQ(mergeAnnotationCheck(C::Checked, C::Disabled), C::Checked);
-  EXPECT_EQ(mergeAnnotationCheck(C::NotAnalyzed, C::Checked), C::Checked);
-  EXPECT_EQ(mergeAnnotationCheck(C::Checked, C::Fired), C::Fired);
-  EXPECT_EQ(mergeAnnotationCheck(C::Violated, C::Checked), C::Violated);
-  EXPECT_EQ(mergeAnnotationCheck(C::Fired, C::Violated), C::Violated);
-  EXPECT_EQ(mergeAnnotationCheck(C::NotAnalyzed, C::Disabled), C::Disabled);
+TEST(UnsafetyScoreResultTest, AnnotationsOfCopiesMerge) {
+  // The copies are the same code: trusted in any is trusted (an
+  // Objective-C++ translation unit never runs the analysis); otherwise the
+  // smaller reason, whatever the order.
+  EntityIdTable Ids;
+  EntityId File = Ids.getId(EntityName("file", "", {}));
+  auto Merge = [&](CheckedAnnotation A, CheckedAnnotation B) {
+    UnsafetyScoreEntitySummary Into, From;
+    Into.Files = From.Files = {File};
+    Into.Definition.emplace();
+    From.Definition.emplace();
+    Into.Definition->Annotations = {A};
+    From.Definition->Annotations = {B};
+    mergeSummaries(Into, From);
+    EXPECT_EQ(Into.Definition->Annotations.size(), 1u);
+    return Into.Definition->Annotations.front();
+  };
+  CheckedAnnotation Trusted{AnnotationKind::NoEscape, 0};
+  CheckedAnnotation Disabled{AnnotationKind::NoEscape, 0, false, "disabled"};
+  CheckedAnnotation Fired{AnnotationKind::NoEscape, 0, false, "fired"};
+  EXPECT_EQ(Merge(Trusted, Disabled), Trusted);
+  EXPECT_EQ(Merge(Fired, Trusted), Trusted);
+  EXPECT_EQ(Merge(Fired, Disabled), Disabled);
+  EXPECT_EQ(Merge(Disabled, Fired), Disabled);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, DeepChainIsLinear) {
@@ -1282,7 +1258,7 @@ TEST_F(UnsafetyScoreAnalysisTest, FilesAreNotContributors) {
 
 TEST_F(UnsafetyScoreAnalysisTest, CopiesInSeveralFilesAreLocatedByPath) {
   // Copies of f merged from "z.h" (the summary's file 1) and "a.h" (file 2):
-  // where it is named, defined and declares its annotated parameter is the
+  // where it is named and defined (and so where its annotations are) is the
   // first by path, a.h, whichever file the merged summary has first.
   exported("f", Cast, 1, 0);
   UnsafetyScoreEntitySummary &F = summary("f");
@@ -1293,10 +1269,7 @@ TEST_F(UnsafetyScoreAnalysisTest, CopiesInSeveralFilesAreLocatedByPath) {
   F.Definition->setLocation({1, 5, 1, 0});
   F.Definition->Vis = FunctionVisibility::External;
   F.Definition->Elsewhere = {{2, 9, 1, 0}};
-  CheckedAnnotation A;
-  A.At = {1, 5, 7, 0};
-  A.AtElsewhere = {{2, 9, 3, 0}};
-  F.Definition->Annotations.push_back(A);
+  F.Definition->Annotations.push_back({});
   charges();
   ASSERT_EQ(R.Files, (std::vector<std::string>{"a.h", "f.cpp", "z.h"}));
   ASSERT_EQ(R.Charges.size(), 1u);
@@ -1305,8 +1278,7 @@ TEST_F(UnsafetyScoreAnalysisTest, CopiesInSeveralFilesAreLocatedByPath) {
   ASSERT_TRUE(R.getEntity(entity("f")));
   EXPECT_EQ(R.getEntity(entity("f"))->File, 0u);
   ASSERT_EQ(R.Annotations.size(), 1u);
-  EXPECT_EQ(R.Annotations[0].Annotation.At, (DeclarationLocation{0, 9, 3, 0}));
-  EXPECT_TRUE(R.Annotations[0].Annotation.AtElsewhere.empty());
+  EXPECT_EQ(R.Annotations[0].At, (DeclarationLocation{0, 9, 1, 0}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, FileWithoutPath) {

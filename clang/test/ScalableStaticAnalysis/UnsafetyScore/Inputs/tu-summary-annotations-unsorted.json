@@ -8,19 +8,13 @@
             "definition": {
               "annotations": [
                 {
-                  "check": "fired",
-                  "column": 60,
-                  "file": 0,
                   "kind": "noescape",
-                  "line": 2,
-                  "param": 1
+                  "param": 1,
+                  "trusted": false,
+                  "reason": "fired"
                 },
                 {
-                  "check": "checked",
-                  "column": 42,
-                  "file": 0,
                   "kind": "noescape",
-                  "line": 2,
                   "param": 0
                 }
               ],

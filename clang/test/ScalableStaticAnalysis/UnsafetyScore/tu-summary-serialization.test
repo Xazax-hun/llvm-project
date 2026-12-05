@@ -20,8 +20,7 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit.json --pretty -o %t/tu-summary-translation-unit.json
 // RUN: diff %S/Inputs/tu-summary-translation-unit.json %t/tu-summary-translation-unit.json
 
-// The annotations of a definition whose credit depends on a warning, and how
-// it fared.
+// The annotations of a definition, trusted or not and why.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-annotations.json --pretty -o %t/tu-summary-annotations.json
 // RUN: diff %S/Inputs/tu-summary-annotations.json %t/tu-summary-annotations.json
 
@@ -30,9 +29,8 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-trusted-declarations.json --pretty -o %t/tu-summary-trusted-declarations.json
 // RUN: diff %S/Inputs/tu-summary-trusted-declarations.json %t/tu-summary-trusted-declarations.json
 
-// An argument export relying on the `lifetimebound` annotations of a
-// callee, and a `lifetimebound` annotation on the implicit object parameter
-// of a definition.
+// A `lifetimebound` annotation on the implicit object parameter of a
+// definition.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-lifetimebound.json --pretty -o %t/tu-summary-lifetimebound.json
 // RUN: diff %S/Inputs/tu-summary-lifetimebound.json %t/tu-summary-lifetimebound.json
 
@@ -115,9 +113,9 @@
 // RUN:   | FileCheck %s --check-prefix=CHECK-ANNOTATIONS-UNSORTED
 // CHECK-ANNOTATIONS-UNSORTED: but expected annotations sorted by kind and parameter, and unique
 
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-annotation-bad-check.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ANNOTATION-BAD-CHECK
-// CHECK-ANNOTATION-BAD-CHECK: but expected an annotation 'check'
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-annotation-bad-trusted.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ANNOTATION-BAD-TRUSTED
+// CHECK-ANNOTATION-BAD-TRUSTED: but expected false at key 'trusted'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit-unsorted.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ROOTS-UNSORTED
@@ -137,7 +135,7 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-trusts-without-owner-invariant.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-TRUSTS-WITHOUT-OWNER
-// CHECK-TRUSTS-WITHOUT-OWNER: but expected an entity id at key 'trusts', with 'by' being 'owner-invariant' or 'unchecked-annotation', or an argument export
+// CHECK-TRUSTS-WITHOUT-OWNER: but expected an entity id at key 'trusts', with 'by' being 'owner-invariant' or 'unchecked-annotation'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-unchecked-annotation-lifetime.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-UNCHECKED-LIFETIME

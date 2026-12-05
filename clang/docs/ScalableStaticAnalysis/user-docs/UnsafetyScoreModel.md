@@ -536,17 +536,16 @@ Baselines compare roots by kind and path.
 ### Annotations
 
 - **Checked annotations.** `noescape` on a parameter of a definition in the
-  link unit gives credit only if all of the following hold:
-  - `-Wlifetime-safety-noescape` is enabled at the declaration;
-  - the analysis ran on the definition and reported nothing;
-  - the score itself sees no definite escape of the parameter.
-
-  Across copies, a violation in any translation unit withdraws the credit.
-  Otherwise, a check in any translation unit grants it. When trusted, the
-  escapes of the parameter's own value are charged in the body (and at calls
-  that forward it) instead of at its callers. Unchecked or violated
-  annotations are listed as untrusted (`fired`, `violated`, `disabled`,
-  `not-analyzed`), and their escapes stay exported.
+  link unit is trusted if and only if `-Wlifetime-safety-noescape` is enabled
+  at the declaration and silent for it. The warning only sees the parameter
+  escape through a return, into a field, a global or `this`; the score takes
+  it as it is. Across copies, being trusted in any translation unit is
+  enough (the copies are the same code). When trusted, the escapes of the
+  parameter's own value are charged in the body (and at calls that forward
+  it) instead of at its callers. Other annotations are listed as untrusted,
+  with why (`fired`: the warning reported it; `disabled`: the warning was
+  off), and their escapes stay exported. Annotations are listed where their
+  function is defined.
 - **Outside the link unit.** An annotation of code that the link unit does not
   have cannot be checked. Since the score is an estimate, it is trusted, and
   every such annotation is listed as trusted, with the declaration, its
@@ -582,10 +581,8 @@ Baselines compare roots by kind and path.
   - A function whose address is taken is charged its own escapes, at its
     definition (its body fallback, or its body if a checked `noescape` keeps
     them there).
-- **`lifetimebound`.** Credited as described in
-  [Lifetimebound](#lifetimebound): trusted as the lifetime safety analysis
-  trusts it for dereferences; checked on definitions in the link unit, and
-  trusted unchecked outside it, for `argument` exports.
+- **`lifetimebound`.** Trusted unchecked, as described in
+  [Lifetimebound](#lifetimebound).
 - **No credit.** `lifetime_capture_by` is read only on system functions, where
   it adds escapes; on a function outside the link unit it would ask nothing
   more of the caller than the Escape obligations an unresolved call already
@@ -620,34 +617,12 @@ holds the loans of those arguments. Then:
   is `opaque` and charged at that call. Annotating such helpers gives the
   credit.
 
-Whether the annotations are trusted for such an export:
-
-- For a function the link unit defines: only if they are checked on its
-  definition. No warning checks that the result borrows only from the
-  annotated parameters, so all of these must be enabled at the definition
-  and silent, in some translation unit that defines it:
-  `-Wlifetime-safety-lifetimebound-violation` (the annotated parameter, or
-  the object, is returned), `-Wlifetime-safety-suggestions` (no other
-  parameter, nor the object, is returned without the annotation), and
-  `-Wlifetime-safety-return-stack-addr` (no local storage is returned).
-  `-Wlifetime-safety-all` enables them. They do not see what the analysis
-  does not model: a returned global, what a parameter points to, or the
-  result of an unannotated call. Nor do they see a function that returns the
-  annotated parameter on some paths and a global, a `new` allocation or an
-  unannotated field on others: only returning an unannotated parameter or
-  local storage is reported. Every `lifetimebound` of the definition must
-  be checked; a definition that does not declare it (the annotation is only
-  on a declaration its translation unit does not see) gives no credit.
-- For a function the link unit does not define, and for system code
-  (libc++): trusted unchecked, as other
-  [annotations outside the link unit](#annotations).
-
-An untrusted `argument` export is `opaque`. The report lists each
-`lifetimebound` annotation of a definition in the link unit, as it lists
-`noescape` ones: trusted (`checked`) or untrusted with why (`disabled`,
-`fired`, `not-analyzed`). The credit of an `argument` export that the
-callers decide is reported where it is decided (`lifetime-safety` at the
-call), not with the annotation.
+The annotations are trusted unchecked, wherever the callee is: no warning
+checks that a result borrows only from the annotated parameters. The report
+lists each `lifetimebound` annotation of a definition in the link unit as
+`unchecked`. The credit of an `argument` export that the callers decide is
+reported where it is decided (`lifetime-safety` at the call), not with the
+annotation.
 
 ### Views
 
@@ -871,7 +846,7 @@ exceptions for caller-only categories are:
   function's exports at its definition, on top of the known calls.
 - Losing a credit: a disabled warning (`-Wno-lifetime-safety`), removing a
   sanitizer or hardening, a file added to a WebKit expectations file, or a
-  `noescape` annotation that becomes violated or unchecked.
+  `noescape` annotation whose warning fires or is disabled.
 - Configuration changes: an opened API, higher weights, or removed allowlist
   entries or exclusions.
 
@@ -887,7 +862,7 @@ exceptions for caller-only categories are:
 | Hardening, bounded iterators, trapping UBSan, `-ftrapv` | Undefined behavior becomes a crash (trapped). |
 | Safe Buffers adoption (`std::span`, hardened containers instead of pointer arithmetic) | Raw Bounds obligations become hardened preconditions (trapped). The Lifetime obligations stay: an access through a view has one, as a dereference has. The opt-out pragma does not help: the operations stay unsafe. |
 | `-Wlifetime-safety` enabled and its warnings fixed, and checked `noescape` | Pointers holding only local loans are discharged in functions the analysis is silent on. Checked `noescape` keeps escapes in the body instead of at every caller. |
-| Checked `lifetimebound` on helpers that return what they are given | What they return holds what it borrows, and the helper costs what the inline code does. |
+| `lifetimebound` on helpers that return what they are given | What they return holds what it borrows, and the helper costs what the inline code does. |
 | WebKit SaferCpp rules (`RefPtr`/`Ref` guardians, `CheckedPtr`) with the checkers running | Lifetime is discharged (ref-counted) or trapped (checked), where the family is in force. |
 | Owner annotations on classes that really own their pointer fields | `owner-invariant`. Trusted, so reviewers should audit the listed classes. |
 | Deleting dead code | Its body obligations disappear. Its exports were not charged anyway. |
@@ -908,7 +883,7 @@ baseline, which lists the configuration sections that changed (see
 | Weights lowered | The changed section `weights` |
 | Owner annotations added | "Owner invariants (trusted)", "Trusted annotations" |
 | `noescape` annotations | "Trusted annotations" or "Untrusted annotations (credit withdrawn)" |
-| `lifetimebound` annotations | "Trusted annotations" or "Untrusted annotations (credit withdrawn)" |
+| `lifetimebound` annotations | "Trusted annotations" as `unchecked` |
 | `noescape` on declarations outside the link unit (undefined functions, function pointer types) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit; the `unchecked_annotation` credit in JSON |
 | System roots | The `system roots` line, warnings |
 | Analysis version | "the analysis changed (version N)", a warning |
@@ -988,7 +963,9 @@ Notes:
   capturing it) is credited; a helper the analysis vouches for has its
   Lifetime exports decided at its calls whatever it does to what it is given
   that the analysis does not see (an explicit destructor call); and
-  `lifetimebound` is trusted for dereferences whether or not it is checked.
+  `lifetimebound` is trusted whether or not it is right. A `noescape` is
+  trusted when its warning is silent, even if the parameter escapes in a way
+  the warning does not see (stored through a pointer, into a container).
 - **Objective-C**: message sends are not calls, methods export nothing, values
   read through Objective-C method parameters are not trusted non-null,
   Objective-C object pointer casts are not Cast obligations, and an
@@ -1011,8 +988,7 @@ Notes:
   `emplace` may be missed.
 - **Trusted without a check**: owner classes, annotations of code outside the
   link unit (`noescape` of undefined functions and of function and block
-  pointer types, `lifetimebound` of undefined and system functions, and any
-  `lifetimebound` for dereferences),
+  pointer types), every `lifetimebound`,
   `_Nonnull`, `nonnull` and `returns_nonnull` declarations, WebKit
   conditional mechanisms (they assume the checker run is clean outside the
   expectations files, and that what the checkers accept is alive), trapping

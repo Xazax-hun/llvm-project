@@ -8,18 +8,14 @@
             "definition": {
               "annotations": [
                 {
-                  "check": "checked",
-                  "column": 42,
                   "kind": "noescape",
-                  "line": 2,
                   "param": 0
                 },
                 {
-                  "check": "fired",
-                  "column": 60,
                   "kind": "noescape",
-                  "line": 2,
-                  "param": 1
+                  "param": 1,
+                  "reason": "fired",
+                  "trusted": false
                 }
               ],
               "column": 6,

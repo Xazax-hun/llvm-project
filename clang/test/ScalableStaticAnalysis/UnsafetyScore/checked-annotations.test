@@ -1,11 +1,9 @@
 // A `noescape` parameter keeps its escapes in the body of its function only
-// if -Wlifetime-safety-noescape checked the annotation: enabled at the
-// declaration (not ignored by -Wno-..., a pragma, or clang's suppression of
-// warnings in what it calls a system header) and silent in some translation
-// unit defining the function, silent in all of them, and the score itself
-// sees no escape of the parameter it is sure of. Otherwise its escapes are
-// exported to the calls, as any parameter's, and the report lists it as
-// untrusted.
+// if -Wlifetime-safety-noescape is enabled at the declaration (not ignored by
+// -Wno-..., a pragma, or clang's suppression of warnings in what it calls a
+// system header) and silent for it, in some translation unit defining the
+// function. Otherwise its escapes are exported to the calls, as any
+// parameter's, and the report lists it as untrusted.
 
 // DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t \
 // DEFINE:   --ssaf-extract-summaries=UnsafetyScore
@@ -84,41 +82,40 @@
 // SEMA-NOT: warning:
 
 // `passes` and `keepInline` give their parameter to a function no
-// translation unit defines, which the warning does not see as an escape:
-// trusted, those escapes are charged in their bodies (2), not at the calls.
-// `stores` (the warning fires), `out` (the score sees it store the
-// parameter through a pointer, which the warning does not see), `ignored` (a
-// pragma ignores it) and `sysLike` (a header that claims to be a system
-// header, which the score still scores) are charged at their calls (4).
+// translation unit defines, and `out` stores it through a pointer, which the
+// warning does not see as an escape: trusted, those escapes are charged in
+// their bodies (3), not at the calls. `stores` (the warning fires),
+// `ignored` (a pragma ignores it) and `sysLike` (a header that claims to be a
+// system header, which the score still scores) are charged at their calls
+// (3). Annotations are located where their function is defined.
 // CHECKED:      escape 6.000 (6 unsafe)
 // CHECKED:      Trusted annotations
-// CHECKED-NEXT:   noescape keepInline param 0 at {{.*}}noescape.h:3:55: checked
-// CHECKED-NEXT:   noescape passes param 0 at {{.*}}one.cpp:3:44: checked
+// CHECKED-NEXT:   noescape keepInline param 0 at {{.*}}noescape.h:3:13: checked
+// CHECKED-NEXT:   noescape passes param 0 at {{.*}}one.cpp:3:6: checked
+// CHECKED-NEXT:   noescape out param 0 at {{.*}}one.cpp:5:6: checked
 // CHECKED-EMPTY:
 // CHECKED-NEXT: Untrusted annotations (credit withdrawn)
-// CHECKED-NEXT:   noescape stores param 0 at {{.*}}one.cpp:4:44: fired
-// CHECKED-NEXT:   noescape out param 0 at {{.*}}one.cpp:5:41: violated
-// CHECKED-NEXT:   noescape ignored param 0 at {{.*}}one.cpp:8:45: disabled
-// CHECKED-NEXT:   noescape sysLike param 0 at {{.*}}sys_like.h:2:52: disabled
+// CHECKED-NEXT:   noescape stores param 0 at {{.*}}one.cpp:4:6: fired
+// CHECKED-NEXT:   noescape ignored param 0 at {{.*}}one.cpp:8:6: disabled
+// CHECKED-NEXT:   noescape sysLike param 0 at {{.*}}sys_like.h:2:13: disabled
 // CHECKED-EMPTY:
 
-// Nothing is checked without the warning: every escape is charged at the
-// calls (7, `keepInline`'s twice); what the score sees escape is violated
-// all the same.
+// Nothing is trusted without the warning: every escape is charged at the
+// calls (7, `keepInline`'s twice).
 // UNCHECKED:      escape 7.000 (7 unsafe)
 // UNCHECKED-NOT:  Trusted annotations
 // UNCHECKED:      Untrusted annotations (credit withdrawn)
-// UNCHECKED-NEXT:   noescape keepInline param 0 at {{.*}}noescape.h:3:55: disabled
-// UNCHECKED-NEXT:   noescape passes param 0 at {{.*}}one.cpp:3:44: disabled
-// UNCHECKED-NEXT:   noescape stores param 0 at {{.*}}one.cpp:4:44: violated
-// UNCHECKED-NEXT:   noescape out param 0 at {{.*}}one.cpp:5:41: violated
-// UNCHECKED-NEXT:   noescape ignored param 0 at {{.*}}one.cpp:8:45: disabled
-// UNCHECKED-NEXT:   noescape sysLike param 0 at {{.*}}sys_like.h:2:52: disabled
+// UNCHECKED-NEXT:   noescape keepInline param 0 at {{.*}}noescape.h:3:13: disabled
+// UNCHECKED-NEXT:   noescape passes param 0 at {{.*}}one.cpp:3:6: disabled
+// UNCHECKED-NEXT:   noescape stores param 0 at {{.*}}one.cpp:4:6: disabled
+// UNCHECKED-NEXT:   noescape out param 0 at {{.*}}one.cpp:5:6: disabled
+// UNCHECKED-NEXT:   noescape ignored param 0 at {{.*}}one.cpp:8:6: disabled
+// UNCHECKED-NEXT:   noescape sysLike param 0 at {{.*}}sys_like.h:2:13: disabled
 
 // Once, in `f`: at its call of `keep`, or for the call it may not reach.
 // CALLEE:      escape 1.000 (1 unsafe)
 // CALLEE:      Trusted annotations
-// CALLEE-NEXT:   noescape f param 0 at {{.*}}.cpp:3:39: checked
+// CALLEE-NEXT:   noescape f param 0 at {{.*}}.cpp:3:6: checked
 
 //--- noescape.h
 int *ext(int *);

@@ -8,17 +8,7 @@
             "definition": {
               "annotations": [
                 {
-                  "check": "checked",
-                  "column": 12,
-                  "elsewhere": [
-                    {
-                      "column": 14,
-                      "file": 1,
-                      "line": 3
-                    }
-                  ],
                   "kind": "noescape",
-                  "line": 1,
                   "param": 0
                 }
               ],

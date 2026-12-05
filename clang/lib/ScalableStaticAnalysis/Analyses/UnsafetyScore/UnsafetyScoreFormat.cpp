@@ -90,9 +90,8 @@
 // opaque export, the parameters it depends on as "params" (sorted). A Null or
 // Lifetime obligation decided by "owner-invariant" names the owner class it
 // trusts as "trusts" (Obligation::Trusts), and a Null or Escape obligation
-// decided by "unchecked-annotation" the declaration it trusts; an argument
-// export relying on the `lifetimebound` annotations of a callee names it;
-// nothing else has it.
+// decided by "unchecked-annotation" the declaration it trusts; nothing else
+// has it.
 //
 // Everything is located by "file", the index of a file in "files" (omitted
 // when 0), "line" and "column". A call is located as an obligation is. (An
@@ -119,10 +118,9 @@
 // instantiations), "virtual" when false, "definition" for a contributor
 // that is not a function with a body. "annotations" (FunctionDefinition::
 // Annotations), omitted when empty, are sorted by kind and parameter, each
-// located where the parameter is declared, with how the warning checking it
-// fared ("checked", "not-analyzed", "disabled", "fired", "violated"); their
-// kind is "noescape" or "lifetimebound" (whose "param" is 4294967295 for the
-// implicit object parameter).
+// with "trusted": false and why as "reason" (omitted when unknown) if it is
+// not trusted; their kind is "noescape" or "lifetimebound" (whose "param" is
+// 4294967295 for the implicit object parameter).
 //
 // "name" is omitted when empty, "name_file" when unknown and "internal" when
 // false.
@@ -221,8 +219,10 @@ static Array serializeParams(llvm::ArrayRef<unsigned> Params) {
 
 static Object serializeAnnotation(const CheckedAnnotation &A) {
   Object Obj{{"kind", toString(A.Kind)}, {"param", A.Param}};
-  serializeLocation(Obj, A.At);
-  Obj["check"] = toString(A.Check);
+  if (!A.Trusted)
+    Obj["trusted"] = false;
+  if (!A.Reason.empty())
+    Obj["reason"] = A.Reason;
   return Obj;
 }
 
@@ -504,11 +504,8 @@ static Object serialize(const EntitySummary &S,
     if (D->Virtual)
       Def["virtual"] = true;
     Array Annotations;
-    for (const CheckedAnnotation &A : D->Annotations) {
-      Object Obj = serializeAnnotation(A);
-      serializeElsewhere(Obj, A.AtElsewhere);
-      Annotations.push_back(std::move(Obj));
-    }
+    for (const CheckedAnnotation &A : D->Annotations)
+      Annotations.push_back(serializeAnnotation(A));
     if (!Annotations.empty())
       Def["annotations"] = std::move(Annotations);
     serializeElsewhere(Def, D->Elsewhere);
@@ -628,10 +625,9 @@ static llvm::Error readElsewhere(const Object &Obj, size_t NumFiles,
   return llvm::Error::success();
 }
 
-/// Reads the annotation \p V (CheckedAnnotation), located in one of
-/// \p NumFiles files.
+/// Reads the annotation \p V (CheckedAnnotation).
 static llvm::Expected<CheckedAnnotation>
-readAnnotation(const llvm::json::Value &V, size_t NumFiles) {
+readAnnotation(const llvm::json::Value &V) {
   const Object *Obj = V.getAsObject();
   if (!Obj)
     return makeSawButExpectedError(V, "an annotation object");
@@ -646,16 +642,19 @@ readAnnotation(const llvm::json::Value &V, size_t NumFiles) {
   if (!Param)
     return Param.takeError();
   A.Param = *Param;
-  llvm::Expected<DeclarationLocation> At = readLocation(*Obj, NumFiles);
-  if (!At)
-    return At.takeError();
-  A.At = *At;
-  std::optional<AnnotationCheck> Check;
-  if (std::optional<llvm::StringRef> C = Obj->getString("check"))
-    Check = annotationCheckFromString(*C);
-  if (!Check)
-    return makeSawButExpectedError(V, "an annotation 'check'");
-  A.Check = *Check;
+  if (const llvm::json::Value *Trusted = Obj->get("trusted")) {
+    if (Trusted->getAsBoolean() != false)
+      return makeSawButExpectedError(*Trusted, "false at key 'trusted'");
+    A.Trusted = false;
+  }
+  if (const llvm::json::Value *Reason = Obj->get("reason")) {
+    std::optional<llvm::StringRef> R = Reason->getAsString();
+    if (!R || R->empty() || A.Trusted)
+      return makeSawButExpectedError(
+          *Reason, "a non-empty string at key 'reason' of an untrusted "
+                   "annotation");
+    A.Reason = R->str();
+  }
   return A;
 }
 
@@ -755,25 +754,19 @@ static llvm::Error readParams(const Object &Obj, llvm::StringRef Key,
 }
 
 /// Reads what an obligation (or body charge) of \p Category decided by \p By
-/// (and exported as \p Export) trusts, at key "trusts" of \p Obj, into
+/// trusts, at key "trusts" of \p Obj, into
 /// \p Out: what trusting an annotation decides (trustsAnnotation) names what
 /// it trusts, and only that: an owner class, Null and Lifetime obligations;
-/// an annotation outside the link unit, Null and Escape obligations. An
-/// Argument export may name the callee whose `lifetimebound` annotations it
-/// relies on.
+/// an annotation outside the link unit, Null and Escape obligations.
 static llvm::Error readTrusts(const Object &Obj, ObligationCategory Category,
-                              Mechanism By, ExportKind Export,
+                              Mechanism By,
                               JSONFormat::EntityIdFromJSONFn FromJSON,
                               std::optional<EntityId> &Out) {
-  bool ExportTrusts =
-      By == Mechanism::Exported && Export == ExportKind::Argument;
   if (const llvm::json::Value *Trusts = Obj.get("trusts")) {
     const Object *IdObj = Trusts->getAsObject();
-    if (!IdObj || !(trustsAnnotation(By) || ExportTrusts))
+    if (!IdObj || !trustsAnnotation(By))
       return makeSawButExpectedError(
-          *Trusts,
-          "an entity id at key 'trusts', with 'by' being '%s' or '%s', "
-          "or an argument export",
+          *Trusts, "an entity id at key 'trusts', with 'by' being '%s' or '%s'",
           toString(Mechanism::OwnerInvariant).str().c_str(),
           toString(Mechanism::UncheckedAnnotation).str().c_str());
     llvm::Expected<EntityId> Id = FromJSON(*IdObj);
@@ -878,8 +871,7 @@ readObligation(const Object *Obj, ObligationCategory Category, size_t NumFiles,
     return std::move(Err);
   if (llvm::Error Err = readExpansion(*Obj, O.Expansion))
     return std::move(Err);
-  if (llvm::Error Err =
-          readTrusts(*Obj, O.Category, O.By, O.Export, FromJSON, O.Trusts))
+  if (llvm::Error Err = readTrusts(*Obj, O.Category, O.By, FromJSON, O.Trusts))
     return std::move(Err);
   return O;
 }
@@ -1283,17 +1275,12 @@ deserialize(const Object &Data, EntityIdTable &,
         return makeSawButExpectedError(*AnnotationsValue,
                                        "an array at key 'annotations'");
       for (const llvm::json::Value &V : *Annotations) {
-        llvm::Expected<CheckedAnnotation> A =
-            readAnnotation(V, Summary->Files.size());
+        llvm::Expected<CheckedAnnotation> A = readAnnotation(V);
         if (!A)
           return A.takeError();
         if (!D.Annotations.empty() && D.Annotations.back().key() >= A->key())
           return makeSawButExpectedError(
               V, "annotations sorted by kind and parameter, and unique");
-        if (llvm::Error Err =
-                readElsewhere(*V.getAsObject(), Summary->Files.size(),
-                              A->At.File, A->AtElsewhere))
-          return std::move(Err);
         D.Annotations.push_back(*A);
       }
     }
@@ -1435,7 +1422,8 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // unit records them, sorted by roots (omitted when none). "annotations"
 // (UnsafetyScoreResult::Annotations, omitted when none) lists each as a
 // definition of a summary does, with the function it annotates (one of
-// "entities") as "function", sorted by function, kind and parameter. Old
+// "entities") as "function", located where the function is defined, sorted
+// by function, kind and parameter. Old
 // results without "owners", "entities", "system_roots" or
 // "annotations" are read as having none. Keys with their default value are
 // omitted. The rows and the sets of owners are sorted and
@@ -1559,6 +1547,7 @@ static Object serializeResult(const UnsafetyScoreResult &R,
   for (const AnnotationRecord &A : R.Annotations) {
     Object Obj = serializeAnnotation(A.Annotation);
     Obj["function"] = ToJSON(A.Function);
+    serializeLocation(Obj, A.At);
     Annotations.push_back(std::move(Obj));
   }
   if (!Annotations.empty())
@@ -1672,8 +1661,8 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     if (llvm::Error Err =
             readConditional(*Obj, C.By != Mechanism::None, "by", R))
       return std::move(Err);
-    if (llvm::Error Err = readTrusts(*Obj, C.Category, C.By, ExportKind::Opaque,
-                                     FromJSON, C.Trusts))
+    if (llvm::Error Err =
+            readTrusts(*Obj, C.Category, C.By, FromJSON, C.Trusts))
       return std::move(Err);
     break;
   }
@@ -1909,10 +1898,13 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
     if (!Annotations)
       return makeSawButExpectedError(*V, "an array at key 'annotations'");
     for (const llvm::json::Value &AV : *Annotations) {
-      llvm::Expected<CheckedAnnotation> A =
-          readAnnotation(AV, Result->Files.size());
+      llvm::Expected<CheckedAnnotation> A = readAnnotation(AV);
       if (!A)
         return A.takeError();
+      llvm::Expected<DeclarationLocation> At =
+          readLocation(*AV.getAsObject(), Result->Files.size());
+      if (!At)
+        return At.takeError();
       const Object *FunctionObj = AV.getAsObject()->getObject("function");
       if (!FunctionObj)
         return makeSawButExpectedError(
@@ -1923,7 +1915,7 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
       if (!Result->getEntity(*Function))
         return makeSawButExpectedError(
             AV, "an annotation of a function among 'entities'");
-      AnnotationRecord R{*Function, *A};
+      AnnotationRecord R{*Function, *At, *A};
       if (!Result->Annotations.empty() &&
           std::make_tuple(Result->Annotations.back().Function,
                           Result->Annotations.back().Annotation.key()) >=

@@ -225,31 +225,31 @@ private:
   /// credited (UncheckedCredits), into \p Out.
   void listAnnotations(UnsafetyScoreReport &Out) const {
     // By place, kind, name and parameter: the specializations of a template
-    // share them, merged as copies are (mergeAnnotationCheck).
+    // share them, trusted if any is, as copies are.
     std::map<std::tuple<std::string, unsigned, unsigned, std::string,
                         std::string, std::optional<unsigned>>,
-             std::pair<UnsafetyScoreReport::Annotation, AnnotationCheck>>
+             UnsafetyScoreReport::Annotation>
         Listed;
-    auto List = [&](UnsafetyScoreReport::Annotation A, AnnotationCheck C) {
+    auto List = [&](UnsafetyScoreReport::Annotation A) {
       auto Key =
           std::make_tuple(A.File, A.Line, A.Column, A.Kind, A.Name, A.Param);
-      auto [It, Inserted] = Listed.try_emplace(Key, A, C);
+      auto [It, Inserted] = Listed.try_emplace(Key, A);
       if (Inserted)
         return;
       // Credits add up.
-      uint64_t Obligations = A.Obligations, Credit = A.Credit;
-      AnnotationCheck Merged = mergeAnnotationCheck(It->second.second, C);
-      if (Merged != It->second.second) {
-        A.Obligations = It->second.first.Obligations;
-        A.Credit = It->second.first.Credit;
-        It->second = {std::move(A), Merged};
-      }
-      addTo(It->second.first.Obligations, Obligations);
-      addTo(It->second.first.Credit, Credit);
+      UnsafetyScoreReport::Annotation &Old = It->second;
+      uint64_t Obligations = Old.Obligations, Credit = Old.Credit;
+      addTo(Obligations, A.Obligations);
+      addTo(Credit, A.Credit);
+      if (std::make_pair(!A.Trusted, A.Check) <
+          std::make_pair(!Old.Trusted, Old.Check))
+        Old = std::move(A);
+      Old.Obligations = Obligations;
+      Old.Credit = Credit;
     };
     for (const AnnotationRecord &Rec : R.Annotations) {
       const CheckedAnnotation &CA = Rec.Annotation;
-      const FileInfo &F = Files[CA.At.File];
+      const FileInfo &F = Files[Rec.At.File];
       if (F.Excluded)
         continue;
       UnsafetyScoreReport::Annotation A;
@@ -258,11 +258,14 @@ private:
       if (CA.Param != ImplicitObjectParam)
         A.Param = CA.Param;
       A.File = F.Rel;
-      A.Line = CA.At.Line;
-      A.Column = CA.At.Column;
-      A.Trusted = CA.Check == AnnotationCheck::Checked;
-      A.Check = toString(CA.Check).str();
-      List(std::move(A), CA.Check);
+      A.Line = Rec.At.Line;
+      A.Column = Rec.At.Column;
+      A.Trusted = CA.Trusted;
+      A.Check = CA.Kind == AnnotationKind::LifetimeBound ? "unchecked"
+                : CA.Trusted                             ? "checked"
+                : CA.Reason.empty()                      ? "untrusted"
+                                                         : CA.Reason;
+      List(std::move(A));
     }
     for (const UnsafetyScoreReport::OwnerInvariantCredit &O :
          Out.OwnerInvariants) {
@@ -274,14 +277,14 @@ private:
       A.Column = O.Column;
       A.Trusted = true;
       A.Check = "unchecked";
-      List(std::move(A), AnnotationCheck::Checked);
+      List(std::move(A));
     }
     for (const auto &[Key, A] : UncheckedCredits)
-      List(A, AnnotationCheck::Checked);
+      List(A);
     for (bool Trusted : {true, false})
       for (auto &[Key, A] : Listed)
-        if (A.first.Trusted == Trusted)
-          Out.Annotations.push_back(A.first);
+        if (A.Trusted == Trusted)
+          Out.Annotations.push_back(A);
   }
 
   /// \returns the first entry that covers and matches every owner of \p Ch.

@@ -19,6 +19,7 @@
 using namespace clang;
 using namespace ssaf;
 using ::testing::HasSubstr;
+using ::testing::Not;
 
 namespace {
 
@@ -999,21 +1000,19 @@ weights: { categories: { lifetime: 2000 } }
 
 TEST_F(UnsafetyScoreReportFixture, ListsTrustedAndUntrustedAnnotations) {
   auto Annotate = [&](EntityId Fn, llvm::StringRef File, unsigned Line,
-                      unsigned Param, AnnotationCheck Check) {
-    CheckedAnnotation A;
-    A.Param = Param;
-    A.At = {file(File), Line, 12, 0};
-    A.Check = Check;
-    R.Annotations.push_back({Fn, A});
+                      unsigned Param, llvm::StringRef Untrusted = "") {
+    CheckedAnnotation A{AnnotationKind::NoEscape, Param, Untrusted.empty(),
+                        Untrusted.str()};
+    R.Annotations.push_back({Fn, {file(File), Line, 12, 0}, A});
   };
   EntityId Keep = entity("keep");
   EntityId Store = entity("store");
   EntityId Lib = entity("lib", "/p/third_party/x.cpp");
-  Annotate(Keep, "/p/a.cpp", 3, 0, AnnotationCheck::Checked);
-  Annotate(Store, "/p/a.cpp", 5, 1, AnnotationCheck::Fired);
-  Annotate(Store, "/p/a.cpp", 5, 2, AnnotationCheck::Disabled);
+  Annotate(Keep, "/p/a.cpp", 3, 0);
+  Annotate(Store, "/p/a.cpp", 5, 1, "fired");
+  Annotate(Store, "/p/a.cpp", 5, 2, "disabled");
   // What excluded files have is not listed.
-  Annotate(Lib, "/p/third_party/x.cpp", 1, 0, AnnotationCheck::Fired);
+  Annotate(Lib, "/p/third_party/x.cpp", 1, 0, "fired");
   UnsafetyScoreReport Rep = report(R"(
 version: 1
 root: /p
@@ -1052,21 +1051,16 @@ exclude: [ "third_party/**" ]
 }
 
 TEST_F(UnsafetyScoreReportFixture, ListsLifetimeBoundAnnotations) {
-  auto Annotate = [&](EntityId Fn, unsigned Line, unsigned Param,
-                      AnnotationCheck Check) {
-    CheckedAnnotation A;
-    A.Kind = AnnotationKind::LifetimeBound;
-    A.Param = Param;
-    A.At = {file("/p/a.cpp"), Line, 12, 0};
-    A.Check = Check;
-    R.Annotations.push_back({Fn, A});
+  auto Annotate = [&](EntityId Fn, unsigned Line, unsigned Param) {
+    R.Annotations.push_back({Fn,
+                             {file("/p/a.cpp"), Line, 12, 0},
+                             {AnnotationKind::LifetimeBound, Param}});
   };
-  // Listed as `noescape` annotations are: what they let a call decide is
-  // credited where it is decided.
+  // Trusted unchecked, wherever the function is.
   EntityId Pick = entity("pick");
   EntityId Get = entity("S::get");
-  Annotate(Pick, 3, 0, AnnotationCheck::Checked);
-  Annotate(Get, 5, ImplicitObjectParam, AnnotationCheck::Disabled);
+  Annotate(Pick, 3, 0);
+  Annotate(Get, 5, ImplicitObjectParam);
   UnsafetyScoreReport Rep = report("version: 1\nroot: /p\n");
   ASSERT_EQ(Rep.Annotations.size(), 2u);
   EXPECT_EQ(Rep.Annotations[0].Kind, "lifetimebound");
@@ -1075,7 +1069,7 @@ TEST_F(UnsafetyScoreReportFixture, ListsLifetimeBoundAnnotations) {
   EXPECT_TRUE(Rep.Annotations[0].Trusted);
   EXPECT_EQ(Rep.Annotations[1].Name, "S::get");
   EXPECT_FALSE(Rep.Annotations[1].Param);
-  EXPECT_FALSE(Rep.Annotations[1].Trusted);
+  EXPECT_TRUE(Rep.Annotations[1].Trusted);
 
   llvm::json::Value J = toJSON(Rep);
   EXPECT_FALSE(J.getAsObject()->getObject("credits")->get("lifetimebound"));
@@ -1084,10 +1078,10 @@ TEST_F(UnsafetyScoreReportFixture, ListsLifetimeBoundAnnotations) {
   printText(OS, Rep);
   EXPECT_THAT(Text, HasSubstr("Trusted annotations\n"
                               "  lifetimebound pick param 0 at a.cpp:3:12: "
-                              "checked\n"));
-  EXPECT_THAT(Text, HasSubstr("Untrusted annotations (credit withdrawn)\n"
+                              "unchecked\n"
                               "  lifetimebound S::get at a.cpp:5:12: "
-                              "disabled\n"));
+                              "unchecked\n"));
+  EXPECT_THAT(Text, Not(HasSubstr("Untrusted annotations")));
 }
 
 TEST_F(UnsafetyScoreReportFixture, ListsAnnotationsOutsideTheLinkUnit) {

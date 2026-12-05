@@ -117,13 +117,13 @@
 // later withdraw it per class, e.g. for those whose annotation no
 // validating warning checks.
 //
-// Annotations: the annotations whose credit depends on a warning checking
-// them (UnsafetyScoreResult::Annotations) are listed, trusted or untrusted
-// and why ("fired": the warning reported a violation; "violated": the score
-// itself sees one; otherwise, in no translation unit defining the function
-// was it checked: "disabled", the warning was disabled at the declaration,
-// "not-analyzed", its analysis did not run). What an untrusted one would
-// have discharged is charged. The owner classes are listed among the trusted
+// Annotations: the annotations of the definitions of the link unit
+// (UnsafetyScoreResult::Annotations) are listed where their function is
+// defined, trusted or untrusted and why: a `noescape` is "checked" if its
+// warning is enabled and silent in some translation unit defining the
+// function; otherwise "fired" (the warning reported it) or "disabled" (the
+// warning was disabled at the declaration). What an untrusted one would have
+// discharged is charged. The owner classes are listed among the trusted
 // ones, as "unchecked": no warning validates them. So are the annotations of
 // code outside the link unit (Mechanism::UncheckedAnnotation), as
 // "outside-link-unit" ("unchecked (outside the link unit)" in text) for a
@@ -133,9 +133,8 @@
 // kind ("noescape", "nonnull"), how many obligations outside excluded files
 // it discharges and what they would cost ("nonnull": one per call whose
 // result it declares non-null). The `lifetimebound` annotations of a
-// function the link unit defines are listed as `noescape` ones are: what an
-// Argument export relying on them lets a call decide is credited to what
-// decides it at the call.
+// function the link unit defines are listed as "unchecked": they are trusted
+// wherever the function is.
 //
 // Allowlist entries match the readable names the summaries record for
 // entities (UnsafetyScoreEntitySummary::ReadableName): qualified names
@@ -507,7 +506,7 @@ struct UnsafetyScoreReport {
     uint64_t Obligations = 0;
     uint64_t Penalty = 0;
   };
-  /// An annotation the analysis trusts only if a warning checks it, an
+  /// An annotation of a definition of the link unit, an
   /// owner class, trusted unchecked, or an annotation of code outside the
   /// link unit, trusted unchecked (see Checked annotations and Annotations
   /// outside the link unit in UnsafetyScore.h).
@@ -525,13 +524,15 @@ struct UnsafetyScoreReport {
     /// nor for a declaration outside the link unit, whose parameters are
     /// credited together).
     std::optional<unsigned> Param;
-    /// Where it is declared (relative to the root).
+    /// Where it is declared (relative to the root): for an annotation of a
+    /// definition, where the function is defined.
     std::string File;
     unsigned Line = 0;
     unsigned Column = 0;
     /// Whether its credit is given.
     bool Trusted = false;
-    /// How the warning fared (toString(AnnotationCheck)), "unchecked" for
+    /// "checked" for a trusted `noescape`, why an untrusted one is not
+    /// trusted ("disabled", "fired"), "unchecked" for a `lifetimebound` or
     /// an owner class, or, for an annotation of code outside the link unit,
     /// "outside-link-unit" (a function the link unit does not define) or
     /// "callee-unknown" (the type of a pointer to a function or block).
@@ -603,8 +604,7 @@ struct UnsafetyScoreReport {
   /// The annotations outside excluded files: trusted ones first (owner
   /// classes among them), then untrusted ones, each sorted by place, kind,
   /// name and parameter. The specializations of a template share a place
-  /// and are listed once, merged as the copies of a definition are
-  /// (mergeAnnotationCheck).
+  /// and are listed once, trusted if any is.
   std::vector<Annotation> Annotations;
   std::vector<std::string> Warnings;
   std::optional<Delta> Compared;

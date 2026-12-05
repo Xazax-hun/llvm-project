@@ -143,23 +143,26 @@ TEST_F(UnsafetyScoreFormatTest, RoundTrips) {
 
 TEST_F(UnsafetyScoreFormatTest, RoundTripsAnnotations) {
   UnsafetyScoreResult R = sample();
-  CheckedAnnotation Checked, Fired;
-  Checked.At = {1, 2, 12, 0};
-  Fired.Param = 1;
-  Fired.At = {1, 2, 20, 0x42};
-  Fired.Check = AnnotationCheck::Fired;
+  CheckedAnnotation Checked{AnnotationKind::NoEscape, 0};
+  CheckedAnnotation Fired{AnnotationKind::NoEscape, 1, false, "fired"};
+  CheckedAnnotation Bound{AnnotationKind::LifetimeBound, ImplicitObjectParam};
   // roundTrip gives them their function.
   EntityIdTable Placeholders;
   EntityId Placeholder = Placeholders.getId(EntityName("c:@F@x", "", {}));
-  R.Annotations = {{Placeholder, Checked}, {Placeholder, Fired}};
+  DeclarationLocation At{1, 2, 12, 0x42};
+  R.Annotations = {{Placeholder, At, Checked},
+                   {Placeholder, At, Fired},
+                   {Placeholder, At, Bound}};
   auto Round = roundTrip(R);
   ASSERT_THAT_EXPECTED(Round, llvm::Succeeded());
   auto Got = Round->get<UnsafetyScoreResult>();
   ASSERT_THAT_EXPECTED(Got, llvm::Succeeded());
-  ASSERT_EQ(Got->Annotations.size(), 2u);
+  ASSERT_EQ(Got->Annotations.size(), 3u);
   EXPECT_EQ(Got->Annotations[0].Function, Got->Entities[1].Id);
+  EXPECT_EQ(Got->Annotations[0].At, At);
   EXPECT_EQ(Got->Annotations[0].Annotation, Checked);
   EXPECT_EQ(Got->Annotations[1].Annotation, Fired);
+  EXPECT_EQ(Got->Annotations[2].Annotation, Bound);
 
   // Sorted by function and key.
   std::swap(R.Annotations[0], R.Annotations[1]);
@@ -186,23 +189,6 @@ TEST_F(UnsafetyScoreFormatTest, RoundTripsTrustedDeclarations) {
   EXPECT_EQ(Got->Entities[1].TrustedAt, (DeclarationLocation{1, 6, 3, 0}));
   EXPECT_TRUE(Got->Entities[1].TrustedHolder);
   EXPECT_FALSE(Got->Entities[1].OwnerInvariant);
-}
-
-TEST_F(UnsafetyScoreFormatTest, RoundTripsLifetimeBound) {
-  UnsafetyScoreResult R = sample();
-  EntityIdTable Placeholders;
-  EntityId Placeholder = Placeholders.getId(EntityName("c:@F@x", "", {}));
-  CheckedAnnotation OnThis;
-  OnThis.Kind = AnnotationKind::LifetimeBound;
-  OnThis.Param = ImplicitObjectParam;
-  OnThis.At = {1, 2, 12, 0};
-  R.Annotations = {{Placeholder, OnThis}};
-  auto Round = roundTrip(R);
-  ASSERT_THAT_EXPECTED(Round, llvm::Succeeded());
-  auto Got = Round->get<UnsafetyScoreResult>();
-  ASSERT_THAT_EXPECTED(Got, llvm::Succeeded());
-  ASSERT_EQ(Got->Annotations.size(), 1u);
-  EXPECT_EQ(Got->Annotations[0].Annotation, OnThis);
 }
 
 TEST_F(UnsafetyScoreFormatTest, RoundTripsOverrides) {

@@ -450,15 +450,13 @@ void sortAndMerge(std::vector<ChargedObligation> &Charges, EntitySets &Owners,
 }
 
 /// \returns the parameters of the definition \p D declared `noescape`
-/// whose annotation is trusted: the translation units defining it checked
-/// it (see Checked annotations in UnsafetyScore.h).
+/// whose annotation is trusted (see Checked annotations in UnsafetyScore.h).
 llvm::SmallVector<unsigned, 2>
 getTrustedNoEscape(const std::optional<FunctionDefinition> &D) {
   llvm::SmallVector<unsigned, 2> Params;
   if (D)
     for (const CheckedAnnotation &A : D->Annotations)
-      if (A.Kind == AnnotationKind::NoEscape &&
-          A.Check == AnnotationCheck::Checked)
+      if (A.Kind == AnnotationKind::NoEscape && A.Trusted)
         Params.push_back(A.Param);
   return Params;
 }
@@ -548,29 +546,6 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
   for (const auto &[Id, S] : Summaries)
     if (S->OwnerInvariant)
       OwnerClasses.insert(Id);
-  // The functions the link unit defines, mapped to whether every
-  // `lifetimebound` annotation of their definition is trusted (checked): a
-  // definition without one, or with one not checked, is not trusted.
-  llvm::DenseMap<EntityId, bool> LifetimeBoundChecked;
-  for (const auto &[Id, S] : Summaries)
-    if (S->Definition) {
-      bool Any = false, All = true;
-      for (const CheckedAnnotation &A : S->Definition->Annotations)
-        if (A.Kind == AnnotationKind::LifetimeBound) {
-          Any = true;
-          All &= A.Check == AnnotationCheck::Checked;
-        }
-      LifetimeBoundChecked[Id] = Any && All;
-    }
-  // The `lifetimebound` annotations of a callee the link unit defines are
-  // trusted if checked; those of one it does not define, unchecked, if a
-  // summary locates its declaration.
-  auto TrustsLifetimeBound = [&](EntityId Callee) {
-    if (auto It = LifetimeBoundChecked.find(Callee);
-        It != LifetimeBoundChecked.end())
-      return It->second;
-    return R.Trusted.count(Callee) != 0;
-  };
   for (const auto &[Id, S] : Summaries) {
     FileMap.clear();
     for (EntityId File : S->Files)
@@ -600,10 +575,6 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       F.Definition->setLocation(firstByPath(S->Definition->getLocation(),
                                             S->Definition->Elsewhere, FileMap));
       F.Definition->Elsewhere.clear();
-      for (CheckedAnnotation &A : F.Definition->Annotations) {
-        A.At = firstByPath(A.At, A.AtElsewhere, FileMap);
-        A.AtElsewhere.clear();
-      }
     }
     llvm::SmallVector<unsigned, 2> NoEscape = getTrustedNoEscape(F.Definition);
     for (TrustedDeclaration D : S->TrustedDeclarations) {
@@ -620,18 +591,7 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
                  ? !OwnerClasses.contains(*O.Trusts)
                  : !R.Trusted.count(*O.Trusts);
     };
-    // An Argument export relying on `lifetimebound` annotations that are
-    // not trusted is Opaque: what a call knows about its argument does not
-    // decide it.
-    auto SettleExport = [&](Obligation &O) {
-      if (O.By != Mechanism::Exported || !O.Trusts)
-        return;
-      if (O.Export == ExportKind::Argument && !TrustsLifetimeBound(*O.Trusts))
-        O.Export = ExportKind::Opaque;
-      O.Trusts.reset();
-    };
     for (Obligation O : S->Obligations) {
-      SettleExport(O);
       chargeTrustedNoEscape(O, NoEscape);
       std::optional<ExportCounts::Slot> Slot =
           O.By == Mechanism::Exported
@@ -665,7 +625,6 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
                Locate(C.File, C.Line, C.Column, C.Expansion, C.Ordinal),
                C.Arguments});
       for (Obligation O : C.IfUnresolved) {
-        SettleExport(O);
         chargeTrustedNoEscape(O, NoEscape);
         if (O.By == Mechanism::Exported) {
           if (std::optional<ExportCounts::Slot> Slot =
@@ -999,14 +958,14 @@ void Charger::run(UnsafetyScoreResult &Out) {
     for (std::optional<EntityId> Id : {C.Callee, C.Override, C.Trusts})
       if (Id)
         Referred.insert(*Id);
-  // The annotations whose credit depends on a warning, trusted or not, and
-  // the functions they annotate.
+  // The annotations reports list, trusted or not, and the functions they
+  // annotate.
   for (const Function &F : Graph.Functions) {
     if (!F.Definition || F.Definition->Annotations.empty())
       continue;
     Referred.insert(F.Id);
     for (const CheckedAnnotation &A : F.Definition->Annotations)
-      Out.Annotations.push_back({F.Id, A});
+      Out.Annotations.push_back({F.Id, F.Definition->getLocation(), A});
   }
   // The declarations trusted unchecked have no summary of their own, unless
   // they are contributors too (a global variable holding a pointer to a
