@@ -8,12 +8,9 @@
             "definition": {
               "annotations": [
                 {
-                  "check": "maybe",
-                  "column": 42,
-                  "file": 0,
                   "kind": "noescape",
-                  "line": 2,
-                  "param": 0
+                  "param": 0,
+                  "trusted": "maybe"
                 }
               ],
               "column": 6,

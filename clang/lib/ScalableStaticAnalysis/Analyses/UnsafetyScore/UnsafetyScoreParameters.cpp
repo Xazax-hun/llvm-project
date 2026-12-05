@@ -104,7 +104,7 @@ const FunctionProtoType *ssaf::getCalleePrototype(const CallExpr *Call) {
 }
 
 ParameterOrigin ParameterOrigin::exact(unsigned Param, unsigned NumParams) {
-  ParameterOrigin O{Exact, llvm::SmallBitVector(NumParams), false, nullptr};
+  ParameterOrigin O{Exact, llvm::SmallBitVector(NumParams), false};
   O.Params.set(Param);
   return O;
 }
@@ -118,15 +118,9 @@ void ParameterOrigin::join(const ParameterOrigin &Other) {
   }
   if (K == Independent && Other.K == Independent)
     return;
-  if (K == Exact && Other.K == Exact && Params == Other.Params) {
-    // Relying on the annotations of one callee, or of none.
-    if (!Via)
-      Via = Other.Via;
-    if (!Other.Via || Via == Other.Via)
-      return;
-  }
+  if (K == Exact && Other.K == Exact && Params == Other.Params)
+    return;
   K = Derived;
-  Via = nullptr;
   if (Params.size() < Other.Params.size())
     Params.resize(Other.Params.size());
   llvm::SmallBitVector OtherParams = Other.Params;
@@ -138,7 +132,6 @@ void ParameterOrigin::join(const ParameterOrigin &Other) {
 void ParameterOrigin::downgrade() {
   if (K == Exact)
     K = Derived;
-  Via = nullptr;
 }
 
 std::optional<unsigned> ParameterOrigin::getParam() const {
@@ -421,8 +414,7 @@ private:
   /// view) if the lifetime safety analysis propagates the borrows of its
   /// arguments for `lifetimebound` parameters (or of its object) into it, and
   /// that of those arguments is one Exact parameter: then it is that
-  /// parameter's, relying on the annotations of the callee
-  /// (ParameterOrigin::Via).
+  /// parameter's, trusting the annotations of the callee.
   std::optional<ParameterOrigin> traceLifetimeBound(const Expr *E) const {
     lifetimes::FunctionCallInfo Info(E);
     if (!Info.FD ||
@@ -443,16 +435,13 @@ private:
         O = traceObject(Arg);
       else
         return std::nullopt;
-      if (O.K != ParameterOrigin::Exact || O.Via)
+      if (O.K != ParameterOrigin::Exact)
         return std::nullopt;
       if (!Result)
         Result = O;
       else if (!(*Result == O))
         return std::nullopt;
     }
-    if (!Result)
-      return std::nullopt;
-    Result->Via = Info.FD;
     return Result;
   }
 

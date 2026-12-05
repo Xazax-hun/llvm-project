@@ -357,43 +357,31 @@
 // otherwise (a null check, the lifetime analysis) is
 // preferred.
 //
-// Checked annotations: an annotation of code in the link unit that changes
-// what is charged is only trusted where the warning that validates it
-// checked it: the warning is
-// enabled at the annotated declaration (DiagnosticsEngine::isIgnored, so
-// `-Wno-...`, `#pragma clang diagnostic ignored` and clang's suppression of
-// warnings in what it calls system headers all disable it), the analysis
-// emitting it ran on the definition, and it reported nothing about the
-// declaration; nor may the score itself see the annotation violated. Each
-// translation unit defining the function records how the annotation fared
-// there (FunctionDefinition::Annotations), and the copies merge
-// (mergeAnnotationCheck): violated in any is untrusted, otherwise checked in
-// any is trusted (the definitions are the same code, and a translation unit
-// may not run the analysis at all, as an Objective-C++ one does not).
-// Otherwise its credit is withdrawn by the whole-program step, and reports
-// list it as untrusted, with why. These annotations are:
-//  - `noescape` on a parameter of a function definition, validated by
-//    -Wlifetime-safety-noescape (the lifetime safety analysis), which only
-//    sees the parameter escape through a return, into a field, a global or
-//    the object (`this`). An escape the score itself sees (a store where it
-//    outlives the function, `*out = p`, `new S{p}`, a store into a system
-//    container or into what `new` allocates, a constructor initializer, a
-//    coroutine frame; any Escape obligation depending on the parameter, at
-//    any level, but those charged for what a callee that is not known may
-//    do with its arguments) makes it violated: only escapes the score cannot
-//    be sure of are left to the promise. If trusted, the escapes of the
-//    parameter itself (Argument exports for it: its outer level, exactly)
-//    are charged in the body instead of being exported to the calls, and so
-//    are those a callee exports for an argument that forwards the parameter
-//    (charged at that call, as in the body), so that a callee the link unit
-//    defines costs what one it does not define does. What the parameter
-//    points to, and what is computed from it (Opaque exports), is not what
-//    the annotation covers: it stays exported. The extractor exports the
-//    escapes as for any parameter; the whole-program step moves them. An
-//    annotation is only recorded for a parameter on which some Escape
-//    obligation depends, or that some call forwards.
-//  - `lifetimebound` on a parameter (or on the implicit object parameter) of
-//    a function definition, see Lifetimebound.
+// Checked annotations: `noescape` on a parameter of a function definition
+// in the link unit is trusted if and only if the warning validating it,
+// -Wlifetime-safety-noescape, is enabled at the declaration
+// (DiagnosticsEngine::isIgnored, so `-Wno-...`, `#pragma clang diagnostic
+// ignored` and clang's suppression of warnings in what it calls system
+// headers all disable it) and silent for it. The warning only sees the
+// parameter escape through a return, into a field, a global or the object
+// (`this`); the score accepts that, being an estimate that rewards enabling
+// the warning. Each translation unit defining the function records whether
+// it trusts the annotation (FunctionDefinition::Annotations, with a short
+// reason if not), and the copies merge: trusted in any is trusted (the
+// definitions are the same code, and a translation unit may not run the
+// analysis at all, as an Objective-C++ one does not). Otherwise its credit
+// is withdrawn by the whole-program step, and reports list it as untrusted,
+// with why. If trusted, the escapes of the parameter itself (Argument
+// exports for it: its outer level, exactly) are charged in the body instead
+// of being exported to the calls, and so are those a callee exports for an
+// argument that forwards the parameter (charged at that call, as in the
+// body), so that a callee the link unit defines costs what one it does not
+// define does. What the parameter points to, and what is computed from it
+// (Opaque exports), is not what the annotation covers: it stays exported.
+// The extractor exports the escapes as for any parameter; the whole-program
+// step moves them. An annotation is only recorded for a parameter on which
+// some Escape obligation depends, or that some call forwards.
+// `lifetimebound` is trusted unchecked (see Lifetimebound).
 // Annotations outside the link unit: an annotation of code the link unit
 // does not have cannot be checked, and is trusted, the score being an
 // estimate; what each is credited is listed by reports, for review
@@ -458,28 +446,14 @@
 //    are trusted as the analysis trusts them, relying on nothing the score
 //    records;
 //  - a call returning such an argument that is exactly a parameter of the
-//    caller (`as<Foo>(a)->x`, `as` annotated) is an Argument export of that
-//    parameter relying on them (an exported obligation with Trusts), so that
-//    a call decides it as it would the parameter itself: a cast helper
-//    annotated `lifetimebound` costs what the inline cast does. An argument
-//    so computed does not forward the parameter.
-// The whole-program step decides whether the annotations are trusted: those
-// of a callee the link unit defines only if checked there
-// (FunctionDefinition::Annotations, AnnotationKind::LifetimeBound, every one
-// of the definition), by -Wlifetime-safety-lifetimebound-violation (the
-// annotated parameter, or the object, is returned) and
-// -Wlifetime-safety-suggestions (no parameter, nor the object, is returned
-// unannotated), both enabled and silent, together with
-// -Wlifetime-safety-return-stack-addr (no local storage is returned): no
-// warning checks that the result borrows only from the annotated
-// parameters, but those check what the analysis can see (not what it does
-// not model: a global, what a parameter points to, the result of an
-// unannotated call; nor a function returning the annotated parameter on
-// some paths and a global, a `new` allocation or an unannotated field on
-// others, which no warning reports). Those of a callee the link unit does
-// not define, or of system code, are trusted unchecked, as annotations
-// outside the link unit. An untrusted Argument export is Opaque. Reports
-// list every annotation of a definition with how it is checked.
+//    caller (`as<Foo>(a)->x`, `as` annotated) is that parameter, so its
+//    obligations are Argument exports a call decides as it would the
+//    parameter itself: a cast helper annotated `lifetimebound` costs what the
+//    inline cast does.
+// The annotations are trusted wherever the callee is, unchecked: no warning
+// checks that a result borrows only from the annotated parameters. Reports
+// list the `lifetimebound` annotations of the definitions of the link unit
+// (AnnotationKind::LifetimeBound) as unchecked.
 //
 // Fields of by-value parameters: a pointer field of a parameter passed by
 // value (`*b.p` for `Box b`) is what the caller passed, but what a call
@@ -776,9 +750,7 @@ struct Obligation {
   /// OwnerInvariant or UncheckedAnnotation, trustsAnnotation), the entity
   /// annotated: the owner class; the function not defined in the link unit,
   /// or the variable, parameter or field holding the pointer to a function
-  /// or block called. For an Argument export, the callee whose
-  /// `lifetimebound` annotations make it one (see Lifetimebound): Opaque if
-  /// they are not trusted. Reports list what each such entity is credited,
+  /// or block called. Reports list what each such entity is credited,
   /// for reviewers to audit.
   std::optional<EntityId> Trusts = std::nullopt;
 
@@ -988,70 +960,39 @@ struct DeclarationLocation {
   }
 };
 
-/// An annotation whose credit depends on a warning checking it (see Checked
-/// annotations in the file comment).
+/// An annotation of a definition reports list (see Checked annotations in
+/// the file comment).
 enum class AnnotationKind : uint8_t {
   /// `noescape` (`[[clang::noescape]]`, `__attribute__((noescape))`) on a
   /// parameter, checked by -Wlifetime-safety-noescape.
   NoEscape,
   /// `lifetimebound` on a parameter, or on the implicit object parameter
-  /// (CheckedAnnotation::Param is ImplicitObjectParam then), checked by
-  /// -Wlifetime-safety-lifetimebound-violation and
-  /// -Wlifetime-safety-suggestions (see Lifetimebound in the file comment).
+  /// (CheckedAnnotation::Param is ImplicitObjectParam then), trusted
+  /// unchecked (see Lifetimebound in the file comment).
   LifetimeBound,
 };
 
 llvm::StringRef toString(AnnotationKind K);
 std::optional<AnnotationKind> annotationKindFromString(llvm::StringRef Name);
 
-/// How the warning validating an annotation fared. The copies of a
-/// definition merge with mergeAnnotationCheck.
-enum class AnnotationCheck : uint8_t {
-  /// The warning was enabled at the declaration, its analysis ran on the
-  /// definition, and it reported nothing: the annotation is trusted.
-  Checked,
-  /// The warning was enabled, but its analysis did not run on the
-  /// definition (its CFG could not be built, or is larger than the
-  /// analysis's budget).
-  NotAnalyzed,
-  /// The warning was disabled at the declaration or the definition (or
-  /// clang does not run the analysis on it at all).
-  Disabled,
-  /// The warning reported a violation of the annotation.
-  Fired,
-  /// The score itself sees the annotation violated (for `noescape`, an
-  /// escape of the parameter it charges), whatever the warning says.
-  Violated,
-};
-
-llvm::StringRef toString(AnnotationCheck C);
-std::optional<AnnotationCheck> annotationCheckFromString(llvm::StringRef Name);
-
-/// \returns how an annotation that the copies of a definition checked as
-/// \p A and \p B fared: violated (Fired, then Violated, the worse) if
-/// either is; otherwise Checked if either is, since the copies are the same
-/// code; otherwise the worse of the two (Disabled after NotAnalyzed).
-AnnotationCheck mergeAnnotationCheck(AnnotationCheck A, AnnotationCheck B);
-
-/// An annotation of a function definition whose credit depends on a warning
-/// checking it.
+/// An annotation of a function definition whose credit may depend on a
+/// warning checking it. It is located where the function is defined.
 struct CheckedAnnotation {
   AnnotationKind Kind = AnnotationKind::NoEscape;
   /// The parameter annotated.
   unsigned Param = 0;
-  /// Where the parameter is declared in the definition, as for Obligation.
-  DeclarationLocation At;
-  AnnotationCheck Check = AnnotationCheck::Checked;
-  /// Where copies of the definition in other files declare the parameter
-  /// (see mergeSummaries): at most one per file, sorted by file, none in the
-  /// file of At. The whole-program step takes the first by path.
-  std::vector<DeclarationLocation> AtElsewhere = {};
+  /// Whether the score trusts it. The copies of a definition merge with OR:
+  /// they are the same code.
+  bool Trusted = true;
+  /// If not trusted, why (a short word, such as "disabled" or "fired"), if
+  /// known.
+  std::string Reason = {};
 
   /// The copies of a definition have one annotation per key.
   auto key() const { return std::make_tuple(Kind, Param); }
   bool operator==(const CheckedAnnotation &O) const {
-    return std::tie(Kind, Param, At, Check, AtElsewhere) ==
-           std::tie(O.Kind, O.Param, O.At, O.Check, O.AtElsewhere);
+    return std::tie(Kind, Param, Trusted, Reason) ==
+           std::tie(O.Kind, O.Param, O.Trusted, O.Reason);
   }
 };
 
@@ -1327,8 +1268,7 @@ void mergeVerdict(Mechanism &By, std::vector<ConditionalVerdict> &Conditional,
 /// by \p IntoBy and \p From by \p FromBy: nothing unless \p By trusts an
 /// annotation (trustsAnnotation), otherwise what a copy so decided trusts,
 /// the smaller if both are (the copies of a template's code trust its
-/// specializations). Argument exports relying on the `lifetimebound` of
-/// different callees are made Opaque by mergeSummaries.
+/// specializations).
 std::optional<EntityId> mergeTrusts(Mechanism By, Mechanism IntoBy,
                                     std::optional<EntityId> Into,
                                     Mechanism FromBy,
@@ -1341,20 +1281,18 @@ std::optional<EntityId> mergeTrusts(Mechanism By, Mechanism IntoBy,
 /// mergeVerdict (calls keep what both copies know about their arguments),
 /// and of the functions whose address they take, the declarations they
 /// trust unchecked (TrustedDeclarations, each where each copy sees it), and
-/// the annotations of their definitions, each with the checks of the copies
-/// merged
-/// (mergeAnnotationCheck). The result is sorted, so it does not depend on the
+/// the annotations of their definitions, trusted if any copy trusts them.
+/// The result is sorted, so it does not depend on the
 /// order of the merges. Files are ordered by their entities, whose ids depend
 /// on the order of linking, so where the copies of an entity are located in
-/// different files (the file it is named in, its definition, an annotated
-/// parameter, an owner class; only for the file it is named in or with an ODR
+/// different files (the file it is named in, its definition, an owner
+/// class; only for the file it is named in or with an ODR
 /// violation), the merged summary keeps the first location in each file (by
 /// line, column and expansion) as a candidate (NameFilesElsewhere,
-/// FunctionDefinition:: Elsewhere, CheckedAnnotation::AtElsewhere,
-/// OwnerInvariantElsewhere), and the whole-program step, which knows the paths,
-/// takes the first by path, line, column and expansion. Summaries of a file
-/// entity must have the same path: different paths are a hash collision, a
-/// fatal error.
+/// FunctionDefinition::Elsewhere, OwnerInvariantElsewhere), and the
+/// whole-program step, which knows the paths, takes the first by path, line,
+/// column and expansion. Summaries of a file entity must have the same path:
+/// different paths are a hash collision, a fatal error.
 void mergeSummaries(UnsafetyScoreEntitySummary &Into,
                     const UnsafetyScoreEntitySummary &From);
 

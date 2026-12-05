@@ -69,8 +69,8 @@
 //    exports.
 //
 // Checked annotations (see UnsafetyScore.h): for a parameter declared
-// `noescape` whose annotation is trusted (FunctionDefinition::Annotations
-// merged to AnnotationCheck::Checked), the Escape obligations the function
+// `noescape` whose annotation is trusted (FunctionDefinition::Annotations,
+// CheckedAnnotation::Trusted), the Escape obligations the function
 // exports as the parameter's very value (Argument exports for it) are
 // charged in its body instead, before anything propagates, and what a call
 // forwarding the parameter brings in Escape Argument exports does not
@@ -81,14 +81,6 @@
 // points to, and Opaque exports, stay exported, as do the escapes of an
 // annotation that is not trusted. Every such annotation is listed
 // (UnsafetyScoreResult::Annotations) for reports.
-//
-// Lifetimebound (see UnsafetyScore.h): an Argument export relying on the
-// `lifetimebound` annotations of a callee (Obligation::Trusts) is Opaque,
-// before anything propagates, unless they are trusted: if the link unit
-// defines the callee, only if every such annotation of its definition
-// merged to AnnotationCheck::Checked (a definition with none is not
-// trusted); otherwise, unchecked, if a summary locates its declaration
-// (TrustedDeclarations, as for Mechanism::UncheckedAnnotation).
 //
 // Virtual calls: a call that may reach the overriders of the method it names
 // charges what the worst method of its override family
@@ -386,18 +378,20 @@ struct SystemRootSet {
   }
 };
 
-/// An annotation of a function definition whose credit depends on a warning
-/// checking it, as the definitions of the link unit checked it together
-/// (FunctionDefinition::Annotations, merged across translation units).
+/// An annotation of a function definition reports list, as the definitions
+/// of the link unit have it together (FunctionDefinition::Annotations,
+/// merged across translation units).
 struct AnnotationRecord {
   /// The function whose definition is annotated; UnsafetyScoreResult names
   /// it.
   EntityId Function;
-  /// With At.File an index into UnsafetyScoreResult::Files.
+  /// Where the function is defined, with File an index into
+  /// UnsafetyScoreResult::Files.
+  DeclarationLocation At;
   CheckedAnnotation Annotation;
 
   bool operator==(const AnnotationRecord &O) const {
-    return Function == O.Function && Annotation == O.Annotation;
+    return Function == O.Function && At == O.At && Annotation == O.Annotation;
   }
 };
 
@@ -430,10 +424,10 @@ struct UnsafetyScoreResult final : AnalysisResult {
   /// counted by their marker entities (TranslationUnitMarkerUSR).
   std::vector<SystemRootSet> SystemRoots;
 
-  /// The annotations of the function definitions of the link unit whose
-  /// credit depends on a warning checking them, trusted (Checked) or not,
-  /// sorted by function, then by key. What an untrusted one would have
-  /// discharged is charged.
+  /// The annotations of the function definitions of the link unit that
+  /// reports list, trusted or not, each located where its function is
+  /// defined, sorted by function, then by key. What an untrusted one would
+  /// have discharged is charged.
   std::vector<AnnotationRecord> Annotations;
 
   /// Calls \p Fn for each part of \p C that counts in one category with one

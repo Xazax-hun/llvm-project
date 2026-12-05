@@ -343,44 +343,6 @@ ssaf::annotationKindFromString(llvm::StringRef Name) {
       .Default(std::nullopt);
 }
 
-llvm::StringRef ssaf::toString(AnnotationCheck C) {
-  switch (C) {
-  case AnnotationCheck::Checked:
-    return "checked";
-  case AnnotationCheck::NotAnalyzed:
-    return "not-analyzed";
-  case AnnotationCheck::Disabled:
-    return "disabled";
-  case AnnotationCheck::Fired:
-    return "fired";
-  case AnnotationCheck::Violated:
-    return "violated";
-  }
-  llvm_unreachable("unknown AnnotationCheck");
-}
-
-AnnotationCheck ssaf::mergeAnnotationCheck(AnnotationCheck A,
-                                           AnnotationCheck B) {
-  auto IsViolated = [](AnnotationCheck C) {
-    return C == AnnotationCheck::Fired || C == AnnotationCheck::Violated;
-  };
-  if (!IsViolated(A) && !IsViolated(B) &&
-      (A == AnnotationCheck::Checked || B == AnnotationCheck::Checked))
-    return AnnotationCheck::Checked;
-  return std::max(A, B);
-}
-
-std::optional<AnnotationCheck>
-ssaf::annotationCheckFromString(llvm::StringRef Name) {
-  return llvm::StringSwitch<std::optional<AnnotationCheck>>(Name)
-      .Case("checked", AnnotationCheck::Checked)
-      .Case("not-analyzed", AnnotationCheck::NotAnalyzed)
-      .Case("disabled", AnnotationCheck::Disabled)
-      .Case("fired", AnnotationCheck::Fired)
-      .Case("violated", AnnotationCheck::Violated)
-      .Default(std::nullopt);
-}
-
 //===----------------------------------------------------------------------===//
 // Merging copies
 //===----------------------------------------------------------------------===//
@@ -518,36 +480,7 @@ auto callKey(const CallSite &C) {
                          C.Callee);
 }
 
-/// \returns the callee whose `lifetimebound` the Argument export \p O
-/// relies on, if it is one that does.
-std::optional<EntityId> getExportTrusts(const Obligation &O) {
-  if (O.By != Mechanism::Exported || O.Export != ExportKind::Argument)
-    return std::nullopt;
-  return O.Trusts;
-}
-
-void mergeExport(Obligation &Into, const Obligation &From);
-
 void mergeObligation(Obligation &Into, const Obligation &From) {
-  std::optional<EntityId> IntoExportTrusts = getExportTrusts(Into);
-  std::optional<EntityId> FromExportTrusts = getExportTrusts(From);
-  mergeExport(Into, From);
-  // An Argument export relying on a callee's `lifetimebound` in either copy
-  // relies on it; on different callees in the copies, it is Opaque, as
-  // trusting one of them does not make it an Argument export.
-  if (Into.By == Mechanism::Exported) {
-    Into.Trusts = std::nullopt;
-    if (Into.Export == ExportKind::Argument) {
-      if (IntoExportTrusts && FromExportTrusts &&
-          *IntoExportTrusts != *FromExportTrusts)
-        Into.Export = ExportKind::Opaque;
-      else
-        Into.Trusts = IntoExportTrusts ? IntoExportTrusts : FromExportTrusts;
-    }
-  }
-}
-
-void mergeExport(Obligation &Into, const Obligation &From) {
   bool IntoExported = Into.By == Mechanism::Exported;
   bool FromExported = From.By == Mechanism::Exported;
   Mechanism IntoBy = Into.By;
@@ -710,9 +643,6 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
     setCandidates(L, I.Elsewhere,
                   candidates(I.getLocation(), I.Elsewhere, &Files.IntoMap));
     I.setLocation(L);
-    for (CheckedAnnotation &A : I.Annotations)
-      setCandidates(A.At, A.AtElsewhere,
-                    candidates(A.At, A.AtElsewhere, &Files.IntoMap));
   }
   if (From.Definition) {
     const FunctionDefinition &D = *From.Definition;
@@ -732,7 +662,8 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
     I.setLocation(L);
     I.Vis = std::max(I.Vis, D.Vis);
     I.Virtual |= D.Virtual;
-    // The copies of a definition checked the same annotation.
+    // The copies of a definition are the same code: an annotation any of
+    // them trusts is trusted.
     std::vector<CheckedAnnotation> Annotations;
     auto II = I.Annotations.begin(), IE = I.Annotations.end();
     auto DI = D.Annotations.begin(), DE = D.Annotations.end();
@@ -741,17 +672,13 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
         Annotations.push_back(*II++);
         continue;
       }
-      CheckedAnnotation A = *DI;
-      std::vector<DeclarationLocation> At =
-          candidates(DI->At, DI->AtElsewhere, &Files.FromMap);
-      if (II != IE && II->key() == DI->key()) {
-        llvm::append_range(At, candidates(II->At, II->AtElsewhere, nullptr));
-        A.Check = mergeAnnotationCheck(II->Check, DI->Check);
-        ++II;
+      CheckedAnnotation A = *DI++;
+      if (II != IE && II->key() == A.key()) {
+        const CheckedAnnotation &B = *II++;
+        if (B.Trusted || (!A.Trusted && B.Reason < A.Reason))
+          A = B;
       }
-      setCandidates(A.At, A.AtElsewhere, std::move(At));
       Annotations.push_back(std::move(A));
-      ++DI;
     }
     I.Annotations = std::move(Annotations);
   }

@@ -10,8 +10,8 @@
 // analysis (-Wlifetime-safety) vouches for, so it is discharged, and the call
 // arguments it vouches for, which discharge the Lifetime obligations the
 // callee exports for them. It also tells whether the analysis checks the
-// `noescape` and `lifetimebound` annotations of a definition, which the score
-// only trusts if it does.
+// `noescape` annotations of a definition, which the score only trusts if it
+// does.
 //
 //===----------------------------------------------------------------------===//
 
@@ -109,67 +109,28 @@ public:
                                    const DereferenceSites &Sites,
                                    llvm::ArrayRef<const Expr *> Arguments);
 
-  /// \returns how -Wlifetime-safety-noescape checks the parameter \p P of
-  /// the definition \p FD declared `noescape`, as Sema runs the analysis:
-  /// Disabled if Sema does not run it on \p FD or the warning is ignored at
+  /// \returns why the `noescape` of the parameter \p P of the definition
+  /// \p FD is not trusted, or nothing if it is: "disabled" if Sema does not
+  /// run the analysis on \p FD or -Wlifetime-safety-noescape is ignored at
   /// \p FD (where Sema decides to check) or at \p P (where it warns);
-  /// NotAnalyzed if the analysis does not run (no CFG, or too large);
-  /// Fired if it reports \p P; Checked otherwise. The analysis runs at most
-  /// once per function, for this and findProven, if findProven runs it
-  /// first. The warning only sees a parameter escape through a return, into
-  /// a field, a global or the object (`this`).
-  AnnotationCheck checkNoEscape(const FunctionDecl &FD, const ParmVarDecl &P);
-
-  /// \returns how the analysis checks the `lifetimebound` annotation of the
-  /// definition \p FD on \p Annotated, a parameter of it or, for the
-  /// implicit object parameter, \p FD itself, written at \p AttrLoc. No
-  /// warning checks that the result only borrows from such parameters, so
-  /// the warnings that check what they can must all be enabled and silent:
-  /// -Wlifetime-safety-lifetimebound-violation (the annotated parameter is
-  /// returned), -Wlifetime-safety-suggestions (no other parameter, nor the
-  /// object, is returned unannotated) and -Wlifetime-safety-return-stack-addr
-  /// (no local storage is). Disabled if Sema does not run the analysis on
-  /// \p FD or one of them is ignored at \p FD (where Sema decides to
-  /// check), or the first at \p AttrLoc (where it warns); NotAnalyzed if the
-  /// analysis does not run; Fired if one of them reports anything about
-  /// \p Annotated or \p FD; Checked otherwise. What the result borrows from
-  /// a call it returns the result of, or from what the analysis does not
-  /// model (a global, what a parameter points to), is not seen; nor is a
-  /// result that is the annotated parameter on some paths and something
-  /// else on others (a global, what `new` allocates, an unannotated field
-  /// or call): only an unannotated parameter or local storage returned is
-  /// reported.
-  AnnotationCheck checkLifetimeBound(const FunctionDecl &FD,
-                                     const Decl &Annotated,
-                                     SourceLocation AttrLoc);
+  /// "fired" if the analysis reports \p P. An analysis that does not run
+  /// (no CFG, or too large) is silent. The analysis runs at most once per
+  /// function, for this and findProven, if findProven runs it first. The
+  /// warning only sees a parameter escape through a return, into a field, a
+  /// global or the object (`this`).
+  std::optional<llvm::StringRef> whyNoEscapeUntrusted(const FunctionDecl &FD,
+                                                      const ParmVarDecl &P);
 
 private:
-  /// What the analysis reported about the annotations of a function.
-  struct AnnotationReports {
-    /// The parameters it reports escaping despite `noescape`.
-    llvm::DenseSet<const ParmVarDecl *> NoEscapeViolations;
-    /// The parameters (or methods, for the implicit object parameter) whose
-    /// `lifetimebound` it could not verify.
-    llvm::DenseSet<const Decl *> LifetimeBoundViolations;
-    /// Whether it suggests `lifetimebound` for something the function
-    /// returns, or reports it returning the address of local storage.
-    bool ReturnsUnannotated = false;
-  };
-
   /// \returns whether Sema runs the analysis on \p FD.
   bool semaAnalyzes(const FunctionDecl &FD) const;
 
-  /// \returns what the analysis reports about the annotations of \p FD,
-  /// running it if findProven did not; none if it does not run.
-  const std::optional<AnnotationReports> &
-  getAnnotationReports(const FunctionDecl &FD);
-
   ASTContext &Ctx;
   llvm::DenseMap<const FunctionDecl *, LifetimeProofs> Proven;
-  /// What the analysis reports about annotations, for each function it ran
-  /// on or could not run on (none then).
-  llvm::DenseMap<const FunctionDecl *, std::optional<AnnotationReports>>
-      Annotations;
+  /// The parameters the analysis reports escaping despite `noescape`, for
+  /// each function it ran on, or could not run on (none then).
+  llvm::DenseMap<const FunctionDecl *, llvm::DenseSet<const ParmVarDecl *>>
+      NoEscapeViolations;
 };
 
 } // namespace ssaf

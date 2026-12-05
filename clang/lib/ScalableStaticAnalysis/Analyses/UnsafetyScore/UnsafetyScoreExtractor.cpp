@@ -1249,10 +1249,6 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
     /// Whether it is charged only if the link unit does not define the
     /// callee of a call (CallSite::IfUnresolved).
     bool IfUnresolved = false;
-
-    /// \returns whether, for an Escape obligation, the store is one the
-    /// score is sure of, rather than one a callee that is not known may do.
-    bool isDefinite() const { return !Call && !IfUnresolved; }
   };
   /// The Lifetime obligation of the outer level of a pointer argument of an
   /// indirect call, which what the call knows about it decides.
@@ -4092,15 +4088,6 @@ private:
       O.Export = From.K == ParameterOrigin::Exact && Decidable
                      ? ExportKind::Argument
                      : ExportKind::Opaque;
-      // An Argument export relying on the `lifetimebound` annotations of a
-      // callee names it: the whole-program step makes it Opaque unless it
-      // trusts them.
-      if (O.Export == ExportKind::Argument && From.Via) {
-        if (std::optional<EntityId> Trusted = trustUncheckedCallee(*From.Via))
-          O.Trusts = Trusted;
-        else
-          O.Export = ExportKind::Opaque;
-      }
       // A call forwarding none of the parameters (or captures) it depends on
       // decides it: its caller provides none of them.
       if (!O.Param) {
@@ -4116,26 +4103,21 @@ private:
       Export(Index, traceCastOperand(Operand, Object, Origins));
     for (auto [Member, Index] : UnionObligations)
       Export(Index, traceUnionObject(Member, FD, Origins));
-    // The parameters some escape depends on, and those the score sees
-    // escape for sure (see Checked annotations in UnsafetyScore.h).
+    // The parameters some escape depends on (see Checked annotations in
+    // UnsafetyScore.h).
     EscapingParams = llvm::SmallBitVector(FD.getNumParams());
-    ViolatedParams = llvm::SmallBitVector(FD.getNumParams());
-    auto NoteEscape = [&](size_t Index, const ParameterOrigin &Origin,
-                          bool Definite) {
+    auto NoteEscape = [&](size_t Index, const ParameterOrigin &Origin) {
       const Obligation &O = Out.Obligations[Index];
       if (O.Category != ObligationCategory::Escape || O.By != Mechanism::None ||
           !Origin.dependsOnCaller())
         return;
       for (unsigned I : Origin.Params.set_bits())
-        if (I < FD.getNumParams()) {
+        if (I < FD.getNumParams())
           EscapingParams.set(I);
-          if (Definite)
-            ViolatedParams.set(I);
-        }
     };
     for (const ValueObligation &V : ValueObligations) {
       ParameterOrigin Origin = traceValueObligation(V, Origins);
-      NoteEscape(V.Index, Origin, V.isDefinite());
+      NoteEscape(V.Index, Origin);
       if (!V.IntoThis) {
         Export(V.Index, Origin);
         continue;
@@ -4154,7 +4136,7 @@ private:
       ParameterOrigin O = ParameterOrigin::exact(Param, FD.getNumParams());
       if (Level == ValueLevel::Inner)
         O.downgrade();
-      NoteEscape(Index, O, /*Definite=*/true);
+      NoteEscape(Index, O);
       Export(Index, O);
     }
     if (!FD.hasAttr<UnsafeBufferUsageAttr>()) {
@@ -4325,14 +4307,13 @@ private:
     Out.Definition = Def;
   }
 
-  /// Records the annotations of the definition \p FD that the
-  /// whole-program step trusts only if checked (see Checked annotations in
-  /// UnsafetyScore.h): `noescape` written on the definition (which the
-  /// analysis checks) of a parameter some escape depends on, or that a call
-  /// forwards; violated if the score sees it escape for sure; and every
-  /// `lifetimebound` of the definition (on a parameter, or on the implicit
-  /// object parameter), which proofs in its callers may rely on. Once its
-  /// obligations are exported and its calls recorded.
+  /// Records the annotations of the definition \p FD reports list (see
+  /// Checked annotations in UnsafetyScore.h): `noescape` written on the
+  /// definition (which the analysis checks) of a parameter some escape
+  /// depends on, or that a call forwards, trusted if its warning is enabled
+  /// and silent; and every `lifetimebound` of the definition (on a
+  /// parameter, or on the implicit object parameter), trusted unchecked.
+  /// Once its obligations are exported and its calls recorded.
   void addAnnotations(const FunctionDecl &FD) {
     if (!Out.Definition)
       return;
@@ -4347,49 +4328,26 @@ private:
              });
            })))
         continue;
-      CheckedAnnotation A;
-      A.Kind = AnnotationKind::NoEscape;
-      A.Param = I;
-      std::optional<FileLocation> At = locate(P->getLocation());
-      if (!At)
-        At = FileLocation{Out.Definition->File, Out.Definition->Line,
-                          Out.Definition->Column, Out.Definition->Expansion};
-      A.At = {At->File, At->Line, At->Column, At->Expansion};
-      A.Check = Lifetimes.checkNoEscape(FD, *P);
-      if (ViolatedParams.test(I) && A.Check != AnnotationCheck::Fired)
-        A.Check = AnnotationCheck::Violated;
+      CheckedAnnotation A{AnnotationKind::NoEscape, I};
+      if (std::optional<llvm::StringRef> Why =
+              Lifetimes.whyNoEscapeUntrusted(FD, *P)) {
+        A.Trusted = false;
+        A.Reason = Why->str();
+      }
       insertAnnotation(Annotations, A);
     }
-    // `lifetimebound` on a parameter or on the implicit object parameter,
-    // which the Argument exports of callers returning one of their
-    // parameters through a call of this function rely on.
-    auto AddLifetimeBound = [&](unsigned Param, const Decl &Annotated,
-                                SourceLocation Loc, const Attr &Written) {
-      CheckedAnnotation A;
-      A.Kind = AnnotationKind::LifetimeBound;
-      A.Param = Param;
-      std::optional<FileLocation> At = locate(Loc);
-      if (!At)
-        At = FileLocation{Out.Definition->File, Out.Definition->Line,
-                          Out.Definition->Column, Out.Definition->Expansion};
-      A.At = {At->File, At->Line, At->Column, At->Expansion};
-      A.Check = Lifetimes.checkLifetimeBound(
-          FD, Annotated,
-          Written.isImplicit() ? SourceLocation() : Written.getLocation());
-      insertAnnotation(Annotations, A);
-    };
     // What a constructor is given for a `lifetimebound` parameter flows into
-    // the object it constructs, which no proof relies on.
+    // the object it constructs.
     if (isa<CXXConstructorDecl>(FD))
       return;
     for (const ParmVarDecl *P : FD.parameters())
-      if (const auto *Written = P->getAttr<LifetimeBoundAttr>())
-        AddLifetimeBound(P->getFunctionScopeIndex(), *P, P->getLocation(),
-                         *Written);
-    if (const auto *MD = dyn_cast<CXXMethodDecl>(&FD))
-      if (const LifetimeBoundAttr *Written =
-              lifetimes::getImplicitObjectParamLifetimeBoundAttr(MD))
-        AddLifetimeBound(ImplicitObjectParam, *MD, MD->getLocation(), *Written);
+      if (P->hasAttr<LifetimeBoundAttr>())
+        insertAnnotation(Annotations, {AnnotationKind::LifetimeBound,
+                                       P->getFunctionScopeIndex()});
+    if (const auto *MD = dyn_cast<CXXMethodDecl>(&FD);
+        MD && lifetimes::getImplicitObjectParamLifetimeBoundAttr(MD))
+      insertAnnotation(Annotations,
+                       {AnnotationKind::LifetimeBound, ImplicitObjectParam});
   }
 
   static void insertAnnotation(std::vector<CheckedAnnotation> &Annotations,
@@ -4859,9 +4817,7 @@ private:
     moveUnresolvedObligations();
     auto Forwarded = [&](const ParameterOrigin &From) {
       std::optional<unsigned> Param;
-      // What a callee returns is not forwarded: what the call decides about
-      // it cannot record the trust in its `lifetimebound` annotations.
-      if (FD && From.K == ParameterOrigin::Exact && !From.Via &&
+      if (FD && From.K == ParameterOrigin::Exact &&
           mayExportFor(*FD, *From.getParam(), std::nullopt))
         Param = getParam(From, *FD);
       return Param;
@@ -5323,10 +5279,8 @@ private:
   /// indirect calls and about what escapes.
   std::vector<ValueObligation> ValueObligations;
   /// The parameters of the function being exported that an Escape
-  /// obligation depends on, and those of them the score sees escape for
-  /// sure (ValueObligation::isDefinite).
+  /// obligation depends on.
   llvm::SmallBitVector EscapingParams;
-  llvm::SmallBitVector ViolatedParams;
   std::vector<IndirectArgument> IndirectArguments;
   /// The Escape obligations of a coroutine's parameters, which its frame
   /// keeps: the index of the obligation, the parameter, and the level.

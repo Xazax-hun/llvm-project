@@ -228,16 +228,14 @@ struct UnsafetyScoreExtractorTest : TestFixture {
   /// "callee:" and the obligation, its ordinal counted from
   /// UnresolvedOrdinalBase.
   /// \returns the annotations of the definition of \p Name, as
-  /// "kind:param@line:column=check".
+  /// "kind:param=trusted", or "kind:param=" and why it is not trusted.
   std::vector<std::string> annotationsOf(StringRef Name) {
     std::vector<std::string> Result;
     if (const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name)))
       if (S->Definition)
         for (const CheckedAnnotation &A : S->Definition->Annotations)
           Result.push_back(toString(A.Kind).str() + ":" + paramString(A.Param) +
-                           "@" + std::to_string(A.At.Line) + ":" +
-                           std::to_string(A.At.Column) + "=" +
-                           toString(A.Check).str());
+                           "=" + (A.Trusted ? "trusted" : A.Reason));
     return Result;
   }
 
@@ -2411,33 +2409,13 @@ int *either(int *a [[clang::lifetimebound]], int *b, bool c) {
 int *unused(int *a [[clang::lifetimebound]], int *b) { return b; }
 )cpp";
 
-TEST_F(UnsafetyScoreExtractorTest, LifetimeBoundAnnotationsAreChecked) {
-  extract(LifetimeBoundDefinitions, {"-std=c++20", "-Wlifetime-safety-all"});
-  EXPECT_THAT(annotationsOf("pickp"),
-              ElementsAre("lifetimebound:0@2:17=checked"));
-  EXPECT_THAT(annotationsOf("get"),
-              ElementsAre("lifetimebound:this@5:8=checked"));
-  // Returning an unannotated parameter is suggested an annotation; an
-  // annotated parameter that is not returned is a violation.
-  EXPECT_THAT(annotationsOf("either"),
-              ElementsAre("lifetimebound:0@7:18=fired"));
-  EXPECT_THAT(annotationsOf("unused"),
-              ElementsAre("lifetimebound:0@10:18=fired"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, LifetimeBoundAnnotationsNeedTheWarnings) {
+TEST_F(UnsafetyScoreExtractorTest, LifetimeBoundAnnotationsAreListed) {
   extract(LifetimeBoundDefinitions, LifetimeSafetyArgs);
-  EXPECT_THAT(annotationsOf("pickp"),
-              ElementsAre("lifetimebound:0@2:17=disabled"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, LifetimeBoundAnnotationsNeedTheSuggestions) {
-  // Nothing checks then that no other parameter is returned.
-  extract(LifetimeBoundDefinitions,
-          {"-std=c++20", "-Wlifetime-safety",
-           "-Wlifetime-safety-lifetimebound-violation"});
-  EXPECT_THAT(annotationsOf("pickp"),
-              ElementsAre("lifetimebound:0@2:17=disabled"));
+  // Trusted unchecked, whatever the warnings say: listed for review.
+  EXPECT_THAT(annotationsOf("pickp"), ElementsAre("lifetimebound:0=trusted"));
+  EXPECT_THAT(annotationsOf("get"), ElementsAre("lifetimebound:this=trusted"));
+  EXPECT_THAT(annotationsOf("either"), ElementsAre("lifetimebound:0=trusted"));
+  EXPECT_THAT(annotationsOf("unused"), ElementsAre("lifetimebound:0=trusted"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, LifetimeBoundReturnsAreArgumentExports) {
@@ -2453,20 +2431,16 @@ void use(Foo *);
 void forwarded(void *a) { use(as<Foo>(a)); }
 )cpp",
           LifetimeSafetyArgs);
-  // An argument export relying on the callee's annotations, which the
-  // whole-program step makes opaque unless it trusts them.
+  // An argument export, trusting the callee's annotations unchecked.
   EXPECT_THAT(lifetimes(obligationsOf("annotated")),
               ElementsAre("lifetime@7:43=exported:0"));
-  EXPECT_THAT(trustsOf("annotated"), ElementsAre("lifetime@7:43 as@3:23"));
+  EXPECT_THAT(trustsOf("annotated"), IsEmpty());
   EXPECT_THAT(lifetimes(obligationsOf("unannotated")),
               ElementsAre("lifetime@8:47=opaque:0"));
-  // What a call returns is not forwarded: what its callee exports is
-  // charged at that call.
+  // What the call returns forwards the parameter, as the parameter would.
   EXPECT_THAT(callsOf("forwarded"),
-              Contains(testing::StartsWith("direct:use@10:27")));
-  EXPECT_THAT(
-      callsOf("forwarded"),
-      testing::Not(Contains(testing::HasSubstr("use@10:27 0:forwards"))));
+              ElementsAre("direct:use@10:27 0:forwards=0",
+                          "direct:as@10:31 0:forwards=0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, FieldsOfAggregateParametersAreOpaque) {
@@ -2569,8 +2543,7 @@ int pointed(int *p) { std::span<int> s(p, 2); return s[1]; }
   // container, trusting its annotation.
   EXPECT_THAT(lifetimes(obligationsOf("iterated")),
               ElementsAre("lifetime@40:44=exported:0"));
-  EXPECT_THAT(trustsOf("iterated"),
-              ElementsAre("lifetime@40:44 std::vector::begin@9:12"));
+  EXPECT_THAT(trustsOf("iterated"), IsEmpty());
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ViewsAreDecidedAtCalls) {
@@ -4414,9 +4387,7 @@ TEST(UnsafetyScoreSummaryMergeTest, CopiesInSeveralFilesKeepEveryCandidate) {
       S.NameFile = 0;
       S.Definition = FunctionDefinition();
       S.Definition->setLocation({0, Line, 5, 0});
-      CheckedAnnotation A;
-      A.At = {0, Line, 12, 0};
-      S.Definition->Annotations = {A};
+      S.Definition->Annotations = {CheckedAnnotation()};
       S.OwnerInvariant = DeclarationLocation{0, Line, 8, 0};
       return S;
     };
@@ -4437,8 +4408,6 @@ TEST(UnsafetyScoreSummaryMergeTest, CopiesInSeveralFilesKeepEveryCandidate) {
               (DeclarationLocation{0, LineOf[0], 5, 0}));
     EXPECT_EQ(AB.Definition->Elsewhere,
               (std::vector<DeclarationLocation>{{1, LineOf[1], 5, 0}}));
-    EXPECT_EQ(AB.Definition->Annotations[0].AtElsewhere,
-              (std::vector<DeclarationLocation>{{1, LineOf[1], 12, 0}}));
     EXPECT_EQ(AB.OwnerInvariantElsewhere,
               (std::vector<DeclarationLocation>{{1, LineOf[1], 8, 0}}));
     // Merging a copy again changes nothing; an earlier copy in a file the
@@ -5345,14 +5314,13 @@ void call(int *q) { keep(q); }
 )cpp");
   // The function promises its callers not to let it escape, which the
   // whole-program step only trusts, and then charges the function, if it is
-  // checked: the extractor exports it as for any parameter, and records how
-  // the warning checking it fared; without the warning, the escape the
-  // score itself sees still violates it.
+  // checked: the extractor exports it as for any parameter, and records
+  // whether it is trusted.
   EXPECT_THAT(unresolvedOf("keep"),
               testing::Contains("ext:escape@4:51=exported:0"));
-  EXPECT_THAT(annotationsOf("keep"), ElementsAre("noescape:0@4:42=disabled"));
+  EXPECT_THAT(annotationsOf("keep"), ElementsAre("noescape:0=disabled"));
   EXPECT_THAT(obligationsOf("store"), ElementsAre("escape@5:50=exported:0"));
-  EXPECT_THAT(annotationsOf("store"), ElementsAre("noescape:0@5:43=violated"));
+  EXPECT_THAT(annotationsOf("store"), ElementsAre("noescape:0=disabled"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NoEscapeIsCheckedByItsWarning) {
@@ -5379,52 +5347,13 @@ void unused(__attribute__((noescape)) int *p) { (void)*p; }
   // parameter is checked on its own; an instantiation is checked as Sema
   // analyzes it. A parameter no escape depends on, and that no call
   // forwards, has no annotation that would change anything.
-  EXPECT_THAT(annotationsOf("stores"), ElementsAre("noescape:0@4:44=fired"));
-  EXPECT_THAT(annotationsOf("passes"), ElementsAre("noescape:0@5:44=checked"));
-  EXPECT_THAT(annotationsOf("ignored"),
-              ElementsAre("noescape:0@8:45=disabled"));
-  EXPECT_THAT(annotationsOf("several"), ElementsAre("noescape:1@10:53=checked",
-                                                    "noescape:2@11:45=fired"));
-  EXPECT_THAT(annotationsOf("tmpl"), ElementsAre("noescape:0@12:59=fired"));
+  EXPECT_THAT(annotationsOf("stores"), ElementsAre("noescape:0=fired"));
+  EXPECT_THAT(annotationsOf("passes"), ElementsAre("noescape:0=trusted"));
+  EXPECT_THAT(annotationsOf("ignored"), ElementsAre("noescape:0=disabled"));
+  EXPECT_THAT(annotationsOf("several"),
+              ElementsAre("noescape:1=trusted", "noescape:2=fired"));
+  EXPECT_THAT(annotationsOf("tmpl"), ElementsAre("noescape:0=fired"));
   EXPECT_THAT(annotationsOf("unused"), IsEmpty());
-}
-
-TEST_F(UnsafetyScoreExtractorTest, NoEscapeTheScoreSeesViolated) {
-  extract(R"cpp(
-# 1 "system.h" 3
-namespace std {
-template <class T> struct vector { void push_back(const T &); T *p; };
-}
-# 6 "input.cc"
-int *g;
-int *ext(int *);
-struct S { int *m; };
-std::vector<int *> gv;
-void out(__attribute__((noescape)) int *p, int **o) { *o = p; }
-void heap(__attribute__((noescape)) int *p) { new S{p}; }
-void push(__attribute__((noescape)) int *p) { gv.push_back(p); }
-void inner(__attribute__((noescape)) int **pp) { g = *pp; }
-void fresh(__attribute__((noescape)) int *p) { int **o = new int *; *o = p; }
-void ignored(__attribute__((noescape)) int *p) { g = p; }
-void indirect(__attribute__((noescape)) int *p, void (*f)(int *)) { f(p); }
-void forwards(__attribute__((noescape)) int *p) { ext(p); }
-)cpp",
-          {"-std=c++20", "-Wlifetime-safety-noescape"});
-  // The warning only sees a parameter escape through a return, into a
-  // field, a global or the object. Any other escape the score itself is sure
-  // of (a store through a pointer, into what `new` allocates, into a system
-  // container, of what the parameter points to) makes the annotation
-  // violated, whatever the warning says. What a callee that is not known may
-  // do with its arguments is left to the promise.
-  EXPECT_THAT(annotationsOf("out"), ElementsAre("noescape:0@11:41=violated"));
-  EXPECT_THAT(annotationsOf("heap"), ElementsAre("noescape:0@12:42=violated"));
-  EXPECT_THAT(annotationsOf("push"), ElementsAre("noescape:0@13:42=violated"));
-  EXPECT_THAT(annotationsOf("inner"), ElementsAre("noescape:0@14:44=violated"));
-  EXPECT_THAT(annotationsOf("fresh"), ElementsAre("noescape:0@15:43=violated"));
-  EXPECT_THAT(annotationsOf("indirect"),
-              ElementsAre("noescape:0@17:46=checked"));
-  EXPECT_THAT(annotationsOf("forwards"),
-              ElementsAre("noescape:0@18:46=checked"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NonNullResultsAreTrusted) {
@@ -5453,7 +5382,7 @@ int use() { return *declared() + *attributed() + *nullable() + *fp(); }
       UnorderedElementsAre("null@6:50", "null@6:65=unchecked-annotation"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, NoEscapeOfLargeFunctionsIsNotAnalyzed) {
+TEST_F(UnsafetyScoreExtractorTest, NoEscapeOfLargeFunctionsIsTrusted) {
   extract(R"cpp(
 int *g;
 int *ext(int *);
@@ -5465,9 +5394,9 @@ void big(__attribute__((noescape)) int *p, int n) {
 )cpp",
           {"-std=c++20", "-Wlifetime-safety-noescape", "-Xclang",
            "-lifetime-safety-max-cfg-blocks=2"});
-  // The analysis skips a function whose CFG is larger than its budget.
-  EXPECT_THAT(annotationsOf("big"),
-              ElementsAre("noescape:0@4:41=not-analyzed"));
+  // The analysis skips a function whose CFG is larger than its budget: the
+  // warning is silent.
+  EXPECT_THAT(annotationsOf("big"), ElementsAre("noescape:0=trusted"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ArgumentsOutlivingAnyStorage) {

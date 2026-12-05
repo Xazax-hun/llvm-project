@@ -89,32 +89,12 @@ private:
 };
 
 /// Records what the analysis reports: whether it reports any dangling or
-/// invalidated borrow; the parameters it reports escaping despite
-/// `noescape`; what it reports about `lifetimebound`.
+/// invalidated borrow, and the parameters it reports escaping despite
+/// `noescape`.
 class ReportRecorder final : public LifetimeSafetySemaHelper {
 public:
   bool Dangling = false;
   llvm::DenseSet<const ParmVarDecl *> NoEscapeViolations;
-  llvm::DenseSet<const Decl *> LifetimeBoundViolations;
-  /// Whether it suggests `lifetimebound` for something returned, or reports
-  /// the address of local storage returned.
-  bool ReturnsUnannotated = false;
-
-  void reportLifetimeboundViolation(const ParmVarDecl *P) override {
-    LifetimeBoundViolations.insert(P);
-  }
-  void reportLifetimeboundViolation(const CXXMethodDecl *MD) override {
-    LifetimeBoundViolations.insert(MD);
-  }
-  void suggestLifetimeboundToParmVar(WarningScope, const ParmVarDecl *,
-                                     EscapingTarget Target) override {
-    if (isa<const Expr *>(Target))
-      ReturnsUnannotated = true;
-  }
-  void suggestLifetimeboundToImplicitThis(WarningScope, const CXXMethodDecl *,
-                                          const Expr *) override {
-    ReturnsUnannotated = true;
-  }
 
   void reportNoescapeViolation(const ParmVarDecl *P, const Expr *) override {
     NoEscapeViolations.insert(P);
@@ -139,7 +119,6 @@ public:
   void reportUseAfterReturn(const Expr *, const Expr *, const Expr *,
                             llvm::ArrayRef<const Expr *>) override {
     Dangling = true;
-    ReturnsUnannotated = true;
   }
   void reportDanglingField(const Expr *, const FieldDecl *, const Expr *, bool,
                            SourceLocation,
@@ -395,11 +374,8 @@ LifetimeSafetyModel::findProven(const FunctionDecl &FD,
     return Result;
   auto Query = [&](const CFG &Cfg, LifetimeSafetyAnalysis &Analysis,
                    const ReportRecorder &Reports) {
-    // What the run says about annotations is kept for checkNoEscape and
-    // checkLifetimeBound.
-    Annotations[&FD] = AnnotationReports{Reports.NoEscapeViolations,
-                                         Reports.LifetimeBoundViolations,
-                                         Reports.ReturnsUnannotated};
+    // What the run says about `noescape` is kept for whyNoEscapeUntrusted.
+    NoEscapeViolations[&FD] = Reports.NoEscapeViolations;
     if (Reports.Dangling)
       return;
     Result.Vouches = true;
@@ -415,24 +391,9 @@ LifetimeSafetyModel::findProven(const FunctionDecl &FD,
   return Result;
 }
 
-const std::optional<LifetimeSafetyModel::AnnotationReports> &
-LifetimeSafetyModel::getAnnotationReports(const FunctionDecl &FD) {
-  auto [It, Inserted] = Annotations.try_emplace(&FD);
-  std::optional<AnnotationReports> &Reported = It->second;
-  if (!Inserted)
-    return Reported;
-  auto Record = [&](const CFG &, LifetimeSafetyAnalysis &,
-                    const ReportRecorder &Reports) {
-    Reported = AnnotationReports{Reports.NoEscapeViolations,
-                                 Reports.LifetimeBoundViolations,
-                                 Reports.ReturnsUnannotated};
-  };
-  runAnalysis(Ctx, FD, Record);
-  return Reported;
-}
-
-AnnotationCheck LifetimeSafetyModel::checkNoEscape(const FunctionDecl &FD,
-                                                   const ParmVarDecl &P) {
+std::optional<llvm::StringRef>
+LifetimeSafetyModel::whyNoEscapeUntrusted(const FunctionDecl &FD,
+                                          const ParmVarDecl &P) {
   const DiagnosticsEngine &Diags = Ctx.getDiagnostics();
   // Sema decides to check at the function (getLifetimeSafetyOpts), and warns
   // at the parameter, where a pragma may ignore the warning.
@@ -441,42 +402,15 @@ AnnotationCheck LifetimeSafetyModel::checkNoEscape(const FunctionDecl &FD,
                       FD.getBeginLoc()) ||
       Diags.isIgnored(diag::warn_lifetime_safety_noescape_escapes,
                       P.getBeginLoc()))
-    return AnnotationCheck::Disabled;
-  const std::optional<AnnotationReports> &Reported = getAnnotationReports(FD);
-  if (!Reported)
-    return AnnotationCheck::NotAnalyzed;
-  return Reported->NoEscapeViolations.contains(&P) ? AnnotationCheck::Fired
-                                                   : AnnotationCheck::Checked;
-}
-
-AnnotationCheck LifetimeSafetyModel::checkLifetimeBound(
-    const FunctionDecl &FD, const Decl &Annotated, SourceLocation AttrLoc) {
-  const DiagnosticsEngine &Diags = Ctx.getDiagnostics();
-  SourceLocation At = FD.getBeginLoc();
-  // Sema decides to check at the function (getLifetimeSafetyOpts); it warns
-  // about the annotation where it is written, about what is returned
-  // unannotated at the declarations to annotate, and about local storage
-  // returned at the return.
-  llvm::SmallVector<unsigned, 6> Checks = {
-      diag::warn_lifetime_safety_lifetimebound_violation,
-      diag::warn_lifetime_safety_intra_tu_param_suggestion,
-      diag::warn_lifetime_safety_cross_tu_param_suggestion,
-      diag::warn_lifetime_safety_return_stack_addr};
-  if (const auto *MD = dyn_cast<CXXMethodDecl>(&FD); MD && MD->isInstance())
-    Checks.append({diag::warn_lifetime_safety_intra_tu_this_suggestion,
-                   diag::warn_lifetime_safety_cross_tu_this_suggestion});
-  if (!semaAnalyzes(FD) ||
-      llvm::any_of(Checks,
-                   [&](unsigned ID) { return Diags.isIgnored(ID, At); }) ||
-      (AttrLoc.isValid() &&
-       Diags.isIgnored(diag::warn_lifetime_safety_lifetimebound_violation,
-                       AttrLoc)))
-    return AnnotationCheck::Disabled;
-  const std::optional<AnnotationReports> &Reported = getAnnotationReports(FD);
-  if (!Reported)
-    return AnnotationCheck::NotAnalyzed;
-  return Reported->LifetimeBoundViolations.contains(&Annotated) ||
-                 Reported->ReturnsUnannotated
-             ? AnnotationCheck::Fired
-             : AnnotationCheck::Checked;
+    return llvm::StringRef("disabled");
+  auto [It, Inserted] = NoEscapeViolations.try_emplace(&FD);
+  if (Inserted)
+    runAnalysis(Ctx, FD,
+                [&](const CFG &, LifetimeSafetyAnalysis &,
+                    const ReportRecorder &Reports) {
+                  It->second = Reports.NoEscapeViolations;
+                });
+  if (It->second.contains(&P))
+    return llvm::StringRef("fired");
+  return std::nullopt;
 }

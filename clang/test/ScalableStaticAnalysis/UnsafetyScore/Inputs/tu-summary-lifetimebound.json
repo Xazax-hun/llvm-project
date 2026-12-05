@@ -8,10 +8,7 @@
             "definition": {
               "annotations": [
                 {
-                  "check": "checked",
-                  "column": 12,
                   "kind": "lifetimebound",
-                  "line": 2,
                   "param": 4294967295
                 }
               ],
@@ -29,20 +26,7 @@
                 "category": "lifetime",
                 "column": 30,
                 "line": 4,
-                "param": 0,
-                "trusts": {
-                  "@": 3
-                }
-              }
-            ],
-            "trusted_declarations": [
-              {
-                "column": 6,
-                "decl": {
-                  "@": 3
-                },
-                "line": 1,
-                "name": "ext"
+                "param": 0
               }
             ]
           }
