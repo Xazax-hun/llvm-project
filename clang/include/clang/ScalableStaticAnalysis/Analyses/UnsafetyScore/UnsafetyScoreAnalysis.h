@@ -350,10 +350,13 @@ struct ChargePart {
 /// An entity the charges refer to, as its summary names it.
 struct ChargedEntity {
   EntityId Id;
-  /// UnsafetyScoreEntitySummary::ReadableName.
+  /// The name of a declaration trusted unchecked that is not a contributor
+  /// (TrustedDeclaration::Name). Empty for the others, which reports name
+  /// from their USRs (nameEntitiesFromUSRs in UnsafetyScoreReport.h).
   std::string Name;
-  /// UnsafetyScoreEntitySummary::NameFile, an index into
-  /// UnsafetyScoreResult::Files.
+  /// The file of the definition of a function, or of a class (where an owner
+  /// class is defined), or where a declaration trusted unchecked is
+  /// declared: an index into UnsafetyScoreResult::Files.
   std::optional<unsigned> File;
   bool Internal = false;
   /// UnsafetyScoreEntitySummary::OwnerInvariant, with File an index into

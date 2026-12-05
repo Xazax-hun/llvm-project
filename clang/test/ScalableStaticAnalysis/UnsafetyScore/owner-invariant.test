@@ -43,11 +43,10 @@
 // RUN: FileCheck %s --check-prefix=JSON --input-file=%t/ab.json
 
 // The dereference names the class it trusts; the class says where it is.
-// SUMMARY:      "name": "Buf",
 // SUMMARY:      "owner_invariant": {
 // SUMMARY-NEXT:   "c": 29,
 // SUMMARY-NEXT:   "l": 3
-// SUMMARY:      "name": "Buf::first",
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 5[,[:space:]]}}
 // SUMMARY:      "by": "owner-invariant",
 // SUMMARY-NEXT: "c": {{[0-9]+}},
 // SUMMARY-NEXT: "ks": [
@@ -55,17 +54,16 @@
 // SUMMARY-NEXT:   "lifetime"
 // SUMMARY-NEXT: ],
 // SUMMARY:      "trusts": {
-// SUMMARY:      "name": "Vec",
 // SUMMARY:      "owner_invariant": {
 // SUMMARY-NEXT:   "c": 45,
 // SUMMARY-NEXT:   "l": 1
-// SUMMARY:      "name": "Vec::front",
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 6,([^}]|[[:space:]])*"l": 3[,[:space:]]}}
 // SUMMARY:      "by": "owner-invariant",
-// SUMMARY:      "name": "Vec::at",
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 6,([^}]|[[:space:]])*"l": 4[,[:space:]]}}
 // SUMMARY-NOT:  "by"
-// SUMMARY:      "name": "Plain::get",
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 5[,[:space:]]}}
 // SUMMARY-NOT:  "by"
-// SUMMARY:      "name": "a",
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 6,([^}]|[[:space:]])*"l": 7[,[:space:]]}}
 
 // WPA:      "by": "owner-invariant"
 // WPA:      "trusts": {
@@ -101,7 +99,7 @@
 // RUN:   --ssaf-unsafety-system-root=%t/sys \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod %t/c.cpp \
 // RUN:   --ssaf-compilation-unit-id=c --ssaf-tu-summary-file=%t/c.summary.json
-// RUN: grep -q '"SysOwner::get"' %t/c.summary.json
+// RUN: grep -q '"c:@S@SysOwner@F@get#' %t/c.summary.json
 // RUN: not grep -e '"owner-invariant"' -e '"owner_invariant"' %t/c.summary.json
 // REDEFINE: %{lu} = c
 // RUN: clang-ssaf-linker %t/c.summary.json -o %t/c.lu.json

@@ -330,7 +330,7 @@
 // RUN:   | FileCheck %s --check-prefix=CHECK-KNOWS-NOTHING
 // CHECK-KNOWS-NOTHING: saw {} but expected an argument with a key 'lt', 'if', 'es', 'in', 'fw' or 'u'
 
-// Where merged copies of an entity are named, defined, declare an annotated
+// Where merged copies of an entity are defined, declare an annotated
 // parameter or define an owner class in other files: the candidates the
 // whole-program step chooses from by path, one per other file.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-elsewhere.json --pretty -o %t/tu-summary-elsewhere.json
@@ -338,6 +338,3 @@
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-elsewhere-same-file.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ELSEWHERE-SAME-FILE
 // CHECK-ELSEWHERE-SAME-FILE: but expected locations in other files than the first, one per file, sorted by file
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-name-files-elsewhere-same.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-NAME-FILES-ELSEWHERE
-// CHECK-NAME-FILES-ELSEWHERE: saw 0 but expected file indices less than 2, increasing, other than 'name_file'

@@ -49,6 +49,11 @@ public:
   bool operator!=(const EntityName &Other) const;
   bool operator<(const EntityName &Other) const;
 
+  /// The USR the name is made of, for tools that present entities to people
+  /// (to derive a readable name, say). The identity of an entity is the whole
+  /// name.
+  llvm::StringRef getUSR() const { return USR; }
+
   /// Creates a new EntityName with additional build namespace qualification.
   ///
   /// \param Namespace The namespace steps to append to this entity's namespace.

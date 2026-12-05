@@ -11,12 +11,12 @@
 // RUN: clang-ssaf-format --encoding --pretty %t/sdk.summary.json -o %t/sdk.summary.pretty.json
 // RUN: FileCheck %s --input-file=%t/sdk.summary.pretty.json
 
-// CHECK-NOT: "name": "std::
-// CHECK:     "name": "user"
-// CHECK-NOT: "name": "std::
 // CHECK:     "translation_unit": {
 // CHECK:         "kind": "sysroot",
 // CHECK-NEXT:    "path": "{{.*}}.sdk"
+// CHECK-NOT: "usr": "c:@N@std@
+// CHECK:     "usr": "c:@F@user#
+// CHECK-NOT: "usr": "c:@N@std@
 
 #include <vector>
 

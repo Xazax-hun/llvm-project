@@ -49,7 +49,7 @@
 //    "d": {"l": 1, "c": 5, "visibility": "external", "virtual": true,
 //          "annotations": [{"kind": "noescape", "p": 0,
 //                           "param_name": "p"}]},
-//    "name": "WebCore::Node::ref", "name_file": 0, "internal": true}
+//    "internal": true}
 //
 // and the summary of the marker entity of a translation unit
 // (TranslationUnitMarkerUSR) has nothing but
@@ -130,14 +130,14 @@
 // "lifetimebound" (whose param is 4294967295 for the implicit object
 // parameter).
 //
-// "name" is omitted when empty, "name_file" when unknown and "internal" when
-// false.
+// A summary does not name its entity: reports decode the name from the USR
+// of the entity (getReadableNameFromUSR in UnsafetyScoreReport.h), and its
+// file is that of its definition. "internal" is omitted when false.
 //
 // Linking merges the copies of an entity without knowing the paths of the
-// files (see mergeSummaries): where copies are named, defined, declare an
+// files (see mergeSummaries): where copies are defined, declare an
 // annotated parameter or define an owner class in different files, the
-// merged summary keeps the others as candidates, "name_files_elsewhere"
-// (file indices, increasing, not "name_file") and "elsewhere" in the
+// merged summary keeps the others as candidates, "elsewhere" in the
 // definition, in an annotation and in "owner_invariant" (locations, one
 // per file, sorted by file, none in the file of the location they are with;
 // omitted when none, which is all but always). The whole-program step takes
@@ -552,12 +552,6 @@ static Object serialize(const EntitySummary &S,
     serializeElsewhere(Def, D->Elsewhere);
     Result[keys::Definition] = std::move(Def);
   }
-  if (!Summary.ReadableName.empty())
-    Result["name"] = Summary.ReadableName;
-  if (Summary.NameFile)
-    Result["name_file"] = *Summary.NameFile;
-  if (!Summary.NameFilesElsewhere.empty())
-    Result["name_files_elsewhere"] = Array(Summary.NameFilesElsewhere);
   if (Summary.Internal)
     Result["internal"] = true;
   if (const std::optional<TranslationUnitFacts> &TU = Summary.TranslationUnit)
@@ -1335,40 +1329,6 @@ deserialize(const Object &Data, EntityIdTable &,
     Summary->Definition = D;
   }
 
-  if (const llvm::json::Value *Name = Data.get("name")) {
-    std::optional<llvm::StringRef> S = Name->getAsString();
-    if (!S || S->empty())
-      return makeSawButExpectedError(*Name, "a non-empty string at key 'name'");
-    Summary->ReadableName = S->str();
-  }
-  if (llvm::Error Err =
-          readOptionalUnsigned(Data, "name_file", Summary->NameFile))
-    return std::move(Err);
-  if (Summary->NameFile && *Summary->NameFile >= Summary->Files.size())
-    return makeSawButExpectedError(*Data.get("name_file"),
-                                   "a file index less than %zu",
-                                   Summary->Files.size());
-  if (const llvm::json::Value *V = Data.get("name_files_elsewhere")) {
-    const Array *List = V->getAsArray();
-    if (!List || List->empty() || !Summary->NameFile)
-      return makeSawButExpectedError(
-          *V, "a non-empty array at key 'name_files_elsewhere', with a key "
-              "'name_file'");
-    for (const llvm::json::Value &F : *List) {
-      std::optional<int64_t> Int = F.getAsInteger();
-      int64_t Previous = Summary->NameFilesElsewhere.empty()
-                             ? int64_t(-1)
-                             : Summary->NameFilesElsewhere.back();
-      if (!Int || *Int <= Previous || *Int == *Summary->NameFile ||
-          *Int >= int64_t(Summary->Files.size()))
-        return makeSawButExpectedError(
-            F,
-            "file indices less than %zu, increasing, other than "
-            "'name_file'",
-            Summary->Files.size());
-      Summary->NameFilesElsewhere.push_back(static_cast<unsigned>(*Int));
-    }
-  }
   if (const llvm::json::Value *Internal = Data.get("internal")) {
     std::optional<bool> B = Internal->getAsBoolean();
     if (!B)
@@ -1381,8 +1341,7 @@ deserialize(const Object &Data, EntityIdTable &,
     if (!Roots)
       return makeSawButExpectedError(
           *TU, "an object with 'system_roots' at key 'translation_unit'");
-    if (!Summary->empty() || Summary->Definition || !Summary->Files.empty() ||
-        !Summary->ReadableName.empty())
+    if (!Summary->empty() || Summary->Definition || !Summary->Files.empty())
       return makeSawButExpectedError(
           *TU, "a summary with nothing but 'translation_unit'");
     Summary->TranslationUnit.emplace();
@@ -1427,8 +1386,8 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 //   {"files": ["/path/a.cpp"],
 //    "counts": [{"null": 2, "lifetime-opaque": 1}],
 //    "owners": [[<entity id>], [<entity id>, <entity id>]],
-//    "entities": [{"id": <entity id>, "name": "WTF::RefPtr::get",
-//                  "fi": 0, "internal": true}],
+//    "entities": [{"id": <entity id>, "fi": 0, "internal": true},
+//                 {"id": <entity id>, "name": "ext"}],
 //    "charges": [
 //      {"k": "null", "fi": 0, "l": 3, "c": 5, "by": "known-non-null",
 //       "owners": 0},
@@ -1456,7 +1415,10 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // code have the index of the set of their owners in "owners". "entities"
 // names the entities with a summary
 // that the charges refer to, sorted by id (file and "internal" omitted when
-// unknown and false; an owner class that charges trust has where it is
+// unknown and false; the file is that of the definition of a function or
+// class, none without one; no "name", which reports decode from the USR of
+// the entity, but for a declaration trusted unchecked that is not a
+// contributor; an owner class that charges trust has where it is
 // defined as "owner_invariant", and a declaration they trust unchecked where
 // it is declared as "trusted_at", located as declarations, with
 // "trusted_holder": true if it holds the pointer to a function or block
@@ -1559,7 +1521,9 @@ static Object serializeResult(const UnsafetyScoreResult &R,
   }
   Array Entities;
   for (const ChargedEntity &E : R.Entities) {
-    Object Obj{{"id", ToJSON(E.Id)}, {"name", E.Name}};
+    Object Obj{{"id", ToJSON(E.Id)}};
+    if (!E.Name.empty())
+      Obj["name"] = E.Name;
     if (E.File)
       Obj[keys::File] = *E.File;
     if (E.Internal)
@@ -1865,14 +1829,20 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
   for (const llvm::json::Value &V : Entities ? *Entities : NoOwners) {
     const Object *E = V.getAsObject();
     const Object *IdObj = E ? E->getObject("id") : nullptr;
-    std::optional<llvm::StringRef> Name =
-        E ? E->getString("name") : std::nullopt;
-    if (!IdObj || !Name)
-      return makeSawButExpectedError(V, "an entity with an 'id' and a 'name'");
+    if (!IdObj)
+      return makeSawButExpectedError(V, "an entity with an 'id'");
+    std::string Name;
+    if (const llvm::json::Value *NameValue = E->get("name")) {
+      std::optional<llvm::StringRef> N = NameValue->getAsString();
+      if (!N || N->empty())
+        return makeSawButExpectedError(*NameValue,
+                                       "a non-empty string at key 'name'");
+      Name = N->str();
+    }
     llvm::Expected<EntityId> Id = FromJSON(*IdObj);
     if (!Id)
       return Id.takeError();
-    ChargedEntity Entity{*Id, Name->str(), std::nullopt, false};
+    ChargedEntity Entity{*Id, std::move(Name), std::nullopt, false};
     if (llvm::Error Err = readOptionalUnsigned(*E, keys::File, Entity.File))
       return std::move(Err);
     if (Entity.File && *Entity.File >= Result->Files.size())

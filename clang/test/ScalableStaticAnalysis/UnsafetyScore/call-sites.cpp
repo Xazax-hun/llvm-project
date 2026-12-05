@@ -77,8 +77,6 @@ int use(int *q) {
 // LU-NEXT:       "@": [[TU1:[0-9]+]]
 // LU-NEXT:     }
 // LU-NEXT:   ],
-// LU-NEXT:   "name": "deref",
-// LU-NEXT:   "name_file": 0,
 // LU-NEXT:   "o": [
 // LU-NEXT:     {
 // LU-NEXT:       "c": 28,
@@ -97,7 +95,7 @@ int use(int *q) {
 // not define `deref`: it also records what its argument passes, a pointer,
 // for the whole-program step to charge if the link unit did not define it
 // either (it does: tu1).
-// LU:      "name": "use",
+// LU:      "d": {{[{]([^}]|[[:space:]])*"c": 5,([^}]|[[:space:]])*"l": 5[,[:space:]]}}
 // LU:      "x": [
 // LU-NEXT:   {
 // LU-NEXT:     "a": [

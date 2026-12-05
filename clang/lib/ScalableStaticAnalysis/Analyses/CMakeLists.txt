@@ -28,6 +28,7 @@ add_clang_library(clangScalableStaticAnalysisAnalyses
   UnsafetyScore/UnsafetyScoreHeatMap.cpp
   UnsafetyScore/UnsafetyScoreLibrary.cpp
   UnsafetyScore/UnsafetyScoreLifetime.cpp
+  UnsafetyScore/UnsafetyScoreNames.cpp
   UnsafetyScore/UnsafetyScoreNonNull.cpp
   UnsafetyScore/UnsafetyScoreNullability.cpp
   UnsafetyScore/UnsafetyScoreParameters.cpp

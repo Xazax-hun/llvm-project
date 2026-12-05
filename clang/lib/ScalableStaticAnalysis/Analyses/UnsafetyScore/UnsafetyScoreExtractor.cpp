@@ -668,7 +668,7 @@ const FunctionDecl *getNamedFunction(const Expr *E) {
 }
 
 /// \returns the name of the scope or entity \p D in a readable name (see
-/// UnsafetyScoreEntitySummary::Name), if it has a part in it.
+/// TrustedDeclaration::Name), if it has a part in it.
 std::optional<std::string> getNamePart(const Decl *D) {
   if (const auto *NS = dyn_cast<NamespaceDecl>(D)) {
     if (NS->isAnonymousNamespace())
@@ -709,7 +709,8 @@ std::optional<std::string> getNamePart(const Decl *D) {
   return std::nullopt;
 }
 
-/// \returns the readable name of \p D (UnsafetyScoreEntitySummary::Name).
+/// \returns the readable name of \p D (TrustedDeclaration::Name), as
+/// getReadableNameFromUSR decodes the names of other entities.
 /// It is printed here rather than with NamedDecl::getQualifiedNameAsString,
 /// which prints the template arguments of the enclosing classes (and so the
 /// names of the classes they are, nested or not) and, with some printing
@@ -1072,9 +1073,6 @@ public:
     llvm::copy_if(
         TrustedDeclarations, std::back_inserter(Out.TrustedDeclarations),
         [&](const TrustedDeclaration &D) { return Trusted.contains(D.Decl); });
-    if (!Out.NameFile && NameDecl)
-      if (std::optional<FileLocation> L = locate(NameDecl->getLocation()))
-        Out.NameFile = L->File;
   }
 
   /// \returns the paths of the files the summary refers to by index, whose
@@ -1094,14 +1092,10 @@ public:
     if (FD && FD->isImmediateFunction())
       return;
     Root = Contributor;
-    if (Out.ReadableName.empty()) {
-      Out.ReadableName = getReadableName(Contributor);
+    if (!SawContributor) {
+      SawContributor = true;
       Out.Internal = hasInternalLinkage(Contributor);
     }
-    // The declaration whose file names the contributor: a definition if
-    // there is one.
-    if (!NameDecl || isDefinition(Contributor))
-      NameDecl = Contributor;
     if (FD && FD->doesThisDeclarationHaveABody()) {
       addDefinition(FD);
     }
@@ -3470,16 +3464,6 @@ private:
       addAddressTaken(Fn);
   }
 
-  static bool isDefinition(const NamedDecl *D) {
-    if (const auto *FD = dyn_cast<FunctionDecl>(D))
-      return FD->doesThisDeclarationHaveABody();
-    if (const auto *VD = dyn_cast<VarDecl>(D))
-      return VD->isThisDeclarationADefinition() != VarDecl::DeclarationOnly;
-    if (const auto *TD = dyn_cast<TagDecl>(D))
-      return TD->isThisDeclarationADefinition();
-    return false;
-  }
-
   /// Records the definition of the function \p FD, if it has a location,
   /// and that its callers are not all known when it is `main` or a
   /// constructor or destructor function, which the program's startup and
@@ -3499,7 +3483,6 @@ private:
     Def.Line = L->Line;
     Def.Column = L->Column;
     Def.Expansion = L->Expansion;
-    Out.NameFile = L->File;
     switch (Ctx.GetGVALinkageForFunction(FD)) {
     case GVA_Internal:
       Def.Vis = FunctionVisibility::Internal;
@@ -4488,7 +4471,8 @@ private:
   llvm::DenseMap<const Expr *, const CXXMemberCallExpr *> CallOn;
   /// How many enclosing default arguments and blocks there are.
   unsigned EmittedElsewhere = 0;
-  const NamedDecl *NameDecl = nullptr;
+  /// Whether collect saw a declaration of the contributor yet.
+  bool SawContributor = false;
   llvm::DenseMap<FileID, unsigned> FileIndices;
   /// The paths of the files the file indices of Out refer to (the entities
   /// of Out.Files once it is added).

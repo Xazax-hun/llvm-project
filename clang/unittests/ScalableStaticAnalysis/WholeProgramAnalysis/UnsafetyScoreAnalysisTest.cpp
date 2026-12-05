@@ -128,8 +128,6 @@ protected:
     if (!Data.count(Id)) {
       auto New = std::make_unique<UnsafetyScoreEntitySummary>();
       New->Files.push_back(file("f.cpp"));
-      New->ReadableName = Name.str();
-      New->NameFile = 0;
       FunctionDefinition Def;
       Def.Line = 900 + ++NumSummaries;
       Def.Column = 1;
@@ -663,8 +661,8 @@ TEST_F(UnsafetyScoreAnalysisTest, TiesGoToTheFirstDefinition) {
   EXPECT_EQ(R.Charges[0].Override, entity("B::f"));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, TiesAtOneDefinitionGoToTheFirstName) {
-  // Two specializations of a template: the same definition.
+TEST_F(UnsafetyScoreAnalysisTest, TiesAtOneDefinitionGoToTheFirstEntity) {
+  // Two specializations of a template: the same definition, the same code.
   virtualMethod("B::f");
   for (llvm::StringRef M : {"T<long>::f", "T<int>::f"}) {
     virtualMethod(M, {"B::f"});
@@ -673,7 +671,8 @@ TEST_F(UnsafetyScoreAnalysisTest, TiesAtOneDefinitionGoToTheFirstName) {
   }
   call("use", "B::f", 30, {}, CallKind::Virtual);
   EXPECT_EQ(charges(), (Charges{"call@30#0 [cast=1]"}));
-  EXPECT_EQ(R.Charges[0].Override, entity("T<int>::f"));
+  EXPECT_EQ(R.Charges[0].Override,
+            std::min(entity("T<int>::f"), entity("T<long>::f")));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, MethodsAreCostedWithoutTheirVirtualCalls) {
@@ -1149,9 +1148,10 @@ TEST_F(UnsafetyScoreAnalysisTest, CallsNameTheirCallee) {
   // What trusted forwards to adopt is charged with the call of trusted.
   EXPECT_EQ(R.Charges[0].Callee, entity("trusted"));
   EXPECT_EQ(R.Charges[1].Callee, entity("adopt"));
-  // The names of the entities, from the summaries.
+  // The entities, which reports name from their USRs, in their files.
   ASSERT_TRUE(R.getEntity(entity("trusted")));
-  EXPECT_EQ(R.getEntity(entity("trusted"))->Name, "trusted");
+  EXPECT_EQ(R.getEntity(entity("trusted"))->Name, "");
+  EXPECT_EQ(R.getEntity(entity("trusted"))->File, 0u);
   EXPECT_TRUE(R.getEntity(entity("use")));
 }
 
@@ -1251,14 +1251,17 @@ TEST_F(UnsafetyScoreAnalysisTest, FallbacksOfFunctionsAtOneLocation) {
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, FallbackWithoutDefinition) {
+  // A function without a definition is charged in the first by path of the
+  // files its summary refers to; it has no file of its own.
   exported("f", Cast, 1, 0);
   summary("f").Definition.reset();
-  summary("f").Files.push_back(file("z.cpp"));
-  summary("f").NameFile = 1;
+  summary("f").Files.push_back(file("a.cpp"));
   charges();
   ASSERT_EQ(R.Charges.size(), 1u);
   EXPECT_EQ(R.Charges[0].Origin, ChargeOrigin::ApiFallback);
-  EXPECT_EQ(R.Files[R.Charges[0].At.File], "z.cpp");
+  EXPECT_EQ(R.Files[R.Charges[0].At.File], "a.cpp");
+  ASSERT_TRUE(R.getEntity(entity("f")));
+  EXPECT_FALSE(R.getEntity(entity("f"))->File);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, FilesAreNotContributors) {
@@ -1269,19 +1272,17 @@ TEST_F(UnsafetyScoreAnalysisTest, FilesAreNotContributors) {
   // Only the files contributors refer to, and no file entity is named.
   EXPECT_EQ(R.Files, std::vector<std::string>{"f.cpp"});
   for (const ChargedEntity &E : R.Entities)
-    EXPECT_TRUE(E.Name == "f" || E.Name == "g") << E.Name;
+    EXPECT_TRUE(E.Id == entity("f") || E.Id == entity("g"));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, CopiesInSeveralFilesAreLocatedByPath) {
   // Copies of f merged from "z.h" (the summary's file 1) and "a.h" (file 2):
-  // where it is named and defined (and so where its annotations are) is the
-  // first by path, a.h, whichever file the merged summary has first.
+  // where it is defined (and so its file, and where its annotations are) is
+  // the first by path, a.h, whichever file the merged summary has first.
   exported("f", Cast, 1, 0);
   UnsafetyScoreEntitySummary &F = summary("f");
   F.Files.push_back(file("z.h"));
   F.Files.push_back(file("a.h"));
-  F.NameFile = 1;
-  F.NameFilesElsewhere = {2};
   F.Definition->setLocation({1, 5, 1, 0});
   F.Definition->Vis = FunctionVisibility::External;
   F.Definition->Elsewhere = {{2, 9, 1, 0}};

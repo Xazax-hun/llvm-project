@@ -27,16 +27,16 @@
 // RUN: FileCheck %s --check-prefix=ROOTS --input-file=%t/use.summary.pretty.json
 // RUN: FileCheck %s --check-prefix=ONCE --input-file=%t/use.summary.pretty.json
 
-// SCORED-DAG: "name": "viaPragma"
-// SCORED-DAG: "name": "viaIsystem"
-// SCORED-DAG: "name": "viaLineMarker"
-// SCORED-DAG: "name": "user"
+// SCORED-DAG: "usr": "c:@F@viaPragma#
+// SCORED-DAG: "usr": "c:@F@viaIsystem#
+// SCORED-DAG: "usr": "c:@F@viaLineMarker#
+// SCORED-DAG: "usr": "c:@F@user#
 
-// TRUSTED-NOT: "name": "inSysroot"
-// TRUSTED-NOT: "name": "inToolchainLibcxx"
-// TRUSTED-NOT: "name": "inGivenRoot"
-// TRUSTED-NOT: "name": "inBuiltin"
-// TRUSTED-NOT: "name": "inDriverDir"
+// TRUSTED-NOT: "usr": "c:@F@inSysroot#
+// TRUSTED-NOT: "usr": "c:@F@inToolchainLibcxx#
+// TRUSTED-NOT: "usr": "c:@F@inGivenRoot#
+// TRUSTED-NOT: "usr": "c:@F@inBuiltin#
+// TRUSTED-NOT: "usr": "c:@F@inDriverDir#
 
 // The roots, resolved and sorted by path, with their kinds, recorded once
 // for the translation unit, in the summary of its marker entity.
@@ -78,8 +78,8 @@
 // RUN: clang-ssaf-format --encoding --pretty %t/given.summary.json -o %t/given.summary.pretty.json
 // RUN: FileCheck %s --check-prefix=GIVEN --input-file=%t/given.summary.pretty.json
 // RUN: FileCheck %s --check-prefix=GIVENTRUSTED --input-file=%t/given.summary.pretty.json
-// GIVEN:       "name": "alsoUser"
-// GIVENTRUSTED-NOT: "name": "inGivenRoot"
+// GIVEN:       "usr": "c:@F@alsoUser#
+// GIVENTRUSTED-NOT: "usr": "c:@F@inGivenRoot#
 
 // Without the root, the same translation unit scores the header: the link
 // unit of both warns that they trusted different roots, and the report
@@ -89,7 +89,7 @@
 // RUN:   --ssaf-tu-summary-file=%t/other.summary.json
 // RUN: clang-ssaf-format --encoding --pretty %t/other.summary.json -o %t/other.summary.pretty.json
 // RUN: FileCheck %s --check-prefix=OTHER --input-file=%t/other.summary.pretty.json
-// OTHER: "name": "inGivenRoot"
+// OTHER: "usr": "c:@F@inGivenRoot#
 // RUN: clang-ssaf-linker %t/use.summary.json %t/other.summary.json \
 // RUN:   -o %t/lu.json
 // RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
@@ -129,7 +129,7 @@
 // RUN:   --ssaf-tu-summary-file=%t/remap.summary.json
 // RUN: clang-ssaf-format --encoding --pretty %t/remap.summary.json -o %t/remap.summary.pretty.json
 // RUN: FileCheck %s --check-prefix=REMAP --input-file=%t/remap.summary.pretty.json
-// REMAP: "name": "viaMadeUp"
+// REMAP: "usr": "c:@F@viaMadeUp#
 
 // Compiled with a virtual file system overlay giving files of the project
 // the names of system headers, they are scored, and located where the
@@ -143,7 +143,7 @@
 // RUN: FileCheck %s --check-prefix=VFS --input-file=%t/vfs.summary.pretty.json \
 // RUN:   --implicit-check-not=usr/include/same.h
 // VFS-DAG: "path": "{{.*}}proj/same.h"
-// VFS-DAG: "name": "viaSame"
+// VFS-DAG: "usr": "c:@F@viaSame#
 
 // What clang's own analyses do not analyze or warn about in what clang
 // calls a system header is not credited there: in a header of the project
@@ -162,13 +162,13 @@
 // RUN: FileCheck %s --check-prefix=SEMA --input-file=%t/sema.summary.pretty.json
 // SEMAWARN: analyzed.h:1:{{[0-9]+}}: warning: unsafe buffer access
 // SEMAWARN-NOT: pragma2.h
-// SEMA:      "name": "localPlain"
+// SEMA:      "d": {{[{]([^}]|[[:space:]])*"c": 12,([^}]|[[:space:]])*"l": 1[,[:space:]]}}
 // SEMA:      "by": "lifetime-safety"
-// SEMA:      "name": "localPragma"
+// SEMA:      "d": {{[{]([^}]|[[:space:]])*"c": 12,([^}]|[[:space:]])*"l": 2[,[:space:]]}}
 // SEMA-NOT:  "by": "lifetime-safety"
-// SEMA:      "name": "semaUser"
+// SEMA:      "d": {{[{]([^}]|[[:space:]])*"c": 5,([^}]|[[:space:]])*"l": 4[,[:space:]]}}
 // RUN: FileCheck %s --check-prefix=SEMATRUSTED --input-file=%t/sema.summary.pretty.json
-// SEMATRUSTED-NOT: "name": "analyzedRoot"
+// SEMATRUSTED-NOT: "usr": "c:@F@analyzedRoot#
 
 //--- config.yaml
 version: 1

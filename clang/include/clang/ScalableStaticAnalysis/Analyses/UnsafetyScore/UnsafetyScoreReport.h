@@ -137,7 +137,7 @@
 // wherever the function is.
 //
 // Allowlist entries match the readable names the summaries record for
-// entities (UnsafetyScoreEntitySummary::ReadableName): qualified names
+// entities (getReadableNameFromUSR, decoded from their USRs): qualified names
 // without template arguments or parameters, so an entry covers every
 // specialization and overload of what it names. A name matches an entity
 // whose name, or one of its enclosing scopes, matches it: `WTF::RefPtr`
@@ -612,6 +612,25 @@ struct UnsafetyScoreReport {
   std::vector<std::string> Warnings;
   std::optional<Delta> Compared;
 };
+
+/// \returns the readable name of the entity whose USR is \p USR, as
+/// reports name entities and allowlists match them: its enclosing
+/// namespaces, classes and functions and its own name, separated by "::",
+/// without template arguments, parameters or the inline namespace of the
+/// library's ABI (`std::__1`), so that every specialization and overload of
+/// a function shares it. Unnamed scopes are "(anonymous namespace)",
+/// "(lambda)" and "(anonymous)", and a conversion function is
+/// "operator (conversion)". A USR does not always say where a record named
+/// in a template argument ends, so the name of an entity of a template
+/// specialized with a lambda may have more scopes; empty if nothing is
+/// understood. The file of a declaration with internal linkage is dropped.
+std::string getReadableNameFromUSR(llvm::StringRef USR);
+
+/// Names the entities of \p Result that have no name (functions and
+/// classes, whose summaries do not name them; see ChargedEntity::Name) from
+/// their USRs, \p USROf (empty if not known), with getReadableNameFromUSR.
+void nameEntitiesFromUSRs(UnsafetyScoreResult &Result,
+                          llvm::function_ref<llvm::StringRef(EntityId)> USROf);
 
 /// Computes the report of \p Result under \p Config. Only the \p Top files
 /// and functions that cost the most are kept, all if 0. Fails if no line of
