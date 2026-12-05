@@ -293,7 +293,8 @@ constexpr unsigned NumObligationCategories =
 /// the Suppressed verdict is gone; nullability is local (no cross-TU views
 /// or flow model); lifetime safety is credited by one query on its loans;
 /// calls of unknown callees charge one set per pointer-like argument and a
-/// store one Escape; virtual calls charge the largest single override;
+/// store one Escape; virtual calls charge the per-slot maximum over the
+/// methods of the family (ChargedObligation::Override is gone);
 /// annotations are trusted or not; null checks of values in memory are
 /// forgotten at any call or store; every access to a union member that is
 /// not a store is a read; the heat map has only the paid view. Summaries use

@@ -970,6 +970,8 @@ struct ExportCounts {
   bool empty() const;
   /// Adds \p Other, saturating.
   void add(const ExportCounts &Other);
+  /// Keeps the larger count of each slot of this and \p Other.
+  void max(const ExportCounts &Other);
 
   bool operator==(const ExportCounts &O) const { return Counts == O.Counts; }
   bool operator<(const ExportCounts &O) const { return Counts < O.Counts; }

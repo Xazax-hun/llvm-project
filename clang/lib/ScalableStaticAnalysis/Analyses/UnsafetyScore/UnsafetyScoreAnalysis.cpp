@@ -526,14 +526,6 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
 // The charges
 //===----------------------------------------------------------------------===//
 
-/// \returns how many obligations \p Row counts, saturating.
-uint64_t totalOf(const ExportCounts &Row) {
-  uint64_t N = 0;
-  for (uint64_t C : Row.Counts)
-    N = llvm::SaturatingAdd(N, C);
-  return N;
-}
-
 class Charger {
 public:
   Charger(const UnsafetyScoreGraphResult &Graph,
@@ -552,9 +544,9 @@ private:
     /// it is indirect, or a direct call of a function without one. What its
     /// arguments pass is charged (CallArgument::IfUnknown).
     bool Unknown = false;
-    /// The functions with a summary it is charged: those it may call, or,
-    /// for a virtual call, every method of the family until the override is
-    /// chosen (see run), then that one.
+    /// The functions with a summary it is charged: those it may call; for a
+    /// virtual call, every method of the family with a summary, which it is
+    /// charged the per-slot maximum of (see propagate).
     llvm::SmallVector<unsigned, 1> Functions;
     /// For a virtual call, the override family.
     std::optional<EntityId> Family;
@@ -562,7 +554,8 @@ private:
 
   /// An edge of the parameter graph: the argument of a call forwards the
   /// parameter of the source node to that of \c To, deciding its Lifetime
-  /// and Escape Argument and Into exports or not.
+  /// and Escape Argument and Into exports or not; or the source node is that
+  /// of a parameter of an override family, and \c To that of a method.
   struct Edge {
     unsigned To;
     bool LifetimeDecided = false;
@@ -585,13 +578,6 @@ private:
   /// Computes what each parameter exports and brings, for the calls as
   /// Targets charges them.
   void computeExports();
-  /// Charges each virtual call into a family with definitions the method of
-  /// the family that exports the most obligations, as computeExports last
-  /// costed them (with no virtual call charged anything).
-  void chooseOverrides();
-  /// \returns how many obligations the method \p Method exports, for all
-  /// its parameters.
-  uint64_t exportedTotal(unsigned Method) const;
   void buildParameterGraph();
   void propagate();
   void propagateNoParam();
@@ -621,6 +607,7 @@ private:
     Own.emplace_back();
     Edges.emplace_back();
     OwnVouched.push_back(true);
+    IsFamily.push_back(false);
     return Own.size() - 1;
   }
 
@@ -678,6 +665,10 @@ private:
   std::map<EntityId, llvm::SmallVector<unsigned, 2>> Members;
 
   std::map<std::pair<unsigned, unsigned>, unsigned> ParamNodes;
+  /// The node of each parameter of an override family that a virtual call
+  /// is charged: its edges reach that parameter of each method, and its row
+  /// is the per-slot maximum of theirs (see propagate).
+  std::map<std::pair<EntityId, unsigned>, unsigned> FamilyNodes;
   /// The nodes of what a callee that is not known may do with a pointer
   /// (one Lifetime, Bounds and Escape obligation) and a reference (an Escape
   /// obligation), by UnknownArgument.
@@ -687,6 +678,8 @@ private:
   /// What each node of the parameter graph exports itself, and its edges.
   std::vector<ExportCounts> Own;
   std::vector<std::vector<Edge>> Edges;
+  /// Whether each node is one of FamilyNodes.
+  std::vector<bool> IsFamily;
   /// For each node, whether the lifetime safety analysis vouches for its
   /// function (FunctionDefinition::LifetimeVouched; a callee that is not
   /// known is), and, once propagated, for every function the Lifetime
@@ -708,7 +701,12 @@ private:
 };
 
 std::optional<unsigned> Charger::calleeNode(const Target &T, unsigned Param) {
-  assert(T.Functions.size() == 1 && "a call is charged one function");
+  if (T.Family) {
+    if (auto It = FamilyNodes.find({*T.Family, Param}); It != FamilyNodes.end())
+      return It->second;
+    return std::nullopt;
+  }
+  assert(T.Functions.size() == 1 && "a direct call is charged one function");
   if (auto It = ParamNodes.find({T.Functions.front(), Param});
       It != ParamNodes.end())
     return It->second;
@@ -732,8 +730,6 @@ void Charger::mergeCharge(ChargedObligation &Into,
   // which copy is first depends on the link order.
   if (Into.Callee != From.Callee)
     Into.Callee = std::nullopt;
-  if (Into.Override != From.Override)
-    Into.Override = std::nullopt;
   switch (Into.Origin) {
   case ChargeOrigin::Body:
     mergeBody(Into, From);
@@ -787,18 +783,6 @@ void Charger::run(UnsafetyScoreResult &Out) {
     FunctionIndex[F.Id] = I;
   resolveCalls();
   findFallbacks();
-  // Once with the virtual calls charged nothing, to cost the methods by what
-  // they export but through other virtual calls (a decorator forwarding to
-  // its family would otherwise cost at least as much as the worst method,
-  // and be chosen, a cycle that brings nothing); once with each virtual call
-  // charged the method chosen. The fallbacks and the unresolved calls above
-  // count every method a virtual call may reach.
-  for (std::vector<Target> &Calls : Targets)
-    for (Target &T : Calls)
-      if (T.Family)
-        T.Functions.clear();
-  computeExports();
-  chooseOverrides();
   computeExports();
 
   Charges = Graph.Body;
@@ -850,7 +834,7 @@ void Charger::run(UnsafetyScoreResult &Out) {
   for (const std::vector<EntityId> &Set : OwnerTable)
     Referred.insert(Set.begin(), Set.end());
   for (const ChargedObligation &C : Charges)
-    for (std::optional<EntityId> Id : {C.Callee, C.Override, C.Trusts})
+    for (std::optional<EntityId> Id : {C.Callee, C.Trusts})
       if (Id)
         Referred.insert(*Id);
   // The annotations reports list, trusted or not, and the functions they
@@ -960,6 +944,9 @@ void Charger::propagateNoParam() {
            llvm::zip_equal(Graph.Functions[Fn].Calls, Targets[Fn])) {
         if (T.Indirect)
           continue;
+        // A virtual call brings the per-slot maximum of what its methods
+        // would.
+        NoParamExports Brought;
         for (unsigned To : T.Functions) {
           if (NoParamComponent[To] == NoParamComponent[Fn])
             continue;
@@ -967,8 +954,10 @@ void Charger::propagateNoParam() {
           NoParamExports Moved;
           splitNoParam(C.Arguments, NoParamRows[To], Charged, &Moved);
           for (const auto &[Params, From] : Moved)
-            Row[Params].add(From);
+            Brought[Params].max(From);
         }
+        for (const auto &[Params, From] : Brought)
+          Row[Params].add(From);
       }
     }
   }
@@ -1063,55 +1052,12 @@ void Charger::computeExports() {
   Own.clear();
   Edges.clear();
   OwnVouched.clear();
+  IsFamily.clear();
   ParamNodes.clear();
+  FamilyNodes.clear();
   buildParameterGraph();
   propagate();
   propagateNoParam();
-}
-
-uint64_t Charger::exportedTotal(unsigned Method) const {
-  uint64_t N = 0;
-  auto Add = [&](const ExportCounts &Row) {
-    N = llvm::SaturatingAdd(N, totalOf(Row));
-  };
-  for (auto It = ParamNodes.lower_bound({Method, 0});
-       It != ParamNodes.end() && It->first.first == Method; ++It)
-    Add(Rows[It->second]);
-  for (const auto &[Params, Row] : NoParamRows[Method])
-    Add(Row);
-  return N;
-}
-
-void Charger::chooseOverrides() {
-  // Whatever the link order: by what the method exports, then where it is
-  // defined (the files are sorted by path). (Methods defined at one place,
-  // the specializations of a template's, are the same code.)
-  using Candidate = std::pair<unsigned, uint64_t>;
-  auto Worse = [&](const Candidate &L, const Candidate &R) {
-    if (L.second != R.second)
-      return L.second > R.second;
-    const Function &LF = Graph.Functions[L.first],
-                   &RF = Graph.Functions[R.first];
-    auto At = [](const FunctionDefinition &D) {
-      return std::tie(D.File, D.Line, D.Column, D.Expansion);
-    };
-    return At(*LF.Definition) < At(*RF.Definition);
-  };
-  std::map<EntityId, unsigned> Chosen;
-  for (const auto &[Family, Methods] : Members) {
-    std::vector<Candidate> Candidates;
-    for (unsigned Method : Methods)
-      if (Graph.Functions[Method].Definition)
-        Candidates.emplace_back(Method, exportedTotal(Method));
-    if (Candidates.empty())
-      continue;
-    llvm::stable_sort(Candidates, Worse);
-    Chosen[Family] = Candidates.front().first;
-  }
-  for (std::vector<Target> &Calls : Targets)
-    for (Target &T : Calls)
-      if (T.Family)
-        T.Functions.assign({Chosen.at(*T.Family)});
 }
 
 void Charger::buildParameterGraph() {
@@ -1144,6 +1090,23 @@ void Charger::buildParameterGraph() {
             paramNode(Callee, A.Param);
         }
       }
+  // The parameters of the override families a virtual call is charged, each
+  // reaching that parameter of every method.
+  for (const std::vector<Target> &Calls : Targets)
+    for (const Target &T : Calls) {
+      if (!T.Family)
+        continue;
+      for (unsigned Param : calleeParams(T)) {
+        auto [It, Inserted] = FamilyNodes.try_emplace({*T.Family, Param}, 0);
+        if (!Inserted)
+          continue;
+        unsigned Node = It->second = newNode();
+        IsFamily[Node] = true;
+        for (unsigned Method : T.Functions)
+          if (auto M = ParamNodes.find({Method, Param}); M != ParamNodes.end())
+            Edges[Node].push_back({M->second});
+      }
+    }
   for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
     for (auto [C, T] : llvm::zip_equal(F.Calls, Targets[Fn])) {
       if (!T.Unknown && T.Functions.empty())
@@ -1211,25 +1174,33 @@ void Charger::propagate() {
         llvm::is_contained(K.Slots, ExportCounts::LifetimeOpaque);
     bool LifetimeClass =
         llvm::is_contained(K.Slots, ExportCounts::LifetimeArgument);
-    // Callees first, so every edge leaving a component reaches a component
-    // that is done. A component is one inlined body: each of its nodes gets
-    // what all of them export and what all the edges leaving it bring.
-    for (const std::vector<unsigned> &Component : findSCCs(Successors, Of)) {
+    // Gives each node of Component, one inlined body, what all of them
+    // export and what all the edges leaving it bring: the sum of what the
+    // calls bring, and, for the node of a parameter of an override family,
+    // the per-slot maximum of what the methods outside the component bring.
+    auto Sum = [&](llvm::ArrayRef<unsigned> Component) {
       ExportCounts Total;
       bool AllVouched = true;
       auto Add = [&](ExportCounts::Slot S, uint64_t N) {
         Total[S] = llvm::SaturatingAdd(Total[S], N);
       };
+      unsigned C = Of[Component.front()];
       for (unsigned N : Component) {
         for (ExportCounts::Slot S : K.Slots)
           Add(S, Own[N][S]);
         AllVouched &= OwnVouched[N];
+        ExportCounts Max;
         for (const Edge *E : Taken[N]) {
-          if (Of[E->To] == Of[N])
+          if (Of[E->To] == C)
             continue;
           const ExportCounts &To = Rows[E->To];
           // A callee that brings no Lifetime Argument export needs nothing.
           AllVouched &= Vouched[E->To] || !To[ExportCounts::LifetimeArgument];
+          if (IsFamily[N]) {
+            for (ExportCounts::Slot S : K.Slots)
+              Max[S] = std::max(Max[S], To[S]);
+            continue;
+          }
           for (ExportCounts::Slot S : K.Slots)
             Add(S, To[S]);
           if (!OpaqueClass || !E->Opaque)
@@ -1242,6 +1213,8 @@ void Charger::propagate() {
           if (!E->IntoDecided)
             Add(ExportCounts::EscapeOpaque, To[ExportCounts::EscapeInto]);
         }
+        for (ExportCounts::Slot S : K.Slots)
+          Add(S, Max[S]);
       }
       for (unsigned N : Component) {
         for (ExportCounts::Slot S : K.Slots)
@@ -1249,7 +1222,15 @@ void Charger::propagate() {
         if (LifetimeClass)
           Vouched[N] = AllVouched || !Total[ExportCounts::LifetimeArgument];
       }
-    }
+    };
+    // Callees first, so every edge leaving a component reaches a component
+    // that is done. A component is one inlined body; one through a virtual
+    // call (a method calling its own family, a decorator, a composite) too,
+    // as a direct recursion is: each of its nodes, the families' among
+    // them, gets what its own methods export once, and the worst of the
+    // other methods of each family.
+    for (const std::vector<unsigned> &Component : findSCCs(Successors, Of))
+      Sum(Component);
   }
 }
 
@@ -1357,20 +1338,19 @@ void Charger::chargeCalls() {
       if (T.Functions.empty())
         continue;
 
-      // A virtual call records the method it is charged.
-      if (T.Family)
-        Call.Override = Graph.Functions[T.Functions.front()].Id;
-
       // What depends on no single parameter of the callee is the caller's
       // when the call forwards some parameter it depends on (see
       // propagateNoParam). Within a component of that graph, nothing is,
-      // but what a recursive call forwards, which its caller has already.
+      // but what a recursive call forwards, which its caller has already. A
+      // virtual call is charged the per-slot maximum of its methods'.
       ExportCounts NoParam;
       for (unsigned Callee : T.Functions) {
         llvm::ArrayRef<CallArgument> Args = C.Arguments;
         if (Callee != Fn && NoParamComponent[Callee] == NoParamComponent[Fn])
           Args = {};
-        splitNoParam(Args, NoParamRows[Callee], NoParam, nullptr);
+        ExportCounts Charged;
+        splitNoParam(Args, NoParamRows[Callee], Charged, nullptr);
+        NoParam.max(Charged);
       }
       if (!NoParam.empty()) {
         ChargedObligation Charge = Call;

@@ -1,7 +1,7 @@
-// A virtual call is charged what the worst method of the override family
-// exports, by count of obligations, as if only that one were inlined; the
-// charge records it ("override"). Ties go to the method defined first by
-// path, line and column, whatever the link order.
+// A virtual call is charged, for each slot of what it is charged (each
+// category, and how it is exported), the largest count among the methods of
+// the override family, each with what its own calls bring, whatever the
+// link order.
 
 // DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t/src \
 // DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
@@ -36,12 +36,11 @@
 // RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/forward.txt
 // RUN: FileCheck %s --check-prefix=PAID \
 // RUN:   --input-file=%t/forward.heat/paid.info
-// RUN: FileCheck %s --check-prefix=WPA --input-file=%t/forward.wpa.json
 
 // The call of area is charged Circle::area's two Lifetime and two Bounds
 // obligations, not those of every method (one more Lifetime obligation, of
 // Square::area); the call of same one Lifetime obligation, not three (all
-// the methods of same tie).
+// the methods of same export one).
 // TEXT:      Unsafety score: 11.000 points
 // TEXT:      by origin:
 // TEXT:        call 5.000 (5 obligations)
@@ -49,20 +48,10 @@
 // PAID-NEXT: DA:2,4
 // PAID-NEXT: DA:3,1
 
-// Both calls record their method.
-// WPA-COUNT-2: "override":
-// WPA-NOT:     "override":
-
-// The reader of results checks that the method is named.
-// RUN: not clang-ssaf-format --type wpa %S/Inputs/wpa-override-unnamed.json \
-// RUN:   2>&1 | FileCheck %s --check-prefix=UNNAMED
-// UNNAMED: but expected a charge whose 'override' is one of 'entities'
-
-// The method is chosen by what it exports, whatever the call or its callers
-// decide: E::f's two escapes make it the worst, both when a function
-// forwards its parameter to the virtual call and when the code is inlined,
-// even though `outer` passes static storage, which decides them (N::f's
-// index would cost). The chain is charged as the same code inlined.
+// E::f's two escapes and N::f's index are charged, both when a function
+// forwards its parameter to the virtual call and when the code is inlined;
+// `outer` passes static storage, which decides the escapes, not the index.
+// The chain is charged as the same code inlined.
 // RUN: %{extract} %t/src/chain.cpp --ssaf-compilation-unit-id=chain \
 // RUN:   --ssaf-tu-summary-file=%t/chain.json
 // RUN: %{extract} %t/src/inline.cpp --ssaf-compilation-unit-id=inline \
@@ -75,10 +64,37 @@
 // RUN: %{link}
 // RUN: FileCheck %s --check-prefix=SAME --input-file=%t/chain.txt
 // RUN: FileCheck %s --check-prefix=SAME --input-file=%t/inline.txt
-// SAME:      Unsafety score: 2.000 points
-// SAME:      bounds {{.*}}0.000  (0 unsafe)
+// SAME:      Unsafety score: 3.000 points
+// SAME:      bounds {{.*}}1.000  (1 unsafe)
 // SAME:      escape {{.*}}0.000  (0 unsafe)
 // SAME-NEXT:   discharged:static-storage 2
+
+// A method that discharges what it exports most of (Decoy::f's
+// dereferences, of what the caller proves alive) does not hide the cast of
+// another method (B::f).
+// RUN: %{extract} -Wlifetime-safety %t/src/decoy.cpp \
+// RUN:   --ssaf-compilation-unit-id=decoy --ssaf-tu-summary-file=%t/decoy.json
+// REDEFINE: %{lu} = decoy
+// REDEFINE: %{inputs} = %t/decoy.json
+// RUN: %{link}
+// RUN: FileCheck %s --check-prefix=DECOY --input-file=%t/decoy.txt
+// DECOY:      bounds {{.*}}2.000  (2 unsafe)
+// DECOY:      cast {{.*}}1.000  (1 unsafe)
+// DECOY:      lifetime {{.*}}0.000  (0 unsafe)
+// DECOY:      by origin:
+// DECOY:        call {{.*}}3.000  (3 obligations)
+
+// A decorator (D::f, which forwards to its own family) and a method that
+// only delegates (G::f, to a method it calls directly) cost what the
+// methods they reach cost: the call is charged C::f's index and dereference.
+// RUN: %{extract} %t/src/decorator.cpp --ssaf-compilation-unit-id=decorator \
+// RUN:   --ssaf-tu-summary-file=%t/decorator.json
+// REDEFINE: %{lu} = decorator
+// REDEFINE: %{inputs} = %t/decorator.json
+// RUN: %{link}
+// RUN: FileCheck %s --check-prefix=DECORATOR --input-file=%t/decorator.txt
+// DECORATOR:      by origin:
+// DECORATOR:        call {{.*}}2.000  (2 obligations)
 
 //--- config.yaml
 version: 1
@@ -139,3 +155,23 @@ void E::f(int *p) { static int *g; g = p; static int *h; h = p; }
 void N::f(int *p) { p[1] = 0; }
 static int G[4];
 void outer(B *b) { b->f(G); }
+
+//--- src/decoy.cpp
+struct T { int x; };
+struct B { virtual int f(int *p); };
+struct Decoy : B { int f(int *p) override; };
+int B::f(int *p) { return reinterpret_cast<T *>(p)->x; }
+int Decoy::f(int *p) { return *p + p[1] + p[2]; }
+int use(B &b) { int a[4] = {}; return b.f(a); }
+
+//--- src/decorator.cpp
+struct B { virtual int f(int *p); };
+struct C : B { int f(int *p) override; };
+struct D : B { B *inner; int f(int *p) override; };
+struct G : B { C c; int f(int *p) override; };
+int B::f(int *p) { return 0; }
+int C::f(int *p) { return p[1]; }
+int D::f(int *p) { return inner->f(p); }
+int G::f(int *p) { return c.C::f(p); }
+int *unknown();
+int use(B &b) { return b.f(unknown()); }

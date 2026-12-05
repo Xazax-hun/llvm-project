@@ -414,35 +414,25 @@ calls.
 
 ### Virtual, indirect and unresolved calls
 
-- **Virtual calls** are charged what the worst defined method of the override
-  family exports, as if that one method were inlined. The worst method is the
-  one that exports the most obligations in total, for all its parameters; the
-  same method is charged at every call into the family, whatever the call's
-  arguments or its callers decide. The methods are costed by what they
-  export except through their own virtual calls (so that a decorator, which
-  only forwards to its own family, is not chosen and does not make the
-  family cost nothing); then every call is charged its family's chosen
-  method.
+- **Virtual calls** are charged, for each parameter and each kind of export
+  (each category, `argument` or `opaque`, ...), the largest count among the
+  methods of the override family, each counted with what its own calls bring
+  (its virtual calls included). This is as if the worst method for each kind
+  were inlined; what the call's arguments decide is then decided as for any
+  call. So a method that discharges most of what it exports cannot hide what
+  another method exports (a cast, say), and a method that only delegates (to
+  its own family, as a decorator does, or to another method) costs what it
+  reaches, not nothing.
   - **Counted, not weighed.** The analysis counts obligations because the
-    weights belong to the report. With uneven weights the chosen method can
-    therefore cost fewer points than another one.
-  - **An estimate.** What remains under-charged: the other methods of the
-    family; a call whose arguments discharge what made a method the worst
-    (static storage, the lifetime analysis, a WebKit rule in force) is still
-    charged that method, which may then cost less than another one would
-    have; a method that does most of its work through virtual calls is
-    costed low; and a recursive virtual call is charged the one method, not
-    every overrider the recursion may dispatch to.
-  - **Ties** go to the method defined first (by path, line and column), then
-    by name, so the choice does not depend on the link order. Specializations
-    of one template share their definition and name: when they also export
-    the same number of obligations, the method the charge records may depend
-    on the link order.
+    weights belong to the report.
+  - **An estimate.** A call is charged no more than the worst method for each
+    kind, even if no single method is that bad. A recursion through a
+    family (a composite calling its children, methods calling each other
+    through their families) is one inlined body, as a direct recursion is:
+    the methods in the cycle are charged once each, with the worst of the
+    other methods of each family.
   - **Allowlists.** An allowlist entry for the method the call names covers
-    the charge, whichever method was chosen.
-  - **Where to see the choice.** The analysis result records the chosen method
-    on the charge (`override`). The report itself lists no individual call
-    charges.
+    the charge.
 
   This assumes that the link unit has every overrider.
 - **Indirect calls** go through a function pointer, a member-function pointer,

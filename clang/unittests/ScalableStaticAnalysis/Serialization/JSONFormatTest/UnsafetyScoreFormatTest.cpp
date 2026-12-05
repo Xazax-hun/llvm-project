@@ -34,10 +34,6 @@ protected:
     for (ChargedObligation &C : R.Charges)
       if (C.Origin != ChargeOrigin::Body)
         C.Callee = F;
-    // Virtual calls charged one method are charged g.
-    for (ChargedObligation &C : R.Charges)
-      if (C.Override)
-        C.Override = G;
     // Annotations are of g.
     for (AnnotationRecord &A : R.Annotations)
       A.Function = G;
@@ -189,19 +185,6 @@ TEST_F(UnsafetyScoreFormatTest, RoundTripsTrustedDeclarations) {
   EXPECT_EQ(Got->Entities[1].TrustedAt, (DeclarationLocation{1, 6, 3, 0}));
   EXPECT_TRUE(Got->Entities[1].TrustedHolder);
   EXPECT_FALSE(Got->Entities[1].OwnerInvariant);
-}
-
-TEST_F(UnsafetyScoreFormatTest, RoundTripsOverrides) {
-  UnsafetyScoreResult R = sample();
-  // roundTrip makes the call charged g.
-  EntityIdTable Placeholders;
-  R.Charges[1].Override = Placeholders.getId(EntityName("c:@F@x", "", {}));
-  auto Round = roundTrip(R);
-  ASSERT_THAT_EXPECTED(Round, llvm::Succeeded());
-  auto Got = Round->get<UnsafetyScoreResult>();
-  ASSERT_THAT_EXPECTED(Got, llvm::Succeeded());
-  EXPECT_EQ(Got->Charges[1].Override, Got->Entities[1].Id);
-  EXPECT_FALSE(Got->Charges[2].Override);
 }
 
 TEST_F(UnsafetyScoreFormatTest, RejectsUnsortedCharges) {
