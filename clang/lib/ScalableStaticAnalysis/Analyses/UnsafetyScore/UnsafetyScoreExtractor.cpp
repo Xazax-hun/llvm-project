@@ -1342,7 +1342,6 @@ public:
     NotOwnConstructions.clear();
     ReturnedValues.clear();
     LocalAssignments.clear();
-    UnionWrites.clear();
     CallOn.clear();
     PendingCalls.clear();
     ThisConstructions.clear();
@@ -1698,7 +1697,6 @@ public:
     // arithmetic conversions.
     QualType Computation = BO->getType();
     if (BO->getOpcode() == BO_Assign) {
-      noteUnionWrite(LHS);
       noteLocalAssignment(LHS, RHS);
       StoreTarget Target = classifyStorage(LHS);
       if (Target != StoreTarget::Own && !storesOffsetOf(LHS, RHS))
@@ -1792,12 +1790,6 @@ public:
     case BO_PtrMemD: {
       // The member pointer may be null.
       add(ObligationCategory::Null, Loc);
-      QualType Object = BO->getOpcode() == BO_PtrMemI
-                            ? LHS->getType()->getPointeeType()
-                            : LHS->getType();
-      if (const auto *MPT = RHS->getType()->getAs<MemberPointerType>();
-          MPT && MPT->isMemberDataPointer() && Object->isUnionType())
-        addUnionRead(BO, Loc);
       break;
     }
     default:
@@ -1834,7 +1826,6 @@ public:
     const auto *Method = dyn_cast<CXXMethodDecl>(Member);
     bool IsField = isa<FieldDecl, IndirectFieldDecl>(Member);
     noteFunctionReference(E);
-    addUnionRead(E);
     if (!E->isArrow())
       return true;
     if ((IsField || (Method && Method->isInstance())) &&
@@ -1874,18 +1865,6 @@ public:
     addArgumentConversions(Call);
     const FunctionDecl *Direct = Call->getDirectCallee();
     addCallEscapes(Call);
-    // A trivial assignment of a union member of class type makes it the
-    // active member, as a built-in assignment does; so does constructing an
-    // object in its storage.
-    if (Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2)
-      if (const auto *MD =
-              dyn_cast_or_null<CXXMethodDecl>(Op->getDirectCallee());
-          MD && MD->isTrivial())
-        noteUnionWrite(Op->getArg(0));
-    if (const FunctionDecl *FD = Call->getDirectCallee();
-        FD && Call->getNumArgs() && FD->isInStdNamespace() &&
-        FD->getIdentifier() && FD->getName() == "construct_at")
-      noteUnionConstruction(Call->getArg(0));
     addLibraryCast(Call, Loc);
     bool AddedBounds = addLibraryPrecondition(Call, Loc);
     // The views of the library are not scored: accessing an element through
@@ -1946,6 +1925,8 @@ public:
   bool VisitCastExpr(const CastExpr *CE) override {
     if (CE->getCastKind() == CK_FloatingToIntegral)
       addConversion(CE->getExprLoc());
+    if (CE->getCastKind() == CK_LValueToRValue)
+      addUnionRead(CE);
     // In C, a `void *` converts to any object pointer implicitly, as
     // `static_cast` converts it in C++.
     if (isa<ImplicitCastExpr>(CE) && !ExplicitCastSteps.contains(CE) &&
@@ -1976,11 +1957,7 @@ public:
     return true;
   }
 
-  // Constructing an object in the storage of a union member makes it the
-  // active member.
   bool VisitCXXNewExpr(const CXXNewExpr *E) override {
-    if (E->getNumPlacementArgs() == 1)
-      noteUnionConstruction(E->getPlacementArg(0));
     addNewEscapes(E);
     // A pointer declared non-null allocated with a value converts it; what a
     // braced list initializes is charged where it is.
@@ -2532,10 +2509,18 @@ private:
     return Out.Obligations.back().Ordinal;
   }
 
-  /// Notes that the glvalue \p E is assigned: if it designates a union
-  /// member (or a subobject of one, through `.` and array indexing), the
-  /// assignment makes it the active member rather than reading it.
-  void noteUnionWrite(const Expr *E) {
+  /// Adds the Union obligation of the load \p Load if it reads a member of a
+  /// union, or a part of one (through `.` and array indexing): `u.i`,
+  /// `p->s.a`, `u.*m`. Only a load reads: storing to a member costs nothing,
+  /// nor does taking its address, binding a reference to it, or calling its
+  /// member functions. In C, where reading another member than the last one
+  /// stored reinterprets its bytes (C11 6.5.2.3p3), only a value that may
+  /// have a trap representation counts.
+  void addUnionRead(const CastExpr *Load) {
+    if (!Ctx.getLangOpts().CPlusPlus &&
+        !mayHaveTrapRepresentation(Load->getType(), Ctx, /*Enums=*/false))
+      return;
+    const Expr *E = Load->getSubExpr();
     while (true) {
       E = E->IgnoreParens();
       if (const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
@@ -2543,61 +2528,39 @@ private:
         E = ICE->getSubExpr();
         continue;
       }
+      const Expr *Member = nullptr;
+      SourceLocation Loc;
+      const Expr *Base = nullptr;
+      bool IsArrow = false;
       if (const auto *ME = dyn_cast<MemberExpr>(E)) {
-        UnionWrites.insert(ME);
-        if (ME->isArrow())
-          return;
-        E = ME->getBase();
-        continue;
-      }
-      if (const auto *BO = dyn_cast<BinaryOperator>(E);
-          BO && BO->isPtrMemOp()) {
-        UnionWrites.insert(BO);
-        if (BO->getOpcode() == BO_PtrMemI)
-          return;
-        E = BO->getLHS();
-        continue;
-      }
-      if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E);
-          ASE && isArray(ASE->getBase())) {
+        if (const auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl());
+            F && F->getParent()->isUnion())
+          std::tie(Member, Loc) = std::pair(ME, ME->getMemberLoc());
+        Base = ME->getBase();
+        IsArrow = ME->isArrow();
+      } else if (const auto *BO = dyn_cast<BinaryOperator>(E);
+                 BO && BO->isPtrMemOp()) {
+        QualType Object = BO->getOpcode() == BO_PtrMemI
+                              ? BO->getLHS()->getType()->getPointeeType()
+                              : BO->getLHS()->getType();
+        if (Object->isUnionType())
+          std::tie(Member, Loc) = std::pair(BO, BO->getOperatorLoc());
+        Base = BO->getLHS();
+        IsArrow = BO->getOpcode() == BO_PtrMemI;
+      } else if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E);
+                 ASE && isArray(ASE->getBase())) {
         E = ASE->getBase()->IgnoreParenImpCasts();
         continue;
       }
-      return;
+      if (Member) {
+        if (add(ObligationCategory::Union, Loc))
+          UnionObligations.push_back({Member, Out.Obligations.size() - 1});
+        return;
+      }
+      if (!Base || IsArrow)
+        return;
+      E = Base;
     }
-  }
-
-  /// Notes that an object is constructed at the address \p Address: if it is
-  /// `&m` for a union member m, it makes m the active member.
-  void noteUnionConstruction(const Expr *Address) {
-    Address = Address->IgnoreParenImpCasts();
-    if (const auto *UO = dyn_cast<UnaryOperator>(Address);
-        UO && UO->getOpcode() == UO_AddrOf)
-      noteUnionWrite(UO->getSubExpr());
-  }
-
-  /// Adds the Union obligation of \p E if it names a member of a union and
-  /// is not assigned (which makes it the active member).
-  void addUnionRead(const MemberExpr *E) {
-    const auto *Field = dyn_cast<FieldDecl>(E->getMemberDecl());
-    if (Field && Field->getParent()->isUnion())
-      addUnionRead(E, E->getMemberLoc());
-  }
-
-  /// Adds the Union obligation of \p E, which reads a member of a union (a
-  /// member access, or `.*` or `->*`) at \p Loc, unless it is assigned.
-  /// Taking its address or binding a reference to it counts as reading it:
-  /// what is done with the address is not followed. In C, where reading
-  /// another member than the last one stored reinterprets its bytes (C11
-  /// 6.5.2.3p3), only a member that may have a trap representation counts.
-  void addUnionRead(const Expr *E, SourceLocation Loc) {
-    if (UnionWrites.contains(E))
-      return;
-    if (!Ctx.getLangOpts().CPlusPlus &&
-        !mayHaveTrapRepresentation(E->getType(), Ctx, /*Enums=*/false))
-      return;
-    if (add(ObligationCategory::Union, Loc))
-      UnionObligations.push_back({E, Out.Obligations.size() - 1});
   }
 
   /// Adds a Bounds obligation at \p Loc, decided by \p By. If nothing decides
@@ -5290,9 +5253,6 @@ private:
   /// The constructions of objects that are not storage of the current
   /// contributor's own (noteNotOwnConstructions).
   llvm::DenseSet<const CXXConstructExpr *> NotOwnConstructions;
-  /// The member accesses that are assigned, which make a union member
-  /// active rather than read it.
-  llvm::DenseSet<const Expr *> UnionWrites;
   /// The constructions of the bases and members of the object the current
   /// contributor, a constructor, constructs (and of the object itself, by a
   /// delegating constructor).

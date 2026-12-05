@@ -27,7 +27,7 @@ expressions or lines.
 | `lifetime` | Dereferencing a raw pointer. Accessing an element through a view (`s[i]`, `s.front()`, `*it`; see [Views](#views)). One per level of indirection of each argument of an indirect or unresolved call. | caller-only |
 | `bounds` | Raw pointer arithmetic or indexing, unless the index is a constant inside the array. Element access of standard containers (`operator[]`, `front`, `back`, `pop_back`, `subspan`, ...). Arithmetic and dereference of standard library iterators. Operations that `-Wunsafe-buffer-usage` reports (`memcpy`, ...). Calls of `[[clang::unsafe_buffer_usage]]` functions. One per level of each argument of an indirect or unresolved call. | caller-only |
 | `cast` | A cast that the type system does not check (see [Casts](#casts)). | caller-only |
-| `union` | Reading or taking a reference or address of a union member that may not be active. In C, only members of a type that [may hold invalid values](#types-that-may-hold-invalid-values) count. | caller-only |
+| `union` | Reading (loading) a union member, or a part of one, that may not be active: one obligation per read, whatever was stored before. Stores, taking an address or binding a reference cost nothing. In C, only values of a type that [may hold invalid values](#types-that-may-hold-invalid-values) count. | caller-only |
 | `escape` | Storing a pointer, or an object that holds pointers, where it outlives the function. One per level of indirection (see [Escapes](#escapes)). | caller-only |
 | `overflow` | Signed integer arithmetic that may overflow, after promotion. | callee-checkable |
 | `div-by-zero` | Integer division or remainder by a value that is not a nonzero constant. | callee-checkable |
