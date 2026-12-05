@@ -1014,6 +1014,19 @@ def _ssaf_unsafety_system_root :
     "summaries, in addition to the sysroot and the compiler's own headers. "
     "May be repeated.">,
   MarshallingInfoStringVector<SSAFOpts<"UnsafetySystemRoots">>;
+def _ssaf_unsafety_detail :
+  Joined<["--"], "ssaf-unsafety-detail=">,
+  MetaVarName<"<detail>">,
+  Group<SSAF_Group>,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<
+    "What the UnsafetyScore summaries record: 'full' (the default), every "
+    "obligation where it is, or 'metric', counts of the obligations of each "
+    "function without their locations, enough for the score but not for a "
+    "heat map">,
+  Values<"full,metric">,
+  NormalizedValues<[[{false}], [{true}]]>,
+  MarshallingInfoEnum<SSAFOpts<"UnsafetyMetricOnly">, [{false}]>;
 def _ssaf_source_transformation :
   Joined<["--"], "ssaf-source-transformation=">,
   MetaVarName<"<name>">,

@@ -88,7 +88,7 @@ void UnsafetyScoreResult::forEachPart(
     llvm::function_ref<void(const ChargePart &)> Fn) const {
   switch (C.Origin) {
   case ChargeOrigin::Body:
-    Fn({1, C.Category, C.By, C.Conditional});
+    Fn({C.Count, C.Category, C.By, C.Conditional});
     return;
   case ChargeOrigin::IndirectCall:
     return;
@@ -214,6 +214,9 @@ struct Function {
   std::optional<unsigned> FirstFile;
   /// UnsafetyScoreEntitySummary::OwnerInvariant, located in the link unit.
   std::optional<DeclarationLocation> OwnerInvariant;
+  /// In a metric-only link unit, the code the function's charges are in
+  /// (UnsafetyScoreEntitySummary::Group, or the function itself).
+  std::optional<EntityId> Group;
 };
 
 /// Sets of entities, each sorted, by index: those of a base table, which is
@@ -286,12 +289,16 @@ struct UnsafetyScoreGraphResult final : AnalysisResult {
   /// a contributor sees it (UnsafetyScoreEntitySummary::TrustedDeclarations),
   /// with At.File an index into Files.
   std::map<EntityId, TrustedDeclaration> Trusted;
+  /// Whether the summaries are metric-only (UnsafetyScoreResult::
+  /// MetricOnly).
+  bool MetricOnly = false;
 };
 
 void mergeBody(ChargedObligation &Into, const ChargedObligation &From) {
   Mechanism IntoBy = Into.By;
   mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
   Into.Trusts = mergeTrusts(Into.By, IntoBy, Into.Trusts, From.By, From.Trusts);
+  Into.Count = std::max(Into.Count, From.Count);
 }
 
 /// Sorts \p Charges by key and merges those with the same key with \p Merge.
@@ -415,6 +422,28 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
     ++RootSets[TU->SystemRoots];
   for (auto &[Roots, Count] : RootSets)
     R.SystemRoots.push_back({Roots, Count});
+  size_t Metric =
+      llvm::count_if(TranslationUnits, [](const TranslationUnitFacts *TU) {
+        return TU->MetricOnly;
+      });
+  if (Metric && Metric != TranslationUnits.size())
+    return llvm::createStringError(
+        "the link unit mixes %zu translation units whose UnsafetyScore "
+        "summaries are metric-only (--ssaf-unsafety-detail=metric) with %zu "
+        "whose summaries are full: extract them all with the same detail",
+        Metric, TranslationUnits.size() - Metric);
+  R.MetricOnly = Metric;
+
+  // The tallies of metric-only bodies, by the code they count: the
+  // contributors that have the same code (UnsafetyScoreEntitySummary::Group)
+  // count it once, each count being the largest of theirs, owned by those
+  // that have it.
+  struct CodeTally {
+    unsigned File = ~0u;
+    std::map<ObligationTally::Key, std::pair<uint64_t, std::vector<unsigned>>>
+        Counts;
+  };
+  std::map<EntityId, CodeTally> Codes;
 
   std::vector<unsigned> FileMap;
   // The owner classes defined where a report can locate them: trusting any
@@ -454,12 +483,11 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
         It->second = std::move(D);
     }
     // Trusting a class or a declaration no summary locates decides nothing.
-    auto Untrusted = [&](const Obligation &O) {
-      if (!O.Trusts)
+    auto Untrusted = [&](Mechanism By, const std::optional<EntityId> &Trusts) {
+      if (!Trusts)
         return false;
-      return O.By == Mechanism::OwnerInvariant
-                 ? !OwnerClasses.contains(*O.Trusts)
-                 : !R.Trusted.count(*O.Trusts);
+      return By == Mechanism::OwnerInvariant ? !OwnerClasses.contains(*Trusts)
+                                             : !R.Trusted.count(*Trusts);
     };
     for (Obligation O : S->Obligations) {
       chargeTrustedNoEscape(O, NoEscape);
@@ -480,7 +508,7 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       C.By = O.By;
       C.Conditional = O.Conditional;
       C.Trusts = O.Trusts;
-      if (Untrusted(O)) {
+      if (Untrusted(O.By, O.Trusts)) {
         C.By = Mechanism::None;
         C.Conditional.clear();
         C.Trusts.reset();
@@ -488,6 +516,46 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       C.Owners = Owner;
       R.Body.push_back(std::move(C));
     }
+    // A metric-only body: its tally, counted with those of the same code.
+    std::map<ObligationTally::Key, uint64_t> Tallied;
+    for (ObligationTally T : S->Tally) {
+      if (T.By == Mechanism::Exported) {
+        // An escape of a parameter declared `noescape`, as
+        // chargeTrustedNoEscape.
+        assert(T.Param && "the format rejects an export without a parameter");
+        if (!llvm::is_contained(NoEscape, *T.Param)) {
+          uint64_t &N = F.Own[*T.Param][ExportCounts::EscapeArgument];
+          N = llvm::SaturatingAdd(N, T.Count);
+          continue;
+        }
+        T.By = Mechanism::None;
+        T.Param.reset();
+      }
+      if (Untrusted(T.By, T.Trusts)) {
+        T.By = Mechanism::None;
+        T.Conditional.clear();
+        T.Trusts.reset();
+      }
+      uint64_t &N = Tallied[ObligationTally::Key(T.key())];
+      N = llvm::SaturatingAdd(N, T.Count);
+    }
+    if (!Tallied.empty()) {
+      std::optional<unsigned> Home =
+          F.Definition ? std::optional<unsigned>(F.Definition->File)
+                       : F.FirstFile;
+      if (!Home)
+        return llvm::createStringError(
+            "an UnsafetyScore summary with a tally refers to no file");
+      CodeTally &Code = Codes[S->Group.value_or(Id)];
+      Code.File = std::min(Code.File, *Home);
+      for (const auto &[Key, N] : Tallied) {
+        auto &[Max, Members] = Code.Counts[Key];
+        Max = std::max(Max, N);
+        Members.push_back(Owner);
+      }
+    }
+    if (R.MetricOnly)
+      F.Group = S->Group.value_or(Id);
     // What summary files count of the exports (the located ones are
     // counted above).
     for (const auto &[Param, Row] : S->ExportedFor)
@@ -512,6 +580,24 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
         C.NonNullResult.reset();
     }
   EntitySets Unions(&R.Owners);
+  // One charge per count of the tally of each code, located by its file and
+  // told apart by the code and an ordinal.
+  for (auto &[Group, Code] : Codes) {
+    unsigned Ordinal = 0;
+    for (auto &[Key, Entry] : Code.Counts) {
+      const auto &[Category, By, Conditional, Trusts, Param] = Key;
+      ChargedObligation C;
+      C.At = {Code.File, 0, 0, 0, Ordinal++};
+      C.Category = Category;
+      C.By = By;
+      C.Conditional = Conditional;
+      C.Trusts = Trusts;
+      C.Count = Entry.first;
+      C.Group = Group;
+      C.Owners = Unions.unite(Entry.second);
+      R.Body.push_back(std::move(C));
+    }
+  }
   sortAndMerge(R.Body, Unions, mergeBody);
   for (std::vector<EntityId> &Set : Unions.takeAdded())
     R.Owners.push_back(std::move(Set));
@@ -886,6 +972,7 @@ void Charger::run(UnsafetyScoreResult &Out) {
 
   Out.Files = Graph.Files;
   Out.SystemRoots = Graph.SystemRoots;
+  Out.MetricOnly = Graph.MetricOnly;
   Out.Counts = std::move(Table);
   Out.Owners = std::move(OwnerTable);
   Out.Charges = std::move(Charges);
@@ -1290,6 +1377,7 @@ void Charger::chargeCalls() {
       Call.At = C.At;
       Call.Callee = C.Callee;
       Call.Owners = Fn;
+      Call.Group = F.Group;
       if (T.Indirect) {
         ChargedObligation Charge = Call;
         Charge.Origin = ChargeOrigin::IndirectCall;
@@ -1307,6 +1395,7 @@ void Charger::chargeCalls() {
         Charge.By = Mechanism::UncheckedAnnotation;
         Charge.Trusts = C.NonNullResult;
         Charge.Owners = Fn;
+        Charge.Group = F.Group;
         Charges.push_back(std::move(Charge));
       }
       if (T.Unknown) {
