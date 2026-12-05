@@ -272,10 +272,8 @@
 // differ). A function or class is system code if its definition is, when
 // the translation unit has it, so that a function a system header declares
 // and the project defines is the project's. A function a system header
-// declares and the translation unit does not define may still be defined by
-// the link unit: its calls are recorded as those of any function, and what
-// the model of the library charges at them is charged only if the link unit
-// has no definition (CallSite::IfUnresolved), never both. Each translation
+// declares and the translation unit does not define gets the model of the
+// library, even if the link unit defines it. Each translation
 // unit records its roots once, in the summary of an entity of its own
 // (TranslationUnitMarkerUSR), even if it has nothing else to record.
 //
@@ -429,10 +427,7 @@
 // its body if its checked `noescape` keeps them there); a function converts
 // to a pointer whose result is `_Nonnull` only if it declares it too (and
 // then its returns are converted) or the conversion, once, is a Null
-// obligation. A declaration of a callee that names another symbol
-// (`__asm__("name")`, `alias`, `weakref`, `ifunc`) gets no credit: the code
-// it reaches may be a definition of the link unit under another name, which
-// the whole-program step does not match with it. Credited:
+// obligation. Credited:
 //  - `noescape` on a parameter: the Escape obligation of the outer level of
 //    the argument (the pointer itself, or the object a reference
 //    designates, not what it points to), unless what it is decides it
@@ -604,9 +599,6 @@ enum class Verdict : uint8_t {
   /// Violating the obligation stops the program, so it has no undefined
   /// behavior.
   Trapped,
-  /// Nothing shows that the obligation holds, and the developer suppressed
-  /// the warning that would say so. It counts as unsafe.
-  Suppressed,
   /// Nothing in the function shows that the obligation holds, and whether it
   /// does is up to the callers, which are charged instead (see
   /// Mechanism::Exported).
@@ -638,9 +630,6 @@ enum class Mechanism : uint8_t {
   Trapv,
   /// The hardened standard library checks the precondition.
   Hardening,
-  /// -Wunsafe-buffer-usage would warn about the operation, but it is in a
-  /// `#pragma clang unsafe_buffer_usage begin/end` region.
-  SafeBuffersOptOut,
   /// The lifetime safety analysis (-Wlifetime-safety), which would warn about
   /// a violation, shows that the pointer only holds addresses of local
   /// storage that has not ended.
@@ -793,16 +782,11 @@ std::optional<Mechanism> mechanismFromString(llvm::StringRef Name);
 /// What a conditional mechanism decides about an obligation if it is in force.
 struct ConditionalVerdict {
   Mechanism By;
-  /// The developer suppressed the warning that \c By would give about the
-  /// operation, so the obligation is suppressed rather than decided by it.
-  bool Suppressed = false;
 
-  Verdict getVerdict() const {
-    return Suppressed ? Verdict::Suppressed : ssaf::getVerdict(By);
-  }
+  Verdict getVerdict() const { return ssaf::getVerdict(By); }
 
   bool operator==(const ConditionalVerdict &Other) const {
-    return By == Other.By && Suppressed == Other.Suppressed;
+    return By == Other.By;
   }
 };
 
@@ -873,7 +857,7 @@ struct Obligation {
 
   /// Records what the conditional mechanism \p M, not yet recorded,
   /// decides, keeping \c Conditional sorted.
-  void addConditional(Mechanism M, bool Suppressed);
+  void addConditional(Mechanism M);
 
   bool operator==(const Obligation &Other) const {
     return std::tie(Category, File, Line, Column, Ordinal, By, Conditional,
@@ -976,7 +960,7 @@ struct CallArgument {
   /// decide is exported by the caller for it.
   std::optional<unsigned> Forwards = std::nullopt;
 
-  void addConditional(Mechanism M, bool Suppressed);
+  void addConditional(Mechanism M);
 
   bool operator==(const CallArgument &Other) const {
     return std::tie(Param, Lifetime, Conditional, Escape, Into, Forwards) ==
@@ -1025,11 +1009,7 @@ struct CallSite {
   /// callee's own exports apply otherwise). Their ordinals start at
   /// UnresolvedOrdinalBase, so that they are never merged with obligations
   /// of the body at the same place. Sorted by key; none for an indirect
-  /// call, whose obligations are the body's. For a call of a function a
-  /// system header declares and the translation unit does not define (see
-  /// System code in the file comment), they are instead what the model of
-  /// the library charges at the call, which only applies if the link unit
-  /// does not define it either.
+  /// call, whose obligations are the body's.
   std::vector<Obligation> IfUnresolved = {};
 
   bool operator==(const CallSite &Other) const {
@@ -1299,18 +1279,8 @@ struct SystemRoot {
   /// The directory, resolved (absolute, symbolic links resolved).
   std::string Path;
   SystemRootKind Kind = SystemRootKind::Given;
-  /// What the root is, wherever it is, for comparing with reports made
-  /// elsewhere: for a sysroot with an SDKSettings.json, the canonical name
-  /// and version of the SDK; for the compiler's own directories, its
-  /// version. Empty otherwise: the path says (relative to the root of the
-  /// configuration of a report, for a given root).
-  std::string Identity = {};
-  /// Whether the root does not look like what its kind says: a sysroot with
-  /// neither an SDKSettings.json nor a usr/include, builtin headers without
-  /// stddef.h. Reports warn: such a root may trust the code being scored.
-  bool Unexpected = false;
 
-  auto asTuple() const { return std::tie(Path, Kind, Identity, Unexpected); }
+  auto asTuple() const { return std::tie(Path, Kind); }
   bool operator==(const SystemRoot &O) const {
     return asTuple() == O.asTuple();
   }
@@ -1500,14 +1470,11 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
 /// (the same operation seen in another translation unit or instantiation)
 /// that of another copy, keeping the worse. From worst to best: unsafe
 /// (nothing decides it; an exported copy counts as unsafe, since its callers
-/// decide), suppressed, conditional (only conditional mechanisms decide it,
-/// so a configuration may leave it unsafe), trapped, discharged.
-///  - Two conditional copies keep the mechanisms both carry, suppressed if
-///    either is (conservative: a configuration in which each copy is decided
-///    by another mechanism counts it unsafe); if none is left, unsafe.
-///  - A suppressed and a conditional copy merge to the conditional
-///    mechanisms, suppressed: unsafe unless they are in force, suppressed
-///    then.
+/// decide), conditional (only conditional mechanisms decide it, so a
+/// configuration may leave it unsafe), trapped, discharged.
+///  - Two conditional copies keep the mechanisms both carry (conservative: a
+///    configuration in which each copy is decided by another mechanism counts
+///    it unsafe); if none is left, unsafe.
 ///  - Otherwise, at equal rank, the smaller mechanism (None before Exported).
 /// \returns how favorable the verdict \p By, \p Conditional is in the order of
 /// mergeVerdict: the worse copy has the lower rank.

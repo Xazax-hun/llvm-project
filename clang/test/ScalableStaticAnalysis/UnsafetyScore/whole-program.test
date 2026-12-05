@@ -103,12 +103,11 @@ int use() { return g(unknown(), unknown()); }
 // HELPER-NEXT:   ]{{$}}
 // HELPER-NEXT: ],
 // The roots the translation units trusted as system code, and how many
-// did: the compiler's builtin headers, identified by its version.
+// did: the compiler's builtin headers.
 // HELPER-NEXT: "system_roots": [
 // HELPER-NEXT:   {
 // HELPER-NEXT:     "roots": [
 // HELPER-NEXT:       {
-// HELPER-NEXT:         "identity": "{{.*}}clang version {{.*}}",
 // HELPER-NEXT:         "kind": "builtin",
 // HELPER-NEXT:         "path": "{{.*}}include"
 // HELPER-NEXT:       }

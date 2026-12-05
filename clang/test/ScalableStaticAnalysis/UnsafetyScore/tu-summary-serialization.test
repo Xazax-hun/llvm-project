@@ -239,7 +239,7 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-conditional-bad-verdict.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-CONDITIONAL-BAD-VERDICT
-// CHECK-CONDITIONAL-BAD-VERDICT: saw "discharged" but expected 'trapped' or 'suppressed'
+// CHECK-CONDITIONAL-BAD-VERDICT: saw "discharged" but expected 'trapped'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-conditional-in-by.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-CONDITIONAL-IN-BY

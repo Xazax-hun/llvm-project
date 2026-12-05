@@ -21,15 +21,12 @@
             "translation_unit": {
               "system_roots": [
                 {
-                  "identity": "macosx27.0 27.0",
                   "kind": "sysroot",
                   "path": "/sdk"
                 },
                 {
-                  "identity": "clang version 24",
                   "kind": "builtin",
-                  "path": "/tc/lib/clang/24/include",
-                  "unexpected": true
+                  "path": "/tc/lib/clang/24/include"
                 },
                 {
                   "kind": "driver",

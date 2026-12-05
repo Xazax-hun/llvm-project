@@ -186,8 +186,8 @@ struct UnsafetyScoreExtractorTest : TestFixture {
   /// "category@line:column", followed by "#ordinal" when it is not zero, by
   /// "=mechanism" when the obligation is discharged (or "=opaque" and
   /// "=contract" for those exported so, and ":param" when it is exported for
-  /// a parameter, ":this" for the implicit object), and by "?if:mechanism" or
-  /// "?suppressed-if:mechanism" for each conditional mechanism.
+  /// a parameter, ":this" for the implicit object), and by "?if:mechanism"
+  /// for each conditional mechanism.
   std::vector<std::string> obligationsOf(StringRef Name) {
     return obligationsOf(declNamed(Name));
   }
@@ -208,7 +208,7 @@ struct UnsafetyScoreExtractorTest : TestFixture {
     if (O.Param)
       Str += ":" + paramString(*O.Param);
     for (const ConditionalVerdict &C : O.Conditional)
-      Str += (C.Suppressed ? "?suppressed-if:" : "?if:") + toString(C.By).str();
+      Str += "?if:" + toString(C.By).str();
     return Str;
   }
 
@@ -297,7 +297,7 @@ struct UnsafetyScoreExtractorTest : TestFixture {
   /// obligation charging the contract of the callee if there is one, and by
   /// " param:facts" for each argument about which something is known, where
   /// the facts are a comma-separated list of "non-null" or "null-trapped",
-  /// "live", "if:mechanism" (or "suppressed-if:mechanism"), "static" and
+  /// "live", "if:mechanism", "static" and
   /// "forwards=k" (with "this" for the implicit object).
   std::vector<std::string> callsOf(StringRef Name) {
     std::vector<std::string> Result;
@@ -324,8 +324,7 @@ struct UnsafetyScoreExtractorTest : TestFixture {
         else if (A.Lifetime == Mechanism::StaticStorage)
           Facts.push_back("live:static");
         for (const ConditionalVerdict &V : A.Conditional)
-          Facts.push_back((V.Suppressed ? "suppressed-if:" : "if:") +
-                          toString(V.By).str());
+          Facts.push_back("if:" + toString(V.By).str());
         if (A.Escape == Mechanism::StaticStorage)
           Facts.push_back("static");
         if (A.Into == Mechanism::OwnStorage)
@@ -1688,26 +1687,6 @@ struct [[gsl::Owner]] Box {
     EXPECT_EQ(O.Trusts.has_value(), O.By == Mechanism::OwnerInvariant);
 }
 
-TEST_F(UnsafetyScoreExtractorTest, AddressOfDereferenceInC) {
-  AST = tooling::buildASTFromCodeWithArgs(R"c(
-int c(int *p) {
-  int *q = &*p;
-  int *r = &p[1];
-  return *q;
-}
-)c",
-                                          {"-std=c11"}, "input.c");
-  ASSERT_TRUE(AST);
-  auto Extractor =
-      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
-  Extractor->HandleTranslationUnit(AST->getASTContext());
-  // In C, `&*p` is `p` and `&p[1]` is `p + 1`: neither accesses the object,
-  // and neither shows that `p` is non-null.
-  EXPECT_THAT(obligationsOf("c"),
-              UnorderedElementsAre("bounds@4:16=exported:0", "null@5:10",
-                                   "lifetime@5:10=exported:0"));
-}
-
 TEST_F(UnsafetyScoreExtractorTest, SanitizersThatCannotRecoverTrap) {
   compiled();
   extract(R"cpp(
@@ -1774,32 +1753,6 @@ TEST_F(UnsafetyScoreExtractorTest, Wrapv) {
   // -fwrapv defines wrapping, but not INT_MIN / -1.
   EXPECT_THAT(obligationsOf("ops"),
               UnorderedElementsAre("div-by-zero@1:43", "overflow@1:43"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, SanitizersOnlyCheckAccesses) {
-  compiled();
-  extract(R"cpp(
-struct S { int m; void f(); };
-void g(int &);
-int h(int x = *(int *)nullptr);
-void accesses(int *p, volatile int *vp, S *s, int i) {
-  int arr[4] = {};
-  (*p)++;
-  g(*p);
-  (void)*vp;
-  s->f();
-  int *e = &arr[i];
-  g(arr[i]);
-  h();
-  void (^b)(void) = ^{ (void)*p; };
-}
-)cpp",
-          {"-std=c++20", "-fblocks", "-fsanitize=null,array-bounds"});
-  // None of these is a load or store the sanitizers check.
-  for (const std::string &O : obligationsOf("accesses"))
-    EXPECT_THAT(O, testing::Not(testing::HasSubstr("sanitizer")));
-  EXPECT_THAT(obligationsOf("h"),
-              UnorderedElementsAre("null@4:15", "lifetime@4:15"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, SanitizerReplacesTrapv) {
@@ -1960,32 +1913,6 @@ struct WithInit {
   EXPECT_THAT(obligationsOf("WithInit"), ElementsAre("bounds@14:13"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, SafeBuffersInGenericLambdas) {
-  extract((LibcDecls + R"cpp(
-[[clang::unsafe_buffer_usage]] void legacy(char *);
-void generic(char *d, const char *s) {
-  auto g = [](char *x, auto y) {
-    memcpy(x, y, 1);
-    legacy(x);
-    [&] { strcpy(x, y); }();
-  };
-  g(d, s);
-}
-)cpp")
-              .str());
-  // The analysis analyzes a lambda in a function only with the function,
-  // which has the body of a generic lambda's template rather than of its
-  // specializations, so what it may report there is charged anyway.
-  using namespace ast_matchers;
-  std::vector<std::string> All;
-  for (const auto &M : match(cxxMethodDecl(hasName("operator()")).bind("m"),
-                             AST->getASTContext()))
-    for (std::string &O : obligationsOf(M.getNodeAs<CXXMethodDecl>("m")))
-      All.push_back(std::move(O));
-  EXPECT_THAT(
-      All, UnorderedElementsAre("bounds@12:5", "bounds@13:5", "bounds@14:11"));
-}
-
 TEST_F(UnsafetyScoreExtractorTest, NoLibcCallsInC) {
   AST = tooling::buildASTFromCodeWithArgs(R"c(
 void *memcpy(void *, const void *, unsigned long);
@@ -2000,7 +1927,7 @@ void c(char *d, const char *s) { memcpy(d, s, 1); }
   EXPECT_THAT(obligationsOf("c"), IsEmpty());
 }
 
-TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOut) {
+TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutIsUnsafe) {
   WithPreprocessor = true;
   extract(R"cpp(
 void *memcpy(void *, const void *, unsigned long);
@@ -2008,176 +1935,14 @@ void optOut(char *d, const char *s, int i) {
 #pragma clang unsafe_buffer_usage begin
   memcpy(d, s, 4);
   d[i] = 0;
-  d[0] = 0;
 #pragma clang unsafe_buffer_usage end
-  d[i] = 0;
 }
 )cpp",
           {"-std=c++20", "-Wunsafe-buffer-usage"});
-  // The model does not report `d[0]`, so no suppression hides it. `d[i]`
-  // after the region is warned about.
-  EXPECT_THAT(
-      obligationsOf("optOut"),
-      UnorderedElementsAre("bounds@5:3=safe-buffers-opt-out",
-                           "bounds@6:6=safe-buffers-opt-out", "null@6:6",
-                           "lifetime@6:6=opaque:0", "bounds@7:6=exported:0",
-                           "null@7:6=known-non-null", "lifetime@7:6=opaque:0",
-                           "bounds@9:6=exported:0", "null@9:6=known-non-null",
-                           "lifetime@9:6=opaque:0"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutNeedsTheWarning) {
-  constexpr StringRef Code = R"cpp(
-void *memcpy(void *, const void *, unsigned long);
-void optOut(char *d, const char *s, int i) {
-#pragma clang unsafe_buffer_usage begin
-  memcpy(d, s, 4);
-  d[i] = 0;
-#pragma clang unsafe_buffer_usage end
-}
-)cpp";
-  WithPreprocessor = true;
-  // Only the libc call is warned about, so only its warning is suppressed.
-  extract(Code, {"-std=c++20", "-Wunsafe-buffer-usage-in-libc-call"});
+  // Suppressing the warning changes nothing.
   EXPECT_THAT(obligationsOf("optOut"),
-              UnorderedElementsAre("bounds@5:3=safe-buffers-opt-out",
-                                   "bounds@6:6=exported:0", "null@6:6",
-                                   "lifetime@6:6=opaque:0"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutCoversArithmetic) {
-  WithPreprocessor = true;
-  extract(R"cpp(
-int *gp();
-int optOut(int i) {
-  int *p = gp();
-#pragma clang unsafe_buffer_usage begin
-  return *(p + i) + p[i];
-#pragma clang unsafe_buffer_usage end
-}
-)cpp",
-          {"-std=c++20", "-Wunsafe-buffer-usage"});
-  // Pointer arithmetic and indexing are both warned about, so both are
-  // suppressed.
-  std::vector<std::string> Bounds;
-  for (const std::string &O : obligationsOf("optOut"))
-    if (StringRef(O).starts_with("bounds@"))
-      Bounds.push_back(O);
-  EXPECT_THAT(Bounds, ElementsAre("bounds@6:14=safe-buffers-opt-out",
-                                  "bounds@6:24=safe-buffers-opt-out"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutWithoutWarning) {
-  WithPreprocessor = true;
-  extract(R"cpp(
-void *memcpy(void *, const void *, unsigned long);
-void optOut(char *d, const char *s) {
-#pragma clang unsafe_buffer_usage begin
-  memcpy(d, s, 4);
-#pragma clang unsafe_buffer_usage end
-}
-)cpp");
-  EXPECT_THAT(obligationsOf("optOut"), ElementsAre("bounds@5:3"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutNeedsThePreprocessor) {
-  extract(R"cpp(
-void *memcpy(void *, const void *, unsigned long);
-void optOut(char *d, const char *s) {
-#pragma clang unsafe_buffer_usage begin
-  memcpy(d, s, 4);
-#pragma clang unsafe_buffer_usage end
-}
-)cpp",
-          {"-std=c++20", "-Wunsafe-buffer-usage"});
-  EXPECT_THAT(obligationsOf("optOut"), ElementsAre("bounds@5:3"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutOfStaticSizedArrays) {
-  constexpr StringRef Code = R"cpp(
-void array(int i) {
-  int a[4] = {};
-#pragma clang unsafe_buffer_usage begin
-  a[i] = 0;
-#pragma clang unsafe_buffer_usage end
-}
-)cpp";
-  WithPreprocessor = true;
-  extract(Code, {"-std=c++20", "-Wunsafe-buffer-usage"});
-  EXPECT_THAT(obligationsOf("array"),
-              ElementsAre("bounds@5:6=safe-buffers-opt-out"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, SafeBuffersIgnoringStaticSizedArrays) {
-  constexpr StringRef Code = R"cpp(
-void array(int i) {
-  int a[4] = {};
-#pragma clang unsafe_buffer_usage begin
-  a[i] = 0;
-#pragma clang unsafe_buffer_usage end
-}
-)cpp";
-  WithPreprocessor = true;
-  // Sema does not warn about indexing an array of known size, so no warning
-  // is suppressed; the obligation is the same.
-  extract(Code, {"-std=c++20", "-Wunsafe-buffer-usage",
-                 "-Wno-unsafe-buffer-usage-in-static-sized-array"});
-  EXPECT_THAT(obligationsOf("array"), ElementsAre("bounds@5:6"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutWhereSemaDoesNotWarn) {
-  WithPreprocessor = true;
-  extract((LibcDecls + R"cpp(
-[[clang::unsafe_buffer_usage]] void annotated(char *d, const char *s) {
-#pragma clang unsafe_buffer_usage begin
-  memcpy(d, s, 1);
-  [&] { strcpy(d, s); }();
-#pragma clang unsafe_buffer_usage end
-}
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
-void ignoredAtStart(char *d, const char *s) {
-#pragma clang diagnostic pop
-#pragma clang unsafe_buffer_usage begin
-  memcpy(d, s, 1);
-#pragma clang unsafe_buffer_usage end
-}
-#pragma clang unsafe_buffer_usage begin
-struct WithInit {
-  void *p = memcpy(nullptr, nullptr, 0);
-};
-void *global = memcpy(nullptr, nullptr, 0);
-#pragma clang unsafe_buffer_usage end
-)cpp")
-              .str(),
-          {"-std=c++20", "-Wunsafe-buffer-usage"});
-  // Sema analyzes neither functions annotated [[clang::unsafe_buffer_usage]]
-  // (whose Bounds obligations are exported to the callers), nor those where
-  // its warnings are ignored where they start, nor default member
-  // initializers and global variables on their own.
-  EXPECT_THAT(obligationsOf("annotated"), ElementsAre("bounds@11:3=contract"));
-  EXPECT_THAT(obligationsOf("operator()"), ElementsAre("bounds@12:9"));
-  EXPECT_THAT(obligationsOf("ignoredAtStart"), ElementsAre("bounds@20:3"));
-  EXPECT_THAT(obligationsOf("WithInit"), ElementsAre("bounds@25:13"));
-  // What initializes a global outlives the initialization.
-  EXPECT_THAT(obligationsOf("global"),
-              ElementsAre("escape@27:7", "bounds@27:16"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, SafeBuffersOptOutAfterErrors) {
-  WithPreprocessor = true;
-  extract(R"cpp(
-void *memcpy(void *, const void *, unsigned long);
-void optOut(char *d, const char *s) {
-#pragma clang unsafe_buffer_usage begin
-  memcpy(d, s, 4);
-#pragma clang unsafe_buffer_usage end
-}
-int error = undeclared;
-)cpp",
-          {"-std=c++20", "-Wunsafe-buffer-usage"});
-  // Sema does not run analyses once there are errors.
-  EXPECT_THAT(obligationsOf("optOut"), ElementsAre("bounds@5:3"));
+              UnorderedElementsAre("bounds@5:3", "bounds@6:6=exported:0",
+                                   "null@6:6", "lifetime@6:6=opaque:0"));
 }
 
 // A stand-in for the parts of the standard library the tests use, in a
@@ -3381,183 +3146,6 @@ int field() { return RefPtr<Node>(getNode()).get()->x + sideEffectInt(); }
       ElementsAre("overflow", "null", "lifetime?if:webkit-ref-counted"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, WebKitSmartPointerLocals) {
-  extract(std::string(WebKitMocks) + R"cpp(
-int field() {
-  RefPtr<Node> p = getNode();
-  sideEffect();
-  return p.get()->x;
-}
-void call() {
-  RefPtr<Node> p = getNode();
-  p.get()->update();
-}
-void resetByArgument() {
-  RefPtr<Node> p = getNode();
-  p.get()->take(clear(p));
-}
-void resetThroughDereference() {
-  RefPtr<Node> p = getNode();
-  (*p.get()).take(clear(p));
-}
-void nonTrivialArgument() {
-  RefPtr<Node> p = getNode();
-  p.get()->take(sideEffectInt());
-}
-int nonTrivialOperand() {
-  RefPtr<Node> p = getNode();
-  return p.get()->x + sideEffectInt();
-}
-void parameter(RefPtr<Node> p) { p.get()->update(); }
-)cpp");
-  // Nothing but trivial code runs between `p.get()` and the dereference, and
-  // the callee cannot reach `p`.
-  EXPECT_THAT(withoutLocations(obligationsOf("field")),
-              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
-  EXPECT_THAT(withoutLocations(obligationsOf("call")),
-              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
-  // Non-trivial code may reset `p` after the raw pointer is taken, though
-  // the checkers accept it.
-  for (const char *Name :
-       {"resetByArgument", "resetThroughDereference", "nonTrivialArgument"})
-    EXPECT_THAT(withoutLocations(obligationsOf(Name)),
-                ElementsAre("null", "lifetime"))
-        << Name;
-  EXPECT_THAT(withoutLocations(obligationsOf("nonTrivialOperand")),
-              ElementsAre("overflow", "null", "lifetime"));
-  // Parameters are protected by the callers: what `p` holds is up to them,
-  // though what they know about it does not decide it.
-  EXPECT_THAT(withoutLocations(obligationsOf("parameter")),
-              ElementsAre("null", "lifetime=opaque:0"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, WebKitSmartPointerMembersAndGlobals) {
-  extract(std::string(WebKitMocks) + R"cpp(
-RefPtr<Node> global = getNode();
-extern const RefPtr<Node> constGlobal;
-struct Holder {
-  RefPtr<Node> m;
-  void call() { m.get()->update(); }
-  int field() { return m.get()->x; }
-  int fieldThenCall() { return m.get()->x + sideEffectInt(); }
-};
-void globalCall() { global.get()->update(); }
-int globalField() { return global.get()->x; }
-void constGlobalCall() { constGlobal.get()->update(); }
-)cpp");
-  // The callee may reset a member or a global: the CallArgs checker
-  // reports `m->update()` but not `m.get()->update()`.
-  EXPECT_THAT(withoutLocations(obligationsOf("call")),
-              ElementsAre("null", "lifetime"));
-  EXPECT_THAT(withoutLocations(obligationsOf("globalCall")),
-              ElementsAre("null", "lifetime"));
-  EXPECT_THAT(withoutLocations(obligationsOf("fieldThenCall")),
-              ElementsAre("overflow", "null", "lifetime"));
-  // Nothing may reset them in a trivial full-expression.
-  EXPECT_THAT(withoutLocations(obligationsOf("field")),
-              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
-  EXPECT_THAT(withoutLocations(obligationsOf("globalField")),
-              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
-  // A const global smart pointer is never reset.
-  EXPECT_THAT(withoutLocations(obligationsOf("constGlobalCall")),
-              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, WebKitRawLocals) {
-  extract(std::string(WebKitMocks) + R"cpp(
-int guarded() {
-  RefPtr<Node> protector = getNode();
-  {
-    Node *n = protector.get();
-    sideEffect();
-    n->update();
-    return n->x;
-  }
-}
-int reassigned() {
-  RefPtr<Node> first = getNode();
-  RefPtr<Node> second = getNode();
-  {
-    Node *n = first.get();
-    sideEffect();
-    n = second.get();
-    return n->x;
-  }
-}
-int unprotected() {
-  Node *n = getNode();
-  sideEffect();
-  return n->x;
-}
-int unprotectedStore() {
-  RefPtr<Node> protector = getNode();
-  {
-    Node *n = protector.get();
-    n = getNode();
-    sideEffect();
-    return n->x;
-  }
-}
-int sameScope() {
-  RefPtr<Node> protector = getNode();
-  Node *n = protector.get();
-  sideEffect();
-  return n->x;
-}
-int byParameter(RefPtr<Node> &owner) {
-  {
-    Node *n = owner.get();
-    sideEffect();
-    return n->x;
-  }
-}
-int aliasedGuardian() {
-  RefPtr<Node> protector = getNode();
-  RefPtr<Node> &alias = protector;
-  {
-    Node *n = protector.get();
-    clear(alias);
-    return n->x;
-  }
-}
-int addressTaken(Node **out) {
-  RefPtr<Node> protector = getNode();
-  {
-    Node *n = protector.get();
-    out = &n;
-    sideEffect();
-    return n->x;
-  }
-}
-int rawParameter(Node *n) {
-  sideEffect();
-  return n->x;
-}
-)cpp");
-  // A local smart pointer in an enclosing scope guards `n`.
-  EXPECT_THAT(withoutLocations(obligationsOf("guarded")),
-              ElementsAre("null", "lifetime?if:webkit-ref-counted",
-                          "null=known-non-null",
-                          "lifetime?if:webkit-ref-counted"));
-  EXPECT_THAT(withoutLocations(obligationsOf("reassigned")),
-              ElementsAre("null", "lifetime?if:webkit-ref-counted"));
-  // The LocalVars checker would report `n`, but whether it does or not, the
-  // object may be freed: nothing decides these.
-  for (const char *Name :
-       {"unprotected", "unprotectedStore", "sameScope", "aliasedGuardian"})
-    EXPECT_THAT(withoutLocations(obligationsOf(Name)),
-                ElementsAre("null", "lifetime"))
-        << Name;
-  // What depends on a parameter is charged at the calls.
-  for (const char *Name : {"byParameter", "addressTaken"})
-    EXPECT_THAT(withoutLocations(obligationsOf(Name)),
-                ElementsAre("null", "lifetime=opaque:0"))
-        << Name;
-  // The callers decide about a parameter.
-  EXPECT_THAT(withoutLocations(obligationsOf("rawParameter")),
-              ElementsAre("null", "lifetime=exported:0"));
-}
-
 TEST_F(UnsafetyScoreExtractorTest, WebKitReportedCalls) {
   extract(std::string(WebKitMocks) + R"cpp(
 struct Holder {
@@ -3578,44 +3166,14 @@ void parameterCall(Node *n) { n->update(); }
               ElementsAre("null", "lifetime?if:webkit-ref-counted"));
   EXPECT_THAT(withoutLocations(obligationsOf("derefCall")),
               ElementsAre("null", "lifetime?if:webkit-ref-counted"));
-  // It does not report a field access, a trivial member function, or a
-  // parameter, which the callers protect: they are charged instead.
+  // It does not report a field access or a trivial member function: they are
+  // charged instead.
   EXPECT_THAT(withoutLocations(obligationsOf("field")),
               ElementsAre("null", "lifetime"));
   EXPECT_THAT(withoutLocations(obligationsOf("trivialCall")),
               ElementsAre("null", "lifetime"));
-  // `update` may end the object, so what the callers know about its
-  // lifetime does not decide it.
+  // It accepts a parameter, which the callers protect.
   EXPECT_THAT(withoutLocations(obligationsOf("parameterCall")),
-              ElementsAre("null", "lifetime=opaque:0"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, WebKitSuppressions) {
-  extract(std::string(WebKitMocks) + R"cpp(
-void suppressedCall() {
-  [[clang::suppress]] getNode()->update();
-}
-int suppressedLocal() {
-  RefPtr<Node> protector = getNode();
-  {
-    [[clang::suppress]] Node *n = protector.get();
-    sideEffect();
-    return n->x;
-  }
-}
-[[clang::suppress]] void suppressedFunction() { getNode()->update(); }
-void otherRule() {
-  [[clang::suppress("type")]] getNode()->update();
-}
-)cpp");
-  EXPECT_THAT(withoutLocations(obligationsOf("suppressedCall")),
-              ElementsAre("null", "lifetime?suppressed-if:webkit-ref-counted"));
-  EXPECT_THAT(withoutLocations(obligationsOf("suppressedLocal")),
-              ElementsAre("null", "lifetime?suppressed-if:webkit-ref-counted"));
-  EXPECT_THAT(withoutLocations(obligationsOf("suppressedFunction")),
-              ElementsAre("null", "lifetime?suppressed-if:webkit-ref-counted"));
-  // The analyzer ignores a suppression naming rules.
-  EXPECT_THAT(withoutLocations(obligationsOf("otherRule")),
               ElementsAre("null", "lifetime?if:webkit-ref-counted"));
 }
 
@@ -3694,21 +3252,23 @@ TEST_F(UnsafetyScoreExtractorTest, ConditionalVerdicts) {
   auto All = [](Mechanism) { return true; };
   auto Checked = [](Mechanism M) { return M == Mechanism::WebKitChecked; };
   EXPECT_EQ(O.getVerdict(All), Verdict::Unsafe);
-  O.addConditional(Mechanism::WebKitChecked, /*Suppressed=*/false);
+  O.addConditional(Mechanism::WebKitChecked);
   EXPECT_EQ(O.getVerdict(Checked), Verdict::Trapped);
-  O.addConditional(Mechanism::WebKitRefCounted, /*Suppressed=*/true);
+  O.addConditional(Mechanism::WebKitRefCounted);
   EXPECT_THAT(O.Conditional,
-              ElementsAre(ConditionalVerdict{Mechanism::WebKitRefCounted, true},
-                          ConditionalVerdict{Mechanism::WebKitChecked, false}));
+              ElementsAre(ConditionalVerdict{Mechanism::WebKitRefCounted},
+                          ConditionalVerdict{Mechanism::WebKitChecked}));
   EXPECT_EQ(O.getVerdict(), Verdict::Unsafe);
   EXPECT_EQ(O.getVerdict(None), Verdict::Unsafe);
-  EXPECT_EQ(O.getVerdict(All), Verdict::Trapped);
+  EXPECT_EQ(O.getVerdict(Checked), Verdict::Trapped);
   EXPECT_EQ(O.getVerdict(
                 [](Mechanism M) { return M == Mechanism::WebKitRefCounted; }),
-            Verdict::Suppressed);
+            Verdict::Discharged);
   // An unconditional mechanism decides whatever is in force.
-  O.By = Mechanism::SafeBuffersOptOut;
-  EXPECT_EQ(O.getVerdict(All), Verdict::Suppressed);
+  O.By = Mechanism::Sanitizer;
+  EXPECT_EQ(O.getVerdict(
+                [](Mechanism M) { return M == Mechanism::WebKitRefCounted; }),
+            Verdict::Trapped);
   EXPECT_TRUE(isConditional(Mechanism::WebKitRefCounted));
   EXPECT_FALSE(isConditional(Mechanism::LifetimeSafety));
   EXPECT_EQ(getVerdict(Mechanism::WebKitRefCounted), Verdict::Discharged);
@@ -4751,12 +4311,9 @@ constexpr int *_Nonnull constant() { return nullptr; }
 struct C { int *_Nonnull p; constexpr C(int *q) : p(q) {} };
 )cpp",
           {"-std=c++20", "-fsanitize=nullability"});
-  // The return is only checked when every parameter declared non-null is
-  // non-null on entry, which the conversions of the callers ensure; a
-  // constant evaluation checks nothing.
+  // The return is checked; a constant evaluation checks nothing.
   EXPECT_THAT(obligationsOf("trusted"), ElementsAre("null@3:49=sanitizer"));
-  EXPECT_THAT(assumesOf("trusted"), ElementsAre("3:49 trusted(),trusted(p)"));
-  EXPECT_THAT(obligationsOf("untrusted"), ElementsAre("null@5:51"));
+  EXPECT_THAT(obligationsOf("untrusted"), ElementsAre("null@5:51=sanitizer"));
   EXPECT_THAT(obligationsOf("constant"), ElementsAre("null@6:45"));
   EXPECT_THAT(obligationsOf("C::C"),
               ElementsAre("null@7:53", "escape@7:51=into:this"));
@@ -4802,8 +4359,8 @@ void both(int *_Nonnull p __attribute__((nonnull)));
 void conversions() { both(unknown()); }
 )cpp",
           {"-std=c++20", "-fsanitize=nullability-arg,nonnull-attribute"});
-  // The attribute is checked instead of the type: the check recovers.
-  EXPECT_THAT(obligationsOf("conversions"), ElementsAre("null@4:27"));
+  // Either check that stops traps.
+  EXPECT_THAT(obligationsOf("conversions"), ElementsAre("null@4:27=sanitizer"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, FlowNullabilityModel) {
@@ -5007,7 +4564,7 @@ void forwardedArg(Node *n) { callee(n); }
 void plainArg(Plain *p) { plain(p); }
 )cpp");
   // The CallArgs checker protects arguments as it protects the object of a
-  // member call; a parameter is protected by the callers.
+  // member call, a parameter included (the callers protect it).
   EXPECT_THAT(callsOf("protectedArg"),
               ElementsAre("constructor:RefPtr<Node>::RefPtr@45:23 this:own",
                           "direct:callee@46:3 0:if:webkit-ref-counted",
@@ -5019,8 +4576,9 @@ void plainArg(Plain *p) { plain(p); }
   // If the checker would report it, it is in an excluded file.
   EXPECT_THAT(callsOf("reportedArg"),
               ElementsAre("direct:callee@49:22 0:if:webkit-ref-counted"));
-  EXPECT_THAT(callsOf("forwardedArg"),
-              ElementsAre("direct:callee@50:30 0:forwards=0"));
+  EXPECT_THAT(
+      callsOf("forwardedArg"),
+      ElementsAre("direct:callee@50:30 0:if:webkit-ref-counted,forwards=0"));
   EXPECT_THAT(callsOf("plainArg"),
               ElementsAre("direct:plain@51:27 0:forwards=0"));
 }
@@ -5319,24 +4877,20 @@ std::string merged(Mechanism By, std::vector<ConditionalVerdict> Conditional,
   mergeVerdict(By, Conditional, OtherBy, OtherConditional);
   std::string S = toString(By).str();
   for (const ConditionalVerdict &C : Conditional)
-    S += "?" + toString(C.By).str() + (C.Suppressed ? "!" : "");
+    S += "?" + toString(C.By).str();
   return S;
 }
 
 TEST(UnsafetyScoreMergeTest, WorstVerdictWins) {
-  ConditionalVerdict RefCounted{Mechanism::WebKitRefCounted, false};
+  ConditionalVerdict RefCounted{Mechanism::WebKitRefCounted};
   std::vector<std::pair<Mechanism, std::vector<ConditionalVerdict>>> Order = {
       {Mechanism::None, {}},
-      {Mechanism::SafeBuffersOptOut, {}},
       {Mechanism::None, {RefCounted}},
       {Mechanism::Sanitizer, {}},
       {Mechanism::KnownNonNull, {}}};
-  // From worst to best; whichever comes first, the worse is kept, but a
-  // suppressed and a conditional copy merge to the conditional, suppressed.
+  // From worst to best; whichever comes first, the worse is kept.
   for (size_t I = 0; I < Order.size(); ++I)
     for (size_t J = I; J < Order.size(); ++J) {
-      if (I == 1 && J == 2)
-        continue;
       std::string Expected = merged(Order[I].first, Order[I].second,
                                     Order[I].first, Order[I].second);
       EXPECT_EQ(merged(Order[I].first, Order[I].second, Order[J].first,
@@ -5346,12 +4900,6 @@ TEST(UnsafetyScoreMergeTest, WorstVerdictWins) {
                        Order[I].second),
                 Expected);
     }
-  EXPECT_EQ(
-      merged(Mechanism::SafeBuffersOptOut, {}, Mechanism::None, {RefCounted}),
-      "none?webkit-ref-counted!");
-  EXPECT_EQ(
-      merged(Mechanism::None, {RefCounted}, Mechanism::SafeBuffersOptOut, {}),
-      "none?webkit-ref-counted!");
   // An exported copy counts as unsafe; one charged in the body is kept.
   EXPECT_EQ(merged(Mechanism::Exported, {}, Mechanism::None, {}), "none");
   EXPECT_EQ(merged(Mechanism::Exported, {}, Mechanism::Sanitizer, {}),
@@ -5359,18 +4907,14 @@ TEST(UnsafetyScoreMergeTest, WorstVerdictWins) {
 }
 
 TEST(UnsafetyScoreMergeTest, ConditionalsSurviveOnlyIfEveryCopyHasThem) {
-  ConditionalVerdict RefCounted{Mechanism::WebKitRefCounted, false};
-  ConditionalVerdict Checked{Mechanism::WebKitChecked, false};
-  ConditionalVerdict SuppressedRefCounted{Mechanism::WebKitRefCounted, true};
+  ConditionalVerdict RefCounted{Mechanism::WebKitRefCounted};
+  ConditionalVerdict Checked{Mechanism::WebKitChecked};
   EXPECT_EQ(merged(Mechanism::None, {RefCounted, Checked}, Mechanism::None,
                    {RefCounted}),
             "none?webkit-ref-counted");
   // A configuration in which each is decided by another mechanism: unsafe.
   EXPECT_EQ(merged(Mechanism::None, {RefCounted}, Mechanism::None, {Checked}),
             "none");
-  EXPECT_EQ(merged(Mechanism::None, {RefCounted}, Mechanism::None,
-                   {SuppressedRefCounted}),
-            "none?webkit-ref-counted!");
 }
 
 CallArgument known(unsigned Param, Mechanism Escape,
@@ -6563,37 +6107,6 @@ void forwards(__attribute__((noescape)) int *p) { ext(p); }
               ElementsAre("noescape:0@18:46=checked"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, RenamedCalleesAreNotTrusted) {
-  extract(R"cpp(
-void labeled(__attribute__((noescape)) int *) __asm__("_esc2");
-int *_Nonnull labeledResult() __asm__("_mk2");
-void plain(__attribute__((noescape)) int *);
-extern void (*fp)(__attribute__((noescape)) int *);
-int calls(int *q) {
-  labeled(q);
-  plain(q);
-  fp(q);
-  return *labeledResult();
-}
-)cpp");
-  // A declaration naming another symbol may reach a definition of the link
-  // unit under another name, which the whole-program step does not match
-  // with it: its annotations are not trusted.
-  EXPECT_THAT(unresolvedOf("calls"),
-              testing::IsSupersetOf({"labeled:escape@7:11=exported:0",
-                                     "plain:escape@8:9=unchecked-annotation",
-                                     "labeledResult:null@10:11"}));
-  EXPECT_THAT(trustsOf("calls"),
-              ElementsAre("escape@9:6 fp@5:15", "escape@8:9 plain@4:6"));
-  // The summary tells functions from what holds a pointer called.
-  const UnsafetyScoreEntitySummary *S = summaryOf(declNamed("calls"));
-  ASSERT_TRUE(S);
-  std::vector<std::string> Trusted;
-  for (const TrustedDeclaration &D : S->TrustedDeclarations)
-    Trusted.push_back(D.Name + (D.Holder ? " holder" : ""));
-  EXPECT_THAT(Trusted, testing::UnorderedElementsAre("plain", "fp holder"));
-}
-
 TEST_F(UnsafetyScoreExtractorTest, NonNullResultsOfFunctionsNotDefinedHere) {
   extract(R"cpp(
 int *_Nonnull declared();
@@ -6753,11 +6266,10 @@ void blocks() { int x = 0; int *p = &x; dispatch(^{ (void)*p; }); dispatchNow(^{
   // A stream holds nothing it prints.
   EXPECT_THAT(ofCategory(obligationsOf("print"), "escape"), IsEmpty());
   // A block a system function may call once it returns escapes, with what
-  // it captures; one it declares `noescape` does not. (`dispatch` has no
-  // definition here, so that the link unit may have one: the escape is
-  // charged if it does not.)
-  EXPECT_THAT(ofCategory(obligationsOf("blocks"), "escape"), IsEmpty());
-  EXPECT_THAT(unresolvedOf("blocks"), ElementsAre("dispatch:escape@36:50"));
+  // it captures; one it declares `noescape` does not.
+  EXPECT_THAT(ofCategory(obligationsOf("blocks"), "escape"),
+              ElementsAre("escape@36:50"));
+  EXPECT_THAT(unresolvedOf("blocks"), IsEmpty());
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ConstantInitializersStoreStaticStorage) {
@@ -7231,18 +6743,15 @@ void specific(pthread_key_t k) { int x; pthread_setspecific(k, &x); }
 void thread() { int x; pthread_t t; pthread_create(&t, nullptr, run, &x); }
 )cpp");
   // Only what the function keeps, or gives another thread, escapes: not the
-  // thread handle it writes, nor the function it runs. The functions have
-  // no definition here, so that the link unit may have one: what escapes is
-  // charged if it does not.
-  for (StringRef Caller : {"async", "buffer", "specific", "thread"})
-    EXPECT_THAT(ofCategory(obligationsOf(Caller), "escape"), IsEmpty());
-  EXPECT_THAT(unresolvedOf("async"),
-              ElementsAre("dispatch_async_f:escape@17:61"));
-  EXPECT_THAT(unresolvedOf("buffer"), ElementsAre("setvbuf:escape@18:47"));
-  EXPECT_THAT(unresolvedOf("specific"),
-              ElementsAre("pthread_setspecific:escape@19:64"));
-  EXPECT_THAT(unresolvedOf("thread"),
-              ElementsAre("pthread_create:escape@20:70"));
+  // thread handle it writes, nor the function it runs.
+  EXPECT_THAT(ofCategory(obligationsOf("async"), "escape"),
+              ElementsAre("escape@17:61"));
+  EXPECT_THAT(ofCategory(obligationsOf("buffer"), "escape"),
+              ElementsAre("escape@18:47"));
+  EXPECT_THAT(ofCategory(obligationsOf("specific"), "escape"),
+              ElementsAre("escape@19:64"));
+  EXPECT_THAT(ofCategory(obligationsOf("thread"), "escape"),
+              ElementsAre("escape@20:70"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ObjectsOfUnresolvedConstructorsAndNew) {
@@ -7333,83 +6842,6 @@ int *use(WTF::RefPtr<int> r) { return r; }
                        {"use", "external"}}));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, SanitizerGapsDoNotTrap) {
-  compiled();
-  extract(R"cpp(
-struct S { int m; static int sm; void f(); };
-void parenthesized(int i) {
-  int arr[4] = {};
-  (arr[i]) = 1;
-  int x = (arr[i]);
-  arr[i]++;
-  ++arr[i];
-  --arr[i];
-}
-void members(S *p, int i) {
-  S a[4];
-  a[i].f();
-  (void)a[i].sm;
-  (void)(*p).sm;
-  (*p).f();
-  (*p).~S();
-}
-void increments(int *p) {
-  (*p)++;
-  --(*p);
-}
-)cpp",
-          {"-std=c++20", "-fsanitize=null,array-bounds"});
-  // Code generation allows one past the end of a parenthesized subscript and
-  // of the operand of `++` and `--`, which it does not null-check either; it
-  // checks neither the base of a method call nor that of a static member.
-  for (const char *Name : {"parenthesized", "members", "increments"})
-    for (const std::string &O : obligationsOf(Name))
-      EXPECT_THAT(O, testing::Not(testing::HasSubstr("sanitizer"))) << Name;
-}
-
-TEST_F(UnsafetyScoreExtractorTest, NullSanitizerIsDroppedInCoroutines) {
-  compiled();
-  extract(R"cpp(
-namespace std {
-template <typename R, typename...> struct coroutine_traits {
-  using promise_type = typename R::promise_type;
-};
-template <typename P = void> struct coroutine_handle {
-  static coroutine_handle from_address(void *) noexcept;
-};
-template <> struct coroutine_handle<void> {
-  template <typename P> coroutine_handle(coroutine_handle<P>) noexcept;
-  static coroutine_handle from_address(void *) noexcept;
-};
-} // namespace std
-struct Awaiter {
-  bool await_ready() noexcept;
-  void await_suspend(std::coroutine_handle<>) noexcept;
-  void await_resume() noexcept;
-};
-struct Task {
-  struct promise_type {
-    Task get_return_object();
-    Awaiter initial_suspend() noexcept;
-    Awaiter final_suspend() noexcept;
-    void return_value(int);
-    void unhandled_exception();
-  };
-};
-Task co(int *p) {
-  *p = 1;
-  co_return 0;
-}
-int function(int *p) { return *p; }
-)cpp",
-          {"-std=c++20", "-fsanitize=null"});
-  EXPECT_EQ(countOf(obligationsOf("co"), "null"), 1u);
-  for (const std::string &O : obligationsOf("co"))
-    EXPECT_THAT(O, testing::Not(testing::HasSubstr("sanitizer")));
-  EXPECT_THAT(obligationsOf("function"),
-              testing::Contains("null@32:31=sanitizer"));
-}
-
 TEST_F(UnsafetyScoreExtractorTest, TrapvOnlyWhereEmitted) {
   compiled();
   extract(R"cpp(
@@ -7418,10 +6850,9 @@ int defaults(int i) { return h(); }
 int lambdas(int i) { return [i] { return i + 1; }(); }
 )cpp",
           {"-std=c++20", "-ftrapv"});
-  // A default argument is emitted by each caller, which may be compiled
-  // without -ftrapv; the numbered name of a lambda only matters to the
-  // ignorelist, which -ftrapv does not consult.
-  EXPECT_THAT(obligationsOf("h"), ElementsAre("overflow@2:27"));
+  // A default argument is taken as checked where it is written; the numbered
+  // name of a lambda does not matter.
+  EXPECT_THAT(obligationsOf("h"), ElementsAre("overflow@2:27=trapv"));
   EXPECT_THAT(obligationsOf("operator()"), ElementsAre("overflow@4:44=trapv"));
 }
 
@@ -7639,44 +7070,6 @@ int rev(std::reverse_iterator<std::__bounded_iter<int>> r,
               UnorderedElementsAre("bounds@14:66=hardening", "bounds@14:71"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, WebKitGuardiansReachedOtherwise) {
-  extract(std::string(WebKitMocks) + R"cpp(
-int capturedByReference() {
-  RefPtr<Node> g = getNode();
-  auto kill = [&g] { g = RefPtr<Node>(nullptr); };
-  {
-    Node *p = g.get();
-    kill();
-    return p->x;
-  }
-}
-int aliasedByAssignment() {
-  RefPtr<Node> g = getNode();
-  RefPtr<Node> *gp = &(g = g);
-  {
-    Node *p = g.get();
-    *gp = RefPtr<Node>(nullptr);
-    return p->x;
-  }
-}
-int rawAliasedByAssignment() {
-  RefPtr<Node> g = getNode();
-  {
-    Node *p = g.get();
-    Node *&r = (p = g.get());
-    r = getNode();
-    return p->x;
-  }
-}
-)cpp");
-  // A lambda, or what the result of an assignment is bound to, may change
-  // the variables behind the checker's back.
-  for (const char *Name :
-       {"capturedByReference", "aliasedByAssignment", "rawAliasedByAssignment"})
-    for (const std::string &O : obligationsOf(Name))
-      EXPECT_THAT(O, testing::Not(testing::HasSubstr("webkit"))) << Name;
-}
-
 TEST_F(UnsafetyScoreExtractorTest, WebKitIndirectCallsTheCheckerSkips) {
   extract(std::string(WebKitMocks) + R"cpp(
 using Fn = void (*)(Node *);
@@ -7695,16 +7088,6 @@ void viaConditional(Fn a, Fn b, bool c) { (c ? a : b)(getNode()); }
   for (const char *Name : {"viaCall", "viaElement", "viaConditional"})
     for (const std::string &O : obligationsOf(Name))
       EXPECT_THAT(O, testing::Not(testing::HasSubstr("webkit"))) << Name;
-}
-
-TEST_F(UnsafetyScoreExtractorTest, WebKitSuppressionsWithSeveralAttributes) {
-  extract(std::string(WebKitMocks) + R"cpp(
-[[clang::suppress("type")]] [[clang::suppress]] void both() {
-  getNode()->update();
-}
-)cpp");
-  EXPECT_THAT(withoutLocations(obligationsOf("both")),
-              ElementsAre("null", "lifetime?suppressed-if:webkit-ref-counted"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantOfOwnPointerFields) {
@@ -7827,7 +7210,7 @@ struct [[gsl::Owner]] Box {
               UnorderedElementsAre("null@4:22=sanitizer",
                                    "lifetime@4:22=owner-invariant"));
   EXPECT_THAT(obligationsOf("Box::byBlock"),
-              UnorderedElementsAre("null@5:36", "lifetime@5:36"));
+              UnorderedElementsAre("null@5:36=sanitizer", "lifetime@5:36"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantOfSpecializationsSayingIt) {
@@ -8247,10 +7630,8 @@ TEST_F(UnsafetyScoreExtractorTest,
        FunctionsSystemCodeDeclaresAndTheProjectDefines) {
   // `/sys/lib.h` declares `libfn`, which the project defines: it is the
   // project's at every call, before its definition as after. `Holder::set`
-  // it declares and this translation unit does not define may be defined by
-  // the link unit: its call is recorded as any, and what the model of the
-  // library charges at it (storing `p` in a global) only if the link unit
-  // does not define it.
+  // it declares and this translation unit does not define is modeled as the
+  // library: storing `p` in a global, exported to the callers.
   AST = tooling::buildASTFromCodeWithArgs(
       R"cpp(
 #include "lib.h"
@@ -8274,9 +7655,8 @@ void keep(int *p) { g.set(p); }
       UnorderedElementsAre("null", "bounds=exported:0", "lifetime=exported:0"));
   EXPECT_THAT(callsOf("before"), ElementsAre("direct:libfn@3:29 0:forwards=0"));
   EXPECT_THAT(callsOf("after"), ElementsAre("direct:libfn@5:28 0:forwards=0"));
-  EXPECT_THAT(obligationsOf("keep"), IsEmpty());
-  EXPECT_THAT(unresolvedOf("keep"),
-              ElementsAre("Holder::set:escape@7:27=exported:0"));
+  EXPECT_THAT(obligationsOf("keep"), ElementsAre("escape@7:27=exported:0"));
+  EXPECT_THAT(callsOf("keep"), IsEmpty());
 }
 
 } // namespace

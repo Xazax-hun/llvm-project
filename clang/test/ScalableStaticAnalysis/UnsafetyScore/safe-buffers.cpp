@@ -1,8 +1,6 @@
 // The C++ Safe Buffers model charges the operations it considers unsafe that
-// are not charged otherwise, such as calls to unsafe libc functions. Where
-// -Wunsafe-buffer-usage is enabled, an opt-out region suppresses its warnings;
-// the Bounds obligations they would be about are marked as suppressed, and
-// still count as unsafe.
+// are not charged otherwise, such as calls to unsafe libc functions. An
+// opt-out region suppresses the warnings, but changes nothing in the score.
 
 // RUN: rm -rf %t
 // RUN: mkdir -p %t
@@ -11,14 +9,16 @@
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=cu \
 // RUN:   --ssaf-tu-summary-file=%t/warned.json
 // RUN: clang-ssaf-format --encoding --pretty %t/warned.json -o %t/warned.pretty.json
-// RUN: FileCheck %s --check-prefixes=CHECK,WARNED --input-file=%t/warned.pretty.json
-// Without the warning, nothing is suppressed.
+// RUN: FileCheck %s --input-file=%t/warned.pretty.json
 // RUN: %clang_cc1 -fsyntax-only -std=c++20 %s \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=cu \
 // RUN:   --ssaf-tu-summary-file=%t/plain.json
 // RUN: clang-ssaf-format --encoding --pretty %t/plain.json -o %t/plain.pretty.json
-// RUN: FileCheck %s --check-prefixes=CHECK --input-file=%t/plain.pretty.json
-// RUN: not grep '"by": "safe-buffers-opt-out"' %t/plain.pretty.json
+// Without the warning, the summary is the same: whether the warning is
+// enabled, and whether it is suppressed, does not change what is charged; the
+// obligations in the opt-out region stay unsafe.
+// RUN: diff %t/warned.pretty.json %t/plain.pretty.json
+
 void *memcpy(void *, const void *, unsigned long);
 #define COPY(d, s) memcpy(d, s, 1)
 #pragma clang unsafe_buffer_usage begin
@@ -40,17 +40,14 @@ void f(char *d, const char *s, int i) {
 // which is declared here, not in a system header, and defined nowhere: what
 // it may do with its arguments is recorded for the whole-program step).
 // CHECK:       "obligations": [
-// WARNED:      "by": "safe-buffers-opt-out",
 // CHECK:       "category": "bounds",
 // CHECK-NEXT:  "column": 3,
 // CHECK-NEXT:  "line": 30
 // CHECK:       "category": "null",
 // CHECK:       "category": "lifetime",
-// WARNED:      "by": "safe-buffers-opt-out",
 // CHECK:       "category": "bounds",
 // CHECK-NEXT:  "column": 6,
 // CHECK-NEXT:  "line": 31
-// WARNED:      "by": "safe-buffers-opt-out",
 // CHECK:       "category": "bounds",
 // CHECK-NEXT:  "column": 3,
 // CHECK-NEXT:  "expansion": "{{[0-9a-f]+}}",

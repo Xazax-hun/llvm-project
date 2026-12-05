@@ -27,7 +27,6 @@ class FunctionDecl;
 namespace ssaf {
 struct CallArgument;
 struct Obligation;
-class SystemRoots;
 
 /// A dereference with a Lifetime obligation.
 struct Dereference {
@@ -35,10 +34,7 @@ struct Dereference {
   const Expr *Site;
   /// The pointer it dereferences.
   const Expr *Pointer;
-  /// The full-expression containing it.
-  const Expr *FullExpression;
-  /// The member call it is the object of, as in `p->f()` or `(*p).f()`; for
-  /// an argument, the call or construction it is passed to.
+  /// The member call it is the object of, as in `p->f()` or `(*p).f()`.
   const Expr *Call;
 };
 
@@ -50,60 +46,29 @@ struct Dereference {
 ///
 /// Whether the checkers run is not known when compiling: WebKit runs them in a
 /// separate build, and lists the files with known violations in expectations
-/// files. So the mechanism is conditional, and every location a verdict
-/// relies on (the dereference, the call the checker would report, the
-/// declarations, values and guardians of the local variables it goes through)
+/// files. So the mechanism is conditional, and what the checker would report
 /// must be in the file of the obligation: then a report excluding the files
 /// listed in the expectations needs nothing but the file of the obligation.
+/// The score is an estimate: what the checkers accept is trusted to keep the
+/// object alive, and what they miss is theirs to fix.
 ///
 /// A dereference whose pointer the family considers unsafe to hold raw (not
 /// `p[i]`, which reaches another object than the one `p` points to) is decided
 /// by the family when either:
 ///  - it is the object of a member call `p->f()` or `(*p).f()` that
-///    RawPtrRefCallArgsChecker checks, and the checker would report it; or
+///    RawPtrRefCallArgsChecker checks (it would report it otherwise); or
 ///  - every origin of the pointer, traced as RawPtrRefCallArgsChecker traces
-///    an argument, is one it accepts and that keeps the object alive while it
-///    is used, which the checkers alone do not show:
-///     - a temporary smart pointer, which lives until the end of the
-///       full-expression;
-///     - an immortal object, or a const global smart pointer;
-///     - a null pointer;
-///     - a smart pointer local variable of the function, which nothing may
-///       reach but its name (no reference is bound to it, its address is not
-///       taken, no lambda or block captures it by reference), when nothing
-///       but trivial code (in the sense of TrivialFunctionAnalysis) may run
-///       between taking the raw pointer and the dereference: the arguments of
-///       the call, and the other operands of the full-expression, are
-///       trivial. The callee, given the object, cannot reach the variable;
-///     - another smart pointer whose storage is valid as far as other
-///       obligations show (a member through `this` or a dereference, an
-///       element, a global), when the whole full-expression is trivial and
-///       the dereference is not the object of a call: otherwise the callee
-///       may reset it, which the checkers do not report for `m.get()->f()`;
-///     - a raw pointer local variable of the function that is only loaded and
-///       plainly assigned, whose initializer and every assigned value are
-///       traced as RawPtrRefLocalVarsChecker traces them, and are null, an
-///       immortal object, or a smart pointer local variable that is the
-///       variable's guardian: declared in an enclosing scope, unmutated in
-///       the variable's scope, and reachable by its name only.
-///   Parameters and `this` are not origins it decides: they are protected by
-///   the callers, where the arguments are checked.
+///    an argument, is one it accepts.
 ///
 /// An argument of a call that RawPtrRefCallArgsChecker checks, for a
 /// parameter the family considers unsafe to hold raw, is decided by the family
-/// for the Lifetime obligations the callee exports for the parameter when the
-/// checker would report it, or every origin of the argument is one it
-/// accepts and that keeps the object alive during the call, as for the
-/// object of a member call above. The locations it relies on must then be in
-/// the file of the call, not of the obligations: it is the file the checker
-/// would report.
-///
-/// The obligation is recorded as suppressed instead if `[[clang::suppress]]`
-/// (WebKit's SUPPRESS_* macros) covers the dereference or another location
-/// the verdict relies on, outside system code (\p Roots).
+/// for the Lifetime obligations the callee exports for the parameter: the
+/// checker would report it otherwise. The argument must then be in the file
+/// of the call, not of the obligations: it is the file the checker would
+/// report.
 class SaferCppModel {
 public:
-  SaferCppModel(ASTContext &Ctx, const SystemRoots &Roots);
+  explicit SaferCppModel(ASTContext &Ctx);
   ~SaferCppModel();
 
   /// Records in \p O, the Lifetime obligation of \p D in the body of \p FD,
@@ -112,11 +77,9 @@ public:
 
   /// Records in \p A what each WebKit family would decide about the argument
   /// \p Arg, for a parameter of type \p ParamType, of the call or
-  /// construction \p Call in the full-expression \p FullExpression in the
-  /// body of \p FD.
+  /// construction \p Call in the body of \p FD.
   void decideArgument(const FunctionDecl &FD, const Expr *Call, const Expr *Arg,
-                      QualType ParamType, const Expr *FullExpression,
-                      CallArgument &A);
+                      QualType ParamType, CallArgument &A);
 
 private:
   class Impl;

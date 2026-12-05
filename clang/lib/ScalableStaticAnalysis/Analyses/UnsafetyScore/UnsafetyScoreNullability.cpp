@@ -113,34 +113,6 @@ bool NullabilityModel::isNonNullPointer(QualType T) {
          T->getNullability() == NullabilityKind::NonNull;
 }
 
-bool NullabilityModel::nonNullByInstantiation(const Expr *E) const {
-  if (const auto *ME = dyn_cast<MemberExpr>(E)) {
-    const auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl());
-    if (!F || !Roots.isSystem(F))
-      return false;
-    const auto *RD = dyn_cast<CXXRecordDecl>(F->getParent());
-    const CXXRecordDecl *Pattern =
-        RD ? RD->getTemplateInstantiationPattern() : nullptr;
-    if (!Pattern)
-      return false;
-    for (const FieldDecl *PF : Pattern->fields())
-      if (PF->getFieldIndex() == F->getFieldIndex())
-        return !isNonNullPointer(PF->getType());
-    return true;
-  }
-  const auto *Call = dyn_cast<CallExpr>(E);
-  const FunctionDecl *FD = Call ? Call->getDirectCallee() : nullptr;
-  if (!FD || !Roots.isSystem(FD))
-    return false;
-  const FunctionDecl *Pattern = FD->getTemplateInstantiationPattern();
-  if (!Pattern)
-    return false;
-  QualType Result = Pattern->getReturnType();
-  if (const auto *Ref = Result->getAs<ReferenceType>())
-    Result = Ref->getPointeeType();
-  return !isNonNullPointer(Result) && !Pattern->hasAttr<ReturnsNonNullAttr>();
-}
-
 bool NullabilityModel::isDeclaredNonNull(const Expr *E, Assumptions *Assumes) {
   Assumptions Local;
   Assumptions &Out = Assumes ? *Assumes : Local;
@@ -210,11 +182,10 @@ bool NullabilityModel::isDeclaredNonNull(const Expr *E, Assumptions *Assumes) {
     }
     if (const auto *ME = dyn_cast<MemberExpr>(E)) {
       const auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl());
-      return F && isNonNullPointer(E->getType()) &&
-             !nonNullByInstantiation(E) && assume(F, Out);
+      return F && isNonNullPointer(E->getType()) && assume(F, Out);
     }
     if (const auto *Call = dyn_cast<CallExpr>(E)) {
-      if (!E->getType()->isObjectPointerType() || nonNullByInstantiation(E))
+      if (!E->getType()->isObjectPointerType())
         return false;
       const FunctionDecl *FD = Call->getDirectCallee();
       if (!isNonNullPointer(E->getType()) &&
@@ -293,7 +264,7 @@ bool NullabilityModel::assumeRoots(const Expr *E, Assumptions &Assumes) const {
     }
     if (const auto *Call = dyn_cast<CallExpr>(E)) {
       if (const FunctionDecl *FD = Call->getDirectCallee())
-        return !nonNullByInstantiation(Call) && assume(FD, Assumes);
+        return assume(FD, Assumes);
       E = Call->getCallee();
       continue;
     }
@@ -313,8 +284,7 @@ bool NullabilityModel::assumeRoots(const Expr *E, Assumptions &Assumes) const {
     }
     if (const auto *ME = dyn_cast<MemberExpr>(E)) {
       const ValueDecl *D = ME->getMemberDecl();
-      return isa<VarDecl, FunctionDecl, FieldDecl>(D) &&
-             !nonNullByInstantiation(ME) && assume(D, Assumes);
+      return isa<VarDecl, FunctionDecl, FieldDecl>(D) && assume(D, Assumes);
     }
     // What is read through a pointer a cast makes, or that points to a new
     // object, is charged where the pointer is made; anything else (an

@@ -77,14 +77,8 @@
 // translation units trusted (UnsafetyScoreResult::SystemRoots), with their
 // kinds and how many translation units trusted each set: it warns if they
 // are not the same in every translation unit (code one trusts, another
-// scores), and about roots that do not look like what their kind says (a
-// sysroot with neither SDKSettings.json nor usr/include, builtin headers
-// without stddef.h), which may trust the project's own code. Roots are
-// compared with a baseline by what they are, not where: a sysroot by the
-// canonical name and version of its SDK when it has an SDKSettings.json,
-// the compiler's own directories by its version, a given root by its path
-// relative to the root of the configuration, others by their path. A delta
-// against a baseline with other roots attributes the rest to the
+// scores). Roots are compared with a baseline by their kinds and paths. A
+// delta against a baseline with other roots attributes the rest to the
 // "environment" rather than to the code.
 //
 // How a charge is scored, for each part of it (one category, one verdict):
@@ -96,7 +90,7 @@
 //     mechanisms in force for the file of the charge (a family is in force
 //     where it is configured and the file is neither one of its excluded
 //     files nor listed by one of its expectations files).
-//  4. An unsafe or suppressed part is "allowlisted" by the first entry that
+//  4. An unsafe part is "allowlisted" by the first entry that
 //     lists its category and matches
 //      - every owner of the charge (its code is in trusted functions), or
 //      - for a call or a fallback, its callee: the part the callee exports
@@ -105,7 +99,7 @@
 //        (ChargedObligation::Through; never if there are too many to list).
 //        Trusting a callee does not trust an untrusted function it
 //        forwards its parameter to.
-//  5. An unsafe or suppressed part costs the weight of its category per
+//  5. An unsafe part costs the weight of its category per
 //     obligation; discharged, trapped, allowlisted and not counted parts cost
 //     nothing (their weight is reported as credit). An indirect call costs
 //     its `base` weight; what its callee may do with its arguments is
@@ -452,15 +446,11 @@ struct ScoreSection {
   uint64_t Penalty = 0;
   /// Every obligation, whatever its verdict (not the indirect calls).
   uint64_t Obligations = 0;
-  /// The obligations that cost: unsafe or suppressed.
+  /// The obligations that cost: unsafe.
   uint64_t Unsafe = 0;
-  uint64_t Suppressed = 0;
-  /// Category -> outcome ("unsafe", "suppressed:<mechanism>",
-  /// "discharged:<mechanism>", "trapped:<mechanism>", "allowlisted",
-  /// "not-counted").
+  /// Category -> outcome ("unsafe", "discharged:<mechanism>",
+  /// "trapped:<mechanism>", "allowlisted", "not-counted").
   std::map<std::string, std::map<std::string, ScoreCell>> Matrix;
-  /// Suppressing mechanism -> what it suppresses.
-  std::map<std::string, ScoreTally> Suppressions;
   /// Conditional family -> what would no longer cost if it were in force
   /// where it is not.
   std::map<std::string, ScoreTally> Counterfactuals;
@@ -567,9 +557,9 @@ struct UnsafetyScoreReport {
     /// The version of the analysis of the baseline, if it is not
     /// UnsafetyScoreAnalysisVersion.
     std::optional<unsigned> BaselineAnalysisVersion;
-    /// Whether the baseline records other system roots (by what they are,
-    /// SystemRoot::Identity): other code may have been trusted as system
-    /// code rather than scored, or another library trusted.
+    /// Whether the baseline records other system roots (kinds and paths):
+    /// other code may have been trusted as system code rather than scored,
+    /// or another library trusted.
     bool SystemRootsChanged = false;
     /// Whether the attribution is exact: the current result was also
     /// scored under the configuration of the baseline.
@@ -605,9 +595,7 @@ struct UnsafetyScoreReport {
   /// them (TranslationUnitMarkerUSR).
   unsigned TranslationUnits = 0;
   /// UnsafetyScoreResult::SystemRoots: what the translation units trusted
-  /// as system code. More than one set is warned about. Every root has an
-  /// identity: one it has none (SystemRoot::Identity) has its path, relative
-  /// to the root of the configuration for a given root.
+  /// as system code. More than one set is warned about.
   std::vector<SystemRootSet> SystemRoots;
 
   ScoreSection Total;

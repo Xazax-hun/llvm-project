@@ -945,15 +945,6 @@ public:
   /// extractor means this.
   bool isSystem(const Decl *D) const { return Roots.isSystem(D); }
 
-  /// \returns whether \p FD, a function of system code, may be a function
-  /// of the project nonetheless: the translation unit has no definition of
-  /// it (SystemRoots::isDeclaredOnly), and it is not a builtin, implicit or
-  /// internal, which only the library or this translation unit may define.
-  bool mayBeDefinedElsewhere(const FunctionDecl &FD) const {
-    return !FD.isImplicit() && !FD.getBuiltinID() && FD.isExternallyVisible() &&
-           Roots.isDeclaredOnly(&FD);
-  }
-
 private:
   struct Edges {
     llvm::SmallVector<const FunctionDecl *, 4> User;
@@ -1223,7 +1214,6 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
     size_t Index = 0;
     /// The call or construction.
     const Expr *Call = nullptr;
-    const Expr *FullExpression = nullptr;
     /// Whether it is in a default argument or block.
     bool EmittedElsewhere = false;
     llvm::SmallVector<PendingArgument, 4> Args;
@@ -1285,7 +1275,6 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
     const Expr *Call;
     const Expr *Arg;
     QualType ParamType;
-    const Expr *FullExpression;
     bool EmittedElsewhere;
     size_t Index;
   };
@@ -1392,7 +1381,6 @@ public:
     ReturnedValues.clear();
     LocalAssignments.clear();
     UnionWrites.clear();
-    FullExpressionOf.clear();
     CallOn.clear();
     PendingCalls.clear();
     ThisConstructions.clear();
@@ -1561,8 +1549,7 @@ public:
         O.By = Mechanism::LifetimeSafety;
       } else if (!A.EmittedElsewhere) {
         CallArgument Known{0};
-        SaferCpp.decideArgument(*FD, A.Call, A.Arg, A.ParamType,
-                                A.FullExpression, Known);
+        SaferCpp.decideArgument(*FD, A.Call, A.Arg, A.ParamType, Known);
         O.Conditional = std::move(Known.Conditional);
       }
     }
@@ -1571,10 +1558,8 @@ public:
     // else decides.
     for (auto [Site, Pointer, Index] : LifetimeObligations)
       if (Out.Obligations[Index].By == Mechanism::None)
-        SaferCpp.decide(
-            *FD,
-            {Site, Pointer, FullExpressionOf.lookup(Site), CallOn.lookup(Site)},
-            Out.Obligations[Index]);
+        SaferCpp.decide(*FD, {Site, Pointer, CallOn.lookup(Site)},
+                        Out.Obligations[Index]);
 
     // What proves an obligation is preferred to trusting an annotation.
     for (size_t I = FirstObligation; I < Out.Obligations.size(); ++I)
@@ -1584,21 +1569,6 @@ public:
     exportObligations(*FD, Origins, FirstObligation);
     finishCalls(FD, &Proven, Origins);
     addAnnotations(*FD);
-  }
-
-  // Tracks the full-expression being traversed: an expression whose parent
-  // is not an expression.
-  bool TraverseStmt(const Stmt *S) override {
-    if (!S)
-      return true;
-    const Expr *Saved = FullExpression;
-    if (!isa<Expr>(S))
-      FullExpression = nullptr;
-    else if (!FullExpression)
-      FullExpression = cast<Expr>(S);
-    bool Result = ConstDynamicRecursiveASTVisitor::TraverseStmt(S);
-    FullExpression = Saved;
-    return Result;
   }
 
   bool TraverseDecl(const Decl *D) override {
@@ -1794,24 +1764,10 @@ public:
     const Expr *Sub = UO->getSubExpr();
     SourceLocation Loc = UO->getOperatorLoc();
     switch (UO->getOpcode()) {
-    case UO_AddrOf: {
-      // In C, `&*p` and `&p[i]` do not access the object.
-      const Expr *Operand = Sub->IgnoreParens();
-      if (!Ctx.getLangOpts().CPlusPlus &&
-          (isa<ArraySubscriptExpr>(Operand) ||
-           (isa<UnaryOperator>(Operand) &&
-            cast<UnaryOperator>(Operand)->getOpcode() == UO_Deref)))
-        NotAccessed.insert(Operand);
-      break;
-    }
     case UO_Deref:
-      // The null sanitizer checks `*p` where it is loaded or stored.
       if (Sub->getType()->isObjectPointerType() && !isArray(Sub) &&
           !isThis(Sub))
-        addDereference(UO, Sub, Loc,
-                       LoadedOrStored.contains(UO) &&
-                           isCheckedAccess(UO->getType()) &&
-                           trappedBy(SanitizerKind::Null, Loc));
+        addDereference(UO, Sub, Loc, trappedBy(SanitizerKind::Null, Loc));
       break;
     case UO_PreInc:
     case UO_PreDec:
@@ -1819,7 +1775,7 @@ public:
     case UO_PostDec: {
       QualType T = Sub->getType();
       if (T->isObjectPointerType()) {
-        addBounds(UO, Loc, Mechanism::None, Sub);
+        addBounds(Loc, Mechanism::None, Sub);
         break;
       }
       // An operand narrower than int is incremented after promotion and
@@ -1849,8 +1805,6 @@ public:
     // The type the operation is computed in, after promotions and the usual
     // arithmetic conversions.
     QualType Computation = BO->getType();
-    if (BO->isAssignmentOp())
-      noteAccess(LHS);
     if (BO->getOpcode() == BO_Assign) {
       noteUnionWrite(LHS);
       noteLocalAssignment(LHS, RHS);
@@ -1883,7 +1837,7 @@ public:
     case BO_SubAssign:
       if (LHS->getType()->isObjectPointerType() ||
           RHS->getType()->isObjectPointerType())
-        addBounds(BO, Loc, arithmeticStaysInArray(BO), offsetPointer(BO));
+        addBounds(Loc, arithmeticStaysInArray(BO), offsetPointer(BO));
       else if (IsSigned &&
                std::max(signedWidth(LHS), signedWidth(RHS)) >= Width)
         addOverflow(Loc, Computation, BO);
@@ -1967,18 +1921,14 @@ public:
       return true;
     SourceLocation Loc = E->getRBracketLoc();
     Mechanism Bounds = indexesWithinArray(Base, E->getIdx(), /*Negate=*/false);
-    // The bounds sanitizer checks indexing into an array of known size where
-    // the element is loaded or stored (elsewhere it allows one past the
-    // end), but not into one that may be a flexible array member. Code
-    // generation only sees that the element is accessed when the subscript
-    // is not parenthesized; nor does it for the operand of `++` and `--`.
+    // The bounds sanitizer checks indexing into an array of known size, but
+    // not into one that may be a flexible array member.
     if (Bounds == Mechanism::None && arrayTypeOf(Base) &&
-        AccessedDirectly.contains(E) &&
         !Base->IgnoreParenImpCasts()->isFlexibleArrayMemberLike(
             Ctx, Ctx.getLangOpts().getStrictFlexArraysLevel()) &&
         trappedBy(SanitizerKind::ArrayBounds, Loc))
       Bounds = Mechanism::Sanitizer;
-    addBounds(E, Loc, Bounds, Base);
+    addBounds(Loc, Bounds, Base);
     // The null sanitizer checks the address of the element, which is not null
     // when a null pointer is indexed by anything but zero.
     if (!isArray(Base))
@@ -1996,22 +1946,13 @@ public:
     addUnionRead(E);
     if (!IsField)
       noteView(Member);
-    if (!E->isArrow()) {
-      // Code generation checks the base of a field access, but not that of
-      // a static member, nor the object of a method call.
-      if (IsField)
-        noteAccess(Base);
+    if (!E->isArrow())
       return true;
-    }
     if ((IsField || (Method && Method->isInstance())) &&
         Base->getType()->isObjectPointerType() && !isArray(Base) &&
         !isThis(Base) && !isChargedOverloadedArrow(Base)) {
-      // The null sanitizer checks the base of a field access.
       SourceLocation Loc = E->getOperatorLoc();
-      addDereference(E, Base, Loc,
-                     IsField &&
-                         isCheckedAccess(Base->getType()->getPointeeType()) &&
-                         trappedBy(SanitizerKind::Null, Loc));
+      addDereference(E, Base, Loc, trappedBy(SanitizerKind::Null, Loc));
     }
     return true;
   }
@@ -2042,15 +1983,7 @@ public:
     const auto *Op = dyn_cast<CXXOperatorCallExpr>(Call);
     SourceLocation Loc = Op ? Op->getOperatorLoc() : Call->getExprLoc();
     addArgumentConversions(Call);
-    // What the model of the library charges at the call of a system function
-    // the link unit may define is only charged if it does not (addCall).
     const FunctionDecl *Direct = Call->getDirectCallee();
-    bool Library = Direct && !Call->getBuiltinCallee() &&
-                   System.isSystem(Direct) &&
-                   System.mayBeDefinedElsewhere(*Direct);
-    size_t LibraryBegin = Out.Obligations.size();
-    bool SavedInUnresolved = InUnresolved;
-    InUnresolved |= Library;
     addCallEscapes(Call);
     // A trivial assignment of a union member of class type makes it the
     // active member, as a built-in assignment does; so does constructing an
@@ -2072,9 +2005,6 @@ public:
     if (Direct && System.isSystem(Direct))
       if (const Expr *View = getAccessedView(Call))
         addViewAccess(Call, View, Loc);
-    InUnresolved = SavedInUnresolved;
-    std::pair<size_t, size_t> LibraryCharges{
-        LibraryBegin, Library ? Out.Obligations.size() : LibraryBegin};
     std::optional<unsigned> Contract;
     if (!AddedBounds && addSafeBuffersObligation(Call, Loc))
       Contract = contractOf(Call->getDirectCallee());
@@ -2089,7 +2019,7 @@ public:
                                                    ->IgnoreParens()
                                                    ->IgnoreImplicit()))
         CalledAtOnce.insert(L);
-    addCall(Call, Loc, Contract, LibraryCharges);
+    addCall(Call, Loc, Contract);
     return true;
   }
 
@@ -2113,23 +2043,13 @@ public:
       for (const Expr *Arg : Construct->arguments())
         addEscapes(Arg, QualType(), Arg->getExprLoc());
     addDefaultConstruction(Construct);
-    // As for a call (VisitCallExpr).
-    const CXXConstructorDecl *Ctor = getConstructorCalled(Construct);
-    bool Library =
-        Ctor && System.isSystem(Ctor) && System.mayBeDefinedElsewhere(*Ctor);
-    size_t LibraryBegin = Out.Obligations.size();
-    bool SavedInUnresolved = InUnresolved;
-    InUnresolved |= Library;
     bool AddedBounds =
         addLibraryPrecondition(Construct, Construct->getExprLoc());
-    InUnresolved = SavedInUnresolved;
-    std::pair<size_t, size_t> LibraryCharges{
-        LibraryBegin, Library ? Out.Obligations.size() : LibraryBegin};
     std::optional<unsigned> Contract;
     if (!AddedBounds &&
         addSafeBuffersObligation(Construct, Construct->getExprLoc()))
       Contract = contractOf(Construct->getConstructor());
-    addConstruction(Construct, Contract, LibraryCharges);
+    addConstruction(Construct, Contract);
     return true;
   }
 
@@ -2142,8 +2062,6 @@ public:
   }
 
   bool VisitCastExpr(const CastExpr *CE) override {
-    if (CE->getCastKind() == CK_LValueToRValue)
-      noteAccess(CE->getSubExpr());
     if (CE->getCastKind() == CK_FloatingToIntegral)
       addConversion(CE->getExprLoc());
     // In C, a `void *` converts to any object pointer implicitly, as
@@ -2262,11 +2180,8 @@ public:
     ReturnedValues.push_back(Value);
     if (const auto *FD = dyn_cast<FunctionDecl>(ReturnContext)) {
       SourceLocation Loc = Value->getExprLoc();
-      if (Nullability.requiresNonNullReturn(*FD)) {
-        std::vector<EntityId> TrapAssumes;
-        bool Trapped = returnTraps(*FD, Loc, TrapAssumes);
-        addNullConversion(Value, Loc, Trapped, TrapAssumes);
-      }
+      if (Nullability.requiresNonNullReturn(*FD))
+        addNullConversion(Value, Loc, returnTraps(*FD, Loc));
       addAliasMismatch(Value, FD->getReturnType(), Loc);
       return true;
     }
@@ -2302,13 +2217,6 @@ public:
   }
 
 private:
-  /// Notes that the glvalue \p E is loaded or stored, which code generation
-  /// checks.
-  void noteAccess(const Expr *E) {
-    LoadedOrStored.insert(E->IgnoreParens());
-    AccessedDirectly.insert(E);
-  }
-
   void addCast(const CastExpr *CE) {
     const auto *Explicit = dyn_cast<ExplicitCastExpr>(CE);
     addCast(Explicit ? Explicit->getSubExprAsWritten() : CE->getSubExpr(),
@@ -2360,24 +2268,19 @@ private:
   /// translation units see). \p Trapped is whether a sanitizer stops the
   /// program if it is null, provided the declarations \p TrapAssumes are
   /// non-null everywhere.
-  void addNullConversion(const Expr *Source, SourceLocation Loc, bool Trapped,
-                         llvm::ArrayRef<EntityId> TrapAssumes = {}) {
+  void addNullConversion(const Expr *Source, SourceLocation Loc, bool Trapped) {
     if (Source->isInstantiationDependent())
       return;
     std::vector<EntityId> Assumes;
     bool Declared = declaredNonNull(Source, Assumes);
     if (Declared && Assumes.empty())
       return;
-    Mechanism By = Mechanism::None;
-    if (Trapped && (TrapAssumes.empty() || !Declared)) {
-      By = Mechanism::Sanitizer;
-      Assumes.assign(TrapAssumes.begin(), TrapAssumes.end());
-    } else if (Declared) {
-      By = Mechanism::DeclaredNonNull;
-    }
+    Mechanism By = Trapped    ? Mechanism::Sanitizer
+                   : Declared ? Mechanism::DeclaredNonNull
+                              : Mechanism::None;
     if (!add(ObligationCategory::Null, Loc, By))
       return;
-    if (By != Mechanism::None)
+    if (By == Mechanism::DeclaredNonNull)
       Out.Obligations.back().Assumes = sortUnique(std::move(Assumes));
     const Expr *Value = asInCFG(Source);
     NullObligations.push_back({Value, Value, Out.Obligations.size() - 1});
@@ -2905,34 +2808,16 @@ private:
 
   /// \returns whether returning null at \p Loc from \p FD stops the program:
   /// it is declared to return non-null, and the sanitizer checking that
-  /// traps.
-  ///
-  /// A constant evaluation of a constexpr function checks nothing, and may
-  /// initialize what is used at run time. The nullability-return check is
-  /// only made when every parameter declared non-null by its type is
-  /// non-null on entry: it relies on them being trusted, and on what
-  /// that relies on, which is added to \p Assumes.
-  bool returnTraps(const FunctionDecl &FD, SourceLocation Loc,
-                   std::vector<EntityId> &Assumes) {
+  /// traps. A constant evaluation of a constexpr function checks nothing, and
+  /// may initialize what is used at run time.
+  bool returnTraps(const FunctionDecl &FD, SourceLocation Loc) const {
     if (!FD.getReturnType()->isPointerType() ||
         isa_and_nonnull<CoroutineBodyStmt>(FD.getBody()) || FD.isConstexpr())
       return false;
-    // Code generation checks the attribute instead of the type when both
-    // apply.
-    if (FD.hasAttr<ReturnsNonNullAttr>() &&
-        Traps.checksInContributor(SanitizerKind::ReturnsNonnullAttribute))
-      return trappedBy(SanitizerKind::ReturnsNonnullAttribute, Loc);
-    if (!NullabilityModel::isNonNullPointer(FD.getReturnType()) ||
-        !trappedBy(SanitizerKind::NullabilityReturn, Loc))
-      return false;
-    for (const ParmVarDecl *P : FD.parameters()) {
-      if (!NullabilityModel::isNonNullPointer(P->getType()))
-        continue;
-      NullabilityModel::Assumptions Decls;
-      if (!Nullability.trustsParam(P, Decls) || !assumeAll(Decls, Assumes))
-        return false;
-    }
-    return true;
+    return (FD.hasAttr<ReturnsNonNullAttr>() &&
+            trappedBy(SanitizerKind::ReturnsNonnullAttribute, Loc)) ||
+           (NullabilityModel::isNonNullPointer(FD.getReturnType()) &&
+            trappedBy(SanitizerKind::NullabilityReturn, Loc));
   }
 
   /// Adds, once per contributor, the Null obligations of the parameters of
@@ -3075,7 +2960,7 @@ private:
         }
         continue;
       }
-      addBounds(E, Loc, By);
+      addBounds(Loc, By);
       AddedBounds = true;
     }
     return AddedBounds;
@@ -3087,10 +2972,7 @@ private:
   /// charged above are not charged again.
   /// \returns whether it added it.
   bool addSafeBuffersObligation(const Expr *E, SourceLocation Loc) {
-    const SafeBuffersReport *R = SafeBuffers.lookup(E);
-    return R && !R->Charged &&
-           add(ObligationCategory::Bounds, Loc,
-               R->Suppressed ? Mechanism::SafeBuffersOptOut : Mechanism::None);
+    return SafeBuffers.reports(E) && add(ObligationCategory::Bounds, Loc);
   }
 
   /// \returns the ordinal of the obligation just added, if it charges the
@@ -3169,17 +3051,10 @@ private:
       UnionObligations.push_back({E, Out.Obligations.size() - 1});
   }
 
-  /// Adds the Bounds obligation of the operation \p S, decided by \p By. If
-  /// nothing decides it, it is suppressed when the developer suppressed the
-  /// -Wunsafe-buffer-usage warning about \p S. If nothing decides it, it
-  /// may be exported if \p Buffer depends on what the callers provide.
-  void addBounds(const Stmt *S, SourceLocation Loc,
-                 Mechanism By = Mechanism::None, const Expr *Buffer = nullptr) {
-    if (By == Mechanism::None) {
-      const SafeBuffersReport *R = SafeBuffers.lookup(S);
-      if (R && R->Suppressed)
-        By = Mechanism::SafeBuffersOptOut;
-    }
+  /// Adds a Bounds obligation at \p Loc, decided by \p By. If nothing decides
+  /// it, it may be exported if \p Buffer depends on what the callers provide.
+  void addBounds(SourceLocation Loc, Mechanism By = Mechanism::None,
+                 const Expr *Buffer = nullptr) {
     if (add(ObligationCategory::Bounds, Loc, By) && Buffer)
       BoundsObligations.push_back({Buffer, Out.Obligations.size() - 1});
   }
@@ -3374,7 +3249,7 @@ private:
                                         : Mechanism::None,
                                  /*IntoThis=*/false, Call) &&
               Level == ValueLevel::Pointer && !Static)
-            IndirectArguments.push_back({Call, Arg, A.ParamType, FullExpression,
+            IndirectArguments.push_back({Call, Arg, A.ParamType,
                                          EmittedElsewhere > 0,
                                          Out.Obligations.size() - 1});
           addValueObligation(ObligationCategory::Bounds, Loc, Arg, Level,
@@ -3468,16 +3343,8 @@ private:
   }
 
   /// \returns the entity of the callee \p FD the link unit may not define,
-  /// whose annotations are trusted unchecked (trustUnchecked); none if a
-  /// declaration of it names another symbol (`__asm__("name")`, an alias, a
-  /// weak reference, an ifunc), as the code it reaches may be a definition of
-  /// the link unit under another name, which the whole-program step does not
-  /// match with it.
+  /// whose annotations are trusted unchecked (trustUnchecked).
   std::optional<EntityId> trustUncheckedCallee(const FunctionDecl &FD) {
-    for (const FunctionDecl *D : FD.redecls())
-      if (D->hasAttr<AsmLabelAttr>() || D->hasAttr<AliasAttr>() ||
-          D->hasAttr<WeakRefAttr>() || D->hasAttr<IFuncAttr>())
-        return std::nullopt;
     return trustUnchecked(&FD, /*Holder=*/false);
   }
 
@@ -3800,12 +3667,10 @@ private:
         Construct && Construct->getNumArgs() == 1 &&
         Construct->getConstructor()->isCopyOrMoveConstructor())
       return classifyPointee(Construct->getArg(0));
-    // An iterator a system function obtains from an object (not one the
-    // link unit may define, which may return anything).
+    // An iterator a system function obtains from an object.
     if (const auto *Call = dyn_cast<CallExpr>(E)) {
       const FunctionDecl *Callee = Call->getDirectCallee();
-      if (!Callee || !System.isSystem(Callee) ||
-          System.mayBeDefinedElsewhere(*Callee))
+      if (!Callee || !System.isSystem(Callee))
         return StoreTarget::Other;
       if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(Call)) {
         const Expr *Object = MCE->getImplicitObjectArgument();
@@ -5101,15 +4966,12 @@ private:
 
   /// Notes that \p Callee is called where no call is recorded: by implicit
   /// code, or as an implicit function (a defaulted assignment, say), which
-  /// has no summary, in which case it is what it calls. A system function
-  /// the link unit may define is both.
+  /// has no summary, in which case it is what it calls.
   void addImplicitCall(const FunctionDecl *Callee) {
-    if (System.isSystem(Callee) || Callee->isImplicit()) {
+    if (System.isSystem(Callee) || Callee->isImplicit())
       addSystemCall(Callee, {});
-      if (!System.mayBeDefinedElsewhere(*Callee))
-        return;
-    }
-    addAddressTaken(Callee);
+    else
+      addAddressTaken(Callee);
   }
 
   /// Notes the calls in \p S, implicit code that is not traversed (the calls
@@ -5141,18 +5003,16 @@ private:
   }
 
   /// \returns whether passing null at \p Loc to the parameter \p Param of
-  /// \p Callee stops the program: it is declared non-null, and the sanitizer
-  /// that code generation emits for it traps (see EmitNonNullArgCheck).
+  /// \p Callee stops the program: it is declared non-null, and a sanitizer
+  /// checking that traps.
   bool trapsOnNullArgument(const FunctionDecl *Callee, const ParmVarDecl *Param,
                            SourceLocation Loc) const {
     if (!Callee || !Param || !Param->getType()->isPointerType())
       return false;
-    bool NonNullAttribute = NullabilityModel::hasNonNullAttribute(
-        *Callee, Param->getFunctionScopeIndex());
-    // The attribute is checked instead of the type when both apply.
-    if (NonNullAttribute &&
-        Traps.checksInContributor(SanitizerKind::NonnullAttribute))
-      return trappedBy(SanitizerKind::NonnullAttribute, Loc);
+    if (NullabilityModel::hasNonNullAttribute(*Callee,
+                                              Param->getFunctionScopeIndex()) &&
+        trappedBy(SanitizerKind::NonnullAttribute, Loc))
+      return true;
     return Param->getTypeSourceInfo() &&
            Param->getType()->getNullability() == NullabilityKind::NonNull &&
            trappedBy(SanitizerKind::NullabilityArg, Loc);
@@ -5172,15 +5032,10 @@ private:
   }
 
   /// Records the call \p Call at \p Loc, whose contract obligation has the
-  /// ordinal \p Contract. Objective-C message sends are not calls recorded.
-  /// The call of a system function the link unit may define is recorded as
-  /// that of any function (and modeled as a system function): the
-  /// obligations \p Library, [first, second) in Out.Obligations, which the
-  /// model of the library charges at the call, only apply if the link unit
-  /// does not define it (CallSite::IfUnresolved).
+  /// ordinal \p Contract. Objective-C message sends are not calls recorded,
+  /// nor calls of system functions, which are modeled instead.
   void addCall(const CallExpr *Call, SourceLocation Loc,
-               std::optional<unsigned> Contract,
-               std::pair<size_t, size_t> Library) {
+               std::optional<unsigned> Contract) {
     if (Call->getBuiltinCallee() ||
         isa<CXXPseudoDestructorExpr>(Call->getCallee()->IgnoreParens()))
       return;
@@ -5190,19 +5045,16 @@ private:
     // The function whose parameters the arguments initialize.
     const FunctionDecl *Signature = Callee;
     CallKind Kind;
-    bool IsSystem = false;
     if (!Callee) {
       Kind = CallKind::Indirect;
     } else if (isTypeErasedCall(Callee)) {
       Kind = CallKind::Indirect;
       Callee = nullptr;
     } else {
-      IsSystem = System.isSystem(Callee);
-      if (IsSystem) {
+      if (System.isSystem(Callee)) {
         addSystemCall(Callee,
                       llvm::ArrayRef(Call->getArgs(), Call->getNumArgs()), Loc);
-        if (!System.mayBeDefinedElsewhere(*Callee))
-          return;
+        return;
       }
       // Functions without code of their own are not summarized: what they
       // call is called where no call shows it.
@@ -5215,7 +5067,7 @@ private:
       // The overrides of a system method are called where no call shows it
       // (overridesSystemMethod).
       if (const auto *MD = dyn_cast<CXXMethodDecl>(Callee);
-          MD && MD->isVirtual() && !IsSystem)
+          MD && MD->isVirtual())
         Callee = resolveVirtual(Call, MD, Kind);
     }
 
@@ -5244,7 +5096,7 @@ private:
               Holder ? trustUnchecked(Holder, /*Holder=*/true) : std::nullopt);
         }
       }
-    } else if (!IsSystem && mayBeUnresolved(*Callee)) {
+    } else if (mayBeUnresolved(*Callee)) {
       Charged = getUnresolvedArguments(Call, *Signature);
       if (declaresNonNullResult(Call, Signature))
         NonNullResult = Signature;
@@ -5252,8 +5104,8 @@ private:
     // A call of a function that exports nothing, and may do nothing with its
     // arguments that is charged, does not matter.
     if (Kind != CallKind::Indirect && Kind != CallKind::Virtual && !Contract &&
-        !mayExport(Callee) && Library.first == Library.second &&
-        !NonNullResult && llvm::none_of(Charged, [&](const ChargedArgument &A) {
+        !mayExport(Callee) && !NonNullResult &&
+        llvm::none_of(Charged, [&](const ChargedArgument &A) {
           return argumentLevels(A) != 0;
         }))
       return;
@@ -5270,7 +5122,7 @@ private:
       Pending.Args = getPendingIndirectArguments(Call);
     }
     addCallSiteWithArguments(Kind, Callee, Loc, Contract, std::move(Pending),
-                             Charged, Library, NonNullResult);
+                             Charged, NonNullResult);
   }
 
   /// Adds the Null obligation, at \p Loc, of the result of a call that a
@@ -5314,10 +5166,8 @@ private:
   /// (addArgumentObligations): those of the caller for an indirect call,
   /// which no summary can say anything about; otherwise, the callee may have
   /// no definition in the link unit, those of the call, charged only if the
-  /// whole-program step finds none (CallSite::IfUnresolved), as are those
-  /// \p Library the model of the library charged at the call of a system
-  /// function the link unit may define (see addCall). Unless the call is
-  /// recorded, those stay the contributor's. If \p NonNullResult, the
+  /// whole-program step finds none (CallSite::IfUnresolved). Unless the call
+  /// is recorded, those stay the contributor's. If \p NonNullResult, the
   /// declaration of the callee says that the result of the call is
   /// non-null: one Null obligation, which only applies if no definition
   /// converting what it returns is in the link unit, trusting the
@@ -5327,10 +5177,7 @@ private:
                                 std::optional<unsigned> Contract,
                                 PendingCall Pending,
                                 llvm::ArrayRef<ChargedArgument> Charged,
-                                std::pair<size_t, size_t> Library = {0, 0},
                                 const FunctionDecl *NonNullResult = nullptr) {
-    assert((Charged.empty() || Library.first == Library.second) &&
-           "a system function is charged what the library model says");
     const Expr *Call = Pending.Call;
     size_t Before = PendingCalls.size();
     addCallSite(Kind, Callee, Loc, Contract, std::move(Pending));
@@ -5341,7 +5188,6 @@ private:
     if (PendingCalls.size() == Before)
       return;
     PendingCall &Recorded = PendingCalls.back();
-    std::tie(Recorded.UnresolvedBegin, Recorded.UnresolvedEnd) = Library;
     // Obligations of an unresolved call only exist with the call.
     if (Charged.empty() && !NonNullResult)
       return;
@@ -5390,20 +5236,17 @@ private:
   }
 
   /// Records the construction \p Construct, whose contract obligation has the
-  /// ordinal \p Contract, as addCall records a call (with \p Library).
+  /// ordinal \p Contract, as addCall records a call.
   void addConstruction(const CXXConstructExpr *Construct,
-                       std::optional<unsigned> Contract,
-                       std::pair<size_t, size_t> Library) {
+                       std::optional<unsigned> Contract) {
     const CXXConstructorDecl *Ctor = getConstructorCalled(Construct);
     if (!Ctor)
       return;
-    bool IsSystem = System.isSystem(Ctor);
-    if (IsSystem) {
+    if (System.isSystem(Ctor)) {
       addSystemCall(
           Ctor, llvm::ArrayRef(Construct->getArgs(), Construct->getNumArgs()),
           Construct->getExprLoc());
-      if (!System.mayBeDefinedElsewhere(*Ctor))
-        return;
+      return;
     }
     if (Ctor->isImplicit()) {
       // An implicit constructor has no summary: its calls are made here.
@@ -5414,9 +5257,9 @@ private:
     if (Ctor->isTrivial())
       return;
     llvm::SmallVector<ChargedArgument, 4> Charged;
-    if (!IsSystem && mayBeUnresolved(*Ctor))
+    if (mayBeUnresolved(*Ctor))
       Charged = getUnresolvedArguments(Construct, *Ctor);
-    if (!Contract && !mayExport(Ctor) && Library.first == Library.second &&
+    if (!Contract && !mayExport(Ctor) &&
         llvm::none_of(Charged, [&](const ChargedArgument &A) {
           return argumentLevels(A) != 0;
         }))
@@ -5428,7 +5271,7 @@ private:
     Pending.Constructs = Construct;
     addCallSiteWithArguments(CallKind::Constructor, Ctor,
                              Construct->getExprLoc(), Contract,
-                             std::move(Pending), Charged, Library);
+                             std::move(Pending), Charged);
   }
 
   /// Records at the construction \p Outer the constructions the initializers
@@ -5450,11 +5293,9 @@ private:
           continue;
         if (const auto *Construct = dyn_cast<CXXConstructExpr>(S)) {
           const CXXConstructorDecl *Inner = Construct->getConstructor();
-          bool IsSystem = Inner && System.isSystem(Inner);
-          if (IsSystem)
-            addSystemCall(Inner, {}, Loc);
-          if (IsSystem && !System.mayBeDefinedElsewhere(*Inner)) {
+          if (Inner && System.isSystem(Inner)) {
             // Modeled as a system function only.
+            addSystemCall(Inner, {}, Loc);
           } else if (Inner && Inner->isImplicit()) {
             if (!Inner->isTrivial())
               addImplicitConstructorCalls(Inner, Outer, Depth + 1);
@@ -5486,7 +5327,6 @@ private:
     Site.Ordinal = CallOrdinals[{L->File, L->Line, L->Column, L->Expansion}]++;
     Site.ContractOrdinal = Contract;
     Pending.Index = Out.Calls.size();
-    Pending.FullExpression = FullExpression;
     Pending.EmittedElsewhere = EmittedElsewhere;
     Out.Calls.push_back(std::move(Site));
     PendingCalls.push_back(std::move(Pending));
@@ -5556,8 +5396,7 @@ private:
             A.Lifetime = Mechanism::StaticStorage;
           else if (FD && !Call.EmittedElsewhere &&
                    Arg.ParamType->isObjectPointerType())
-            SaferCpp.decideArgument(*FD, Call.Call, Arg.Arg, Arg.ParamType,
-                                    Call.FullExpression, A);
+            SaferCpp.decideArgument(*FD, Call.Call, Arg.Arg, Arg.ParamType, A);
         } else if (isViewType(Arg.ParamType)) {
           // A view that is an aggregate is also decided by its fields.
           A.Lifetime = decideView(Proven, Arg.Arg);
@@ -5749,8 +5588,6 @@ private:
   /// became non-null.
   void addDereference(const Expr *Site, const Expr *Pointer, SourceLocation Loc,
                       bool Trapped) {
-    if (NotAccessed.contains(Site))
-      return;
     // A pointer declared non-null by declarations other translation units
     // see is decided by that, if they agree.
     std::vector<EntityId> Assumes;
@@ -5774,11 +5611,9 @@ private:
         Out.Obligations.back().Trusts = OwnerId;
       // Blocks are analyzed on their own, so the analysis of the contributor
       // does not prove what they dereference.
-      if (!EmittedElsewhere) {
-        FullExpressionOf[Site] = FullExpression;
+      if (!EmittedElsewhere)
         LifetimeObligations.push_back(
             {Site, Pointer, Out.Obligations.size() - 1});
-      }
     }
   }
 
@@ -5806,7 +5641,6 @@ private:
     if (!add(ObligationCategory::Lifetime, Loc) ||
         View->getType()->isPointerType() || EmittedElsewhere)
       return;
-    FullExpressionOf[Site] = FullExpression;
     LifetimeObligations.push_back({Site, View, Out.Obligations.size() - 1});
   }
 
@@ -5860,9 +5694,8 @@ private:
     Mechanism By = Mechanism::None;
     if (trappedBySignedOverflowCheck(T, Loc, BO))
       By = Mechanism::Sanitizer;
-    // An excluded overflow pattern is not checked by -ftrapv either, nor is
-    // code emitted in other functions, which may be compiled without it.
-    else if (!EmittedElsewhere && Traps.trappedByTrapv() &&
+    // An excluded overflow pattern is not checked by -ftrapv either.
+    else if (Traps.trappedByTrapv() &&
              !(BO && BO->hasExcludedOverflowPattern()))
       By = Mechanism::Trapv;
     add(ObligationCategory::Overflow, Loc, By);
@@ -5890,18 +5723,9 @@ private:
   }
 
   /// \returns whether the sanitizer checks \p Kinds stop the program at
-  /// \p Loc. Code that is emitted elsewhere than in the function it is
-  /// written in (default arguments, blocks) is assumed not to be checked.
+  /// \p Loc.
   bool trappedBy(SanitizerMask Kinds, SourceLocation Loc) const {
-    return !EmittedElsewhere && Traps.trappedBySanitizer(Kinds, Loc);
-  }
-
-  /// \returns whether the null sanitizer checks loads and stores of an object
-  /// of type \p T.
-  static bool isCheckedAccess(QualType T) {
-    return !T.isVolatileQualified() && !T->isAnyComplexType() &&
-           !T->isArrayType() && !T->isAtomicType() &&
-           T.getAddressSpace() == LangAS::Default;
+    return Traps.trappedBySanitizer(Kinds, Loc);
   }
 
   struct FileLocation {
@@ -6119,20 +5943,8 @@ private:
   /// The lambdas that are called where they are created.
   llvm::DenseSet<const LambdaExpr *> CalledAtOnce;
   std::set<EntityId> AddressTaken;
-  /// The full-expression containing each dereference with a Lifetime
-  /// obligation.
-  llvm::DenseMap<const Expr *, const Expr *> FullExpressionOf;
   /// The member call each dereference is the object of, if any.
   llvm::DenseMap<const Expr *, const CXXMemberCallExpr *> CallOn;
-  /// The full-expression being traversed, if any.
-  const Expr *FullExpression = nullptr;
-  /// Dereferences that do not access the object, as `*p` in C's `&*p`.
-  llvm::DenseSet<const Expr *> NotAccessed;
-  /// Expressions whose value is loaded, or that are stored to, without their
-  /// parentheses.
-  llvm::DenseSet<const Expr *> LoadedOrStored;
-  /// Expressions whose value is loaded, or that are stored to, as written.
-  llvm::DenseSet<const Expr *> AccessedDirectly;
   /// How many enclosing default arguments and blocks there are.
   unsigned EmittedElsewhere = 0;
   const NamedDecl *NameDecl = nullptr;
@@ -6177,9 +5989,9 @@ private:
     const CodeGenOptions *CodeGenOpts = SummaryBuilder.getCodeGenOptions();
     bool StrictAliasing = !CodeGenOpts || !CodeGenOpts->RelaxedAliasing;
     LibraryChecks Library(Ctx, Roots);
-    SafeBuffersModel SafeBuffers(Ctx, SummaryBuilder.getPreprocessor());
+    SafeBuffersModel SafeBuffers;
     LifetimeSafetyModel Lifetimes(Ctx);
-    SaferCppModel SaferCpp(Ctx, Roots);
+    SaferCppModel SaferCpp(Ctx);
     SystemCodeScanner System(Roots);
     NullabilityModel Nullability(Ctx, Roots);
     IndirectionCounter Indirection(Ctx);

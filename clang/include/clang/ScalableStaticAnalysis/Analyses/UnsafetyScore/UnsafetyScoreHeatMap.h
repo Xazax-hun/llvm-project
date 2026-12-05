@@ -9,7 +9,7 @@
 // The heat map of the unsafety score: where the penalty of a report
 // concentrates, by line, file, directory and function. The report computes
 // it with the score (computeUnsafetyScoreReport), so it counts exactly what
-// the score counts: the parts of charges that cost (unsafe or suppressed),
+// the score counts: the parts of charges that cost (unsafe),
 // weighted as in the score; discharged, trapped, allowlisted and not counted
 // parts, and charges in excluded files, are not in it.
 //

@@ -48,14 +48,13 @@
 //
 //   {"files": [], "obligations": [],
 //    "translation_unit": {"system_roots": [
-//      {"path": "/path/sdk", "kind": "sysroot",
-//       "identity": "macosx27.0 27.0"},
-//      {"path": "/path/sdk2", "kind": "sysroot", "unexpected": true}],
+//      {"path": "/path/sdk", "kind": "sysroot"},
+//      {"path": "/path/toolchain/include", "kind": "builtin"}],
 //      "views": [{"decl": <entity id>, "shape": "(;*)"}]}}
 //
 // its system roots (TranslationUnitFacts) sorted by path and unique, each
 // with its kind ("sysroot", "builtin", "toolchain-libcxx", "driver",
-// "given"); "identity" is omitted when empty, "unexpected" when false; and
+// "given"); and
 // the views of its contributors (TranslationUnitFacts::Views, required, so
 // that summaries of older versions are rejected), never located, in any
 // order (linking rewrites their entity ids in place).
@@ -120,10 +119,9 @@
 // What conditional mechanisms would decide, if they are in force, is listed
 // (when "by" is omitted and there is any) as
 //
-//   "if": {"webkit-checked": "trapped", "webkit-ref-counted": "suppressed"}
+//   "if": {"webkit-checked": "trapped", "webkit-ref-counted": "discharged"}
 //
-// mapping each mechanism to the verdict it decides, or to "suppressed" when
-// the developer suppressed the warning it would give about the operation.
+// mapping each mechanism to the verdict it decides.
 // An argument lists them likewise when "lifetime" is omitted.
 //
 // An obligation, a call or a definition in a macro has its expansion key
@@ -264,12 +262,7 @@ serializeElsewhere(Object &Obj,
 static Array serializeRoots(const std::vector<SystemRoot> &Roots) {
   Array Result;
   for (const SystemRoot &R : Roots) {
-    Object Obj{{"path", R.Path}, {"kind", toString(R.Kind)}};
-    if (!R.Identity.empty())
-      Obj["identity"] = R.Identity;
-    if (R.Unexpected)
-      Obj["unexpected"] = true;
-    Result.push_back(std::move(Obj));
+    Result.push_back(Object{{"path", R.Path}, {"kind", toString(R.Kind)}});
   }
   return Result;
 }
@@ -296,19 +289,6 @@ static llvm::Error readRoots(const llvm::json::Value &V,
     if (!Kind)
       return makeSawButExpectedError(RootValue, "a system root 'kind'");
     R.Kind = *Kind;
-    if (const llvm::json::Value *I = Obj->get("identity")) {
-      std::optional<llvm::StringRef> S = I->getAsString();
-      if (!S || S->empty())
-        return makeSawButExpectedError(*I, "a non-empty string at key "
-                                           "'identity'");
-      R.Identity = S->str();
-    }
-    if (const llvm::json::Value *U = Obj->get("unexpected")) {
-      std::optional<bool> B = U->getAsBoolean();
-      if (!B)
-        return makeSawButExpectedError(*U, "a boolean at key 'unexpected'");
-      R.Unexpected = *B;
-    }
     Out.push_back(std::move(R));
   }
   return llvm::Error::success();
@@ -772,12 +752,10 @@ static llvm::Error readConditional(const Object &Obj, bool Decided,
       return makeSawButExpectedError(*If, "a conditional mechanism, not '%s'",
                                      Name.str().c_str());
     std::optional<llvm::StringRef> Verdict = Value->getAsString();
-    bool Suppressed = Verdict && *Verdict == toString(Verdict::Suppressed);
-    if (!Suppressed && Verdict != toString(getVerdict(*M)))
-      return makeSawButExpectedError(
-          *Value, "'%s' or '%s'", toString(getVerdict(*M)).str().c_str(),
-          toString(Verdict::Suppressed).str().c_str());
-    Out.addConditional(*M, Suppressed);
+    if (Verdict != toString(getVerdict(*M)))
+      return makeSawButExpectedError(*Value, "'%s'",
+                                     toString(getVerdict(*M)).str().c_str());
+    Out.addConditional(*M);
   }
   return llvm::Error::success();
 }
@@ -1936,9 +1914,7 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     }
     struct Reader {
       std::vector<ConditionalVerdict> &Out;
-      void addConditional(Mechanism M, bool Suppressed) {
-        Out.push_back({M, Suppressed});
-      }
+      void addConditional(Mechanism M) { Out.push_back({M}); }
     } R{C.Conditional};
     if (llvm::Error Err =
             readConditional(*Obj, C.By != Mechanism::None, "by", R))

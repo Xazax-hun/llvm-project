@@ -72,7 +72,7 @@
 
 // Indexing (3) and the class making no claim (2) cost.
 // TEXT:      Total
-// TEXT-NEXT:   penalty 5.000 points: 5 of 9 obligations cost (0 suppressed), 0 indirect calls
+// TEXT-NEXT:   penalty 5.000 points: 5 of 9 obligations cost, 0 indirect calls
 // TEXT:          lifetime                                        2.000  (2 unsafe)
 // TEXT-NEXT:       discharged:owner-invariant              2  credit 2.000
 // TEXT-NEXT:       unsafe                                  2

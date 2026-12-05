@@ -10,11 +10,9 @@
 #include "clang/AST/Decl.h"
 #include "clang/Basic/FileManager.h"
 #include "clang/Basic/SourceManager.h"
-#include "clang/Basic/Version.h"
 #include "clang/Lex/HeaderSearchOptions.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
-#include "llvm/Support/JSON.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/VirtualFileSystem.h"
 
@@ -47,67 +45,22 @@ static std::string asWritten(llvm::StringRef Dir, FileManager &FM) {
   return std::string(Path);
 }
 
-/// \returns the canonical name and version of the SDK at \p Sysroot, as its
-/// SDKSettings.json says, if it does.
-static std::string getSDKIdentity(llvm::StringRef Sysroot,
-                                  llvm::vfs::FileSystem &FS) {
-  if (Sysroot.empty())
-    return {};
-  llvm::SmallString<256> Settings(Sysroot);
-  path::append(Settings, "SDKSettings.json");
-  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> Buffer =
-      FS.getBufferForFile(Settings);
-  if (!Buffer)
-    return {};
-  llvm::Expected<llvm::json::Value> Json =
-      llvm::json::parse((*Buffer)->getBuffer());
-  if (!Json) {
-    llvm::consumeError(Json.takeError());
-    return {};
-  }
-  const llvm::json::Object *Obj = Json->getAsObject();
-  if (!Obj)
-    return {};
-  std::string Identity;
-  for (llvm::StringRef Key : {"CanonicalName", "Version"})
-    if (std::optional<llvm::StringRef> V = Obj->getString(Key)) {
-      if (!Identity.empty())
-        Identity += ' ';
-      Identity += *V;
-    }
-  return Identity;
-}
-
 std::vector<SystemRoot>
 ssaf::getDefaultSystemRoots(const HeaderSearchOptions &Opts, FileManager &FM) {
-  llvm::vfs::FileSystem &FS = FM.getVirtualFileSystem();
   std::vector<SystemRoot> Roots;
-  auto Add = [&](llvm::StringRef Dir, SystemRootKind Kind,
-                 std::string Identity = {}) {
+  auto Add = [&](llvm::StringRef Dir, SystemRootKind Kind) {
     std::optional<std::string> Real = resolveExisting(Dir, FM);
     // The root of the file system (the sysroot of a compilation for the
     // host) would make every file system code.
-    if (!Real || *Real == path::root_path(*Real))
-      return false;
-    Roots.push_back({std::move(*Real), Kind, std::move(Identity)});
-    return true;
+    if (Real && *Real != path::root_path(*Real))
+      Roots.push_back({std::move(*Real), Kind});
   };
-  // Whether the root just added has no \p Name.
-  auto Lacks = [&](llvm::StringRef Name) {
-    llvm::SmallString<256> P(Roots.back().Path);
-    path::append(P, Name);
-    return !FS.exists(P);
-  };
-  if (Add(Opts.Sysroot, SystemRootKind::Sysroot,
-          getSDKIdentity(Opts.Sysroot, FS)))
-    Roots.back().Unexpected = Lacks("SDKSettings.json") && Lacks("usr/include");
-  std::string Clang = getClangFullVersion();
+  Add(Opts.Sysroot, SystemRootKind::Sysroot);
   if (std::optional<std::string> Resources =
           resolveExisting(Opts.ResourceDir, FM)) {
     llvm::SmallString<256> Builtin(*Resources);
     path::append(Builtin, "include");
-    if (Add(Builtin, SystemRootKind::Builtin, Clang))
-      Roots.back().Unexpected = Lacks("stddef.h");
+    Add(Builtin, SystemRootKind::Builtin);
     // <prefix>/lib/clang/<version> -> <prefix>/include/c++/v1.
     llvm::StringRef ClangDir = path::parent_path(*Resources);
     llvm::StringRef Lib = path::parent_path(ClangDir);
@@ -115,7 +68,7 @@ ssaf::getDefaultSystemRoots(const HeaderSearchOptions &Opts, FileManager &FM) {
         path::filename(Lib).starts_with("lib")) {
       llvm::SmallString<256> LibCxx(path::parent_path(Lib));
       path::append(LibCxx, "include", "c++", "v1");
-      Add(LibCxx, SystemRootKind::ToolchainLibcxx, Clang);
+      Add(LibCxx, SystemRootKind::ToolchainLibcxx);
     }
   }
   // Prefixed by the sysroot as InitHeaderSearch::AddPath does.
@@ -192,10 +145,8 @@ bool SystemRoots::isSystem(SourceLocation Loc) const {
   auto [It, Inserted] = Files.try_emplace(File, false);
   if (!Inserted)
     return It->second;
-  // Contents that are not those of the file at its real path (replaced, or
-  // of a file that is not there) are not what the path says.
   OptionalFileEntryRef Entry = SM.getFileEntryRefForID(File);
-  if (!Entry || SM.isFileOverridden(&Entry->getFileEntry()))
+  if (!Entry)
     return false;
   llvm::SmallString<256> Real;
   if (SM.getFileManager().getVirtualFileSystem().getRealPath(Entry->getName(),
@@ -239,12 +190,4 @@ bool SystemRoots::isSystem(const Decl *D) const {
       return isSystem(R->getLocation());
     });
   return It->second;
-}
-
-bool SystemRoots::isDeclaredOnly(const FunctionDecl *FD) const {
-  // An instantiation is of the template system code declares, whoever
-  // instantiates it.
-  return !getDefinitionOf(FD) &&
-         !FD->getTemplateInstantiationPattern(/*ForDefinition=*/false) &&
-         isSystem(FD);
 }

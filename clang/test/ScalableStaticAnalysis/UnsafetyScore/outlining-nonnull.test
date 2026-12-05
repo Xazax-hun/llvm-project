@@ -33,18 +33,18 @@
 // RUN: FileCheck %s --check-prefix=PROVEN --input-file=%t/proven.txt
 
 // SAME:      Total
-// SAME-NEXT:   penalty 8.000 points: 8 of 8 obligations cost (0 suppressed), 0 indirect calls
+// SAME-NEXT:   penalty 8.000 points: 8 of 8 obligations cost, 0 indirect calls
 // SAME:          null                                            3.000  (3 unsafe)
 // SAME-NEXT:       unsafe                                  3
 
 // PLAIN:      Total
-// PLAIN-NEXT:   penalty 6.000 points: 6 of 6 obligations cost (0 suppressed), 0 indirect calls
+// PLAIN-NEXT:   penalty 6.000 points: 6 of 6 obligations cost, 0 indirect calls
 // PLAIN:          null                                            1.000  (1 unsafe)
 // PLAIN-NEXT:       unsafe                                  1
 
 // The helper is declared non-null; the callers prove what they pass.
 // PROVEN:      Total
-// PROVEN-NEXT:   penalty 5.000 points: 5 of 8 obligations cost (0 suppressed), 0 indirect calls
+// PROVEN-NEXT:   penalty 5.000 points: 5 of 8 obligations cost, 0 indirect calls
 // PROVEN:          null                                            0.000  (0 unsafe)
 // PROVEN-NEXT:       discharged:known-non-null               3  credit 3.000
 

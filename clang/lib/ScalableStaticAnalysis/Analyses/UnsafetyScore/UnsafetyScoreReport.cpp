@@ -67,12 +67,9 @@ void ScoreSection::add(const ScoreSection &O) {
   addTo(Penalty, O.Penalty);
   addTo(Obligations, O.Obligations);
   addTo(Unsafe, O.Unsafe);
-  addTo(Suppressed, O.Suppressed);
   for (const auto &[Category, Row] : O.Matrix)
     for (const auto &[Outcome, Cell] : Row)
       Matrix[Category][Outcome].add(Cell);
-  for (const auto &[K, T] : O.Suppressions)
-    Suppressions[K].add(T);
   for (const auto &[K, T] : O.Counterfactuals)
     Counterfactuals[K].add(T);
   for (const auto &[K, T] : O.Origins)
@@ -87,8 +84,7 @@ std::map<std::string, ScoreTally> ScoreSection::byCategory() const {
   // By outcome rather than penalty: a weight may be 0.
   for (const auto &[Category, Row] : Matrix)
     for (const auto &[Outcome, Cell] : Row)
-      if (Outcome == "unsafe" ||
-          llvm::StringRef(Outcome).starts_with("suppressed:"))
+      if (Outcome == "unsafe")
         Out[Category].add(Cell.Obligations, Cell.Penalty);
   return Out;
 }
@@ -148,8 +144,6 @@ unsigned rank(Verdict V) {
   case Verdict::Unsafe:
   case Verdict::Exported:
     return 0;
-  case Verdict::Suppressed:
-    return 1;
   case Verdict::Trapped:
   case Verdict::Discharged:
     return 2;
@@ -657,13 +651,7 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
       return;
     uint64_t W = WeightOf(N);
     addTo(S.Unsafe, N);
-    if (V == Verdict::Suppressed) {
-      Row[("suppressed:" + toString(M)).str()].add({N, W, 0});
-      addTo(S.Suppressed, N);
-      S.Suppressions[toString(M).str()].add(N, W);
-    } else {
-      Row["unsafe"].add({N, W, 0});
-    }
+    Row["unsafe"].add({N, W, 0});
     // What each conditional family not in force here would discharge.
     for (Mechanism Cond : ConditionalMechanisms) {
       if (InForce(Cond))
@@ -766,31 +754,14 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
   }
   llvm::append_range(Out.Warnings, C.Warnings);
   Out.SystemRoots = R.SystemRoots;
-  std::set<std::pair<std::string, SystemRootKind>> Unexpected;
-  for (SystemRootSet &Set : Out.SystemRoots) {
+  for (const SystemRootSet &Set : Out.SystemRoots)
     Out.TranslationUnits += Set.TranslationUnits;
-    for (SystemRoot &Root : Set.Roots) {
-      if (Root.Identity.empty())
-        Root.Identity = Root.Kind == SystemRootKind::Given
-                            ? C.relativePath(Root.Path).str()
-                            : Root.Path;
-      if (Root.Unexpected)
-        Unexpected.insert({Root.Path, Root.Kind});
-    }
-  }
   if (R.SystemRoots.size() > 1)
     Out.Warnings.push_back(
         "the translation units trusted " +
         std::to_string(R.SystemRoots.size()) +
         " different sets of system roots: code one trusts as system code, "
         "another may score");
-  for (const auto &[Path, Kind] : Unexpected)
-    Out.Warnings.push_back(
-        (Kind == SystemRootKind::Sysroot
-             ? "the sysroot '" + Path +
-                   "' has neither SDKSettings.json nor usr/include"
-             : "the builtin headers '" + Path + "' have no stddef.h") +
-        ": the code it trusts as system code may be the project's");
   if (Outside)
     Out.Warnings.push_back(std::to_string(Outside) + " of " +
                            std::to_string(R.Files.size()) +
@@ -981,10 +952,8 @@ static Object sectionToJSON(const ScoreSection &S) {
   return Object{{"penalty", amount(S.Penalty)},
                 {"obligations", amount(S.Obligations)},
                 {"unsafe", amount(S.Unsafe)},
-                {"suppressed", amount(S.Suppressed)},
                 {"categories", std::move(Categories)},
                 {"matrix", std::move(Matrix)},
-                {"suppressions", tallyMapToJSON(S.Suppressions)},
                 {"counterfactuals", tallyMapToJSON(S.Counterfactuals)},
                 {"origins", tallyMapToJSON(S.Origins)},
                 {"indirect_calls",
@@ -1032,9 +1001,8 @@ static Array rootSetsToJSON(const std::vector<SystemRootSet> &V) {
   for (const SystemRootSet &Set : V) {
     Array Roots;
     for (const SystemRoot &Root : Set.Roots)
-      Roots.push_back(Object{{"path", Root.Path},
-                             {"kind", toString(Root.Kind)},
-                             {"identity", Root.Identity}});
+      Roots.push_back(
+          Object{{"path", Root.Path}, {"kind", toString(Root.Kind)}});
     A.push_back(Object{{"translation_units", Set.TranslationUnits},
                        {"roots", std::move(Roots)}});
   }
@@ -1288,8 +1256,8 @@ llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
   int64_t AnalysisVersion = Root->getInteger("analysis_version").value_or(1);
   if (AnalysisVersion != UnsafetyScoreAnalysisVersion)
     D.BaselineAnalysisVersion = static_cast<unsigned>(AnalysisVersion);
-  // The roots, by what they are: each set as the kinds and identities of its
-  // roots. Reports before the roots were recorded have none.
+  // The roots: each set as the kinds and paths of its roots. Reports before
+  // the roots were recorded have none.
   using Identities = std::set<std::pair<std::string, std::string>>;
   std::set<Identities> BaselineRoots, CurrentRoots;
   if (const Array *Sets = Root->getArray("system_roots"))
@@ -1300,13 +1268,13 @@ llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
         for (const Value &Dir : *Dirs)
           if (const Object *Obj = Dir.getAsObject())
             Roots.insert({Obj->getString("kind").value_or("").str(),
-                          Obj->getString("identity").value_or("").str()});
+                          Obj->getString("path").value_or("").str()});
       BaselineRoots.insert(std::move(Roots));
     }
   for (const SystemRootSet &Set : R.SystemRoots) {
     Identities Roots;
     for (const SystemRoot &Root : Set.Roots)
-      Roots.insert({toString(Root.Kind).str(), Root.Identity});
+      Roots.insert({toString(Root.Kind).str(), Root.Path});
     CurrentRoots.insert(std::move(Roots));
   }
   D.SystemRootsChanged = BaselineRoots != CurrentRoots;
@@ -1493,8 +1461,8 @@ void printTally(llvm::raw_ostream &OS, llvm::StringRef Indent,
 void printSection(llvm::raw_ostream &OS, const ScoreSection &S,
                   llvm::StringRef Indent) {
   OS << Indent << "penalty " << Points{S.Penalty} << " points: " << S.Unsafe
-     << " of " << S.Obligations << " obligations cost (" << S.Suppressed
-     << " suppressed), " << S.Indirect.Calls << " indirect calls\n";
+     << " of " << S.Obligations << " obligations cost, " << S.Indirect.Calls
+     << " indirect calls\n";
   std::string Deeper = (Indent + "  ").str();
   std::string Deepest = (Indent + "    ").str();
   if (!S.Matrix.empty()) {
@@ -1521,7 +1489,6 @@ void printSection(llvm::raw_ostream &OS, const ScoreSection &S,
     for (const auto &[K, T] : M)
       printTally(OS, Deeper, K, T.Obligations, T.Penalty);
   };
-  Tallies("suppressions", S.Suppressions);
   Tallies("would no longer cost if in force everywhere", S.Counterfactuals);
   Tallies("by origin", S.Origins);
   if (S.Indirect.Calls)

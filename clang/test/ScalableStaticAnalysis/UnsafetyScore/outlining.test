@@ -31,7 +31,7 @@
 // method forwards what it reads through `this` to the code naming the
 // object.
 // CHECK:      Total
-// CHECK-NEXT:   penalty 25.100 points: 25 of 25 obligations cost (0 suppressed), 1 indirect calls
+// CHECK-NEXT:   penalty 25.100 points: 25 of 25 obligations cost, 1 indirect calls
 // CHECK-NEXT:   by category (penalty, and obligations by outcome):
 // CHECK-NEXT:     cast                                            6.000  (6 unsafe)
 // CHECK-NEXT:       unsafe                                  6

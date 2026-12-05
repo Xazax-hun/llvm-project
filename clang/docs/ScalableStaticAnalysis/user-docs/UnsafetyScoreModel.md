@@ -151,7 +151,6 @@ Each obligation gets a verdict:
 | Verdict | Meaning | Cost |
 |---|---|---|
 | unsafe | Nothing shows that the obligation holds. | the category's weight |
-| suppressed | Unsafe, and the developer suppressed the warning that would report it. | the category's weight: suppressing never lowers the score |
 | discharged | An analysis or a rule proves that the obligation holds. | 0 (reported as credit) |
 | trapped | A violation stops the program instead of causing undefined behavior. | 0 (credit) |
 | exported | The function's callers must decide it, so the obligation is charged to them (see [Where obligations are charged](#where-obligations-are-charged)). | charged at the calls |
@@ -179,7 +178,6 @@ give the conditions.
 | `sanitizer` | trapped | null, bounds, overflow, div-by-zero, shift, conversion, nullability conversions |
 | `trapv` | trapped | overflow |
 | `hardening` | trapped | bounds, precondition, null of smart pointers |
-| `safe-buffers-opt-out` | suppressed | bounds |
 
 - `known-non-null`: the pointer is non-null on every path to the use, for
   example after a check, after an earlier dereference, or after assigning a
@@ -249,18 +247,25 @@ give the conditions.
   lists each declaration trusted with its credit.
 - `webkit-ref-counted` and `webkit-checked`: the WebKit SaferCpp rules for
   ref-counted objects and for `CheckedPtr`-capable objects. They count only
-  where the configuration puts the family in force.
+  where the configuration puts the family in force. A dereference is decided
+  where the checkers would report it (the object of a call they check) or
+  where every origin of its pointer is one their rules accept; an argument of
+  a call they check is decided for the Lifetime obligations its callee
+  exports. What the checkers accept is trusted to keep the object alive, and
+  `[[clang::suppress]]` changes nothing.
 - `sanitizer`: a UBSan check that cannot recover (trapping, or not in
-  `-fsanitize-recover`). AddressSanitizer does not count.
+  `-fsanitize-recover`), enabled in the function (not disabled by
+  `no_sanitize`, nor by the ignorelist for the main file, the function's
+  location or the operation's). Every operation of the function the check
+  covers is taken to be trapped, whatever details of code generation may
+  drop some checks. AddressSanitizer does not count.
 - `trapv`: `-ftrapv` (not for division).
 - `hardening`: the system library's implementation of the operation contains a
   check that stops the program. This includes libc++ hardening and bounded
   iterators.
-- `safe-buffers-opt-out`: the operation is inside
-  `#pragma clang unsafe_buffer_usage begin/end`, and `-Wunsafe-buffer-usage`
-  (or the specific warning about the operation) is enabled there. Where the
-  warning is disabled, nothing is suppressed and the obligation is reported as
-  unsafe. Either way it costs the same.
+
+Suppressing a warning (`#pragma clang unsafe_buffer_usage begin/end`,
+`[[clang::suppress]]`) changes nothing: the obligation stays unsafe.
 
 A *conditional* mechanism depends on a checker that runs in a separate build.
 The summary records what the mechanism would decide, and the report applies it
@@ -491,21 +496,20 @@ are used (preconditions, hardening checks, what they store, what they call
 back, the casts they hide). A file is system code only if its real path is
 under a *system root*:
 
-| Kind | Root | Identity used in baselines |
-|---|---|---|
-| `sysroot` | `-isysroot` or `--sysroot` (not `/`) | SDK canonical name and version from `SDKSettings.json` |
-| `builtin` | `<resource dir>/include` | compiler version |
-| `toolchain-libcxx` | the toolchain's `include/c++/v1` | compiler version |
-| `driver` | the driver's `-internal-externc-isystem` directories (for example, `/usr/include` on Linux) | path |
-| `given` | `--ssaf-unsafety-system-root=<dir>` | path relative to the configuration root |
+| Kind | Root |
+|---|---|
+| `sysroot` | `-isysroot` or `--sysroot` (not `/`) |
+| `builtin` | `<resource dir>/include` |
+| `toolchain-libcxx` | the toolchain's `include/c++/v1` |
+| `driver` | the driver's `-internal-externc-isystem` directories (for example, `/usr/include` on Linux) |
+| `given` | `--ssaf-unsafety-system-root=<dir>` |
 
 `#pragma clang system_header`, `-isystem`, and line markers do **not** make
-code system code. Files that do not exist at their real path, or whose
-contents are replaced (`-remap-file`, embedded in a PCH or module, made up by a
-VFS overlay), are always scored. A function that a system header declares and
-the project defines is project code. Calls of such a function that the
-translation unit does not define get the library model's charges
-conditionally (`if_unresolved`), so they are never charged twice.
+code system code. Files without a real path (made up by a VFS overlay or
+`-remap-file`) are scored. A function that a system header declares and the
+translation unit defines is project code. One that the translation unit does
+not define gets the library model, even if the link unit defines it.
+Baselines compare roots by kind and path.
 
 ### Annotations
 
@@ -545,9 +549,6 @@ conditionally (`if_unresolved`), so they are never charged twice.
   finds no definition: once the link unit defines the function, its own
   annotations are checked annotations. `_Nonnull` parameters of such callees
   still charge the callers' conversions, which is what they ask of callers.
-  A declaration that names another symbol (`__asm__("name")`, `alias`,
-  `weakref`, `ifunc`) gets no credit: it may reach a definition of the link
-  unit under another name, which the analysis does not match with it.
 
   Trusting the type of a pointer to a function still leaves every function it
   may point to charged:
@@ -912,7 +913,7 @@ exceptions for caller-only categories are:
 | `std::unique_ptr` / `std::shared_ptr` instead of raw owning pointers | A dereference is a Null precondition with no Lifetime obligation. It is trapped where the library's implementation checks it. |
 | Typed APIs instead of `void *` (templates, typed callbacks, `dynamic_cast`, `std::variant`) | They remove Cast and Union obligations. These are never discharged at calls, so typing the code is the only way to remove them without an allowlist entry. |
 | Hardening, bounded iterators, trapping UBSan, `-ftrapv` | Undefined behavior becomes a crash (trapped). |
-| Safe Buffers adoption (`std::span`, hardened containers instead of pointer arithmetic) | Raw Bounds obligations become hardened preconditions (trapped). The Lifetime obligations stay: an access through a view has one, as a dereference has. The opt-out pragma does not help: it is reported as suppressed. |
+| Safe Buffers adoption (`std::span`, hardened containers instead of pointer arithmetic) | Raw Bounds obligations become hardened preconditions (trapped). The Lifetime obligations stay: an access through a view has one, as a dereference has. The opt-out pragma does not help: the operations stay unsafe. |
 | `-Wlifetime-safety` enabled, and checked `noescape` | Proven-alive local pointers are discharged. Checked `noescape` keeps escapes in the body instead of at every caller. |
 | Checked `lifetimebound` on helpers that return what they are given | What they return is proven alive where what it borrows is, and the helper costs what the inline code does. |
 | WebKit SaferCpp rules (`RefPtr`/`Ref` guardians, `CheckedPtr`) with the checkers running | Lifetime is discharged (ref-counted) or trapped (checked), where the family is in force. |
@@ -939,7 +940,6 @@ delta against a baseline (see
 | `noescape`, `_Nonnull` or `returns_nonnull` on declarations outside the link unit (undefined functions, function pointer types) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit; the `unchecked_annotation` credit in JSON |
 | System roots | The `system roots` line, warnings, attribution "environment" |
 | Analysis version | "the analysis changed (version N)", attribution "analysis" |
-| `#pragma clang unsafe_buffer_usage`, other warning suppressions | `suppressed:<mechanism>`: they do **not** reduce the score |
 
 Notes:
 
@@ -958,12 +958,11 @@ Notes:
   of its definition.
 - **System roots** (`--ssaf-unsafety-system-root=`, a different `-isysroot` or
   resource directory). The report shows one line per distinct set of roots,
-  warns about differing sets and about unexpected roots (a sysroot without
-  `SDKSettings.json` or `usr/include`, builtin headers without `stddef.h`),
-  and reports "the environment changed" in the delta. A given root that
-  points into the project trusts project code.
-- **Suppressions.** The parts are reported as `suppressed:<mechanism>` and
-  still cost. Disabling a warning only withdraws credit.
+  warns about differing sets, and reports "the environment changed" in the
+  delta (roots compared by kind and path, so moving the SDK or the checkout
+  counts too). A given root that points into the project trusts project code.
+- **Suppressions** (`#pragma clang unsafe_buffer_usage`, `[[clang::suppress]]`)
+  do not reduce the score. Disabling a warning only withdraws credit.
 
 Use `--baseline-config` to score the current result also under the
 baseline's configuration. This makes the configuration/code split exact
@@ -1010,9 +1009,11 @@ instead of estimated.
   scored. Totals summed across separately scored libraries therefore count
   the boundary twice. Compare libraries individually, or score them in one
   link unit.
-- **System code** is trusted, including its nullability declarations, which
-  are not compared across translation units, and what values its
-  constructors build. The views of the standard library are trusted to view
+- **System code** is trusted, including its nullability declarations (also
+  those only `_Nonnull` by instantiating a template with a `_Nonnull` type),
+  which are not compared across translation units, and what values its
+  constructors build. A system function the link unit defines is still
+  modeled as the library. The views of the standard library are trusted to view
   exactly what they are constructed from, and their const member functions
   to change nothing and end nothing.
 - **Views**: a const member function of a view of the project is trusted not
@@ -1032,6 +1033,10 @@ instead of estimated.
   `iterator` or `_iter`, in `std` or `__gnu_cxx`), and the preconditions of
   standard operations come from a hard-coded list. The system-store model
   guesses from parameter names and constness.
+- **Other analyses are taken as they are**: what the Safe Buffers analysis,
+  the WebKit checker rules and UBSan miss is not charged in their stead (for
+  example, the Safe Buffers analysis does not see the specializations of a
+  generic lambda defined in a function).
 - **Escapes** are recognized syntactically. Escapes through unions, byte
   copies in loops, and storing `Derived *` into `vector<Base *>` through
   `emplace` may be missed.
@@ -1040,7 +1045,8 @@ instead of estimated.
   undefined functions and of function and block pointer types, and
   `lifetimebound` of undefined and system functions), WebKit
   conditional mechanisms (they assume the checker run is clean outside the
-  expectations files), and hardening (decided from the system library's source
+  expectations files, and that what the checkers accept is alive), trapping
+  sanitizers (every covered operation of the function), and hardening (decided from the system library's source
   as configured in that translation unit).
 - **Not modeled at all**: iterator and reference invalidation,
   exclusivity and reentrancy, data races, and undefined behavior outside the

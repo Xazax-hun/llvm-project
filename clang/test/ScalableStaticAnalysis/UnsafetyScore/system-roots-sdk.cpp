@@ -1,6 +1,5 @@
 // The headers of the SDK the driver compiles against, libc++ among them,
-// are system code: the sysroot is a root, identified by the canonical name
-// and version of the SDK. The driver finds the SDK through SDKROOT, which
+// are system code: the sysroot is a root. The driver finds the SDK through SDKROOT, which
 // lit sets on Darwin.
 
 // REQUIRES: system-darwin
@@ -16,8 +15,7 @@
 // CHECK:     "name": "user"
 // CHECK-NOT: "name": "std::
 // CHECK:     "translation_unit": {
-// CHECK:         "identity": "{{[a-z]+[0-9.]+[a-z.]*}} {{[0-9.]+}}",
-// CHECK-NEXT:    "kind": "sysroot",
+// CHECK:         "kind": "sysroot",
 // CHECK-NEXT:    "path": "{{.*}}.sdk"
 
 #include <vector>
