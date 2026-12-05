@@ -67,9 +67,9 @@ protected:
     UnsafetyScoreResult R;
     R.Files = {"/a.cpp", "/b.h"};
     ExportCounts Small, Huge;
-    Small[ExportCounts::CastArgument] = 1;
-    Small[ExportCounts::UnionOpaque] = 3;
-    Small[ExportCounts::BoundsContract] = 2;
+    Small[ExportCounts::Cast] = 1;
+    Small[ExportCounts::Union] = 3;
+    Small[ExportCounts::Bounds] = 2;
     Small[ExportCounts::EscapeArgument] = 4;
     Small[ExportCounts::EscapeOpaque] = 5;
     Small[ExportCounts::EscapeInto] = 6;

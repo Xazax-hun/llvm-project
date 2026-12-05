@@ -19,7 +19,7 @@
 //                    {"categories": ["lifetime", "escape"], "line": 8,
 //                     "column": 3, "by": "exported", "param": "this"}],
 //    "calls": [{"callee": <entity id>, "line": 4, "column": 3,
-//               "ordinal": 1, "contract": 0,
+//               "ordinal": 1,
 //               "args": [{"lifetime": "lifetime-safety",
 //                         "escape": "static-storage",
 //                         "into": "own-storage", "forwards": 1},
@@ -96,8 +96,7 @@
 // when 0), "line" and "column". A call is located as an obligation is. (An
 // array, "at": [file, line, column], was measured to be larger as the
 // summaries are pretty-printed, one element per line.) Its "kind" is
-// omitted when "direct". Its "contract" is the ordinal of the Bounds
-// obligation at the same location that charges it. Its "if_unresolved"
+// omitted when "direct". Its "if_unresolved"
 // lists, as "obligations" does, those charged if the link unit defines no
 // function it may reach (CallSite::IfUnresolved), their ordinals written
 // relative to UnresolvedOrdinalBase; never in an indirect call.
@@ -136,7 +135,7 @@
 //
 // "calls" and "address_taken" are omitted when empty; so are, in a call,
 // "callee" for an indirect call (which has no "args" or "this" either),
-// "contract" and "args", and in an argument every key that has its default
+// and "args", and in an argument every key that has its default
 // value. A call only records the arguments it knows something about, so an
 // argument has at least one of "lifetime", "if", "escape", "into" and
 // "forwards". The arguments of a call are sorted by parameter: "args" has those
@@ -446,8 +445,6 @@ static Object serialize(const EntitySummary &S,
       Obj["callee"] = ToJSON(*C.Callee);
     if (C.Ordinal)
       Obj["ordinal"] = C.Ordinal;
-    if (C.ContractOrdinal)
-      Obj["contract"] = *C.ContractOrdinal;
     serializeExpansion(Obj, C.Expansion);
     Array Args;
     for (const CallArgument &A : C.Arguments) {
@@ -839,20 +836,16 @@ readObligation(const Object *Obj, ObligationCategory Category, size_t NumFiles,
           toString(Mechanism::Exported).str().c_str());
     O.Export = *K;
   }
-  // An argument export is about a parameter; a contract is the callers'
-  // checking the bounds, whatever the parameters; an into export is about
-  // the object.
+  // An argument export is about a parameter; an into export is about the
+  // object.
   if (O.By == Mechanism::Exported &&
       ((O.Export == ExportKind::Argument && !O.Param) ||
-       (O.Export == ExportKind::Contract &&
-        (O.Param || O.Category != ObligationCategory::Bounds)) ||
        (O.Export == ExportKind::Into &&
         (O.Param != ImplicitObjectParam ||
          O.Category != ObligationCategory::Escape))))
     return makeSawButExpectedError(
-        *Obj, "an argument export with a parameter, a bounds contract "
-              "export without one, or an escape into export with the "
-              "implicit object parameter");
+        *Obj, "an argument export with a parameter, or an escape into export "
+              "with the implicit object parameter");
   // An opaque export without a parameter lists the ones it depends on.
   bool HasParams =
       O.By == Mechanism::Exported && O.Export == ExportKind::Opaque && !O.Param;
@@ -1057,20 +1050,6 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
   } else if (Kind != CallKind::Indirect) {
     return makeSawButExpectedError(*Obj, "an object with a key 'callee'");
   }
-
-  if (llvm::Error Err =
-          readOptionalUnsigned(*Obj, "contract", C.ContractOrdinal))
-    return std::move(Err);
-  if (C.ContractOrdinal &&
-      (!C.Callee ||
-       llvm::none_of(Summary.Obligations, [&](const Obligation &O) {
-         return O.Category == ObligationCategory::Bounds && O.File == C.File &&
-                O.Line == C.Line && O.Column == C.Column &&
-                O.Expansion == C.Expansion && O.Ordinal == *C.ContractOrdinal;
-       })))
-    return makeSawButExpectedError(
-        *Obj->get("contract"), "the ordinal of a bounds obligation at the "
-                               "location of the call, in a call with a callee");
 
   if (const llvm::json::Value *ArgsValue = Obj->get("args")) {
     const Array *Args = ArgsValue->getAsArray();

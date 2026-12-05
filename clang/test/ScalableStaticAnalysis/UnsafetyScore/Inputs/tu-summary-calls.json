@@ -27,10 +27,8 @@
                 "param": 0
               },
               {
-                "by": "exported",
                 "category": "bounds",
                 "column": 12,
-                "export": "contract",
                 "line": 3
               },
               {
@@ -87,7 +85,6 @@
                   "@": 0
                 },
                 "column": 3,
-                "contract": 0,
                 "if_unresolved": [
                   {
                     "category": "lifetime",

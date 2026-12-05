@@ -19,10 +19,8 @@
                 "line": 2
               },
               {
-                "by": "exported",
                 "category": "bounds",
                 "column": 12,
-                "export": "contract",
                 "file": 0,
                 "line": 3
               },
@@ -64,7 +62,6 @@
                   "@": 0
                 },
                 "column": 3,
-                "contract": 0,
                 "file": 0,
                 "kind": "direct",
                 "line": 6,

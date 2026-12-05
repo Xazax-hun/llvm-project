@@ -41,20 +41,18 @@
 // argument knows: Lifetime Argument exports are decided by Lifetime
 // knowledge, or conditionally by WebKit's; Escape Argument exports by what
 // the argument is (static storage); the other exports (Bounds, Cast, Union)
-// are not decided by the call. Contract exports are never charged at
-// calls (the Safe Buffers obligation of the call is their charge). An
-// argument that forwards a parameter of the caller is charged only what it
-// decides: the rest is the caller's. Into exports (stores into the object a
-// method is called on) are decided by whether the object is storage of the
-// caller's own (CallArgument::Into). The implicit object parameter of a
-// method (ImplicitObjectParam) only takes Cast, Union and Into exports
-// (ExportCounts::isForObject): an argument forwarding `this` (`helper(this)`)
-// is charged the others at the call.
+// are not decided by the call. An argument that forwards a parameter of the
+// caller is charged only what it decides: the rest is the caller's. Into
+// exports (stores into the object a method is called on) are decided by whether
+// the object is storage of the caller's own (CallArgument::Into). The implicit
+// object parameter of a method (ImplicitObjectParam) only takes Cast, Union and
+// Into exports (ExportCounts::isForObject): an argument forwarding `this`
+// (`helper(this)`) is charged the others at the call.
 //
 // The callers of a function may not all be known. Then the known calls are
 // charged as usual and, for the unknown callers, a copy of what a call with
 // nothing known would be charged (its caller-only exports) is charged at the
-// definition of the function (Contract exports included):
+// definition of the function:
 //  - BodyFallback, when its address is taken, it is `main`, it overrides a
 //    method of a system header, it is called by system code, or it is a
 //    lambda that is not called at once (UnsafetyScoreEntitySummary::
@@ -87,7 +85,7 @@
 // (VirtualMethodFamilyAnalysisResult::MethodFamilies) that has a definition
 // exports, as if that one were inlined, and is a call of it (Override). The
 // worst is the one exporting the most obligations in total (for all its
-// parameters, Contract exports not counted), whatever the arguments of the
+// parameters), whatever the arguments of the
 // call decide: it is the same for every call into the family. Obligations
 // are counted, not weighed: the weights are a report's. The methods are
 // costed once with no virtual call charged anything (by what they export
@@ -188,23 +186,18 @@ struct ChargeLocation {
   }
 };
 
-/// How many exported obligations a charge stands for, by category and by how
-/// they are exported, which says what may decide them at a call. Only
-/// caller-only categories (isCallerOnly) are exported.
+/// How many exported obligations a charge stands for, by category and, where
+/// a call may decide them (Lifetime and Escape), by how they are exported.
+/// Only caller-only categories (isCallerOnly) are exported.
 struct ExportCounts {
   enum Slot : unsigned {
     LifetimeArgument,
     LifetimeOpaque,
-    BoundsArgument,
-    BoundsOpaque,
-    /// Never charged at calls.
-    BoundsContract,
-    // Nothing at a call decides Cast and Union exports yet; their Argument
-    // and Opaque slots are kept apart for what may decide them later.
-    CastArgument,
-    CastOpaque,
-    UnionArgument,
-    UnionOpaque,
+    /// Nothing at a call decides Bounds, Cast and Union exports: one slot
+    /// each, however they are exported.
+    Bounds,
+    Cast,
+    Union,
     EscapeArgument,
     EscapeOpaque,
     /// Escapes into the object (ExportKind::Into), only exported for the
@@ -217,7 +210,6 @@ struct ExportCounts {
   std::array<uint64_t, NumSlots> Counts = {};
 
   static ObligationCategory getCategory(Slot S);
-  static ExportKind getKind(Slot S);
   /// \returns the slot of obligations of category \p C exported as \p K,
   /// none if they cannot be exported (see isCallerOnly).
   static std::optional<Slot> getSlot(ObligationCategory C, ExportKind K);
@@ -284,7 +276,7 @@ struct ChargedObligation {
   /// disagree.
   std::optional<EntityId> Override;
   /// Call and the fallbacks: the parameter the counts are for; none for the
-  /// exports that depend on no single parameter (and Contract exports).
+  /// exports that depend on no single parameter.
   std::optional<unsigned> Param;
   /// Call and the fallbacks: the index of their ExportCounts in
   /// UnsafetyScoreResult::Counts.

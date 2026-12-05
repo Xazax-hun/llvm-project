@@ -25,7 +25,7 @@ expressions or lines.
 |---|---|---|
 | `null` | Dereferencing a raw pointer (`*p`, `p->m`, `p[i]`, `p->*m`). Dereferencing a `std::unique_ptr` or `std::shared_ptr`. A conversion to a pointer declared non-null (see [Nullability](#nullability)). | callee-checkable |
 | `lifetime` | Dereferencing a raw pointer. Accessing an element through a view (`s[i]`, `s.front()`, `*it`; see [Views](#views)). One per level of indirection of each argument of an indirect or unresolved call. | caller-only |
-| `bounds` | Raw pointer arithmetic or indexing, unless the index is a constant inside the array. Element access of standard containers (`operator[]`, `front`, `back`, `pop_back`, `subspan`, ...). Arithmetic and dereference of standard library iterators. Operations that `-Wunsafe-buffer-usage` reports (`memcpy`, ...). Calls of `[[clang::unsafe_buffer_usage]]` functions. One per level of each argument of an indirect or unresolved call. | caller-only |
+| `bounds` | Raw pointer arithmetic or indexing, unless the index is a constant inside the array. Element access of standard containers (`operator[]`, `front`, `back`, `pop_back`, `subspan`, ...). Arithmetic and dereference of standard library iterators. Operations that `-Wunsafe-buffer-usage` reports (`memcpy`, ...). Calls of system functions annotated `[[clang::unsafe_buffer_usage]]` (a function of the scored code so annotated is scored as any other, and its calls are charged what it exports: the annotation costs nothing more). One per level of each argument of an indirect or unresolved call. | caller-only |
 | `cast` | A cast that the type system does not check (see [Casts](#casts)). | caller-only |
 | `union` | Accessing a union member that may not be active (`u.i`, `p->s`, `u.*m`): one obligation per access, whatever was stored before, unless it is stored to (by `=`, or a trivial `operator=`, also to a part of it: `u.s.a = 1`). Reading it, copying it, binding a reference to it, taking its address, calling its member functions, a compound assignment and constructing an object in it all count. In C, only loads of values of a type that [may hold invalid values](#types-that-may-hold-invalid-values) count. | caller-only |
 | `escape` | Storing a pointer, or an object that holds pointers, where it outlives the function. One per level of indirection (see [Escapes](#escapes)). | caller-only |
@@ -348,7 +348,6 @@ a pointer. Obligations that depend only on other parameters (`bool`, `int`,
 |---|---|
 | `argument` | The operand is exactly the parameter's value: possibly copied, offset, or chosen by `?:`; a view parameter, or a copy of it (see [Views](#views)); or what a call returns for a `lifetimebound` parameter given exactly the parameter (see [Lifetimebound](#lifetimebound)). |
 | `opaque` | The operand is computed from the parameter in some other way. |
-| `contract` | A Bounds obligation inside a `[[clang::unsafe_buffer_usage]]` function. |
 | `into` | A store into `this` (fields, or what fields hold by value), from setters and member initializers. |
 
 What a call can decide about each kind:
@@ -366,8 +365,6 @@ What a call can decide about each kind:
   Lifetime obligation in a coroutine, every escape below the outer level,
   what an unannotated call returns, and fields of parameters (see
   [Fields of by-value parameters](#fields-of-by-value-parameters)).
-- `contract`: the Safe Buffers Bounds obligation at each call already charges
-  for it.
 - `into`: `own-storage`, when the call's object is a local or a temporary.
 
 When the argument of a call *forwards* a parameter of the caller, whatever the

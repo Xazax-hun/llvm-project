@@ -1,0 +1,52 @@
+// Annotating a function `[[clang::unsafe_buffer_usage]]` costs its callers
+// what it costs without the annotation: the function is scored as any other,
+// and its calls are charged what it exports, not one Bounds obligation more.
+// A system function so annotated, whose body is not scored, is charged one
+// at each call.
+
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/sys \
+// DEFINE:   --ssaf-unsafety-system-root=%t/sys \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %{extract} %t/annotated.cpp --ssaf-compilation-unit-id=annotated \
+// RUN:   --ssaf-tu-summary-file=%t/annotated.summary.json
+// RUN: %{extract} %t/plain.cpp --ssaf-compilation-unit-id=plain \
+// RUN:   --ssaf-tu-summary-file=%t/plain.summary.json
+// RUN: clang-ssaf-linker %t/annotated.summary.json -o %t/annotated.lu.json
+// RUN: clang-ssaf-analyzer %t/annotated.lu.json -o %t/annotated.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/annotated.wpa.json --config %t/config.yaml \
+// RUN:   --format=text -o %t/annotated.txt
+// RUN: clang-ssaf-linker %t/plain.summary.json -o %t/plain.lu.json
+// RUN: clang-ssaf-analyzer %t/plain.lu.json -o %t/plain.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/plain.wpa.json --config %t/config.yaml \
+// RUN:   --format=text -o %t/plain.txt
+// RUN: FileCheck %s --check-prefix=SAME --input-file=%t/annotated.txt
+// RUN: FileCheck %s --check-prefix=SAME --input-file=%t/plain.txt
+
+// The Bounds obligations: the one of the call of `sysget`, and the indexing
+// `get` exports, at each of its two calls.
+// SAME:      Unsafety score: 7.000 points
+// SAME:      by category (penalty, and obligations by outcome):
+// SAME-NEXT:   bounds                                          3.000  (3 unsafe)
+// SAME:      Top functions
+// SAME-NEXT:   caller [(unassigned)]                           6.000  (6 unsafe)
+
+//--- sys/lib.h
+[[clang::unsafe_buffer_usage]] void sysget(int *p, int i);
+
+//--- annotated.cpp
+#include <lib.h>
+[[clang::unsafe_buffer_usage]] static int get(int *p, int i) { return p[i]; }
+int caller() { int a[4] = {}; sysget(a, 0); return get(a, 1) + get(a, 2); }
+
+//--- plain.cpp
+#include <lib.h>
+static int get(int *p, int i) { return p[i]; }
+int caller() { int a[4] = {}; sysget(a, 0); return get(a, 1) + get(a, 2); }
+
+//--- config.yaml
+version: 1

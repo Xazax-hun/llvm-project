@@ -68,15 +68,11 @@ ObligationCategory ExportCounts::getCategory(Slot S) {
   case LifetimeArgument:
   case LifetimeOpaque:
     return ObligationCategory::Lifetime;
-  case BoundsArgument:
-  case BoundsOpaque:
-  case BoundsContract:
+  case Bounds:
     return ObligationCategory::Bounds;
-  case CastArgument:
-  case CastOpaque:
+  case Cast:
     return ObligationCategory::Cast;
-  case UnionArgument:
-  case UnionOpaque:
+  case Union:
     return ObligationCategory::Union;
   case EscapeArgument:
   case EscapeOpaque:
@@ -88,36 +84,9 @@ ObligationCategory ExportCounts::getCategory(Slot S) {
   llvm_unreachable("unknown Slot");
 }
 
-ExportKind ExportCounts::getKind(Slot S) {
-  switch (S) {
-  case LifetimeArgument:
-  case BoundsArgument:
-  case CastArgument:
-  case UnionArgument:
-  case EscapeArgument:
-    return ExportKind::Argument;
-  case LifetimeOpaque:
-  case BoundsOpaque:
-  case CastOpaque:
-  case UnionOpaque:
-  case EscapeOpaque:
-    return ExportKind::Opaque;
-  case BoundsContract:
-    return ExportKind::Contract;
-  case EscapeInto:
-    return ExportKind::Into;
-  case NumSlots:
-    break;
-  }
-  llvm_unreachable("unknown Slot");
-}
-
 std::optional<ExportCounts::Slot> ExportCounts::getSlot(ObligationCategory C,
                                                         ExportKind K) {
   bool Argument = K == ExportKind::Argument;
-  if (K == ExportKind::Contract)
-    return C == ObligationCategory::Bounds ? std::optional(BoundsContract)
-                                           : std::nullopt;
   if (K == ExportKind::Into)
     return C == ObligationCategory::Escape ? std::optional(EscapeInto)
                                            : std::nullopt;
@@ -125,11 +94,11 @@ std::optional<ExportCounts::Slot> ExportCounts::getSlot(ObligationCategory C,
   case ObligationCategory::Lifetime:
     return Argument ? LifetimeArgument : LifetimeOpaque;
   case ObligationCategory::Bounds:
-    return Argument ? BoundsArgument : BoundsOpaque;
+    return Bounds;
   case ObligationCategory::Cast:
-    return Argument ? CastArgument : CastOpaque;
+    return Cast;
   case ObligationCategory::Union:
-    return Argument ? UnionArgument : UnionOpaque;
+    return Union;
   case ObligationCategory::Escape:
     return Argument ? EscapeArgument : EscapeOpaque;
   default:
@@ -143,20 +112,12 @@ llvm::StringRef ExportCounts::getName(Slot S) {
     return "lifetime";
   case LifetimeOpaque:
     return "lifetime-opaque";
-  case BoundsArgument:
+  case Bounds:
     return "bounds";
-  case BoundsOpaque:
-    return "bounds-opaque";
-  case BoundsContract:
-    return "bounds-contract";
-  case CastArgument:
+  case Cast:
     return "cast";
-  case CastOpaque:
-    return "cast-opaque";
-  case UnionArgument:
+  case Union:
     return "union";
-  case UnionOpaque:
-    return "union-opaque";
   case EscapeArgument:
     return "escape";
   case EscapeOpaque:
@@ -194,8 +155,6 @@ const ChargedEntity *UnsafetyScoreResult::getEntity(EntityId Id) const {
 static bool paysSlot(const ChargedObligation &C, ExportCounts::Slot S) {
   if (C.Origin != ChargeOrigin::Call)
     return true;
-  if (S == ExportCounts::BoundsContract)
-    return false;
   // A forwarding argument charges only what it decides.
   return !C.Forwards ||
          (S == ExportCounts::LifetimeArgument &&
@@ -304,7 +263,7 @@ findSCCs(const std::vector<std::vector<unsigned>> &Successors,
 /// The parameters an export depends on (Obligation::Params), sorted.
 using ParamSet = std::vector<unsigned>;
 /// Exports that depend on no single parameter, by the parameters they depend
-/// on: none for Contract exports.
+/// on.
 using NoParamExports = std::map<ParamSet, ExportCounts>;
 
 struct Call {
@@ -327,7 +286,7 @@ struct Function {
   std::optional<FunctionDefinition> Definition;
   /// The exported obligations that depend on each parameter.
   std::map<unsigned, ExportCounts> Own;
-  /// Those that depend on several parameters, and Contract exports.
+  /// Those that depend on several parameters, or on none.
   NoParamExports NoParam;
   std::vector<Call> Calls;
   /// As the summary names it, with NameFile an index into the files of the
@@ -598,8 +557,7 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
               ? ExportCounts::getSlot(O.Category, O.Export)
               : std::nullopt;
       if (Slot) {
-        bool ByParam = O.Param && O.Export != ExportKind::Contract;
-        ExportCounts &Counts = ByParam ? F.Own[*O.Param] : F.NoParam[O.Params];
+        ExportCounts &Counts = O.Param ? F.Own[*O.Param] : F.NoParam[O.Params];
         ++Counts[*Slot];
         continue;
       }
@@ -721,7 +679,7 @@ private:
   /// costed them (with no virtual call charged anything).
   void chooseOverrides();
   /// \returns how many obligations the method \p Method exports, for all
-  /// its parameters, but Contract exports.
+  /// its parameters.
   uint64_t exportedTotal(unsigned Method) const;
   void buildParameterGraph();
   void propagate();
@@ -1196,8 +1154,7 @@ void Charger::computeExports() {
 
 uint64_t Charger::exportedTotal(unsigned Method) const {
   uint64_t N = 0;
-  auto Add = [&](ExportCounts Row) {
-    Row[ExportCounts::BoundsContract] = 0;
+  auto Add = [&](const ExportCounts &Row) {
     N = llvm::SaturatingAdd(N, totalOf(Row));
   };
   for (auto It = ParamNodes.lower_bound({Method, 0});
@@ -1292,14 +1249,11 @@ void Charger::propagate() {
       {{ExportCounts::LifetimeArgument}, &Edge::LifetimeDecided, false},
       {{ExportCounts::EscapeArgument}, &Edge::EscapeDecided, false},
       {{ExportCounts::EscapeInto}, &Edge::IntoDecided, true},
-      {{ExportCounts::LifetimeOpaque, ExportCounts::BoundsArgument,
-        ExportCounts::BoundsOpaque, ExportCounts::EscapeOpaque},
+      {{ExportCounts::LifetimeOpaque, ExportCounts::Bounds,
+        ExportCounts::EscapeOpaque},
        nullptr,
        false},
-      {{ExportCounts::CastArgument, ExportCounts::CastOpaque,
-        ExportCounts::UnionArgument, ExportCounts::UnionOpaque},
-       nullptr,
-       true},
+      {{ExportCounts::Cast, ExportCounts::Union}, nullptr, true},
   };
   Rows.assign(Own.size(), ExportCounts());
   std::vector<std::vector<unsigned>> Successors(Own.size());
@@ -1363,7 +1317,6 @@ void Charger::chargeCalls() {
           Args = {};
         splitNoParam(Args, NoParamRows[Callee], NoParam, nullptr);
       }
-      NoParam[ExportCounts::BoundsContract] = 0;
       if (!NoParam.empty()) {
         ChargedObligation Charge;
         Charge.Origin = ChargeOrigin::Call;

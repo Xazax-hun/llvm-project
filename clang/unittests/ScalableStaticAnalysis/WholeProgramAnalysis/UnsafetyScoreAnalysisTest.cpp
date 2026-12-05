@@ -385,15 +385,6 @@ TEST_F(UnsafetyScoreAnalysisTest, ImplicitObjectTakesOnlyCastAndUnion) {
                                 "call@30#4294967295 [cast=1,union=1]"}));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, ContractsAreChargedByTheCall) {
-  exported("unsafe", Bounds, 1, std::nullopt, ExportKind::Contract);
-  exported("unsafe", Bounds, 2, std::nullopt, ExportKind::Contract);
-  // The Safe Buffers obligation of the call is the charge of the contract.
-  body("a", Bounds, 10);
-  call("a", "unsafe", 10).ContractOrdinal = 0;
-  EXPECT_EQ(charges(), (Charges{"body:bounds@10"}));
-}
-
 TEST_F(UnsafetyScoreAnalysisTest, ForwardingChains) {
   exported("deref", Cast, 1, 0);
   exported("deref", Lifetime, 1, 0);
@@ -537,7 +528,6 @@ TEST_F(UnsafetyScoreAnalysisTest, FallbackCopyHasEverythingAParameterReaches) {
   exported("deref", Cast, 1, 0);
   exported("deref", Lifetime, 1, 0);
   exported("mid", Bounds, 3, 0);
-  exported("mid", Bounds, 4, std::nullopt, ExportKind::Contract);
   exported("mid", Cast, 5, std::nullopt, ExportKind::Opaque);
   // mid(p) { p[1]; *p; ...; deref(p) }, whose address is taken: the copy
   // for its unknown callers has its caller-only exports, not the Null
@@ -552,7 +542,7 @@ TEST_F(UnsafetyScoreAnalysisTest, FallbackCopyHasEverythingAParameterReaches) {
             (Charges{"body:null@6",
                      "call@2#0 [lifetime=1,cast=1] lifetime=lifetime-safety "
                      "fwd=0",
-                     "body-fallback@50 [bounds-contract=1,cast-opaque=1]",
+                     "body-fallback@50 [cast=1]",
                      "body-fallback@50#0 [bounds=1,cast=1]"}));
 }
 
@@ -1187,7 +1177,7 @@ TEST_F(UnsafetyScoreAnalysisTest, NoParamExportsOfTheObject) {
   call("m", "h", 3, {forwards(0, ImplicitObjectParam)});
   call("use", "m", 10);
   EXPECT_EQ(charges(),
-            (Charges{"call@3 [lifetime-opaque=1]", "call@10 [cast-opaque=1]"}));
+            (Charges{"call@3 [lifetime-opaque=1]", "call@10 [cast=1]"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, NoParamExportsOfRecursiveFunctions) {
@@ -1201,9 +1191,8 @@ TEST_F(UnsafetyScoreAnalysisTest, NoParamExportsOfRecursiveFunctions) {
   call("g", "f", 5, {forwards(0, 0), forwards(1, 1)});
   call("use", "f", 10, {forwards(0, 0)});
   call("use", "f", 11);
-  EXPECT_EQ(charges(),
-            (Charges{"call@3 [cast-opaque=1]", "call@5 [lifetime-opaque=1]",
-                     "call@11 [lifetime-opaque=1]"}));
+  EXPECT_EQ(charges(), (Charges{"call@3 [cast=1]", "call@5 [lifetime-opaque=1]",
+                                "call@11 [lifetime-opaque=1]"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, CopiesOfACallForwardingDifferently) {

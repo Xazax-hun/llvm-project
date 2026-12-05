@@ -874,13 +874,11 @@ bool isViewAccessor(const FunctionDecl *FD) {
 
 /// \returns whether \p FD may export obligations: it has a parameter that
 /// may carry what a caller-only obligation depends on (mayCarry), may export
-/// obligations about the object it is called on (exportsForObject), is
-/// annotated `[[clang::unsafe_buffer_usage]]`, or is the call operator of a
-/// lambda, whose captures may be what it dereferences.
+/// obligations about the object it is called on (exportsForObject), or is the
+/// call operator of a lambda, whose captures may be what it dereferences.
 bool mayExport(const FunctionDecl *FD) {
   const ASTContext &Ctx = FD->getASTContext();
-  return FD->hasAttr<UnsafeBufferUsageAttr>() || isLambdaCallOperator(FD) ||
-         exportsForObject(FD) ||
+  return isLambdaCallOperator(FD) || exportsForObject(FD) ||
          llvm::any_of(FD->parameters(), [&](const ParmVarDecl *P) {
            return mayCarry(P->getType(), Ctx);
          });
@@ -1365,7 +1363,7 @@ public:
       if (!trustsAnnotation(Out.Obligations[I].By))
         Out.Obligations[I].Trusts.reset();
 
-    exportObligations(*FD, Origins, FirstObligation, Proven.Vouches);
+    exportObligations(*FD, Origins, Proven.Vouches);
     // What WebKit's checkers would decide matters only for what nothing
     // else decides, and is not the callers' (exported): the checkers accept
     // a parameter because they check its callers' arguments.
@@ -1792,9 +1790,8 @@ public:
     if (Direct && System.isSystem(Direct))
       if (const Expr *View = getAccessedView(Call))
         addViewAccess(Call, View, Loc);
-    std::optional<unsigned> Contract;
-    if (!AddedBounds && addSafeBuffersObligation(Call, Loc))
-      Contract = contractOf(Call->getDirectCallee());
+    if (!AddedBounds)
+      addSafeBuffersObligation(Call, Loc);
     // The callee is named to be called, not to take its address.
     CalleeReferences.insert(getCalleeReference(Call->getCallee()));
     if (Op && Op->getOperator() == OO_Call && Op->getNumArgs())
@@ -1803,7 +1800,7 @@ public:
                                                    ->IgnoreParens()
                                                    ->IgnoreImplicit()))
         CalledAtOnce.insert(L);
-    addCall(Call, Loc, Contract);
+    addCall(Call, Loc);
     return true;
   }
 
@@ -1828,11 +1825,9 @@ public:
         addEscapes(Arg, QualType(), Arg->getExprLoc());
     bool AddedBounds =
         addLibraryPrecondition(Construct, Construct->getExprLoc());
-    std::optional<unsigned> Contract;
-    if (!AddedBounds &&
-        addSafeBuffersObligation(Construct, Construct->getExprLoc()))
-      Contract = contractOf(Construct->getConstructor());
-    addConstruction(Construct, Contract);
+    if (!AddedBounds)
+      addSafeBuffersObligation(Construct, Construct->getExprLoc());
+    addConstruction(Construct);
     return true;
   }
 
@@ -2414,18 +2409,22 @@ private:
   /// Adds the Bounds obligation of \p E at \p Loc if the Safe Buffers model
   /// considers it unsafe and nothing else charges it, e.g. a call to
   /// `memcpy`. Raw pointer arithmetic and the standard library operations
-  /// charged above are not charged again.
+  /// charged above are not charged again, nor is the call of a function of
+  /// the scored code annotated `[[clang::unsafe_buffer_usage]]`, which is
+  /// scored as any function (what it exports is charged at the call): the
+  /// annotation must not cost more than its absence. One of system code is,
+  /// as its body is not scored.
   /// \returns whether it added it.
   bool addSafeBuffersObligation(const Expr *E, SourceLocation Loc) {
+    const FunctionDecl *Callee = nullptr;
+    if (const auto *Call = dyn_cast<CallExpr>(E))
+      Callee = Call->getDirectCallee();
+    else if (const auto *Construct = dyn_cast<CXXConstructExpr>(E))
+      Callee = Construct->getConstructor();
+    if (Callee && Callee->hasAttr<UnsafeBufferUsageAttr>() &&
+        !System.isSystem(Callee))
+      return false;
     return SafeBuffers.reports(E) && add(ObligationCategory::Bounds, Loc);
-  }
-
-  /// \returns the ordinal of the obligation just added, if it charges the
-  /// call of \p Callee for the contract of `[[clang::unsafe_buffer_usage]]`.
-  std::optional<unsigned> contractOf(const FunctionDecl *Callee) const {
-    if (!Callee || !Callee->hasAttr<UnsafeBufferUsageAttr>())
-      return std::nullopt;
-    return Out.Obligations.back().Ordinal;
   }
 
   /// Adds the Union obligation of \p E, an access to a member of a union (a
@@ -3945,16 +3944,14 @@ private:
     llvm_unreachable("unknown ValueLevel");
   }
 
-  /// Exports the caller-only obligations (see isCallerOnly) of \p FD, from
-  /// the one at \p First on, that nothing decides and whose operand depends
-  /// on what the callers provide, per \p Origins, or, if \p FD is annotated
-  /// `[[clang::unsafe_buffer_usage]]`, its Bounds obligations. Null
-  /// obligations, and the other obligations the function can check itself,
-  /// stay in the body. Lifetime obligations are only Argument exports if the
-  /// lifetime safety analysis vouches for \p FD's parameters
-  /// (\p LifetimeVouched, LifetimeProofs::Vouches).
+  /// Exports the caller-only obligations (see isCallerOnly) of \p FD that
+  /// nothing decides and whose operand depends on what the callers provide,
+  /// per \p Origins. Null obligations, and the other obligations the
+  /// function can check itself, stay in the body. Lifetime obligations are
+  /// only Argument exports if the lifetime safety analysis vouches for
+  /// \p FD's parameters (\p LifetimeVouched, LifetimeProofs::Vouches).
   void exportObligations(const FunctionDecl &FD,
-                         const ParameterOrigins &Origins, size_t First,
+                         const ParameterOrigins &Origins,
                          bool LifetimeVouched) {
     auto Export = [&](size_t Index, const ParameterOrigin &Origin) {
       Obligation &O = Out.Obligations[Index];
@@ -4047,22 +4044,11 @@ private:
       NoteEscape(Index, O);
       Export(Index, O);
     }
-    if (!FD.hasAttr<UnsafeBufferUsageAttr>()) {
-      // The extent of an array is that of its type, whatever the caller
-      // passes.
-      for (auto [Buffer, Index] : BoundsObligations)
-        if (!isArray(Buffer))
-          Export(Index, Origins.trace(Buffer));
-      return;
-    }
-    for (size_t I = First; I < Out.Obligations.size(); ++I) {
-      Obligation &O = Out.Obligations[I];
-      if (O.Category == ObligationCategory::Bounds && O.By == Mechanism::None &&
-          O.Conditional.empty()) {
-        O.By = Mechanism::Exported;
-        O.Export = ExportKind::Contract;
-      }
-    }
+    // The extent of an array is that of its type, whatever the caller
+    // passes.
+    for (auto [Buffer, Index] : BoundsObligations)
+      if (!isArray(Buffer))
+        Export(Index, Origins.trace(Buffer));
   }
 
   /// \returns whether obligations of category \p C (any category, if none)
@@ -4391,11 +4377,9 @@ private:
     return Args;
   }
 
-  /// Records the call \p Call at \p Loc, whose contract obligation has the
-  /// ordinal \p Contract. Objective-C message sends are not calls recorded,
-  /// nor calls of system functions, which are modeled instead.
-  void addCall(const CallExpr *Call, SourceLocation Loc,
-               std::optional<unsigned> Contract) {
+  /// Records the call \p Call at \p Loc. Objective-C message sends are not
+  /// calls recorded, nor calls of system functions, which are modeled instead.
+  void addCall(const CallExpr *Call, SourceLocation Loc) {
     if (Call->getBuiltinCallee() ||
         isa<CXXPseudoDestructorExpr>(Call->getCallee()->IgnoreParens()))
       return;
@@ -4459,7 +4443,7 @@ private:
     }
     // A call of a function that exports nothing, and may do nothing with its
     // arguments that is charged, does not matter.
-    if (Kind != CallKind::Indirect && Kind != CallKind::Virtual && !Contract &&
+    if (Kind != CallKind::Indirect && Kind != CallKind::Virtual &&
         !mayExport(Callee) && !NonNullResult &&
         llvm::none_of(Charged, [&](const ChargedArgument &A) {
           return argumentLevels(A) != 0;
@@ -4477,8 +4461,8 @@ private:
     } else {
       Pending.Args = getPendingIndirectArguments(Call);
     }
-    addCallSiteWithArguments(Kind, Callee, Loc, Contract, std::move(Pending),
-                             Charged, NonNullResult);
+    addCallSiteWithArguments(Kind, Callee, Loc, std::move(Pending), Charged,
+                             NonNullResult);
   }
 
   /// Adds the obligation, at \p Loc, that lists the declaration \p Trusted
@@ -4525,14 +4509,12 @@ private:
   /// (addTrustedNonNullResult) only if the link unit defines no callee,
   /// whose returns are otherwise charged for it.
   void addCallSiteWithArguments(CallKind Kind, const FunctionDecl *Callee,
-                                SourceLocation Loc,
-                                std::optional<unsigned> Contract,
-                                PendingCall Pending,
+                                SourceLocation Loc, PendingCall Pending,
                                 llvm::ArrayRef<ChargedArgument> Charged,
                                 const FunctionDecl *NonNullResult = nullptr) {
     const Expr *Call = Pending.Call;
     size_t Before = PendingCalls.size();
-    addCallSite(Kind, Callee, Loc, Contract, std::move(Pending));
+    addCallSite(Kind, Callee, Loc, std::move(Pending));
     if (Kind == CallKind::Indirect) {
       addArgumentObligations(Call, Charged);
       return;
@@ -4587,10 +4569,8 @@ private:
     return Ctor;
   }
 
-  /// Records the construction \p Construct, whose contract obligation has the
-  /// ordinal \p Contract, as addCall records a call.
-  void addConstruction(const CXXConstructExpr *Construct,
-                       std::optional<unsigned> Contract) {
+  /// Records the construction \p Construct, as addCall records a call.
+  void addConstruction(const CXXConstructExpr *Construct) {
     const CXXConstructorDecl *Ctor = getConstructorCalled(Construct);
     if (!Ctor)
       return;
@@ -4610,7 +4590,7 @@ private:
     llvm::SmallVector<ChargedArgument, 4> Charged;
     if (mayBeUnresolved(*Ctor))
       Charged = getUnresolvedArguments(Construct, *Ctor);
-    if (!Contract && !mayExport(Ctor) &&
+    if (!mayExport(Ctor) &&
         llvm::none_of(Charged, [&](const ChargedArgument &A) {
           return argumentLevels(A) != 0;
         }))
@@ -4621,8 +4601,8 @@ private:
     Pending.ConstructsThis = ThisConstructions.contains(Construct);
     Pending.Constructs = Construct;
     addCallSiteWithArguments(CallKind::Constructor, Ctor,
-                             Construct->getExprLoc(), Contract,
-                             std::move(Pending), Charged);
+                             Construct->getExprLoc(), std::move(Pending),
+                             Charged);
   }
 
   /// Records at the construction \p Outer the constructions the initializers
@@ -4655,8 +4635,7 @@ private:
             Pending.Call = Construct;
             Pending.ConstructsThis = ThisConstructions.contains(Outer);
             Pending.Constructs = Outer;
-            addCallSite(CallKind::Constructor, Inner, Loc, std::nullopt,
-                        std::move(Pending));
+            addCallSite(CallKind::Constructor, Inner, Loc, std::move(Pending));
           }
         }
         llvm::append_range(Worklist, S->children());
@@ -4665,8 +4644,7 @@ private:
   }
 
   void addCallSite(CallKind Kind, const FunctionDecl *Callee,
-                   SourceLocation Loc, std::optional<unsigned> Contract,
-                   PendingCall Pending) {
+                   SourceLocation Loc, PendingCall Pending) {
     std::optional<EntityId> Id;
     if (Callee && !(Id = AddEntity(Callee)))
       return;
@@ -4676,7 +4654,6 @@ private:
     CallSite Site{Kind, Id, L->File, L->Line, L->Column};
     Site.Expansion = L->Expansion;
     Site.Ordinal = CallOrdinals[{L->File, L->Line, L->Column, L->Expansion}]++;
-    Site.ContractOrdinal = Contract;
     Pending.Index = Out.Calls.size();
     Pending.EmittedElsewhere = EmittedElsewhere;
     Out.Calls.push_back(std::move(Site));
