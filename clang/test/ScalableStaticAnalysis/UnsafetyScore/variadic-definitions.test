@@ -1,0 +1,63 @@
+// A variadic function defined in another translation unit of the link unit
+// keeps its summary even if it has nothing to export (no parameter may carry
+// anything), so that the whole-program step knows the link unit defines it:
+// a call passing it a pointer costs what it costs in one translation unit,
+// nothing, not the Lifetime, Bounds and Escape obligations of an unresolved
+// call.
+
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %{extract} %t/def.cpp --ssaf-compilation-unit-id=def \
+// RUN:   --ssaf-tu-summary-file=%t/def.json
+// RUN: %{extract} %t/use.cpp --ssaf-compilation-unit-id=use \
+// RUN:   --ssaf-tu-summary-file=%t/use.json
+// RUN: %{extract} %t/one.cpp --ssaf-compilation-unit-id=one \
+// RUN:   --ssaf-tu-summary-file=%t/one.json
+
+// RUN: clang-ssaf-linker %t/def.json %t/use.json -o %t/two.lu.json
+// RUN: clang-ssaf-analyzer %t/two.lu.json -o %t/two.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/two.wpa.json --config %t/config.yaml \
+// RUN:   --format=text -o %t/two.txt
+// RUN: FileCheck %s --check-prefix=DEFINED --input-file=%t/two.txt
+
+// RUN: clang-ssaf-linker %t/one.json -o %t/one.lu.json
+// RUN: clang-ssaf-analyzer %t/one.lu.json -o %t/one.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/one.wpa.json --config %t/config.yaml \
+// RUN:   --format=text -o %t/one.txt
+// RUN: FileCheck %s --check-prefix=DEFINED --input-file=%t/one.txt
+
+// Without the definition, the call is unresolved.
+// RUN: clang-ssaf-linker %t/use.json -o %t/use.lu.json
+// RUN: clang-ssaf-analyzer %t/use.lu.json -o %t/use.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/use.wpa.json --config %t/config.yaml \
+// RUN:   --format=text -o %t/use.txt
+// RUN: FileCheck %s --check-prefix=UNDEFINED --input-file=%t/use.txt
+
+// DEFINED:   Unsafety score: 0.000 points
+// UNDEFINED: Unsafety score: 3.000 points
+
+//--- def.cpp
+void v(int, ...) {}
+
+//--- use.cpp
+void v(int, ...);
+void use() {
+  int x;
+  v(1, &x);
+}
+
+//--- one.cpp
+void v(int, ...) {}
+void use() {
+  int x;
+  v(1, &x);
+}
+
+//--- config.yaml
+version: 1

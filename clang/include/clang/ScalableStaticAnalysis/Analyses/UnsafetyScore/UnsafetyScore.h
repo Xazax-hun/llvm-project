@@ -117,7 +117,8 @@
 // exported the same way
 // (a helper calling such a function costs as much as the call inline). The
 // result of such a call that its declaration says is non-null (`_Nonnull`,
-// `returns_nonnull`) is trusted, as any value declared non-null is. Only
+// `returns_nonnull`) is trusted, as any value declared non-null is, and
+// listed (see Annotations outside the link unit). Only
 // the whole-program step knows what the link unit defines, so a translation
 // unit records them with each call of a function it does not define itself
 // (CallSite::IfUnresolved), and the whole-program step charges them only if
@@ -419,8 +420,10 @@
 //    the argument (the pointer itself, or the object a reference
 //    designates, not what it points to), unless what it is decides it
 //    (static storage).
-// `_Nonnull` or `returns_nonnull` on the result is trusted, not listed, as
-// any declaration of a value non-null is (see UnsafetyScoreNullability.h).
+//  - `_Nonnull` or `returns_nonnull` on the result: the result is trusted,
+//    as any value declared non-null is (see UnsafetyScoreNullability.h);
+//    each call relying on it is one Null obligation it discharges, so that
+//    reports list it.
 // `_Nonnull` parameters of such callees still make the callers charged the
 // conversions of their arguments (what the annotation asks of them), and
 // `lifetime_capture_by` asks nothing more of the caller than the Escape
@@ -434,7 +437,8 @@
 //    the conversions are charged whether or not a warning checks them. What
 //    no conversion in the link unit pays for (the result of a callee it
 //    does not define, a variable it does not define, what code outside it
-//    passes) is trusted;
+//    passes) is trusted (the results of callees outside the link unit
+//    listed, see above);
 //  - `lifetime_capture_by` decides nothing: it is only read on system
 //    functions (as their model), where it adds escapes (the WebKit rules the
 //    score uses do not follow `lifetimebound` either);

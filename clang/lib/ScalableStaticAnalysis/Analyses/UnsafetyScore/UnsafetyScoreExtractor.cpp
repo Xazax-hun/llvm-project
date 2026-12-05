@@ -2139,8 +2139,7 @@ private:
   void addStoreConversions(const Expr *Source, QualType Target, bool Required,
                            bool MayTrap,
                            SourceLocation Loc = SourceLocation()) {
-    if (!Required || Source->isInstantiationDependent() || Target.isNull() ||
-        Target->isDependentType())
+    if (!Required || Target.isNull() || Target->isDependentType())
       return;
     // A scalar is initialized by the element of a braced list, or
     // value-initialized (null) by an empty one.
@@ -3251,10 +3250,6 @@ private:
         return classifyElements(Call->getArg(0));
     }
     return StoreTarget::Other;
-  }
-
-  bool isOwnStorage(const Expr *E) const {
-    return classifyStorage(E) == StoreTarget::Own;
   }
 
   /// \returns where a store into the elements of the container or range
@@ -4581,22 +4576,36 @@ private:
     }
 
     llvm::SmallVector<ChargedArgument, 4> Charged;
+    // The declaration of a callee the link unit may not define whose result
+    // it declares non-null.
+    const FunctionDecl *NonNullResult = nullptr;
     if (Kind == CallKind::Indirect) {
       if (!isa<BlockExpr>(
-              Call->getCallee()->IgnoreParenImpCasts()->IgnoreImplicit()))
+              Call->getCallee()->IgnoreParenImpCasts()->IgnoreImplicit())) {
         Charged =
             Signature
                 ? getIndirectArguments(Call, getArguments(Call, *Signature),
                                        nullptr)
                 : getIndirectArguments(Call, getPendingIndirectArguments(Call),
                                        getCalleePrototype(Call));
+        // The non-null result the type of the callee declares is trusted,
+        // as that of the declaration holding the pointer, if the call names
+        // one. (A type-erased callable's result is only `_Nonnull` by
+        // instantiating a system template.)
+        if (!Signature && declaresNonNullResult(Call))
+          if (const DeclaratorDecl *Holder = getCalleeHolder(Call))
+            addTrustedNonNullResult(Loc, trustUnchecked(Holder,
+                                                        /*Holder=*/true));
+      }
     } else if (mayBeUnresolved(*Callee)) {
       Charged = getUnresolvedArguments(Call, *Signature);
+      if (declaresNonNullResult(Call))
+        NonNullResult = Signature;
     }
     // A call of a function that exports nothing, and may do nothing with its
     // arguments that is charged, does not matter.
     if (Kind != CallKind::Indirect && Kind != CallKind::Virtual && !Contract &&
-        !mayExport(Callee) &&
+        !mayExport(Callee) && !NonNullResult &&
         llvm::none_of(Charged, [&](const ChargedArgument &A) {
           return argumentLevels(A) != 0;
         }))
@@ -4614,7 +4623,25 @@ private:
       Pending.Args = getPendingIndirectArguments(Call);
     }
     addCallSiteWithArguments(Kind, Callee, Loc, Contract, std::move(Pending),
-                             Charged);
+                             Charged, NonNullResult);
+  }
+
+  /// Adds the obligation, at \p Loc, that lists the declaration \p Trusted
+  /// of code the link unit does not have as trusted for saying the result
+  /// of a call is non-null (see Annotations outside the link unit in
+  /// UnsafetyScore.h). The result is trusted as any value declared
+  /// non-null; the obligation, discharged, only makes the trust visible.
+  void addTrustedNonNullResult(SourceLocation Loc,
+                               std::optional<EntityId> Trusted) {
+    if (Trusted &&
+        add(ObligationCategory::Null, Loc, Mechanism::UncheckedAnnotation))
+      Out.Obligations.back().Trusts = Trusted;
+  }
+
+  /// \returns whether the result of \p Call is an object pointer its
+  /// callee's declaration (or type) says is non-null (isDeclaredNonNull).
+  static bool declaresNonNullResult(const CallExpr *Call) {
+    return Call->getType()->isObjectPointerType() && isDeclaredNonNull(Call);
   }
 
   /// \returns the arguments of the indirect call \p Call, matched with the
@@ -4638,12 +4665,16 @@ private:
   /// which no summary can say anything about; otherwise, the callee may have
   /// no definition in the link unit, those of the call, charged only if the
   /// whole-program step finds none (CallSite::IfUnresolved). Unless the call
-  /// is recorded, those stay the contributor's.
+  /// is recorded, those stay the contributor's. If \p NonNullResult, its
+  /// declaration says the result of the call is non-null: listed as trusted
+  /// (addTrustedNonNullResult) only if the link unit defines no callee,
+  /// whose returns are otherwise charged for it.
   void addCallSiteWithArguments(CallKind Kind, const FunctionDecl *Callee,
                                 SourceLocation Loc,
                                 std::optional<unsigned> Contract,
                                 PendingCall Pending,
-                                llvm::ArrayRef<ChargedArgument> Charged) {
+                                llvm::ArrayRef<ChargedArgument> Charged,
+                                const FunctionDecl *NonNullResult = nullptr) {
     const Expr *Call = Pending.Call;
     size_t Before = PendingCalls.size();
     addCallSite(Kind, Callee, Loc, Contract, std::move(Pending));
@@ -4655,12 +4686,14 @@ private:
       return;
     PendingCall &Recorded = PendingCalls.back();
     // Obligations of an unresolved call only exist with the call.
-    if (Charged.empty())
+    if (Charged.empty() && !NonNullResult)
       return;
     Recorded.UnresolvedBegin = Out.Obligations.size();
     bool Saved = InUnresolved;
     InUnresolved = true;
     addArgumentObligations(Call, Charged);
+    if (NonNullResult)
+      addTrustedNonNullResult(Loc, trustUncheckedCallee(*NonNullResult));
     InUnresolved = Saved;
     Recorded.UnresolvedEnd = Out.Obligations.size();
   }
@@ -5412,11 +5445,18 @@ private:
         Collector.collect(D);
       Collector.finish();
       // A definition other translation units may call with arguments their
-      // unresolved calls are charged for (mayExport) still tells the
-      // whole-program step that the link unit defines the function.
+      // unresolved calls are charged for (mayExport, or variadic arguments),
+      // or whose result they may see declared non-null and list as trusted
+      // (any object pointer: they may declare it so where this one does
+      // not), still tells the whole-program step that the link unit defines
+      // the function. Those that have a copy of their own (inline functions,
+      // implicit instantiations) define it where they call it.
       const auto *FD = dyn_cast<FunctionDecl>(Decls[0]);
       if (Summary->empty() &&
-          !(Summary->Definition && !Summary->Internal && FD && mayExport(FD)))
+          !(Summary->Definition &&
+            Summary->Definition->Vis == FunctionVisibility::External && FD &&
+            (mayExport(FD) || FD->isVariadic() ||
+             FD->getReturnType()->isObjectPointerType())))
         continue;
       std::optional<EntityName> Name = getEntityName(Decls[0]);
       if (!Name) {

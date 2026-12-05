@@ -555,9 +555,10 @@ Baselines compare roots by kind and path.
   - `noescape` on a parameter: the Escape obligation of the outer level of the
     argument (the pointer itself, or the object a reference designates, not
     what it points to), unless static storage already decides it.
-
-  `_Nonnull` or `returns_nonnull` on the result is trusted and not listed, as
-  any declaration of a value non-null (see [Nullability](#nullability)).
+  - `_Nonnull` or `returns_nonnull` on the result: the result is trusted, as
+    any declaration of a value non-null (see [Nullability](#nullability));
+    each call relying on it is listed as one Null obligation it discharges
+    (kind `nonnull`), what dereferencing the result would cost otherwise.
 
   The credit of an unresolved call applies only if the whole-program step
   finds no definition: once the link unit defines the function, its own
