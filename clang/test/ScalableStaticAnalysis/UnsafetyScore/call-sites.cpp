@@ -74,7 +74,7 @@ int use(int *q) {
 // LU-NEXT:   },
 // LU-NEXT:   "ec": [
 // LU-NEXT:     {
-// LU-NEXT:       "lifetime-opaque": 1,
+// LU-NEXT:       "lifetime": 1,
 // LU-NEXT:       "p": 0
 // LU-NEXT:     }
 // LU-NEXT:   ],

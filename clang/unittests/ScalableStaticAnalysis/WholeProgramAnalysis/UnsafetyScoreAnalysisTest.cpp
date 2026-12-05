@@ -121,7 +121,8 @@ protected:
   }
 
   /// The summary of \p Name, created on first use, in "f.cpp": a function
-  /// defined at line 900 + n (the n-th summary), Discardable unless set.
+  /// defined at line 900 + n (the n-th summary), Discardable unless set, that
+  /// the lifetime safety analysis vouches for.
   UnsafetyScoreEntitySummary &summary(llvm::StringRef Name) {
     auto &Data = getData(*LU)[UnsafetyScoreEntitySummary::summaryName()];
     EntityId Id = entity(Name);
@@ -132,6 +133,7 @@ protected:
       Def.Line = 900 + ++NumSummaries;
       Def.Column = 1;
       Def.Vis = FunctionVisibility::Discardable;
+      Def.LifetimeVouched = true;
       New->Definition = Def;
       Data[Id] = std::move(New);
     }
@@ -351,6 +353,40 @@ TEST_F(UnsafetyScoreAnalysisTest, WhatTheArgumentKnowsDecides) {
   EXPECT_EQ(unsafe(Bounds, AtCall), 3u);
   EXPECT_EQ(unsafe(Cast, AtCall), 3u);
   EXPECT_EQ(unsafe(Union, AtCall), 3u);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, LifetimeSafetyDecidesForVouchedCallees) {
+  // unvouched(p) { return *p; } in a translation unit without the analysis.
+  exported("unvouched", Lifetime, 1, 0);
+  summary("unvouched").Definition->LifetimeVouched = false;
+  call("a", "unvouched", 10, {known(0, Mechanism::LifetimeSafety)});
+  // Static storage and WebKit's rules decide whatever the callee.
+  call("b", "unvouched", 20, {known(0, Mechanism::StaticStorage)});
+  CallArgument Guarded = known(0, Mechanism::LifetimeSafety);
+  Guarded.addConditional(Mechanism::WebKitRefCounted);
+  call("c", "unvouched", 30, {Guarded});
+  // A forwarder the analysis vouches for brings what it forwards to.
+  call("mid", "unvouched", 40, {forwards(0, 0)});
+  call("d", "mid", 50, {known(0, Mechanism::LifetimeSafety)});
+  // read(p) { return *p; }, top(p) { return read(p); }, both vouched.
+  exported("read", Lifetime, 2, 0);
+  call("top", "read", 60, {forwards(0, 0)});
+  call("e", "top", 70, {known(0, Mechanism::LifetimeSafety)});
+  // A callee the link unit does not define needs nothing.
+  CallArgument Passed = known(0, Mechanism::LifetimeSafety);
+  Passed.IfUnknown = UnknownArgument::Pointer;
+  call("f", "ext", 80, {Passed});
+  // Where lifetime safety decides, the conditional mechanisms do not count.
+  call("g", "read", 90, {Guarded});
+  EXPECT_EQ(charges(),
+            (Charges{"call@10#0 [lifetime=1]",
+                     "call@20#0 [lifetime=1] lifetime=static-storage",
+                     "call@30#0 [lifetime=1] ?webkit-ref-counted",
+                     "call@50#0 [lifetime=1]",
+                     "call@70#0 [lifetime=1] lifetime=lifetime-safety",
+                     "call@80#0 [lifetime=1,bounds=1,escape=1] "
+                     "lifetime=lifetime-safety",
+                     "call@90#0 [lifetime=1] lifetime=lifetime-safety"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, OpaqueExportsAreNotDecided) {

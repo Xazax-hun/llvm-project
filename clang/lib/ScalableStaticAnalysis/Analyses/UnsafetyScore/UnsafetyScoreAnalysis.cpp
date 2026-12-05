@@ -620,13 +620,18 @@ private:
   unsigned newNode() {
     Own.emplace_back();
     Edges.emplace_back();
+    OwnVouched.push_back(true);
     return Own.size() - 1;
   }
 
   unsigned paramNode(unsigned Fn, unsigned Param) {
     auto [It, Inserted] = ParamNodes.try_emplace({Fn, Param}, 0);
-    if (Inserted)
+    if (Inserted) {
       It->second = newNode();
+      const std::optional<FunctionDefinition> &D =
+          Graph.Functions[Fn].Definition;
+      OwnVouched[It->second] = D && D->LifetimeVouched;
+    }
     return It->second;
   }
 
@@ -682,6 +687,13 @@ private:
   /// What each node of the parameter graph exports itself, and its edges.
   std::vector<ExportCounts> Own;
   std::vector<std::vector<Edge>> Edges;
+  /// For each node, whether the lifetime safety analysis vouches for its
+  /// function (FunctionDefinition::LifetimeVouched; a callee that is not
+  /// known is), and, once propagated, for every function the Lifetime
+  /// Argument exports it brings come from: only then does what lifetime
+  /// safety credits of an argument decide them.
+  std::vector<bool> OwnVouched;
+  std::vector<bool> Vouched;
   /// The counts of the charges: first those of the nodes, once propagated.
   std::vector<ExportCounts> Rows;
   /// Indexed like Graph.Functions: what depends on no single parameter of
@@ -1050,6 +1062,7 @@ void Charger::findFallbacks() {
 void Charger::computeExports() {
   Own.clear();
   Edges.clear();
+  OwnVouched.clear();
   ParamNodes.clear();
   buildParameterGraph();
   propagate();
@@ -1179,6 +1192,7 @@ void Charger::propagate() {
       {{ExportCounts::Cast, ExportCounts::Union}, nullptr, true},
   };
   Rows.assign(Own.size(), ExportCounts());
+  Vouched = OwnVouched;
   std::vector<std::vector<unsigned>> Successors(Own.size());
   std::vector<std::vector<const Edge *>> Taken(Own.size());
   std::vector<unsigned> Of;
@@ -1195,21 +1209,27 @@ void Charger::propagate() {
     }
     bool OpaqueClass =
         llvm::is_contained(K.Slots, ExportCounts::LifetimeOpaque);
+    bool LifetimeClass =
+        llvm::is_contained(K.Slots, ExportCounts::LifetimeArgument);
     // Callees first, so every edge leaving a component reaches a component
     // that is done. A component is one inlined body: each of its nodes gets
     // what all of them export and what all the edges leaving it bring.
     for (const std::vector<unsigned> &Component : findSCCs(Successors, Of)) {
       ExportCounts Total;
+      bool AllVouched = true;
       auto Add = [&](ExportCounts::Slot S, uint64_t N) {
         Total[S] = llvm::SaturatingAdd(Total[S], N);
       };
       for (unsigned N : Component) {
         for (ExportCounts::Slot S : K.Slots)
           Add(S, Own[N][S]);
+        AllVouched &= OwnVouched[N];
         for (const Edge *E : Taken[N]) {
           if (Of[E->To] == Of[N])
             continue;
           const ExportCounts &To = Rows[E->To];
+          // A callee that brings no Lifetime Argument export needs nothing.
+          AllVouched &= Vouched[E->To] || !To[ExportCounts::LifetimeArgument];
           for (ExportCounts::Slot S : K.Slots)
             Add(S, To[S]);
           if (!OpaqueClass || !E->Opaque)
@@ -1223,9 +1243,12 @@ void Charger::propagate() {
             Add(ExportCounts::EscapeOpaque, To[ExportCounts::EscapeInto]);
         }
       }
-      for (unsigned N : Component)
+      for (unsigned N : Component) {
         for (ExportCounts::Slot S : K.Slots)
           Rows[N][S] = Total[S];
+        if (LifetimeClass)
+          Vouched[N] = AllVouched || !Total[ExportCounts::LifetimeArgument];
+      }
     }
   }
 }
@@ -1240,6 +1263,13 @@ void Charger::chargeCalls() {
     if (Rows[Node].empty())
       return;
     Charge.Counts = Node;
+    // What lifetime safety credits of the argument decides nothing for a
+    // callee it does not vouch for (or that brings exports of one); the
+    // conditional mechanisms then may. Otherwise they are not consulted.
+    if (Charge.LifetimeBy == Mechanism::LifetimeSafety && !Vouched[Node])
+      Charge.LifetimeBy = Mechanism::None;
+    if (Charge.LifetimeBy != Mechanism::None)
+      Charge.Conditional.clear();
     if (Charge.Forwards == ImplicitObjectParam) {
       // The caller's `this` only takes the exports that
       // ExportCounts::isForObject (see propagate): the others are charged

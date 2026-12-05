@@ -118,6 +118,6 @@ int guardianInOtherFile() {
 // CHECK-DAG: "c": 13,{{[[:space:]]+}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 93{{$}}
 // CHECK-DAG: "c": 13,{{[[:space:]]+}}{{("fi": [0-9]+,[[:space:]]+)?}}"if": {{{[[:space:]]+}}"webkit-ref-counted": "discharged"{{[[:space:]]+}}},{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 104{{$}}
 // The checkers accept a parameter because they check the callers'
-// arguments: it is exported to the callers (opaque without
-// -Wlifetime-safety).
-// CHECK-DAG: "ec": {{[[][[:space:]]+[{][[:space:]]+}}"lifetime-opaque": 1,{{[[:space:]]+}}"p": 0{{$}}
+// arguments: it is exported to the callers,
+// decided by what they pass.
+// CHECK-DAG: "ec": {{[[][[:space:]]+[{][[:space:]]+}}"lifetime": 1,{{[[:space:]]+}}"p": 0{{$}}

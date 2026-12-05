@@ -294,11 +294,16 @@ annotations it needs. A dereference (or an access through a
   such a value anywhere in the function, before or after the dereference.
 
 A call argument is credited the same way where the call evaluates it, which
-decides the Lifetime obligations the callee exports for it. A function's own
-Lifetime obligations on what it is given are only `argument` exports, decided
-at its calls, if the same conditions on the function hold (the analysis runs
-there, its warning is enabled, and it reports nothing); otherwise they are
-`opaque` exports, charged at the calls.
+decides the Lifetime obligations the callee exports for it, if the analysis
+vouches for the callee too: the same conditions on the function hold there
+(the analysis runs, its warning is enabled, and it reports nothing). For a
+function in a header, every translation unit that defines it must vouch for
+it. A credit through a chain of forwarding calls needs every function along
+the chain vouched. `static-storage` and the WebKit rules decide whatever the
+callee, as does a callee the link unit does not define. So enabling the
+warning only in the callers' translation units, or only in some of those
+defining a header function, credits nothing more, and defining a callee
+costs no more than leaving it undefined.
 
 The score does not look for what may end or change an object behind the
 analysis' back (an alias it does not follow, a call given the object by
@@ -353,16 +358,18 @@ a pointer. Obligations that depend only on other parameters (`bool`, `int`,
 What a call can decide about each kind:
 
 - `argument`: a Lifetime obligation is decided if the argument is credited
-  (`lifetime-safety`, `static-storage`, or the WebKit rules where they are in
-  force), or, for a view, if what it views is. Whether the callee ends what
+  (`lifetime-safety`, for a callee the analysis vouches for, see
+  [Lifetime safety](#lifetime-safety); `static-storage`; or the WebKit rules
+  where they are in force), or, for a view, if what it views is. Whether the
+  callee ends what
   it is given before using it is not looked for: its own lifetime warnings
   are trusted to see that. An Escape obligation is decided if the argument
   points to static storage or is null. Nothing decides Bounds, Cast or Union
   at a call.
 - `opaque`: nothing. The call is charged unless it forwards a parameter that
   the obligation depends on. Values loaded through a parameter, values that
-  depend on several parameters, and lambda captures are opaque. So are a
-  Lifetime obligation in a coroutine, an escape of a value holding pointers
+  depend on several parameters, and lambda captures are opaque. So are an
+  escape of a value holding pointers
   (a struct, or several values stored at once),
   what an unannotated call returns, and fields of parameters (see
   [Fields of by-value parameters](#fields-of-by-value-parameters)).

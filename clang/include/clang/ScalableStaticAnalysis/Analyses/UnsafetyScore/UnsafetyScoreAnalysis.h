@@ -39,7 +39,12 @@
 // Each call is charged, once per parameter of the callee, the counts of that
 // parameter (one shared row of UnsafetyScoreResult::Counts) with what its
 // argument knows: Lifetime Argument exports are decided by Lifetime
-// knowledge, or conditionally by WebKit's; Escape Argument exports by what
+// knowledge, or conditionally by WebKit's; what lifetime safety credits
+// (Mechanism::LifetimeSafety) only if the analysis vouches for the callee
+// and for every function the exports of the parameter come from through
+// forwarding calls (FunctionDefinition::LifetimeVouched; a callee that is
+// not known needs nothing), computed with the counts of the Lifetime
+// Argument exports; Escape Argument exports by what
 // the argument is (static storage); the other exports (Bounds, Cast, Union)
 // are not decided by the call. An argument that forwards a parameter of the
 // caller is charged only what it decides: the rest is the caller's. Into

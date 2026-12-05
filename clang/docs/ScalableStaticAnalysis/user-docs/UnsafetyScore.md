@@ -219,6 +219,7 @@ mechanisms, kinds) and rare keys keep their names:
 | `c` | column | `n` | ordinal | `es` | escape |
 | `e` | expansion | `cnt` | count | `in` | into |
 | `ne` | noescape | `nn` | nonnull_result | `ec` | export counts |
+| `lv` | lifetime vouched (of a definition) | | | | |
 
 A summary does not name its entity: the id table of the summary file has
 its USR, from which reports decode the name. What a function exports to its

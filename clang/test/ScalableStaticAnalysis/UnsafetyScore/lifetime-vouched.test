@@ -1,0 +1,85 @@
+// What the lifetime safety analysis of a caller credits of an argument
+// decides the Lifetime obligations the callee exports for it only if the
+// analysis vouches for the callee too (FunctionDefinition::LifetimeVouched):
+// it runs there, enabled, and reports nothing. A function defined in a
+// header is vouched for only if every translation unit defining it is. What
+// static storage decides needs nothing of the callee.
+
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+// DEFINE: %{report} = clang-ssaf-unsafety-report --config %t/config.yaml
+// DEFINE: %{lu} =
+// DEFINE: %{score} = clang-ssaf-analyzer %t/%{lu}.lu.json \
+// DEFINE:   -o %t/%{lu}.wpa.json -a UnsafetyScoreResult && \
+// DEFINE:   %{report} %t/%{lu}.wpa.json --format=text -o %t/%{lu}.txt
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+
+// Defining the callee (in a translation unit without the warning) costs its
+// callers no more than leaving it undefined: `&G` is static storage.
+// RUN: %{extract} -Wlifetime-safety %t/use.cpp \
+// RUN:   --ssaf-compilation-unit-id=use --ssaf-tu-summary-file=%t/use.json
+// RUN: %{extract} %t/def.cpp \
+// RUN:   --ssaf-compilation-unit-id=def --ssaf-tu-summary-file=%t/def.json
+// RUN: clang-ssaf-linker %t/use.json -o %t/undefined.lu.json
+// RUN: clang-ssaf-linker %t/use.json %t/def.json -o %t/defined.lu.json
+// REDEFINE: %{lu} = undefined
+// RUN: %{score}
+// REDEFINE: %{lu} = defined
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=STATIC --input-file=%t/undefined.txt
+// RUN: FileCheck %s --check-prefix=STATIC --input-file=%t/defined.txt
+// STATIC: lifetime                                        0.000  (0 unsafe)
+
+// An inline function of a header, called from two translation units: with
+// the warning in one of them only, it is not vouched for, so the call there
+// costs what it costs without the warning (and no more).
+// RUN: %{extract} %t/a.cpp --ssaf-compilation-unit-id=a \
+// RUN:   --ssaf-tu-summary-file=%t/a.off.json
+// RUN: %{extract} -Wlifetime-safety %t/a.cpp --ssaf-compilation-unit-id=a \
+// RUN:   --ssaf-tu-summary-file=%t/a.on.json
+// RUN: %{extract} %t/b.cpp --ssaf-compilation-unit-id=b \
+// RUN:   --ssaf-tu-summary-file=%t/b.off.json
+// RUN: %{extract} -Wlifetime-safety %t/b.cpp --ssaf-compilation-unit-id=b \
+// RUN:   --ssaf-tu-summary-file=%t/b.on.json
+// RUN: clang-ssaf-linker %t/a.off.json %t/b.off.json -o %t/none.lu.json
+// RUN: clang-ssaf-linker %t/a.on.json %t/b.off.json -o %t/one.lu.json
+// RUN: clang-ssaf-linker %t/a.on.json %t/b.on.json -o %t/both.lu.json
+// REDEFINE: %{lu} = none
+// RUN: %{score}
+// REDEFINE: %{lu} = one
+// RUN: %{score}
+// REDEFINE: %{lu} = both
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=NOT-BOTH --input-file=%t/none.txt
+// RUN: FileCheck %s --check-prefix=NOT-BOTH --input-file=%t/one.txt
+// RUN: FileCheck %s --check-prefix=BOTH --input-file=%t/both.txt
+// NOT-BOTH:      Unsafety score: 3.000 points
+// NOT-BOTH:      lifetime                                        2.000  (2 unsafe)
+// BOTH:          Unsafety score: 1.000 points
+// BOTH:          lifetime                                        0.000  (0 unsafe)
+// BOTH-NEXT:       discharged:lifetime-safety{{ +}}2  credit 2.000
+
+//--- use.cpp
+extern int G;
+int f(int *p);
+int use() { return f(&G); }
+
+//--- def.cpp
+int G;
+int f(int *p) { return *p; }
+
+//--- h.h
+inline int h(int *p) { return *p; }
+
+//--- a.cpp
+#include "h.h"
+int a() { int x = 0; return h(&x); }
+
+//--- b.cpp
+#include "h.h"
+int b() { int y = 0; return h(&y); }
+
+//--- config.yaml
+version: 1
