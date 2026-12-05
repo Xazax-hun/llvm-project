@@ -1163,11 +1163,10 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   ///  - those it names other than to call them, e.g. to take their address;
   ///  - the call operators of the lambdas it creates other than to call them
   ///    at once, and those of the objects (of classes outside system headers)
-  ///    it passes to code in system headers;
-  ///  - those called (or named) by the code of system headers it calls, as
-  ///    `std::sort` calls a comparator, `std::unordered_map` a user
-  ///    specialization of `std::hash`, or an algorithm an operator found by
-  ///    argument-dependent lookup.
+  ///    it passes to code in system headers, as `std::sort` calls a
+  ///    comparator. The code of system headers is not looked into: what it
+  ///    calls without being given it (a specialization of `std::hash`, a
+  ///    function found by argument-dependent lookup) is not seen;
   ///  - the contributor itself if it is `main`, which the startup of the
   ///    program calls, or overrides a method declared in a system header,
   ///    which system code may call.

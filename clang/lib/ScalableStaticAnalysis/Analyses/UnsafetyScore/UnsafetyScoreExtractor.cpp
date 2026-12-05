@@ -895,105 +895,6 @@ const Expr *getArgumentValue(const Expr *Arg) {
   return Arg;
 }
 
-/// Finds what system code (see UnsafetyScoreSystem.h) may call outside it.
-class SystemCodeScanner {
-public:
-  explicit SystemCodeScanner(const SystemRoots &Roots) : Roots(Roots) {}
-
-  /// \returns the functions outside system headers that may export
-  /// obligations (see mayExport) and that the function \p FD of a system
-  /// header (or an implicit function) calls or names, directly or through
-  /// other such functions.
-  const llvm::SmallVector<const FunctionDecl *, 4> &
-  reach(const FunctionDecl *FD) {
-    auto [It, Inserted] = Reached.try_emplace(FD);
-    if (!Inserted)
-      return It->second;
-    llvm::SmallVector<const FunctionDecl *, 4> Result;
-    llvm::SmallPtrSet<const FunctionDecl *, 16> Visited{FD};
-    llvm::SmallSetVector<const FunctionDecl *, 4> Found;
-    llvm::SmallVector<const FunctionDecl *, 16> Worklist{FD};
-    while (!Worklist.empty()) {
-      const Edges &E = scan(Worklist.pop_back_val());
-      Found.insert_range(E.User);
-      for (const FunctionDecl *System : E.System)
-        if (Visited.insert(System).second)
-          Worklist.push_back(System);
-    }
-    Result.assign(Found.begin(), Found.end());
-    return Reached[FD] = std::move(Result);
-  }
-
-  /// \returns whether \p D is system code, which is not scored but modeled
-  /// where it is used. Every "system header" and "system function" of the
-  /// extractor means this.
-  bool isSystem(const Decl *D) const { return Roots.isSystem(D); }
-
-private:
-  struct Edges {
-    llvm::SmallVector<const FunctionDecl *, 4> User;
-    llvm::SmallVector<const FunctionDecl *, 4> System;
-  };
-
-  class Finder : public ConstDynamicRecursiveASTVisitor {
-  public:
-    Finder(SystemCodeScanner &S, Edges &Out) : S(S), Out(Out) {
-      ShouldVisitImplicitCode = true;
-    }
-    bool VisitCallExpr(const CallExpr *Call) override {
-      add(Call->getDirectCallee());
-      return true;
-    }
-    bool VisitCXXConstructExpr(const CXXConstructExpr *E) override {
-      add(E->getConstructor());
-      return true;
-    }
-    bool VisitDeclRefExpr(const DeclRefExpr *E) override {
-      add(dyn_cast<FunctionDecl>(E->getDecl()));
-      return true;
-    }
-    bool VisitMemberExpr(const MemberExpr *E) override {
-      add(dyn_cast<FunctionDecl>(E->getMemberDecl()));
-      return true;
-    }
-
-  private:
-    void add(const FunctionDecl *FD) {
-      if (!FD)
-        return;
-      // An implicit function (a defaulted assignment, say) has no summary:
-      // what it calls is followed as for a system function.
-      if (!S.isSystem(FD) && !FD->isImplicit()) {
-        if (mayExport(FD))
-          Out.User.push_back(FD);
-        return;
-      }
-      if (const FunctionDecl *Def = FD->getDefinition())
-        Out.System.push_back(Def);
-    }
-    SystemCodeScanner &S;
-    Edges &Out;
-  };
-
-  const Edges &scan(const FunctionDecl *FD) {
-    auto [It, Inserted] = Scanned.try_emplace(FD);
-    if (Inserted)
-      if (const FunctionDecl *Def = FD->getDefinition();
-          Def && Def->doesThisDeclarationHaveABody()) {
-        Edges E;
-        Finder(*this, E).TraverseDecl(Def);
-        Scanned[FD] = std::move(E);
-      }
-    return Scanned[FD];
-  }
-
-  const SystemRoots &Roots;
-  llvm::DenseMap<const FunctionDecl *, Edges> Scanned;
-  llvm::DenseMap<const FunctionDecl *,
-                 llvm::SmallVector<const FunctionDecl *, 4>>
-      Reached;
-};
-
 /// The most levels of indirection counted for one value, and the deepest
 /// nesting of pointers and references followed to count them.
 constexpr unsigned MaxIndirectionLevels = 64;
@@ -1263,7 +1164,7 @@ public:
   ObligationCollector(
       ASTContext &Ctx, TrapOracle &Traps, LibraryChecks &Library,
       SafeBuffersModel &SafeBuffers, LifetimeSafetyModel &Lifetimes,
-      SaferCppModel &SaferCpp, SystemCodeScanner &System,
+      SaferCppModel &SaferCpp, const SystemRoots &System,
       IndirectionCounter &Indirection,
       llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity,
       UnsafetyScoreEntitySummary &Out)
@@ -4363,29 +4264,25 @@ private:
     }
   }
 
-  /// Notes what the call of \p Callee, a function of a system header, with
-  /// \p Args may call outside system headers: the call operators of the
-  /// objects it is given (a comparator, a functor stored in a
-  /// `std::function`), and what its code calls.
-  void addSystemCall(const FunctionDecl *Callee,
-                     llvm::ArrayRef<const Expr *> Args) {
+  /// Notes what the call of a function of a system header with \p Args may
+  /// call outside system headers: the call operators of the objects it is
+  /// given (a comparator, a functor stored in a `std::function`). Its code
+  /// is not looked into: a function it may call back is one the scored code
+  /// names or passes, which makes it address-taken.
+  void addSystemCall(llvm::ArrayRef<const Expr *> Args) {
     for (const Expr *Arg : Args) {
       const CXXRecordDecl *RD =
           Arg->getType().getNonReferenceType()->getAsCXXRecordDecl();
       if (RD && !RD->isLambda() && !System.isSystem(RD))
         addCallOperators(RD);
     }
-    for (const FunctionDecl *Fn : System.reach(Callee))
-      addAddressTaken(Fn);
   }
 
-  /// Notes that \p Callee is called where no call is recorded: by implicit
-  /// code, or as an implicit function (a defaulted assignment, say), which
-  /// has no summary, in which case it is what it calls.
+  /// Notes that \p Callee is called where no call is recorded, by implicit
+  /// code. What a system function or an implicit function (a defaulted
+  /// assignment, say, which has no summary) calls is not looked into.
   void addImplicitCall(const FunctionDecl *Callee) {
-    if (System.isSystem(Callee) || Callee->isImplicit())
-      addSystemCall(Callee, {});
-    else
+    if (!System.isSystem(Callee) && !Callee->isImplicit())
       addAddressTaken(Callee);
   }
 
@@ -4466,8 +4363,7 @@ private:
       Callee = nullptr;
     } else {
       if (System.isSystem(Callee)) {
-        addSystemCall(Callee,
-                      llvm::ArrayRef(Call->getArgs(), Call->getNumArgs()));
+        addSystemCall(llvm::ArrayRef(Call->getArgs(), Call->getNumArgs()));
         return;
       }
       // Functions without code of their own are not summarized: what they
@@ -4651,7 +4547,7 @@ private:
       return;
     if (System.isSystem(Ctor)) {
       addSystemCall(
-          Ctor, llvm::ArrayRef(Construct->getArgs(), Construct->getNumArgs()));
+          llvm::ArrayRef(Construct->getArgs(), Construct->getNumArgs()));
       return;
     }
     if (Ctor->isImplicit()) {
@@ -4698,14 +4594,14 @@ private:
         if (!S || isa<CXXDefaultInitExpr, LambdaExpr>(S))
           continue;
         if (const auto *Construct = dyn_cast<CXXConstructExpr>(S)) {
+          // A system constructor is modeled as a system function only.
           const CXXConstructorDecl *Inner = Construct->getConstructor();
-          if (Inner && System.isSystem(Inner)) {
-            // Modeled as a system function only.
-            addSystemCall(Inner, {});
-          } else if (Inner && Inner->isImplicit()) {
+          if (!Inner || System.isSystem(Inner)) {
+            // Nothing is recorded.
+          } else if (Inner->isImplicit()) {
             if (!Inner->isTrivial())
               addImplicitConstructorCalls(Inner, Outer, Depth + 1);
-          } else if (Inner && mayExport(Inner)) {
+          } else if (mayExport(Inner)) {
             PendingCall Pending;
             Pending.Call = Construct;
             Pending.ConstructsThis = ThisConstructions.contains(Outer);
@@ -5195,7 +5091,10 @@ private:
   SafeBuffersModel &SafeBuffers;
   LifetimeSafetyModel &Lifetimes;
   SaferCppModel &SaferCpp;
-  SystemCodeScanner &System;
+  /// What is system code, which is not scored but modeled where it is used.
+  /// Every "system header" and "system function" of the extractor means
+  /// this.
+  const SystemRoots &System;
   IndirectionCounter &Indirection;
   llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity;
   UnsafetyScoreEntitySummary &Out;
@@ -5319,7 +5218,7 @@ private:
     SafeBuffersModel SafeBuffers;
     LifetimeSafetyModel Lifetimes(Ctx);
     SaferCppModel SaferCpp(Ctx);
-    SystemCodeScanner System(Roots);
+    const SystemRoots &System = Roots;
     IndirectionCounter Indirection(Ctx);
     // As extractAndAddSummaries (SSAFAnalysesCommon.h; keep the two in sync),
     // but for the files each summary refers to.

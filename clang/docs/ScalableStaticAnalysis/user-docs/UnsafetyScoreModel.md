@@ -394,10 +394,14 @@ A fallback charges, at the definition, everything that a call that knows
 nothing would be charged. Fallbacks are charged *in addition to* the known
 calls.
 
-- A function gets a `body-fallback` when its address is taken, it is `main`,
-  it overrides a method declared in system code, system code calls it, it is a
-  lambda that is not called immediately, or it is in a virtual family with a
-  member pointer to it.
+- A function gets a `body-fallback` when its address is taken (it is named
+  other than to call it), it is `main`, it overrides a method declared in
+  system code, it is the call operator of an object passed to system code, it
+  is a lambda that is not called immediately, or it is in a virtual family
+  with a member pointer to it. The code of system functions is not looked
+  into: what they call without being given it (a specialization of
+  `std::hash`, a function found by argument-dependent lookup) is not seen,
+  nor is what an implicit assignment or destructor calls.
 - A function is dead when it is internal or discardable (inline, implicit
   instantiation), its address is not taken, and nothing reaches it from outside
   its call-graph SCC. No exported obligation is charged for it. Its body
