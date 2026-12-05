@@ -15,9 +15,9 @@
 //                    {"category": "null", "file": 1, "line": 4, "column": 9,
 //                     "by": "sanitizer"},
 //                    {"line": 6, "column": 7, "count": 3,
-//                     "by": "exported", "export": "opaque", "param": 0},
+//                     "export": "opaque", "param": 0},
 //                    {"categories": ["lifetime", "escape"], "line": 8,
-//                     "column": 3, "by": "exported", "param": "this"}],
+//                     "column": 3, "param": "this"}],
 //    "calls": [{"callee": <entity id>, "line": 4, "column": 3,
 //               "ordinal": 1,
 //               "args": [{"lifetime": "lifetime-safety",
@@ -81,10 +81,11 @@
 // makes, as separate runs, as the summary has them).
 //
 // "by" is omitted when nothing decided the
-// verdict, i.e. the obligation is unsafe. An exported obligation has
-// "by": "exported", how it is exported as "export" unless it is "argument",
-// and the parameter it depends on, if any, as "param", or else, for an
-// opaque export, the parameters it depends on as "params" (sorted). A Null or
+// verdict, i.e. the obligation is unsafe. An exported obligation has how it
+// is exported as "export" unless it is "argument", and the parameter it
+// depends on, if any, as "param", or else, for an opaque export, the
+// parameters it depends on as "params" (sorted); its "by": "exported" is
+// omitted, as only an exported obligation has either key. A Null or
 // Lifetime obligation decided by "owner-invariant" names the owner class it
 // trusts as "trusts" (Obligation::Trusts), and a Null obligation decided by
 // "unchecked-annotation" the declaration it trusts; nothing else has it.
@@ -316,7 +317,7 @@ static Object serializeRun(const Obligation &First,
     Obj["ordinal"] = First.Ordinal;
   if (Count != 1)
     Obj["count"] = Count;
-  if (First.By != Mechanism::None)
+  if (First.By != Mechanism::None && First.By != Mechanism::Exported)
     Obj["by"] = toString(First.By);
   if (First.By == Mechanism::Exported && First.Export != ExportKind::Argument)
     Obj["export"] = toString(First.Export);
@@ -818,6 +819,8 @@ readObligation(const Object *Obj, ObligationCategory Category, size_t NumFiles,
     if (!M || isConditional(*M))
       return makeSawButExpectedError(*By, "a mechanism");
     O.By = *M;
+  } else if (Obj->get("param") || Obj->get("params")) {
+    O.By = Mechanism::Exported;
   }
   if (llvm::Error Err = readOptionalParam(*Obj, "param", O.Param))
     return std::move(Err);

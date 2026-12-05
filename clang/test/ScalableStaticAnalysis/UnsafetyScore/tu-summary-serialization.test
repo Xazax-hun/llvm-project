@@ -55,7 +55,6 @@
 // RUNS-NEXT:     "line": 5
 // RUNS-NEXT:   },
 // RUNS-NEXT:   {
-// RUNS-NEXT:     "by": "exported",
 // RUNS-NEXT:     "categories": [
 // RUNS-NEXT:       "lifetime",
 // RUNS-NEXT:       "escape"
@@ -65,7 +64,6 @@
 // RUNS-NEXT:     "param": 0
 // RUNS-NEXT:   },
 // RUNS-NEXT:   {
-// RUNS-NEXT:     "by": "exported",
 // RUNS-NEXT:     "category": "lifetime",
 // RUNS-NEXT:     "column": 3,
 // RUNS-NEXT:     "export": "opaque",

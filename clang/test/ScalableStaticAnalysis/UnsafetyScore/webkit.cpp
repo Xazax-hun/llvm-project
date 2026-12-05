@@ -120,4 +120,4 @@ int guardianInOtherFile() {
 // The checkers accept a parameter because they check the callers'
 // arguments: it is exported to the callers (opaque without
 // -Wlifetime-safety).
-// CHECK-DAG: {{[{][[:space:]]+}}"by": "exported",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 28,{{[[:space:]]+}}"export": "opaque",{{[[:space:]]+}}"line": 86,{{[[:space:]]+}}"param": 0{{$}}
+// CHECK-DAG: {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 28,{{[[:space:]]+}}"export": "opaque",{{[[:space:]]+}}"line": 86,{{[[:space:]]+}}"param": 0{{$}}

@@ -86,7 +86,6 @@ int use(int *q) {
 // LU-NEXT:       "line": 2
 // LU-NEXT:     },
 // LU-NEXT:     {
-// LU-NEXT:       "by": "exported",
 // LU-NEXT:       "category": "lifetime",
 
 // `use` calls it twice: with the address of a local, about which nothing is

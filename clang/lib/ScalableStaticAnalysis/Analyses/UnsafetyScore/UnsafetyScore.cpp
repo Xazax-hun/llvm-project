@@ -236,10 +236,6 @@ llvm::StringRef ssaf::toString(CallKind K) {
     return "direct";
   case CallKind::Virtual:
     return "virtual";
-  case CallKind::Operator:
-    return "operator";
-  case CallKind::Constructor:
-    return "constructor";
   case CallKind::Indirect:
     return "indirect";
   }
@@ -250,8 +246,6 @@ std::optional<CallKind> ssaf::callKindFromString(llvm::StringRef Name) {
   return llvm::StringSwitch<std::optional<CallKind>>(Name)
       .Case("direct", CallKind::Direct)
       .Case("virtual", CallKind::Virtual)
-      .Case("operator", CallKind::Operator)
-      .Case("constructor", CallKind::Constructor)
       .Case("indirect", CallKind::Indirect)
       .Default(std::nullopt);
 }
@@ -563,23 +557,8 @@ bool knowsNothing(const CallArgument &A) {
 
 void mergeCall(CallSite &Into, const CallSite &From) {
   // A copy that knows the callee less (a virtual call, an indirect one
-  // still less) is the worse; otherwise, deterministically, the larger kind.
-  auto KnowsLess = [](CallKind K) {
-    switch (K) {
-    case CallKind::Indirect:
-      return 2;
-    case CallKind::Virtual:
-      return 1;
-    case CallKind::Direct:
-    case CallKind::Operator:
-    case CallKind::Constructor:
-      return 0;
-    }
-    llvm_unreachable("unknown CallKind");
-  };
-  if (std::pair(KnowsLess(From.Kind), From.Kind) >
-      std::pair(KnowsLess(Into.Kind), Into.Kind))
-    Into.Kind = From.Kind;
+  // still less, as CallKind orders them) is the worse.
+  Into.Kind = std::max(Into.Kind, From.Kind);
   // Both are sorted by parameter; an argument only one copy knows something
   // about is merged with nothing known.
   std::vector<CallArgument> Merged;
