@@ -62,13 +62,6 @@ public:
   /// Controlled by: --ssaf-unsafety-system-root
   std::vector<std::string> UnsafetySystemRoots;
 
-  /// Whether the UnsafetyScore summaries are metric-only: tallies of the
-  /// obligations without their locations, enough for the score but not for
-  /// a heat map. Defaults to false (full summaries).
-  /// Controlled by: --ssaf-unsafety-detail
-  LLVM_PREFERRED_TYPE(bool)
-  unsigned UnsafetyMetricOnly : 1;
-
   /// Show the list of available SSAF summary extractors and exit.
   /// Controlled by: --ssaf-list-extractors
   LLVM_PREFERRED_TYPE(bool)
@@ -96,7 +89,6 @@ public:
     ShowFormats = false;
     IncludeLocalEntities = false;
     ExtractFromSystemHeaders = true;
-    UnsafetyMetricOnly = false;
   };
 };
 

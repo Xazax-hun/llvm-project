@@ -22,12 +22,10 @@
 //   c     column           n     ordinal          es    escape
 //   e     expansion        cnt   count            in    into
 //   ne    noescape         nn    nonnull_result   ec    export counts
-//   tl    tally            tlx   other tallies    g     group (code)
 //
 // The whole-program result uses the same keys for what it shares with
-// summaries (locations, "f", "p", "k", "fw", "lt", "es", "in", "cnt",
-// "g"), and words for the rest. The comments below name keys by what they
-// stand for.
+// summaries (locations, "f", "p", "k", "fw", "lt", "es", "in"), and words
+// for the rest. The comments below name keys by what they stand for.
 //
 // A summary:
 //
@@ -181,32 +179,6 @@
 // where the contributor sees it, located as an obligation is. Entity ids are
 // written as the JSON format writes them, so the linker can rewrite them.
 //
-// A metric-only summary (`--ssaf-unsafety-detail=metric`, see Metric-only
-// summaries in UnsafetyScore.h) has its tally instead of the obligations
-// (whose key it omits when it has a tally):
-//
-//   {"fs": [<entity id>],
-//    "tl": {"null": {"unsafe": 2, "known-non-null": 1},
-//           "overflow": {"trapv": 1}},
-//    "tlx": [{"k": "lifetime", "by": "owner-invariant", "trusts": <id>,
-//             "cnt": 2},
-//            {"k": "lifetime", "if": {"webkit-checked": "trapped"}},
-//            {"k": "escape", "p": 0}],
-//    "g": <entity id>,
-//    "ec": [...], "x": [{"f": <entity id>, "n": 3}], "d": {}}
-//
-// "tl" counts, by category, then by outcome ("unsafe", or the mechanism that
-// decides them), the obligations that have nothing but a category and what
-// decides them; "tlx" the others, as runs of obligations without location
-// (with "trusts", "if", or, for an escape exported as the very value of a
-// parameter declared `noescape`, its param). "g" is the entity of the code
-// the contributor shares with others (UnsafetyScoreEntitySummary::Group). A
-// call, a definition, an owner class and a declaration trusted unchecked are
-// located by file only: without line and column (and expansion); the
-// ordinal of a call is its position among the calls of the body. The
-// marker of the translation unit has "detail": "metric" in its
-// translation_unit.
-//
 //===----------------------------------------------------------------------===//
 
 #include "SSAFAnalysesCommon.h"
@@ -260,22 +232,7 @@ constexpr llvm::StringLiteral Into = "in";
 constexpr llvm::StringLiteral NoEscape = "ne";
 constexpr llvm::StringLiteral NonNullResult = "nn";
 constexpr llvm::StringLiteral ExportCounts = "ec";
-constexpr llvm::StringLiteral Tally = "tl";
-constexpr llvm::StringLiteral TallyOthers = "tlx";
-constexpr llvm::StringLiteral Group = "g";
 } // namespace keys
-
-/// The outcome of a tally of obligations nothing decides.
-constexpr llvm::StringLiteral UnsafeOutcome = "unsafe";
-
-/// Writes the line and column \p Line, \p Column of a location, unless both
-/// are 0: a metric-only summary only locates by file.
-static void serializeLineColumn(Object &Obj, unsigned Line, unsigned Column) {
-  if (!Line && !Column)
-    return;
-  Obj[keys::Line] = Line;
-  Obj[keys::Column] = Column;
-}
 
 static void serializeConditional(Object &Obj,
                                  const std::vector<ConditionalVerdict> &C) {
@@ -300,7 +257,8 @@ static void serializeFile(Object &Obj, unsigned File) {
 
 static void serializeLocation(Object &Obj, const DeclarationLocation &L) {
   serializeFile(Obj, L.File);
-  serializeLineColumn(Obj, L.Line, L.Column);
+  Obj[keys::Line] = L.Line;
+  Obj[keys::Column] = L.Column;
   serializeExpansion(Obj, L.Expansion);
 }
 
@@ -580,6 +538,25 @@ static Object serializeArgument(const CallArgument &A,
   return Arg;
 }
 
+/// \returns the slot of ExportCounts that counts the obligation \p O
+/// exported by the function \p D, unless it is not exported or stays
+/// located: an Escape obligation exported as the very value of a parameter
+/// declared `noescape`, which the whole-program step charges in the body if
+/// the annotation is trusted.
+static std::optional<ExportCounts::Slot>
+getCountedSlot(const Obligation &O,
+               const std::optional<FunctionDefinition> &D) {
+  if (O.By != Mechanism::Exported)
+    return std::nullopt;
+  if (O.Category == ObligationCategory::Escape &&
+      O.Export == ExportKind::Argument && O.Param && D &&
+      llvm::any_of(D->Annotations, [&](const CheckedAnnotation &A) {
+        return A.Kind == AnnotationKind::NoEscape && A.Param == *O.Param;
+      }))
+    return std::nullopt;
+  return ExportCounts::getSlot(O.Category, O.Export);
+}
+
 /// Writes the row of counts \p Row into \p Obj, each slot by its name,
 /// omitted when 0.
 static void serializeCounts(Object &Obj, const ExportCounts &Row) {
@@ -588,42 +565,6 @@ static void serializeCounts(Object &Obj, const ExportCounts &Row) {
     if (Row[S])
       Obj[ExportCounts::getName(S)] = serializeCount(Row[S]);
   }
-}
-
-/// Writes the tally \p Tally of a metric-only summary into \p Result: the
-/// counts that only have a category and what decides them as "tl", by
-/// category, then by outcome; the others as "tlx".
-static void serializeTally(Object &Result,
-                           const std::vector<ObligationTally> &Tally,
-                           JSONFormat::EntityIdToJSONFn ToJSON) {
-  Object Plain;
-  Array Others;
-  for (const ObligationTally &T : Tally) {
-    if (T.Conditional.empty() && !T.Trusts && !T.Param) {
-      llvm::json::Value &Row = Plain[toString(T.Category)];
-      if (!Row.getAsObject())
-        Row = Object();
-      (*Row.getAsObject())[T.By == Mechanism::None
-                               ? llvm::StringRef(UnsafeOutcome)
-                               : toString(T.By)] = serializeCount(T.Count);
-      continue;
-    }
-    Object Obj{{keys::Category, toString(T.Category)}};
-    if (T.By != Mechanism::None && T.By != Mechanism::Exported)
-      Obj["by"] = toString(T.By);
-    if (T.Param)
-      Obj[keys::Param] = serializeParam(*T.Param);
-    serializeConditional(Obj, T.Conditional);
-    if (T.Trusts)
-      Obj["trusts"] = ToJSON(*T.Trusts);
-    if (T.Count != 1)
-      Obj[keys::Count] = serializeCount(T.Count);
-    Others.push_back(std::move(Obj));
-  }
-  if (!Plain.empty())
-    Result[keys::Tally] = std::move(Plain);
-  if (!Others.empty())
-    Result[keys::TallyOthers] = std::move(Others);
 }
 
 static Object serialize(const EntitySummary &S,
@@ -644,23 +585,14 @@ static Object serialize(const EntitySummary &S,
       ExportCounts &Row = O.Param ? For[*O.Param] : Several[O.Params];
       Row[*Slot] = llvm::SaturatingAdd(Row[*Slot], uint64_t(1));
     }
-  Object Result{{keys::Files, std::move(Files)}};
-  // A metric-only summary has a tally instead, and omits the obligations
-  // (it is recognized by what it does not locate).
-  bool MetricOnly =
-      !Summary.Tally.empty() || Summary.Group ||
-      (Summary.Definition && !Summary.Definition->Line) ||
-      llvm::any_of(Summary.Calls, [](const CallSite &C) { return !C.Line; });
-  if (!Summary.Obligations.empty() || !MetricOnly)
-    Result[keys::Obligations] = serializeObligations(
-        Summary.Obligations,
-        [&](const Obligation &O) {
-          return getCountedSlot(O, Summary.Definition).has_value();
-        },
-        ToJSON);
-  serializeTally(Result, Summary.Tally, ToJSON);
-  if (Summary.Group)
-    Result[keys::Group] = ToJSON(*Summary.Group);
+  Object Result{{keys::Files, std::move(Files)},
+                {keys::Obligations,
+                 serializeObligations(
+                     Summary.Obligations,
+                     [&](const Obligation &O) {
+                       return getCountedSlot(O, Summary.Definition).has_value();
+                     },
+                     ToJSON)}};
   Array Counts;
   for (const auto &[Param, Row] : For) {
     Object Obj{{keys::Param, serializeParam(Param)}};
@@ -677,8 +609,7 @@ static Object serialize(const EntitySummary &S,
 
   Array Calls;
   for (const CallSite &C : Summary.Calls) {
-    Object Obj;
-    serializeLineColumn(Obj, C.Line, C.Column);
+    Object Obj{{keys::Line, C.Line}, {keys::Column, C.Column}};
     if (C.Kind != CallKind::Direct)
       Obj["kind"] = toString(C.Kind);
     serializeFile(Obj, C.File);
@@ -734,8 +665,7 @@ static Object serialize(const EntitySummary &S,
     Result["trusted_declarations"] = std::move(Trusted);
 
   if (const std::optional<FunctionDefinition> &D = Summary.Definition) {
-    Object Def;
-    serializeLineColumn(Def, D->Line, D->Column);
+    Object Def{{keys::Line, D->Line}, {keys::Column, D->Column}};
     serializeFile(Def, D->File);
     if (D->Vis != FunctionVisibility::Discardable)
       Def["visibility"] = toString(D->Vis);
@@ -752,12 +682,9 @@ static Object serialize(const EntitySummary &S,
   }
   if (Summary.Internal)
     Result["internal"] = true;
-  if (const std::optional<TranslationUnitFacts> &TU = Summary.TranslationUnit) {
-    Object Facts{{"system_roots", serializeRoots(TU->SystemRoots)}};
-    if (TU->MetricOnly)
-      Facts["detail"] = "metric";
-    Result["translation_unit"] = std::move(Facts);
-  }
+  if (const std::optional<TranslationUnitFacts> &TU = Summary.TranslationUnit)
+    Result["translation_unit"] =
+        Object{{"system_roots", serializeRoots(TU->SystemRoots)}};
   return Result;
 }
 
@@ -815,31 +742,18 @@ static llvm::Error readFile(const Object &Obj, size_t NumFiles, unsigned &Out) {
   return llvm::Error::success();
 }
 
-/// Reads the line and column of \p Obj into \p Line and \p Column: both, or
-/// neither for a location by file only (0, as serializeLineColumn writes
-/// it).
-static llvm::Error readLineColumn(const Object &Obj, unsigned &Line,
-                                  unsigned &Column) {
-  Line = Column = 0;
-  if (!Obj.get(keys::Line) && !Obj.get(keys::Column))
-    return llvm::Error::success();
-  for (auto [Field, Key] :
-       {std::pair{&Line, keys::Line}, std::pair{&Column, keys::Column}}) {
-    llvm::Expected<unsigned> Value = readUnsigned(Obj, Key);
-    if (!Value)
-      return Value.takeError();
-    *Field = *Value;
-  }
-  return llvm::Error::success();
-}
-
 /// Reads the location of a declaration from the keys "file", "line",
 /// "column" and "expansion" of \p Obj.
 static llvm::Expected<DeclarationLocation> readLocation(const Object &Obj,
                                                         size_t NumFiles) {
   DeclarationLocation L;
-  if (llvm::Error Err = readLineColumn(Obj, L.Line, L.Column))
-    return std::move(Err);
+  for (auto [Field, Key] :
+       {std::pair{&L.Line, keys::Line}, std::pair{&L.Column, keys::Column}}) {
+    llvm::Expected<unsigned> Value = readUnsigned(Obj, Key);
+    if (!Value)
+      return Value.takeError();
+    *Field = *Value;
+  }
   if (llvm::Error Err = readFile(Obj, NumFiles, L.File))
     return std::move(Err);
   if (llvm::Error Err = readExpansion(Obj, L.Expansion))
@@ -1293,8 +1207,13 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
   }
 
   CallSite C{Kind, std::nullopt, 0, 0, 0};
-  if (llvm::Error Err = readLineColumn(*Obj, C.Line, C.Column))
-    return std::move(Err);
+  for (auto [Field, Key] :
+       {std::pair{&C.Line, keys::Line}, std::pair{&C.Column, keys::Column}}) {
+    llvm::Expected<unsigned> Value = readUnsigned(*Obj, Key);
+    if (!Value)
+      return Value.takeError();
+    *Field = *Value;
+  }
   if (llvm::Error Err = readFile(*Obj, Summary.Files.size(), C.File))
     return std::move(Err);
   std::optional<unsigned> Ordinal;
@@ -1356,108 +1275,6 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
   return C;
 }
 
-/// Reads the tally of a metric-only summary at the keys "tl" and "tlx" of
-/// \p Data, if it has them (see serializeTally), into \p Out, sorted by key.
-static llvm::Error readTally(const Object &Data,
-                             JSONFormat::EntityIdFromJSONFn FromJSON,
-                             std::vector<ObligationTally> &Out) {
-  if (const llvm::json::Value *V = Data.get(keys::Tally)) {
-    const Object *Rows = V->getAsObject();
-    if (!Rows)
-      return makeSawButExpectedError(*V, "an object at key 'tl'");
-    for (const auto &[Name, RowValue] : *Rows) {
-      std::optional<ObligationCategory> C = categoryFromString(Name);
-      const Object *Row = RowValue.getAsObject();
-      if (!C || !Row || Row->empty())
-        return makeSawButExpectedError(
-            RowValue,
-            "a non-empty object of counts by outcome, at the key of an "
-            "obligation category, not '%s'",
-            Name.str().c_str());
-      for (const auto &[OutcomeKey, CountValue] : *Row) {
-        llvm::StringRef Outcome = OutcomeKey;
-        std::optional<Mechanism> M =
-            Outcome == UnsafeOutcome ? std::optional<Mechanism>(Mechanism::None)
-                                     : mechanismFromString(Outcome);
-        // What a conditional mechanism, an annotation or an export decides
-        // has more than an outcome: it is in "tlx".
-        if (!M || (*M == Mechanism::None && Outcome != UnsafeOutcome) ||
-            isConditional(*M) || trustsAnnotation(*M) ||
-            *M == Mechanism::Exported)
-          return makeSawButExpectedError(
-              *Row,
-              "'%s' or a mechanism that decides alone as an outcome, not '%s'",
-              UnsafeOutcome.str().c_str(), Outcome.str().c_str());
-        llvm::Expected<uint64_t> N = readCount(CountValue);
-        if (!N)
-          return N.takeError();
-        Out.push_back({*C, *M, {}, std::nullopt, std::nullopt, *N});
-      }
-    }
-  }
-  if (const llvm::json::Value *V = Data.get(keys::TallyOthers)) {
-    const Array *List = V->getAsArray();
-    if (!List || List->empty())
-      return makeSawButExpectedError(*V, "a non-empty array at key 'tlx'");
-    for (const llvm::json::Value &Item : *List) {
-      const Object *Obj = Item.getAsObject();
-      const llvm::json::Value *Category =
-          Obj ? Obj->get(keys::Category) : nullptr;
-      std::optional<ObligationCategory> C =
-          Category ? readCategory(*Category) : std::nullopt;
-      if (!C)
-        return makeSawButExpectedError(Item, "an object with a category at "
-                                             "key 'k'");
-      ObligationTally T{*C};
-      if (const llvm::json::Value *By = Obj->get("by")) {
-        std::optional<llvm::StringRef> Name = By->getAsString();
-        std::optional<Mechanism> M =
-            Name ? mechanismFromString(*Name) : std::nullopt;
-        if (!M || isConditional(*M) || *M == Mechanism::None ||
-            *M == Mechanism::Exported)
-          return makeSawButExpectedError(*By, "a mechanism");
-        T.By = *M;
-      }
-      if (llvm::Error Err = readOptionalParam(*Obj, keys::Param, T.Param))
-        return Err;
-      // Only an escape of a parameter declared `noescape` stays tallied
-      // when exported.
-      if (T.Param) {
-        if (T.By != Mechanism::None || T.Category != ObligationCategory::Escape)
-          return makeSawButExpectedError(
-              Item, "a key 'p' only in an escape obligation without 'by'");
-        T.By = Mechanism::Exported;
-      }
-      struct Reader {
-        std::vector<ConditionalVerdict> &Out;
-        void addConditional(Mechanism M) { Out.push_back({M}); }
-      } R{T.Conditional};
-      if (llvm::Error Err =
-              readConditional(*Obj, T.By != Mechanism::None, "by", R))
-        return Err;
-      if (llvm::Error Err =
-              readTrusts(*Obj, T.Category, T.By, FromJSON, T.Trusts))
-        return Err;
-      T.Count = 1;
-      if (const llvm::json::Value *Count = Obj->get(keys::Count)) {
-        llvm::Expected<uint64_t> N = readCount(*Count);
-        if (!N)
-          return N.takeError();
-        T.Count = *N;
-      }
-      Out.push_back(std::move(T));
-    }
-  }
-  llvm::sort(Out, [](const ObligationTally &L, const ObligationTally &R) {
-    return L.key() < R.key();
-  });
-  for (size_t I = 1; I < Out.size(); ++I)
-    if (Out[I - 1].key() == Out[I].key())
-      return makeSawButExpectedError(
-          Data, "a tally that counts each kind of obligation once");
-  return llvm::Error::success();
-}
-
 static llvm::Expected<std::unique_ptr<EntitySummary>>
 deserialize(const Object &Data, EntityIdTable &,
             JSONFormat::EntityIdFromJSONFn FromJSON) {
@@ -1491,25 +1308,12 @@ deserialize(const Object &Data, EntityIdTable &,
     return makeSawButExpectedError(*Data.get(keys::Files),
                                    "the entity ids of files, unique");
 
-  // A metric-only summary may omit them.
-  if (const llvm::json::Value *Obligations = Data.get(keys::Obligations)) {
-    if (!Obligations->getAsArray())
-      return makeSawButExpectedError(Data, "an array at key 'o'");
-    if (llvm::Error Err = readObligations(*Obligations, Summary->Files.size(),
-                                          FromJSON, Summary->Obligations))
-      return std::move(Err);
-  }
-  if (llvm::Error Err = readTally(Data, FromJSON, Summary->Tally))
+  const llvm::json::Value *Obligations = Data.get(keys::Obligations);
+  if (!Obligations || !Obligations->getAsArray())
+    return makeSawButExpectedError(Data, "an array at key 'o'");
+  if (llvm::Error Err = readObligations(*Obligations, Summary->Files.size(),
+                                        FromJSON, Summary->Obligations))
     return std::move(Err);
-  if (const llvm::json::Value *GroupValue = Data.get(keys::Group)) {
-    const Object *IdObj = GroupValue->getAsObject();
-    if (!IdObj)
-      return makeSawButExpectedError(*GroupValue, "an entity id at key 'g'");
-    llvm::Expected<EntityId> Id = FromJSON(*IdObj);
-    if (!Id)
-      return Id.takeError();
-    Summary->Group = *Id;
-  }
 
   if (const llvm::json::Value *CountsValue = Data.get(keys::ExportCounts)) {
     const Array *Rows = CountsValue->getAsArray();
@@ -1640,8 +1444,13 @@ deserialize(const Object &Data, EntityIdTable &,
     if (!Def)
       return makeSawButExpectedError(*DefValue, "an object at key 'd'");
     FunctionDefinition D;
-    if (llvm::Error Err = readLineColumn(*Def, D.Line, D.Column))
-      return std::move(Err);
+    for (auto [Field, Key] :
+         {std::pair{&D.Line, keys::Line}, std::pair{&D.Column, keys::Column}}) {
+      llvm::Expected<unsigned> Value = readUnsigned(*Def, Key);
+      if (!Value)
+        return Value.takeError();
+      *Field = *Value;
+    }
     if (llvm::Error Err = readFile(*Def, Summary->Files.size(), D.File))
       return std::move(Err);
     if (llvm::Error Err = readExpansion(*Def, D.Expansion))
@@ -1702,11 +1511,6 @@ deserialize(const Object &Data, EntityIdTable &,
     if (llvm::Error Err =
             readRoots(*Roots, Summary->TranslationUnit->SystemRoots))
       return std::move(Err);
-    if (const llvm::json::Value *Detail = Obj->get("detail")) {
-      if (Detail->getAsString() != "metric")
-        return makeSawButExpectedError(*Detail, "'metric' at key 'detail'");
-      Summary->TranslationUnit->MetricOnly = true;
-    }
   }
   return std::move(Summary);
 }
@@ -1794,23 +1598,11 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // "annotations" are read as having none. Keys with their default value are
 // omitted. The rows and the sets of owners are sorted and
 // unique, and the charges sorted by key and unique.
-//
-// The result of metric-only summaries has "detail": "metric"; its charges
-// have their file (and ordinal) but no line and column, a body charge its
-// count ("cnt", omitted when 1), and the charges in code the entity of
-// their code ("g", ChargedObligation::Group).
 
-/// Writes the location \p L of a charge; by file and ordinal only if
-/// \p MetricOnly.
-static void serializeLocation(Object &Obj, const ChargeLocation &L,
-                              bool MetricOnly) {
+static void serializeLocation(Object &Obj, const ChargeLocation &L) {
   Obj[keys::File] = L.File;
-  if (MetricOnly) {
-    serializeLineColumn(Obj, L.Line, L.Column);
-  } else {
-    Obj[keys::Line] = L.Line;
-    Obj[keys::Column] = L.Column;
-  }
+  Obj[keys::Line] = L.Line;
+  Obj[keys::Column] = L.Column;
   serializeExpansion(Obj, L.Expansion);
   if (L.Ordinal)
     Obj[keys::Ordinal] = L.Ordinal;
@@ -1836,7 +1628,7 @@ static Object serializeResult(const UnsafetyScoreResult &R,
     Object Obj;
     if (C.Origin != ChargeOrigin::Body)
       Obj["origin"] = toString(C.Origin);
-    serializeLocation(Obj, C.At, R.MetricOnly);
+    serializeLocation(Obj, C.At);
     switch (C.Origin) {
     case ChargeOrigin::Body:
       Obj[keys::Category] = toString(C.Category);
@@ -1845,8 +1637,6 @@ static Object serializeResult(const UnsafetyScoreResult &R,
       serializeConditional(Obj, C.Conditional);
       if (C.Trusts)
         Obj["trusts"] = ToJSON(*C.Trusts);
-      if (C.Count != 1)
-        Obj[keys::Count] = serializeCount(C.Count);
       break;
     case ChargeOrigin::Call:
       if (C.LifetimeBy != Mechanism::None)
@@ -1876,8 +1666,6 @@ static Object serializeResult(const UnsafetyScoreResult &R,
       Obj[keys::Callee] = ToJSON(*C.Callee);
     if (C.Owners)
       Obj["owners"] = *C.Owners;
-    if (C.Group)
-      Obj[keys::Group] = ToJSON(*C.Group);
     Charges.push_back(std::move(Obj));
   }
   Array Owners;
@@ -1931,20 +1719,20 @@ static Object serializeResult(const UnsafetyScoreResult &R,
   }
   if (!Annotations.empty())
     Result["annotations"] = std::move(Annotations);
-  if (R.MetricOnly)
-    Result["detail"] = "metric";
   return Result;
 }
 
 /// Reads the location of a charge, written by serializeLocation.
 static llvm::Error readLocation(const Object &Obj, size_t NumFiles,
                                 ChargeLocation &At) {
-  llvm::Expected<unsigned> File = readUnsigned(Obj, keys::File);
-  if (!File)
-    return File.takeError();
-  At.File = *File;
-  if (llvm::Error Err = readLineColumn(Obj, At.Line, At.Column))
-    return Err;
+  for (auto [Field, Key] :
+       {std::pair{&At.File, keys::File}, std::pair{&At.Line, keys::Line},
+        std::pair{&At.Column, keys::Column}}) {
+    llvm::Expected<unsigned> Value = readUnsigned(Obj, Key);
+    if (!Value)
+      return Value.takeError();
+    *Field = *Value;
+  }
   if (At.File >= NumFiles)
     return makeSawButExpectedError(*Obj.get(keys::File),
                                    "a file index less than %zu", NumFiles);
@@ -1981,14 +1769,7 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
       keys::Expansion, keys::Ordinal, keys::Callee};
   switch (C.Origin) {
   case ChargeOrigin::Body: {
-    Allowed.append({keys::Category, "by", "if", "trusts", "owners", keys::Count,
-                    keys::Group});
-    if (const llvm::json::Value *Count = Obj->get(keys::Count)) {
-      llvm::Expected<uint64_t> N = readCount(*Count);
-      if (!N)
-        return N.takeError();
-      C.Count = *N;
-    }
+    Allowed.append({keys::Category, "by", "if", "trusts", "owners"});
     const llvm::json::Value *Category = Obj->get(keys::Category);
     std::optional<llvm::StringRef> Name =
         Category ? Category->getAsString() : std::nullopt;
@@ -2019,7 +1800,7 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
   }
   case ChargeOrigin::Call: {
     Allowed.append({keys::Lifetime, "if", keys::Escape, "trusts", keys::Into,
-                    keys::Forwards, "override", "owners", keys::Group});
+                    keys::Forwards, "override", "owners"});
     CallArgument A{0};
     if (llvm::Error Err = readMechanism(
             *Obj, keys::Lifetime,
@@ -2087,7 +1868,7 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     break;
   }
   case ChargeOrigin::IndirectCall:
-    Allowed.append({"owners", keys::Group});
+    Allowed.append({"owners"});
     break;
   }
   for (const auto &[Key, Value] : *Obj)
@@ -2109,15 +1890,6 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
   if (C.Owners && *C.Owners >= NumOwners)
     return makeSawButExpectedError(*Obj->get("owners"),
                                    "a set of owners less than %zu", NumOwners);
-  if (Obj->get(keys::Group)) {
-    const Object *Group = Obj->getObject(keys::Group);
-    if (!Group)
-      return makeSawButExpectedError(*Obj, "an entity id at key 'g'");
-    llvm::Expected<EntityId> Id = FromJSON(*Group);
-    if (!Id)
-      return Id.takeError();
-    C.Group = *Id;
-  }
   return C;
 }
 
@@ -2311,11 +2083,6 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
                 "unique");
       Result->Annotations.push_back(R);
     }
-  }
-  if (const llvm::json::Value *Detail = Obj.get("detail")) {
-    if (Detail->getAsString() != "metric")
-      return makeSawButExpectedError(*Detail, "'metric' at key 'detail'");
-    Result->MetricOnly = true;
   }
   return std::move(Result);
 }

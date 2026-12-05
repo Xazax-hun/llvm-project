@@ -137,15 +137,6 @@
 // charged once (the callee is then left out if the copies disagree, so the
 // result does not depend on the link order).
 //
-// Metric-only summaries (see UnsafetyScore.h) locate nothing but by file: the
-// tally of a body is charged as one body charge per count (ChargedObligation::
-// Count), in the file of its definition, the count being the largest of the
-// contributors that have the same code (UnsafetyScoreEntitySummary::Group);
-// the charges in code are keyed by that code (ChargedObligation::Group) and,
-// for calls, by their positions, so the calls at one position of the code are
-// merged as the copies of a located call are. A link unit mixing metric-only
-// and full summaries is an error.
-//
 // What a report needs to attribute charges to functions and to apply an
 // allowlist of trusted functions and classes:
 //  - The charges made in code (body obligations, calls, indirect calls)
@@ -283,31 +274,22 @@ struct ChargedObligation {
   /// their Callee is the function.
   std::optional<unsigned> Owners;
 
-  /// Body: how many obligations the charge is: 1 but for the tally of a
-  /// metric-only link unit.
-  uint64_t Count = 1;
-  /// Body, Call and IndirectCall, in a metric-only link unit: the code the
-  /// charge is in (UnsafetyScoreEntitySummary::Group, or the contributor
-  /// whose own it is), which tells apart the charges that are not located.
-  std::optional<EntityId> Group;
-
   /// What identifies a charge. A fallback is that of its function: the
   /// specializations of a template, say, share their definition's location.
   auto key() const {
     bool Fallback = Origin == ChargeOrigin::BodyFallback ||
                     Origin == ChargeOrigin::ApiFallback;
     return std::make_tuple(Origin, At, Category, Param,
-                           Fallback ? Callee : std::nullopt, Group);
+                           Fallback ? Callee : std::nullopt);
   }
 
   bool operator==(const ChargedObligation &O) const {
     return std::tie(Origin, At, Category, By, Conditional, Trusts, Callee,
                     Override, Param, Counts, LifetimeBy, EscapeBy, IntoBy,
-                    Forwards, Owners, Count, Group) ==
+                    Forwards, Owners) ==
            std::tie(O.Origin, O.At, O.Category, O.By, O.Conditional, O.Trusts,
                     O.Callee, O.Override, O.Param, O.Counts, O.LifetimeBy,
-                    O.EscapeBy, O.IntoBy, O.Forwards, O.Owners, O.Count,
-                    O.Group);
+                    O.EscapeBy, O.IntoBy, O.Forwards, O.Owners);
   }
 };
 
@@ -418,10 +400,6 @@ struct UnsafetyScoreResult final : AnalysisResult {
   /// have discharged is charged.
   std::vector<AnnotationRecord> Annotations;
 
-  /// Whether the summaries are metric-only (TranslationUnitFacts::
-  /// MetricOnly): the charges are located by file only, bodies are tallies.
-  bool MetricOnly = false;
-
   /// Calls \p Fn for each part of \p C that counts in one category with one
   /// verdict. Nothing for an IndirectCall.
   void forEachPart(const ChargedObligation &C,
@@ -433,8 +411,7 @@ struct UnsafetyScoreResult final : AnalysisResult {
   bool operator==(const UnsafetyScoreResult &O) const {
     return Files == O.Files && Counts == O.Counts && Owners == O.Owners &&
            Entities == O.Entities && Charges == O.Charges &&
-           SystemRoots == O.SystemRoots && Annotations == O.Annotations &&
-           MetricOnly == O.MetricOnly;
+           SystemRoots == O.SystemRoots && Annotations == O.Annotations;
   }
 };
 

@@ -297,8 +297,7 @@ constexpr unsigned NumObligationCategories =
 /// annotations are trusted or not; null checks of values in memory are
 /// forgotten at any call or store; every access to a union member that is
 /// not a store is a read; the heat map has only the paid view. Summaries use
-/// short keys, names come from USRs, exports are counts, and a metric-only
-/// detail without source locations exists.
+/// short keys, names come from USRs, and exports are counts.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

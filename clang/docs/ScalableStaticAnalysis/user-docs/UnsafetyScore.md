@@ -49,9 +49,7 @@ clang-ssaf-unsafety-report wpa.json --config=score.yaml --text \
 ```
 
 Always extract `VirtualMethod` together with `UnsafetyScore`: the
-whole-program step uses it to resolve virtual calls. For large link units,
-`--ssaf-unsafety-detail=metric` records the score without locations (see
-[Metric-only summaries](#metric-only-summaries)).
+whole-program step uses it to resolve virtual calls.
 
 The options of `clang-ssaf-unsafety-report` are:
 
@@ -185,7 +183,7 @@ report.
 up), `heatmap.sarif`, and `treemap.json`. These contain exactly what costs in
 the score, where it is charged: a body obligation where it is, a call at the
 call, a fallback at the definition. Use it to find where to add checks or
-annotations. It needs full summaries: the report fails for metric-only ones.
+annotations.
 
 ### Baselines
 
@@ -221,7 +219,6 @@ mechanisms, kinds) and rare keys keep their names:
 | `c` | column | `n` | ordinal | `es` | escape |
 | `e` | expansion | `cnt` | count | `in` | into |
 | `ne` | noescape | `nn` | nonnull_result | `ec` | export counts |
-| `tl` | tally | `tlx` | other tallies | `g` | group (shared code) |
 
 A summary does not name its entity: the id table of the summary file has
 its USR, from which reports decode the name. What a function exports to its
@@ -232,44 +229,6 @@ set of parameters (`ps`) with the count of each kind of export (`lifetime`,
 heat map shows them). Only the escapes of a `noescape` parameter stay
 located obligations.
 
-A [metric-only](#metric-only-summaries) summary has `tl` instead of `o`:
-the obligations of the body counted by category, then by outcome
-(`"null": {"unsafe": 2, "known-non-null": 1}`), with those that trust a
-declaration, are decided conditionally or are the escapes of a `noescape`
-parameter in `tlx`. `g` names the code an instantiation shares with the
-others of its template. Calls and definitions have no `l`, `c` or `e`; the
-`n` of a call is its position in the body.
-
 The whole-program result (`wpa.json`) uses the same short keys for
-locations, `f`, `p`, `k`, `fw`, `lt`, `es`, `in`, `cnt` and `g`. The format
-is described in full in `UnsafetyScoreFormat.cpp`.
-
-## Metric-only summaries
-
-`--ssaf-unsafety-detail=metric` (the default is `full`) makes the extractor
-record the score without where it comes from: each function's body is a
-tally of its obligations by category and outcome, and nothing is located
-but by the file of its definition. The UnsafetyScore summaries are about a
-fifth smaller (the calls, with what each argument knows, are most of what
-is left), and every report but
-the [heat map](#heat-map), which needs lines, works the same: totals,
-categories, components, top files and functions, allowlists, exclusions
-(by the file of each function's definition) and baselines.
-
-Without locations, copies of one piece of code are recognized by what has
-them. Copies of one function in several translation units are merged by
-the linker, each count of the tally being the larger. The instantiations of
-a template, the lambdas they define, and the copies of a `static` function
-of a header name the code they share, which is counted once: each count is
-the largest of theirs, and their calls at the same position in the body are
-one call. So instantiating a template more often does not change the score,
-as with locations; but an instantiation with more of something (a branch of
-`if constexpr`, a longer parameter pack, a call that only some
-instantiations make, which moves the positions of the calls after it)
-counts the larger, not what each location has, and an obligation that one
-instantiation decides and another does not counts in both outcomes. On five
-of LLVM's translation units the totals differ by at most 0.1% (pack
-expansions in `hash_combine` and calls that only some instantiations make).
-
-All translation units of a link unit must be extracted with the same
-detail: the whole-program step rejects a mix.
+locations, `f`, `p`, `k`, `fw`, `lt`, `es` and `in`. The format is
+described in full in `UnsafetyScoreFormat.cpp`.
