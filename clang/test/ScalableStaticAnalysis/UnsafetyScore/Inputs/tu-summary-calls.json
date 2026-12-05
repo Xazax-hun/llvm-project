@@ -12,7 +12,6 @@
             ],
             "obligations": [
               {
-                "by": "exported",
                 "category": "lifetime",
                 "column": 10,
                 "export": "opaque",
@@ -20,7 +19,6 @@
                 "param": 0
               },
               {
-                "by": "exported",
                 "category": "cast",
                 "column": 10,
                 "line": 2,
@@ -32,7 +30,6 @@
                 "line": 3
               },
               {
-                "by": "exported",
                 "category": "lifetime",
                 "column": 10,
                 "export": "opaque",
@@ -43,7 +40,6 @@
                 ]
               },
               {
-                "by": "exported",
                 "category": "escape",
                 "column": 7,
                 "export": "into",

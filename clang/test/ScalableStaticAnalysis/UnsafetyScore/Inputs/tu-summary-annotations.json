@@ -31,7 +31,6 @@
             "name_file": 0,
             "obligations": [
               {
-                "by": "exported",
                 "category": "escape",
                 "column": 49,
                 "line": 2,

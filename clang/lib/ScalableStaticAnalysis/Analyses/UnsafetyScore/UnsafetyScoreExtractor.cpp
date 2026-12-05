@@ -3735,8 +3735,7 @@ private:
         addImplicitCall(Callee);
         return;
       }
-      Kind = isa<CXXOperatorCallExpr>(Call) ? CallKind::Operator
-                                            : CallKind::Direct;
+      Kind = CallKind::Direct;
       // The overrides of a system method are called where no call shows it
       // (overridesSystemMethod).
       if (const auto *MD = dyn_cast<CXXMethodDecl>(Callee);
@@ -3920,7 +3919,7 @@ private:
     }
     if (!mayExport(Ctor) && !passesUnknown(Pending))
       return;
-    addCallSite(CallKind::Constructor, Ctor, Construct->getExprLoc(),
+    addCallSite(CallKind::Direct, Ctor, Construct->getExprLoc(),
                 std::move(Pending));
   }
 
@@ -3954,7 +3953,7 @@ private:
             Pending.Call = Construct;
             Pending.ConstructsThis = ThisConstructions.contains(Outer);
             Pending.Constructs = Outer;
-            addCallSite(CallKind::Constructor, Inner, Loc, std::move(Pending));
+            addCallSite(CallKind::Direct, Inner, Loc, std::move(Pending));
           }
         }
         llvm::append_range(Worklist, S->children());

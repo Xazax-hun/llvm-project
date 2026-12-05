@@ -755,25 +755,24 @@ struct Obligation {
   }
 };
 
-/// How a call reaches its callee. Unlike the CallGraph summary, which calls
+/// How a call reaches its callee, from the best known (merging copies of a
+/// call keeps the worse). Unlike the CallGraph summary, which calls
 /// every call of a virtual function virtual, a call that names its callee
 /// with a qualified name, or that clang devirtualizes (the object's dynamic
 /// type is known, or the method or class is final), is Direct.
 enum class CallKind : uint8_t {
   /// A call of a function, or of a member function that is not virtual or
-  /// that the call names with a qualified name or devirtualizes.
+  /// that the call names with a qualified name or devirtualizes. For an
+  /// overloaded operator written as an operator (`a + b`, `f(x)` for an
+  /// object `f`), its location is that of the operator, so that template
+  /// code has the same keys whichever operator it calls. The constructor of
+  /// a construction is called directly too (an inheriting constructor
+  /// stands for the constructor it inherits); the calls an implicit
+  /// constructor makes are recorded at the construction instead.
   Direct,
   /// A call of a virtual member function that may reach any of its
   /// overriders, found from the VirtualMethod summaries.
   Virtual,
-  /// As Direct, for an overloaded operator written as an operator (`a + b`,
-  /// `f(x)` for an object `f`): its location is that of the operator, so
-  /// that template code has the same keys whichever operator it calls.
-  Operator,
-  /// As Direct, for the constructor of a construction (an inheriting
-  /// constructor stands for the constructor it inherits). The calls an
-  /// implicit constructor makes are recorded at the construction instead.
-  Constructor,
   /// A call through a pointer to a function or to a member function, a
   /// block, or a type-erased callable (`std::function` and the like): the
   /// callee is not known.

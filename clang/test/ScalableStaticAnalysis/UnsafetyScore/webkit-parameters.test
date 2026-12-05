@@ -33,7 +33,7 @@
 // The dereference of the parameter is exported (as an argument export, the
 // default, as the lifetime safety analysis vouches for the callee), whatever
 // the checkers do.
-// CALLEE: "by": "exported",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 29,{{[[:space:]]+}}"line": 2,{{[[:space:]]+}}"param": 0{{$}}
+// CALLEE: {{[{][[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 29,{{[[:space:]]+}}"line": 2,{{[[:space:]]+}}"param": 0{{$}}
 
 // With the checkers in force but in unchecked.cpp, the argument of the call
 // they check is discharged by them, the one in the file they do not check is

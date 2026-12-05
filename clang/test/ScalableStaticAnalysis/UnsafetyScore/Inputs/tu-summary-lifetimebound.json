@@ -22,7 +22,6 @@
             ],
             "obligations": [
               {
-                "by": "exported",
                 "category": "lifetime",
                 "column": 30,
                 "line": 4,

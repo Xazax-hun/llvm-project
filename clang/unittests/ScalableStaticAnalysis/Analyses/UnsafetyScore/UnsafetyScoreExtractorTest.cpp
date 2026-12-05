@@ -2616,7 +2616,7 @@ int user(View v) { return v[0]; }
   EXPECT_THAT(lifetimes(obligationsOf("operator[]")),
               ElementsAre("lifetime@4:49=opaque:this"));
   EXPECT_THAT(lifetimes(obligationsOf("get")), ElementsAre("lifetime@5:23"));
-  EXPECT_THAT(callsOf("user"), ElementsAre("operator:View::operator[]@7:30"));
+  EXPECT_THAT(callsOf("user"), ElementsAre("direct:View::operator[]@7:30"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyInLambdas) {
@@ -3194,7 +3194,7 @@ int down(Impl &i) { return i.get(); }
                           "direct:V::asF@6:46 this:forwards=this"));
   EXPECT_THAT(obligationsOf("V::V"), ElementsAre("union@7:24=exported:this"));
   EXPECT_THAT(callsOf("W::W"),
-              ElementsAre("constructor:V::V@12:9 this:forwards=this"));
+              ElementsAre("direct:V::V@12:9 this:forwards=this"));
   // A destructor is called where no call shows it: what it reads is charged
   // in its body, and its calls do not forward its object.
   EXPECT_THAT(obligationsOf("~V"), ElementsAre("union@8:16"));
@@ -3205,7 +3205,7 @@ int down(Impl &i) { return i.get(); }
   EXPECT_THAT(obligationsOf("get"), ElementsAre("null@16:51", "lifetime@16:51",
                                                 "cast@16:26=exported:this"));
   EXPECT_THAT(callsOf("call"),
-              ElementsAre("constructor:V::V@17:28 this:own",
+              ElementsAre("direct:V::V@17:28 this:own",
                           "direct:V::asF@17:44 this:forwards=0",
                           "direct:V::asF@17:55 this:forwards=1",
                           "direct:V::asF@17:69"));
@@ -3373,7 +3373,7 @@ void make(int *p) { C c(p, 1); }
   EXPECT_THAT(obligationsOf("make"), IsEmpty());
   EXPECT_THAT(callsOf("use"), ElementsAre("direct:get@6:26 0:forwards=0"));
   EXPECT_THAT(callsOf("make"),
-              ElementsAre("constructor:C::C@10:23 0:forwards=0 this:own"));
+              ElementsAre("direct:C::C@10:23 0:forwards=0 this:own"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, CallSiteArguments) {
@@ -3853,10 +3853,10 @@ void calls(B &b, F &f, int *p) {
                   "direct:B::v@18:8 0:forwards=2 this:forwards=0",
                   "direct:F::v@19:5 0:forwards=2 this:forwards=1",
                   "direct:B::m@20:5 0:forwards=2 this:forwards=0",
-                  "operator:B::operator[]@21:6 0:forwards=2 this:forwards=0",
+                  "direct:B::operator[]@21:6 0:forwards=2 this:forwards=0",
                   "direct:B::s@22:3 0:forwards=2",
-                  "constructor:C::C@23:5 0:forwards=2 this:own",
-                  "operator:operator==@25:5 1:forwards=2"));
+                  "direct:C::C@23:5 0:forwards=2 this:own",
+                  "direct:operator==@25:5 1:forwards=2"));
   EXPECT_THAT(addressTakenOf("calls"), IsEmpty());
 }
 
@@ -4024,11 +4024,11 @@ void plainArg(Plain *p) { plain(p); }
   // member call, a parameter included (the callers protect it). The calls
   // of `get`, which carries nothing, are not recorded.
   EXPECT_THAT(callsOf("protectedArg"),
-              ElementsAre("constructor:RefPtr<Node>::RefPtr@45:23 this:own",
+              ElementsAre("direct:RefPtr<Node>::RefPtr@45:23 this:own",
                           "direct:callee@46:3 0:if:webkit-ref-counted"));
   EXPECT_THAT(callsOf("temporaryArg"),
               ElementsAre("direct:callee@48:23 0:if:webkit-ref-counted",
-                          "constructor:RefPtr<Node>::RefPtr@48:30 this:own"));
+                          "direct:RefPtr<Node>::RefPtr@48:30 this:own"));
   // If the checker would report it, it is in an excluded file.
   EXPECT_THAT(callsOf("reportedArg"),
               ElementsAre("direct:callee@49:22 0:if:webkit-ref-counted"));
@@ -4317,16 +4317,15 @@ void inherit(int *p) { Derived d(p); }
   };
   // The constructor Sema adds the initializer of `m` to calls `M::M`; the
   // default member initializer is charged to the class only.
-  EXPECT_THAT(CallsOfCtor(0), ElementsAre("constructor:M::M"));
-  EXPECT_THAT(CallsOfCtor(1), ElementsAre("constructor:M::M"));
+  EXPECT_THAT(CallsOfCtor(0), ElementsAre("direct:M::M"));
+  EXPECT_THAT(CallsOfCtor(1), ElementsAre("direct:M::M"));
   EXPECT_THAT(obligationsOf("Outer"),
               ElementsAre("null@6:11", "lifetime@6:11"));
   // The implicit constructor of `Holder` calls `M::M` where `h` is made.
-  EXPECT_THAT(callsOf("make"), ElementsAre("constructor:M::M@12:22 this:own"));
+  EXPECT_THAT(callsOf("make"), ElementsAre("direct:M::M@12:22 this:own"));
   // An inheriting constructor stands for the one it inherits.
-  EXPECT_THAT(
-      callsOf("inherit"),
-      ElementsAre("constructor:Base::Base@15:32 0:forwards=0 this:own"));
+  EXPECT_THAT(callsOf("inherit"),
+              ElementsAre("direct:Base::Base@15:32 0:forwards=0 this:own"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, DefaultArgumentsOfRedeclarations) {
@@ -4345,8 +4344,7 @@ TEST_F(UnsafetyScoreExtractorTest, ExportedVerdict) {
   EXPECT_FALSE(isConditional(Mechanism::Exported));
   EXPECT_EQ(mechanismFromString(toString(Mechanism::Exported)),
             Mechanism::Exported);
-  for (CallKind K : {CallKind::Direct, CallKind::Virtual, CallKind::Operator,
-                     CallKind::Constructor, CallKind::Indirect})
+  for (CallKind K : {CallKind::Direct, CallKind::Virtual, CallKind::Indirect})
     EXPECT_EQ(callKindFromString(toString(K)), K);
   EXPECT_EQ(callKindFromString("nope"), std::nullopt);
 }
@@ -4597,22 +4595,6 @@ TEST(UnsafetyScoreSummaryMergeTest, CallsMergeCommutatively) {
   EXPECT_EQ(AB.Calls[0].Kind, CallKind::Virtual);
   ASSERT_EQ(AB.Calls[0].Arguments.size(), 1u);
   EXPECT_EQ(AB.Calls[0].Arguments[0].Escape, Mechanism::StaticStorage);
-}
-
-TEST(UnsafetyScoreSummaryMergeTest, VirtualKnowsLessThanOperator) {
-  // CallKind orders Operator after Virtual; the virtual copy is the worse.
-  EntityIdTable Ids;
-  EntityId G = Ids.getId(EntityName("g", "", {}));
-  UnsafetyScoreEntitySummary A, B;
-  A.Files = B.Files = {fileEntity("a.cpp")};
-  A.Calls.push_back({CallKind::Operator, G, 0, 4, 2});
-  B.Calls.push_back({CallKind::Virtual, G, 0, 4, 2});
-  UnsafetyScoreEntitySummary AB = A, BA = B;
-  mergeSummaries(AB, B);
-  mergeSummaries(BA, A);
-  EXPECT_EQ(AB, BA);
-  ASSERT_EQ(AB.Calls.size(), 1u);
-  EXPECT_EQ(AB.Calls[0].Kind, CallKind::Virtual);
 }
 
 TEST(UnsafetyScoreSummaryMergeTest, OpaqueCopiesDependOnEitherParameters) {
@@ -5546,12 +5528,12 @@ void stored(R &r) { static R s = r; global = r; R *h = new R(r); }
   // An object of the caller's own decides it; one of static storage
   // duration, or on the heap, does not.
   EXPECT_THAT(callsOf("local"),
-              ElementsAre("constructor:R::R@10:26 0:forwards=0 this:own",
-                          "operator:R::operator=@10:31 0:forwards=0 this:own"));
+              ElementsAre("direct:R::R@10:26 0:forwards=0 this:own",
+                          "direct:R::operator=@10:31 0:forwards=0 this:own"));
   EXPECT_THAT(callsOf("stored"),
-              ElementsAre("constructor:R::R@11:34 0:forwards=0",
-                          "operator:R::operator=@11:44 0:forwards=0",
-                          "constructor:R::R@11:60 0:forwards=0"));
+              ElementsAre("direct:R::R@11:34 0:forwards=0",
+                          "direct:R::operator=@11:44 0:forwards=0",
+                          "direct:R::R@11:60 0:forwards=0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, CoroutineFramesKeepTheirParameters) {
