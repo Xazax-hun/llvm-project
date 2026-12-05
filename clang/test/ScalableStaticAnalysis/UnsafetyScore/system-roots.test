@@ -64,8 +64,8 @@
 // ROOTS-NEXT:       "kind": "given",
 // ROOTS-NEXT:       "path": "{{.*}}third"
 // ROOTS-NEXT:     }
-// ROOTS-NEXT:   ],
-// ROOTS-NEXT:   "views": [
+// ROOTS-NEXT:   ]
+// ROOTS-NEXT: }
 // ROOTS:      "usr": "@ssaf@unsafety-score@tu"
 // ROOTS:      "type": "Internal"
 

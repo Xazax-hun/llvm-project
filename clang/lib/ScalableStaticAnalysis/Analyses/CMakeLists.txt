@@ -43,8 +43,6 @@ add_clang_library(clangScalableStaticAnalysisAnalyses
   LINK_LIBS
   clangAST
   clangAnalysis
-  clangAnalysisFlowSensitive
-  clangAnalysisFlowSensitiveNullability
   clangAnalysisLifetimeSafety
   clangBasic
   clangLex

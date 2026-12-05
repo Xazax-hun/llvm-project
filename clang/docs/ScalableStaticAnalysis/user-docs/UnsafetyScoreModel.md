@@ -164,15 +164,13 @@ give the conditions.
 | Mechanism | Verdict | Decides |
 |---|---|---|
 | `known-non-null` | discharged | null |
-| `flow-nullability` | discharged | null (conversions only) |
-| `declared-non-null` | discharged | null |
 | `constant-index` | discharged | bounds |
 | `lifetime-safety` | discharged | lifetime |
 | `lifetimebound` | discharged | lifetime (dereferences) |
 | `static-storage` | discharged | lifetime and escape (outer level) |
 | `own-storage` | discharged | `into` exports |
 | `owner-invariant` | discharged | null and lifetime |
-| `unchecked-annotation` | discharged | escape (outer level of an argument) and null (a call's result) |
+| `unchecked-annotation` | discharged | escape (outer level of an argument) |
 | `webkit-ref-counted` | discharged, conditional | lifetime |
 | `webkit-checked` | trapped, conditional | lifetime |
 | `sanitizer` | trapped | null, bounds, overflow, div-by-zero, shift, conversion, nullability conversions |
@@ -219,10 +217,6 @@ give the conditions.
   known. A check discharges the Null obligation of a smart pointer's
   dereference even where `hardening` would also trap it, and that of an
   owner's field, which `owner-invariant` would otherwise discharge.
-- `flow-nullability`: the dataflow pointer nullability model proves it. The
-  model runs only on functions without loops, and within a budget.
-- `declared-non-null`: the pointer is declared `_Nonnull`, every conversion to
-  it is charged, and every translation unit sees the declaration the same way.
 - `constant-index`: a constant index inside a known array bound.
 - `lifetime-safety`: `-Wlifetime-safety` is enabled where the operation is,
   and the analysis proves that the pointer (or the view) holds only live
@@ -367,9 +361,6 @@ calls.
   it overrides a method declared in system code, system code calls it, it is a
   lambda that is not called immediately, or it is in a virtual family with a
   member pointer to it.
-- An `api-fallback` also covers one Null obligation for each `_Nonnull`
-  parameter that the body relies on, and for each exported `_Nonnull` global
-  or field.
 - A function is dead when it is internal or discardable (inline, implicit
   instantiation), its address is not taken, and nothing reaches it from outside
   its call-graph SCC. No exported obligation is charged for it. Its body
@@ -442,10 +433,8 @@ calls.
   and its own `noescape` gives credit only if checked (see
   [Annotations](#annotations)).
   A `_Nonnull` or `returns_nonnull` result of such a callee (or of an indirect
-  call whose function type declares it) is one Null obligation at the call,
-  since no return of the callee converting to it is charged. It is decided by
-  trusting the declaration (`unchecked-annotation`), except for an indirect
-  call that names nothing holding the pointer.
+  call whose function type declares it) is trusted, as any value declared
+  non-null is (see [Nullability](#nullability)).
 - A cast or union read inside an unknown callee belongs to the callee. It is
   not charged at the call.
 
@@ -471,22 +460,20 @@ A pointer declared `_Nonnull` (or a `nonnull` parameter, or a
 `returns_nonnull` function) moves the Null obligation of dereferencing it to
 the places where values are converted to it: arguments, initializations,
 assignments, returns and casts. Each conversion is a Null obligation of the
-code that converts. `known-non-null`, `flow-nullability` or a trapping
-nullability sanitizer can discharge it. Some operations are always charged a
-Null obligation that nothing discharges:
+code that converts (also default arguments, default member initializers and
+the elements of braced lists). `known-non-null` or a trapping nullability or
+`nonnull` sanitizer can discharge it. Dereferencing a value whose type is
+`_Nonnull` (a parameter, variable or field, a call result, a cast, a pointer
+read through another pointer), a `nonnull` parameter, or the result of a
+`returns_nonnull` function has no Null obligation.
 
-- zero- or default-initializing a `_Nonnull` pointer;
-- alias conversions that lose a nested `_Nonnull` (`int *_Nonnull *` to
-  `int **` or `void *`);
-- letting a function whose parameters it trusts escape (for example, taking
-  its address).
-
-**Across translation units**: each contributor records how it sees the
-nullability of the external declarations it uses, at every level of
-indirection. If two translation units see a declaration differently, the
-whole-program step treats it as inconsistent. Every Null verdict that relies
-on it becomes unsafe, and one Null obligation is charged at each declaration
-that claims non-null.
+The rule is local, and an estimate: a declaration is trusted as the
+translation unit sees it. What gives a `_Nonnull` pointer null without a
+conversion is not charged: zero- or default-initialization, an alias that
+does not declare the pointer `_Nonnull` (`int *_Nonnull *` converted to
+`int **`), a call through a pointer to a function of another type, code
+outside the link unit, or another translation unit that sees the
+declaration without `_Nonnull`.
 
 ### System code
 
@@ -541,9 +528,10 @@ Baselines compare roots by kind and path.
   credit:
   - `noescape` on a parameter: the Escape obligation of the outer level of the
     argument (the pointer itself, or the object a reference designates, not
-    what it points to), unless static storage already decides it;
-  - `_Nonnull` or `returns_nonnull` on the result: the Null obligation of the
-    call.
+    what it points to), unless static storage already decides it.
+
+  `_Nonnull` or `returns_nonnull` on the result is trusted and not listed, as
+  any declaration of a value non-null (see [Nullability](#nullability)).
 
   The credit of an unresolved call applies only if the whole-program step
   finds no definition: once the link unit defines the function, its own
@@ -558,10 +546,6 @@ Baselines compare roots by kind and path.
   - A function whose address is taken is charged its own escapes, at its
     definition (its body fallback, or its body if a checked `noescape` keeps
     them there).
-  - A function converts to a pointer whose result is `_Nonnull` only if it
-    declares the result non-null too, and then each of its returns is a
-    conversion that is charged; otherwise the conversion is one Null
-    obligation, charged once.
 - **`lifetimebound`.** Credited as described in
   [Lifetimebound](#lifetimebound): checked on definitions in the link unit,
   trusted unchecked outside it.
@@ -816,7 +800,7 @@ notes after the table give the exceptions.
 - **Splitting expressions.** A local copy keeps the parameter's identity. A
   dereference proves the pointer non-null for later uses, so the second `*p`
   has no unsafe Null obligation in both forms. Flow-sensitive credits
-  (`known-non-null`, `lifetime-safety`, `flow-nullability`) may differ if the
+  (`known-non-null`, `lifetime-safety`) may differ if the
   split changes the control flow, for example by moving code into a loop.
 - **Moving code between translation units.** Unresolved-call charges depend
   only on whether the link unit defines the callee. All translation units must
@@ -824,8 +808,7 @@ notes after the table give the exceptions.
   about differing system roots.
 - **Translation units including a header.** Copies are deduplicated by key,
   and inline and internal functions in headers are charged once. A
-  translation unit that sees a `_Nonnull` declaration differently makes it
-  inconsistent (increase). A translation unit that checks a `noescape`
+  translation unit that checks a `noescape`
   annotation when the others do not makes it trusted (decrease, by design: the
   copies are the same code).
 - **Template instantiations.** Body obligations are keyed by the pattern's
@@ -896,7 +879,6 @@ exceptions for caller-only categories are:
 - Taking the address of a function, passing it or a functor to system code,
   or letting a lambda escape. Each adds a body fallback that charges the
   function's exports at its definition, on top of the known calls.
-- Inconsistent nullability between translation units.
 - Losing a credit: a disabled warning (`-Wno-lifetime-safety`), removing a
   sanitizer or hardening, a file added to a WebKit expectations file, or a
   `noescape` annotation that becomes violated or unchecked.
@@ -937,7 +919,7 @@ delta against a baseline (see
 | Owner annotations added | "Owner invariants (trusted)", "Trusted annotations" |
 | `noescape` annotations | "Trusted annotations" or "Untrusted annotations (credit withdrawn)" |
 | `lifetimebound` annotations | "Trusted annotations" as `checked` or `unchecked (outside the link unit)` with their credit, or "Untrusted annotations (credit withdrawn)"; the `lifetimebound` credit in JSON |
-| `noescape`, `_Nonnull` or `returns_nonnull` on declarations outside the link unit (undefined functions, function pointer types) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit; the `unchecked_annotation` credit in JSON |
+| `noescape` on declarations outside the link unit (undefined functions, function pointer types) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit; the `unchecked_annotation` credit in JSON |
 | System roots | The `system roots` line, warnings, attribution "environment" |
 | Analysis version | "the analysis changed (version N)", attribution "analysis" |
 
@@ -951,8 +933,8 @@ Notes:
   "Trusted annotations" as `owner ... unchecked`. The delta does not attribute
   owner credit separately: it counts as code.
 - **Annotations outside the link unit** are trusted without any check: anyone
-  can declare an external function or a function pointer type `noescape` or
-  `_Nonnull`. Each is listed per declaration, with what it discharges. The
+  can declare an external function or a function pointer type `noescape`.
+  Each is listed per declaration, with what it discharges. The
   delta does not attribute their credit separately: it counts as code. Defining
   the function in the link unit replaces the trust by the checked annotation
   of its definition.
@@ -985,10 +967,8 @@ instead of estimated.
   fallback.
 - A sanitizer that checks dereferences of a `_Nonnull` parameter in the callee
   does not discharge the conversion at the call.
-- An inconsistent nullability declaration is charged twice: once for each
-  relier, and once at the declaration.
 - Out-parameters (`*out = q` into the caller's local) are charged as escapes.
-- No lifetime or nullability flow credits inside blocks.
+- No lifetime flow credits inside blocks.
 - In a translation unit with errors, Sema does not run its analyses. Their
   credits (lifetime safety, `noescape` checks) are withheld.
 - A byte copy from a derived object into its base, or from `const T *` into
@@ -1011,8 +991,7 @@ instead of estimated.
   link unit.
 - **System code** is trusted, including its nullability declarations (also
   those only `_Nonnull` by instantiating a template with a `_Nonnull` type),
-  which are not compared across translation units, and what values its
-  constructors build. A system function the link unit defines is still
+  and what values its constructors build. A system function the link unit defines is still
   modeled as the library. The views of the standard library are trusted to view
   exactly what they are constructed from, and their const member functions
   to change nothing and end nothing.
@@ -1022,11 +1001,9 @@ instead of estimated.
   read through Objective-C method parameters are not trusted non-null,
   Objective-C object pointer casts are not Cast obligations, and an
   Objective-C++ translation unit never checks `noescape`.
-- **Static initialization order** is not modeled. A dynamically initialized
-  `_Nonnull` global read by another translation unit's initializer may still
-  be null.
-- **`extern` `_Nonnull` variables** that no translation unit of the link unit
-  defines are trusted without seeing their initialization.
+- **Nullability** is trusted as each translation unit declares it (see
+  [Nullability](#nullability)): what gives a `_Nonnull` pointer null without
+  a conversion the translation unit sees is not charged.
 - **Byte copies**: see
   [Byte copies that are not charged](#byte-copies-that-are-not-charged).
 - **Library heuristics**: standard iterators are recognized by name (ending in
@@ -1041,9 +1018,9 @@ instead of estimated.
   copies in loops, and storing `Derived *` into `vector<Base *>` through
   `emplace` may be missed.
 - **Trusted without a check**: owner classes, annotations of code outside the
-  link unit (`noescape`, and `_Nonnull` and `returns_nonnull` results, of
-  undefined functions and of function and block pointer types, and
-  `lifetimebound` of undefined and system functions), WebKit
+  link unit (`noescape` of undefined functions and of function and block
+  pointer types, and `lifetimebound` of undefined and system functions),
+  `_Nonnull`, `nonnull` and `returns_nonnull` declarations, WebKit
   conditional mechanisms (they assume the checker run is clean outside the
   expectations files, and that what the checkers accept is alive), trapping
   sanitizers (every covered operation of the function), and hardening (decided from the system library's source

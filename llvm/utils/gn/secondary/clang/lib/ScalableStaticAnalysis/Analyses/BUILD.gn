@@ -4,8 +4,6 @@ static_library("Analyses") {
   deps = [
     "//clang/lib/AST",
     "//clang/lib/Analysis",
-    "//clang/lib/Analysis/FlowSensitive",
-    "//clang/lib/Analysis/FlowSensitive/Models/Nullability",
     "//clang/lib/Analysis/LifetimeSafety",
     "//clang/lib/Basic",
     "//clang/lib/Lex",

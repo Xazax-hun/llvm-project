@@ -145,21 +145,7 @@
             "files": [],
             "obligations": [],
             "translation_unit": {
-              "system_roots": [],
-              "views": [
-                {
-                  "decl": {
-                    "@": 0
-                  },
-                  "shape": "(;*)"
-                },
-                {
-                  "decl": {
-                    "@": 1
-                  },
-                  "shape": "(;*!)|(;*)"
-                }
-              ]
+              "system_roots": []
             }
           }
         },
