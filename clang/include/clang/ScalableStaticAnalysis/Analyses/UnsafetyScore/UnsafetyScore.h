@@ -31,14 +31,8 @@
 //    value to a pointer declared non-null (an argument, an initialization,
 //    an assignment, a return, a cast) is a Null obligation of the code that
 //    converts it, and dereferencing a pointer declared non-null is none (see
-//    UnsafetyScoreNullability.h for what is trusted). Another translation
-//    unit may see the declaration without `_Nonnull` and convert nothing:
-//    each translation unit records how it sees the declarations with
-//    external linkage its contributors use (TranslationUnitFacts::Views, and
-//    UnsafetyScoreEntitySummary::Views for where each is charged), what
-//    relies on one says so (Obligation::Assumes), and the whole-program step
-//    charges what relies on a declaration that translation units see
-//    differently (see NullabilityView).
+//    UnsafetyScoreNullability.h). The rule is local: a declaration is
+//    trusted as this translation unit sees it, whatever others see.
 //  - Caller-only obligations (isCallerOnly: Lifetime, Bounds, Cast, Union,
 //    Escape) are about what only the caller knows: whether the object a
 //    parameter points to is alive, how large its buffer is, what type the
@@ -123,8 +117,7 @@
 // exported the same way
 // (a helper calling such a function costs as much as the call inline). The
 // result of such a call that its declaration says is non-null (`_Nonnull`,
-// `returns_nonnull`) is one Null obligation of the call, which no return of
-// the callee converting to it pays for: trusted unchecked likewise. Only
+// `returns_nonnull`) is trusted, as any value declared non-null is. Only
 // the whole-program step knows what the link unit defines, so a translation
 // unit records them with each call of a function it does not define itself
 // (CallSite::IfUnresolved), and the whole-program step charges them only if
@@ -361,10 +354,7 @@
 // to an rvalue reference) or exchanging it (`std::exchange(m, ...)`). What
 // other functions it calls do is not seen. What proves an obligation
 // otherwise (a null check, the lifetime analysis) is
-// preferred. A Null obligation decided by what declarations say
-// (DeclaredNonNull, relying on Obligation::Assumes) keeps no owner invariant
-// to fall back on: if translation units see those declarations differently,
-// it is unsafe rather than trusting the class.
+// preferred.
 //
 // Checked annotations: an annotation of code in the link unit that changes
 // what is charged is only trusted where the warning that validates it
@@ -424,17 +414,13 @@
 // type declares a parameter `noescape` only if its own type does too (the
 // types must match; a cast forcing it is a Cast obligation), and a function
 // whose address is taken is charged its own escapes (its body fallback, or
-// its body if its checked `noescape` keeps them there); a function converts
-// to a pointer whose result is `_Nonnull` only if it declares it too (and
-// then its returns are converted) or the conversion, once, is a Null
-// obligation. Credited:
+// its body if its checked `noescape` keeps them there). Credited:
 //  - `noescape` on a parameter: the Escape obligation of the outer level of
 //    the argument (the pointer itself, or the object a reference
 //    designates, not what it points to), unless what it is decides it
-//    (static storage);
-//  - `_Nonnull` or `returns_nonnull` on the result: the Null obligation of
-//    the call (dereferences of the result trust the declaration, as for any
-//    call).
+//    (static storage).
+// `_Nonnull` or `returns_nonnull` on the result is trusted, not listed, as
+// any declaration of a value non-null is (see UnsafetyScoreNullability.h).
 // `_Nonnull` parameters of such callees still make the callers charged the
 // conversions of their arguments (what the annotation asks of them), and
 // `lifetime_capture_by` asks nothing more of the caller than the Escape
@@ -445,16 +431,10 @@
 // Other annotations need no warning:
 //  - `_Nonnull`, `nonnull` and `returns_nonnull` are paid for where values
 //    are converted to what they declare (see UnsafetyScoreNullability.h):
-//    the conversions are charged whether or not a warning checks them. The
-//    result a callee declares non-null that no return converting it pays
-//    for (an indirect call whose function type declares it, or the call of
-//    a function the link unit does not define, see Unresolved calls) is
-//    trusted as an annotation outside the link unit (see above), and charged
-//    if an indirect call names nothing holding the pointer. Not paid: a
-//    variable declared `_Nonnull` (`extern int *_Nonnull g;`) that no
-//    translation unit of the link unit defines, whose initialization is not
-//    seen; the summaries do not record which translation unit defines a
-//    variable;
+//    the conversions are charged whether or not a warning checks them. What
+//    no conversion in the link unit pays for (the result of a callee it
+//    does not define, a variable it does not define, what code outside it
+//    passes) is trusted;
 //  - `lifetime_capture_by` decides nothing: it is only read on system
 //    functions (as their model), where it adds escapes (the WebKit rules the
 //    score uses do not follow `lifetimebound` either);
@@ -612,16 +592,6 @@ enum class Mechanism : uint8_t {
   /// The pointer is non-null on every path reaching the dereference (or the
   /// conversion to a pointer declared non-null).
   KnownNonNull,
-  /// The pointer nullability model of the dataflow framework proves the
-  /// pointer non-null where it is converted to a pointer declared non-null.
-  /// It only analyzes functions without loops, within a budget.
-  FlowNullability,
-  /// The pointer is declared non-null, and every conversion to it is charged
-  /// (see UnsafetyScoreNullability.h), provided every translation unit sees
-  /// the declarations of Obligation::Assumes declared non-null too. Only
-  /// recorded with them: what relies on declarations no other translation
-  /// unit sees is not charged at all.
-  DeclaredNonNull,
   /// The index is a constant within the bounds of the array.
   ConstantIndex,
   /// A sanitizer that cannot recover checks the operation.
@@ -673,9 +643,9 @@ enum class Mechanism : uint8_t {
   /// An annotation of code outside the link unit, which nothing can check,
   /// is trusted (see Annotations outside the link unit in the file comment):
   /// the Escape obligation of the outer level of an argument of a parameter
-  /// declared `noescape`, and the Null obligation of a result declared
-  /// non-null, at a call of a function the link unit does not define (in
-  /// CallSite::IfUnresolved) or through a pointer to a function or a block.
+  /// declared `noescape`, at a call of a function the link unit does not
+  /// define (in CallSite::IfUnresolved) or through a pointer to a function or
+  /// a block.
   /// The obligation names the declaration trusted (Obligation::Trusts), which
   /// the summary locates (UnsafetyScoreEntitySummary::TrustedDeclarations),
   /// so that reports list what each is credited.
@@ -828,14 +798,6 @@ struct Obligation {
   /// translation unit that sees the same code, different for each expansion
   /// of a macro (e.g. functions defined by `FOR_EACH(DEFINE)`).
   uint64_t Expansion = 0;
-  /// For a Null obligation decided by what declarations say (\c By is
-  /// DeclaredNonNull, or what decided it relied on a value they declare
-  /// non-null), the declarations with external linkage it relies on, as
-  /// entities, sorted and unique: a function (for its return, or a
-  /// parameter, which is listed too), a variable or a field. The verdict
-  /// holds only if every translation unit sees each of them the same way
-  /// (see NullabilityView); otherwise the obligation is unsafe.
-  std::vector<EntityId> Assumes = {};
   /// For an obligation decided by trusting what an annotation says (\c By is
   /// OwnerInvariant, UncheckedAnnotation or LifetimeBound, trustsAnnotation),
   /// the entity annotated: the owner class; the function not defined in the
@@ -861,11 +823,10 @@ struct Obligation {
 
   bool operator==(const Obligation &Other) const {
     return std::tie(Category, File, Line, Column, Ordinal, By, Conditional,
-                    Export, Param, Params, Expansion, Assumes, Trusts) ==
+                    Export, Param, Params, Expansion, Trusts) ==
            std::tie(Other.Category, Other.File, Other.Line, Other.Column,
                     Other.Ordinal, Other.By, Other.Conditional, Other.Export,
-                    Other.Param, Other.Params, Other.Expansion, Other.Assumes,
-                    Other.Trusts);
+                    Other.Param, Other.Params, Other.Expansion, Other.Trusts);
   }
 };
 
@@ -1134,13 +1095,9 @@ struct FunctionDefinition {
   FunctionVisibility Vis = FunctionVisibility::External;
   /// Whether it is a virtual method. Its summary is kept even if it has no
   /// obligation, so that a whole-program step knows that the override family
-  /// has a definition.
+  /// has a definition (as is that of a function without internal linkage,
+  /// which other translation units may call).
   bool Virtual = false;
-  /// The parameters declared non-null that the body relies on where code
-  /// outside the link unit may call it, sorted: no conversion of what such a
-  /// call passes is charged, so a report that treats the exported API as
-  /// open charges a Null obligation for each of them at the definition.
-  std::vector<unsigned> TrustedParams = {};
   /// The annotations of the definition whose credit depends on a warning
   /// checking them, sorted by key and unique (see Checked annotations in the
   /// file comment). A summary with any is kept even if it has nothing else,
@@ -1162,11 +1119,11 @@ struct FunctionDefinition {
   }
 
   bool operator==(const FunctionDefinition &Other) const {
-    return std::tie(File, Line, Column, Expansion, Vis, Virtual, TrustedParams,
-                    Annotations, Elsewhere) ==
-           std::tie(Other.File, Other.Line, Other.Column, Other.Expansion,
-                    Other.Vis, Other.Virtual, Other.TrustedParams,
-                    Other.Annotations, Other.Elsewhere);
+    return std::tie(File, Line, Column, Expansion, Vis, Virtual, Annotations,
+                    Elsewhere) == std::tie(Other.File, Other.Line, Other.Column,
+                                           Other.Expansion, Other.Vis,
+                                           Other.Virtual, Other.Annotations,
+                                           Other.Elsewhere);
   }
 };
 
@@ -1192,64 +1149,6 @@ struct TrustedDeclaration {
     return asTuple() == O.asTuple();
   }
   bool operator<(const TrustedDeclaration &O) const {
-    return asTuple() < O.asTuple();
-  }
-};
-
-/// How a translation unit sees a declaration with external linkage, as far
-/// as `_Nonnull` goes: a function (its result and parameters), a variable or
-/// a field. What one translation unit trusts to be non-null because a
-/// declaration says so, another one may give null without a conversion the
-/// score sees if it sees the declaration differently: at any level, since a
-/// pointer to a `_Nonnull` pointer viewed as a pointer to a pointer may store
-/// null in it, as converting `int *_Nonnull *` to `int **` may (which is
-/// charged within a translation unit). So the whole-program step takes a
-/// declaration to be inconsistent if the summaries of the link unit have two
-/// views of it with different shapes, or one whose shape joins several (a
-/// translation unit sees declarations of it that differ), and then:
-///  - every obligation that relies on it (Obligation::Assumes) is unsafe;
-///  - one unsafe Null obligation is charged at each place it is declared
-///    as a view that declares something non-null sees it (\c At), to the
-///    contributors with that view, as the conversion making the alias is
-///    charged within a translation unit: a pointer may carry the trusted
-///    level from the declaration to where nothing relies on the declaration
-///    any more, as `int *_Nonnull *q = &g;` does from `g`. (Merged with an
-///    obligation at the same place, as the zero-initialization of a global,
-///    it is charged once.)
-/// A view that declares nothing non-null is recorded too, as that of a
-/// translation unit that only reads the declaration: its shape differs all
-/// the same, and an inconsistent declaration is a bug worth charging.
-///
-/// The shape of a type is written from its outer level in: `*` for a
-/// pointer, followed by `!` if it is an object pointer declared `_Nonnull`;
-/// `^` for a block pointer, `@` for an Objective-C object pointer, `M` for a
-/// member pointer, `&` for a reference and `[` for an array (whatever its
-/// bound), each followed by the shape of what it points to, refers to or
-/// holds. A function type is `(R;P,P,...)`, R being the shape of its result
-/// and each P that of a parameter, with `,...` if it is variadic and with
-/// `?` instead of the parameters if it has no prototype (a call converts
-/// none of its arguments). Any other type (a class, whose fields have views
-/// of their own; an integer) adds nothing. The shape of a function
-/// declaration is that of its type, with the types its parameters are
-/// declared with and `#` after a parameter (or the result) that the
-/// attribute `nonnull` (`returns_nonnull`) declares non-null. The shapes of
-/// declarations of one entity that differ within a translation unit are
-/// joined, sorted, by `|`. Only views with a pointer, a reference, or a
-/// function without prototype are recorded. For example, `int *_Nonnull
-/// *f(int *p, int n) __attribute__((nonnull(1)));` is seen as `(**!;*#,)`,
-/// `int *_Nonnull arr[4];` as `[*!`, and C's `int f();` as `(;?)`.
-struct NullabilityView {
-  EntityId Decl;
-  std::string Shape;
-  /// Where the translation unit declares it (first), if the view declares
-  /// something non-null (`!` or `#`) and the place is known.
-  std::optional<DeclarationLocation> At = std::nullopt;
-
-  auto asTuple() const { return std::tie(Decl, Shape, At); }
-  bool operator==(const NullabilityView &O) const {
-    return asTuple() == O.asTuple();
-  }
-  bool operator<(const NullabilityView &O) const {
     return asTuple() < O.asTuple();
   }
 };
@@ -1292,19 +1191,9 @@ struct SystemRoot {
 struct TranslationUnitFacts {
   /// The system roots of the translation unit, sorted by path and unique.
   std::vector<SystemRoot> SystemRoots;
-  /// How the translation unit sees the declarations its contributors use, as
-  /// UnsafetyScoreEntitySummary::Views says, without where they are
-  /// declared: one view per declaration and shape, recorded once for the
-  /// translation unit (a view depends on the declaration, not on the
-  /// contributor seeing it). The whole-program step compares them across
-  /// translation units. A contributor itself only keeps its views that
-  /// declare something non-null, located where it is charged for them if
-  /// the declaration is inconsistent. Unique; sorted when extracted, in any
-  /// order once linked (linking rewrites the entity ids in place).
-  std::vector<NullabilityView> Views = {};
 
   bool operator==(const TranslationUnitFacts &O) const {
-    return SystemRoots == O.SystemRoots && Views == O.Views;
+    return SystemRoots == O.SystemRoots;
   }
 };
 
@@ -1370,29 +1259,6 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// through it is taken to escape. Sorted and unique.
   std::vector<EntityId> AddressTaken;
 
-  /// How the contributor sees the declarations with external linkage it
-  /// uses (calls, names, or relies on, Obligation::Assumes) or defines, and
-  /// the fields of the classes it has objects of or pointers to (which it
-  /// may write without naming them, as `memset` or a copy does), and of
-  /// those they hold by value (NullabilityView): those whose shape is
-  /// recorded, and that declare something non-null (\c At): the place it is
-  /// charged when the declaration is inconsistent. The others are only
-  /// recorded with the views of its translation unit
-  /// (TranslationUnitFacts::Views), as those are too. Unique, sorted when
-  /// extracted or merged (linking rewrites the entity ids in place); the
-  /// copies of a contributor in several translation units may have several
-  /// views of one declaration.
-  std::vector<NullabilityView> Views;
-
-  /// The declarations the contributor defines, declared `_Nonnull` at some
-  /// level, that code outside the link unit may store null in without the
-  /// conversion being charged: an exported global variable, the fields of
-  /// an exported class (one defined in a header, visible). A report that
-  /// treats the exported API as open charges a Null obligation for each, as
-  /// for the parameters of FunctionDefinition::TrustedParams. Sorted and
-  /// unique.
-  std::vector<DeclarationLocation> OpenNonNull;
-
   /// For a contributor that is a class whose member functions trust it to
   /// keep its pointer fields valid (Mechanism::OwnerInvariant): where it is
   /// defined, for reports to locate what they credit it.
@@ -1444,23 +1310,21 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
 
   bool empty() const {
     return Obligations.empty() && Calls.empty() && AddressTaken.empty() &&
-           Views.empty() && OpenNonNull.empty() && !OwnerInvariant &&
-           TrustedDeclarations.empty() &&
+           !OwnerInvariant && TrustedDeclarations.empty() &&
            !(Definition &&
              (Definition->Virtual || !Definition->Annotations.empty())) &&
            !TranslationUnit && !FilePath;
   }
 
   bool operator==(const UnsafetyScoreEntitySummary &Other) const {
-    return std::tie(Files, Obligations, Calls, AddressTaken, Views, OpenNonNull,
-                    OwnerInvariant, OwnerInvariantElsewhere,
-                    TrustedDeclarations, Definition, ReadableName, NameFile,
-                    NameFilesElsewhere, Internal, TranslationUnit, FilePath) ==
+    return std::tie(Files, Obligations, Calls, AddressTaken, OwnerInvariant,
+                    OwnerInvariantElsewhere, TrustedDeclarations, Definition,
+                    ReadableName, NameFile, NameFilesElsewhere, Internal,
+                    TranslationUnit, FilePath) ==
            std::tie(Other.Files, Other.Obligations, Other.Calls,
-                    Other.AddressTaken, Other.Views, Other.OpenNonNull,
-                    Other.OwnerInvariant, Other.OwnerInvariantElsewhere,
-                    Other.TrustedDeclarations, Other.Definition,
-                    Other.ReadableName, Other.NameFile,
+                    Other.AddressTaken, Other.OwnerInvariant,
+                    Other.OwnerInvariantElsewhere, Other.TrustedDeclarations,
+                    Other.Definition, Other.ReadableName, Other.NameFile,
                     Other.NameFilesElsewhere, Other.Internal,
                     Other.TranslationUnit, Other.FilePath);
   }
@@ -1503,14 +1367,11 @@ std::optional<EntityId> mergeTrusts(Mechanism By, Mechanism IntoBy,
 /// translation units: the union of their obligations and calls, keyed as
 /// for deduplication (calls also by callee, since the copies of a call of a
 /// function with internal linkage call different entities) and merged with
-/// mergeVerdict (calls keep what both copies know about their arguments; an
-/// obligation relies on what the copy whose verdict it keeps relies on, on
-/// what either does if they have the same, Obligation::Assumes), and of the
-/// functions whose address they take, their views of declarations, the
-/// declarations open to code outside the link unit, the declarations they
-/// trust unchecked (TrustedDeclarations, each where each copy sees it) and
-/// the parameters their definitions rely on, and the annotations of their
-/// definitions, each with the checks of the copies merged
+/// mergeVerdict (calls keep what both copies know about their arguments),
+/// and of the functions whose address they take, the declarations they
+/// trust unchecked (TrustedDeclarations, each where each copy sees it), and
+/// the annotations of their definitions, each with the checks of the copies
+/// merged
 /// (mergeAnnotationCheck). The result is sorted, so it does not depend on the
 /// order of the merges. Files are ordered by their entities, whose ids depend
 /// on the order of linking, so where the copies of an entity are located in

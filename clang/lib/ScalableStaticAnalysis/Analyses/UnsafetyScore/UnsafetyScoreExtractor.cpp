@@ -1284,13 +1284,13 @@ public:
       ASTContext &Ctx, TrapOracle &Traps, LibraryChecks &Library,
       SafeBuffersModel &SafeBuffers, LifetimeSafetyModel &Lifetimes,
       SaferCppModel &SaferCpp, SystemCodeScanner &System,
-      NullabilityModel &Nullability, IndirectionCounter &Indirection,
+      IndirectionCounter &Indirection,
       llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity,
       bool StrictAliasing, UnsafetyScoreEntitySummary &Out)
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
         SafeBuffers(SafeBuffers), Lifetimes(Lifetimes), SaferCpp(SaferCpp),
-        System(System), Nullability(Nullability), Indirection(Indirection),
-        AddEntity(AddEntity), StrictAliasing(StrictAliasing), Out(Out) {
+        System(System), Indirection(Indirection), AddEntity(AddEntity),
+        StrictAliasing(StrictAliasing), Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
   }
@@ -1299,8 +1299,6 @@ public:
   /// collected.
   void finish() {
     Out.AddressTaken.assign(AddressTaken.begin(), AddressTaken.end());
-    Out.Views.assign(Views.begin(), Views.end());
-    Out.OpenNonNull.assign(OpenNonNull.begin(), OpenNonNull.end());
     // The declarations some obligation still trusts.
     llvm::DenseSet<EntityId> Trusted;
     auto Note = [&](const Obligation &O) {
@@ -1347,28 +1345,12 @@ public:
       NameDecl = Contributor;
     if (FD && FD->doesThisDeclarationHaveABody()) {
       addDefinition(FD);
-      // Its returns are converted as it (or a method it overrides) is seen
-      // here; a constructor writes the fields of its class.
-      for (const FunctionDecl *F : NullabilityModel::withOverridden(*FD))
-        noteView(F);
-      if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(FD))
-        noteRecordViews(Ctor->getParent());
     }
-    if (const auto *RD = dyn_cast<RecordDecl>(Contributor);
-        RD && RD->isThisDeclarationADefinition() && isOpen(RD))
-      for (const FieldDecl *F : RD->fields())
-        addOpenDeclaration(F);
     if (const auto *RD = dyn_cast<CXXRecordDecl>(Contributor);
         RD && RD->isThisDeclarationADefinition() && isOwnerClass(RD))
       if (std::optional<FileLocation> L = locate(RD->getLocation()))
         Out.OwnerInvariant = {L->File, L->Line, L->Column, L->Expansion};
-    if (const auto *VD = dyn_cast<VarDecl>(Contributor);
-        VD && VD->isThisDeclarationADefinition() != VarDecl::DeclarationOnly &&
-        isOpen(VD))
-      addOpenDeclaration(VD);
     Traps.enter(Contributor);
-    Nullability.enterContributor(Contributor);
-    OwnParams.clear();
     NullObligations.clear();
     LifetimeObligations.clear();
     BoundsObligations.clear();
@@ -1384,7 +1366,6 @@ public:
     CallOn.clear();
     PendingCalls.clear();
     ThisConstructions.clear();
-    EscapedFunctions.clear();
     ReturnContext = FD;
     // Constructors and destructors run while the fields may not hold what
     // the class owns, and a coroutine may resume once the object is gone. A
@@ -1462,22 +1443,8 @@ public:
     }
     for (auto [Site, Pointer, Index] : NullObligations)
       Values.push_back(Pointer);
-    // What is known without relying on declarations other translation units
-    // see decides the calls' arguments; what relies on them is conditional
-    // on all of them (those the analysis may have used).
-    std::vector<EntityId> Assumed;
-    auto RelyOn = [&](const Expr *E) { return declaredNonNull(E, Assumed); };
-    NonNullResults Relying =
-        analyzeNonNull(FD, Sites, Values, Ctx, RelyOn, StrictAliasing);
-    Assumed = sortUnique(std::move(Assumed));
-    NonNullResults NonNull =
-        Assumed.empty() ? Relying
-                        : analyzeNonNull(
-                              FD, Sites, Values, Ctx,
-                              [this](const Expr *E) {
-                                return Nullability.isDeclaredNonNull(E);
-                              },
-                              StrictAliasing);
+    NonNullResults NonNull = analyzeNonNull(FD, Sites, Values, Ctx,
+                                            isDeclaredNonNull, StrictAliasing);
     for (auto [Site, Pointer, Index] : NullObligations) {
       Obligation &O = Out.Obligations[Index];
       if (NonNull.Dereferences.contains(Site) ||
@@ -1485,13 +1452,7 @@ public:
         // A check wins over the owner invariant, and over the hardening of a
         // smart pointer.
         O.By = Mechanism::KnownNonNull;
-        O.Assumes.clear();
         O.Trusts.reset();
-      } else if (O.By == Mechanism::None && !Assumed.empty() &&
-                 (Relying.Dereferences.contains(Site) ||
-                  Relying.Values.contains(Pointer))) {
-        O.By = Mechanism::KnownNonNull;
-        O.Assumes = Assumed;
       }
     }
     ParameterOrigins Origins(FD);
@@ -1499,27 +1460,6 @@ public:
       finishCalls(nullptr, nullptr, Origins);
       return;
     }
-    // The pointer nullability model only decides the conversions (whose site
-    // is the value converted) that nothing else does: it does not follow
-    // null checks, which is what decides dereferences.
-    llvm::SmallVector<const Expr *> Undecided;
-    for (auto [Site, Pointer, Index] : NullObligations)
-      if (Site == Pointer && Out.Obligations[Index].By == Mechanism::None)
-        Undecided.push_back(flowQuery(Pointer));
-    if (!Undecided.empty()) {
-      Assumed.clear();
-      llvm::DenseSet<const Expr *> Proven =
-          proveNonNullByFlow(*FD, Undecided, Nullability, Ctx, RelyOn);
-      Assumed = sortUnique(std::move(Assumed));
-      for (auto [Site, Pointer, Index] : NullObligations)
-        if (Site == Pointer && Out.Obligations[Index].By == Mechanism::None &&
-            Proven.contains(flowQuery(Pointer))) {
-          Out.Obligations[Index].By = Mechanism::FlowNullability;
-          Out.Obligations[Index].Assumes = Assumed;
-        }
-    }
-    if (Out.Definition)
-      addTrustedParams(*FD, FirstObligation);
 
     Sites.clear();
     for (auto [Site, Pointer, Index] : LifetimeObligations)
@@ -1609,9 +1549,9 @@ public:
     if (D->hasDefaultArg() && !D->hasUninstantiatedDefaultArg() &&
         !D->hasUnparsedDefaultArg()) {
       const auto *Fn = dyn_cast<FunctionDecl>(D->getDeclContext());
-      bool Required = Fn ? Nullability.requiresNonNullArgument(
-                               *Fn, D->getFunctionScopeIndex())
-                         : NullabilityModel::isNonNullPointer(D->getType());
+      bool Required =
+          Fn ? requiresNonNullArgument(*Fn, D->getFunctionScopeIndex())
+             : isNonNullPointer(D->getType());
       addStoreConversions(D->getDefaultArg(), D->getType(), Required,
                           /*MayTrap=*/false);
     }
@@ -1619,19 +1559,6 @@ public:
     --EmittedElsewhere;
     return Result;
   }
-  // A block that is not called at once may be called where its type does not
-  // say what its parameters are (as `void *`, as an Objective-C object, by
-  // code that is not scored), as a lambda may: its parameters declared
-  // non-null are charged where it is created.
-  bool VisitBlockExpr(const BlockExpr *E) override {
-    if (!BlocksCalledAtOnce.contains(E))
-      for (const ParmVarDecl *P : E->getBlockDecl()->parameters())
-        if (Nullability.trustsParam(P) ||
-            Nullability.nonNullBelow(P->getType()))
-          add(ObligationCategory::Null, E->getCaretLocation());
-    return true;
-  }
-
   bool TraverseBlockDecl(const BlockDecl *D) override {
     ++EmittedElsewhere;
     const Decl *SavedReturnContext = ReturnContext;
@@ -1647,7 +1574,7 @@ public:
   bool TraverseLambdaExpr(const LambdaExpr *L) override {
     // A lambda that is not called at once may be called anywhere.
     if (!CalledAtOnce.contains(L))
-      addCallOperators(L->getLambdaClass(), L->getBeginLoc());
+      addCallOperators(L->getLambdaClass());
     for (const Expr *Init : L->capture_inits())
       if (!TraverseStmt(Init))
         return false;
@@ -1814,8 +1741,7 @@ public:
                    Target == StoreTarget::This);
       // Code generation checks a built-in assignment to a pointer declared
       // non-null, unless Objective-C ownership manages it.
-      addStoreConversions(RHS, LHS->getType(),
-                          NullabilityModel::isNonNullPointer(LHS->getType()),
+      addStoreConversions(RHS, LHS->getType(), isNonNullPointer(LHS->getType()),
                           LHS->getType().getObjCLifetime() ==
                               Qualifiers::OCL_None,
                           BO->getOperatorLoc());
@@ -1944,8 +1870,6 @@ public:
     bool IsField = isa<FieldDecl, IndirectFieldDecl>(Member);
     noteFunctionReference(E);
     addUnionRead(E);
-    if (!IsField)
-      noteView(Member);
     if (!E->isArrow())
       return true;
     if ((IsField || (Method && Method->isInstance())) &&
@@ -2010,9 +1934,6 @@ public:
       Contract = contractOf(Call->getDirectCallee());
     // The callee is named to be called, not to take its address.
     CalleeReferences.insert(getCalleeReference(Call->getCallee()));
-    if (const auto *B = dyn_cast<BlockExpr>(
-            Call->getCallee()->IgnoreParenImpCasts()->IgnoreImplicit()))
-      BlocksCalledAtOnce.insert(B);
     if (Op && Op->getOperator() == OO_Call && Op->getNumArgs())
       if (const auto *L = dyn_cast<LambdaExpr>(Op->getArg(0)
                                                    ->IgnoreImplicit()
@@ -2042,7 +1963,6 @@ public:
         !Ctor->isCopyOrMoveConstructor())
       for (const Expr *Arg : Construct->arguments())
         addEscapes(Arg, QualType(), Arg->getExprLoc());
-    addDefaultConstruction(Construct);
     bool AddedBounds =
         addLibraryPrecondition(Construct, Construct->getExprLoc());
     std::optional<unsigned> Contract;
@@ -2055,9 +1975,6 @@ public:
 
   bool VisitDeclRefExpr(const DeclRefExpr *E) override {
     noteFunctionReference(E);
-    // The fields of a class are recorded with it.
-    if (!isa<FieldDecl>(E->getDecl()))
-      noteView(E->getDecl());
     return true;
   }
 
@@ -2069,16 +1986,6 @@ public:
     if (isa<ImplicitCastExpr>(CE) && !ExplicitCastSteps.contains(CE) &&
         CE->getCastKind() == CK_BitCast && isUncheckedCastKind(CE, Ctx))
       addCast(CE);
-    // An implicit conversion to `void *`, or between pointers that differ in
-    // what is declared non-null below the outer level, makes an alias. The
-    // other kinds (decays, derived-to-base, null) keep what is pointed to.
-    if (isa<ImplicitCastExpr>(CE) && !ExplicitCastSteps.contains(CE) &&
-        (CE->getCastKind() == CK_BitCast || CE->getCastKind() == CK_NoOp ||
-         CE->getCastKind() == CK_IntegralToPointer ||
-         CE->getCastKind() == CK_AddressSpaceConversion ||
-         CE->getCastKind() == CK_BlockPointerToObjCPointerCast ||
-         CE->getCastKind() == CK_AnyPointerToBlockPointerCast))
-      addAliasMismatch(CE->getSubExpr(), CE->getType(), CE->getExprLoc());
     return true;
   }
 
@@ -2099,7 +2006,7 @@ public:
       addCast(CE);
     // No sanitizer checks a cast to a pointer declared non-null.
     addStoreConversions(Written, CE->getTypeAsWritten(),
-                        NullabilityModel::isNonNullPointer(CE->getType()),
+                        isNonNullPointer(CE->getType()),
                         /*MayTrap=*/false, CE->getExprLoc());
     return true;
   }
@@ -2110,21 +2017,17 @@ public:
     if (E->getNumPlacementArgs() == 1)
       noteUnionConstruction(E->getPlacementArg(0));
     addNewEscapes(E);
-    // Pointers declared non-null that are allocated without a value (or
-    // value-initialized, null) are charged; what a class or a braced list
-    // initializes, where it is.
+    // A pointer declared non-null allocated with a value converts it; what a
+    // braced list initializes is charged where it is.
     QualType Allocated = E->getAllocatedType();
-    if (!Allocated->isRecordType() && Nullability.holdsNonNull(Allocated)) {
-      const Expr *Init = E->getInitializer();
-      if (const auto *PLE = dyn_cast_or_null<ParenListExpr>(Init);
-          PLE && PLE->getNumExprs() == 1)
-        Init = PLE->getExpr(0);
-      if (E->isArray() || !Init || isa<ImplicitValueInitExpr>(Init)) {
-        add(ObligationCategory::Null, E->getExprLoc());
-      } else if (!isa<InitListExpr, CXXConstructExpr, ParenListExpr>(Init))
-        addStoreConversions(Init, Allocated, /*Required=*/true,
-                            /*MayTrap=*/false);
-    }
+    const Expr *Init = E->getInitializer();
+    if (const auto *PLE = dyn_cast_or_null<ParenListExpr>(Init);
+        PLE && PLE->getNumExprs() == 1)
+      Init = PLE->getExpr(0);
+    if (!E->isArray() && isNonNullPointer(Allocated) && Init &&
+        !isa<ImplicitValueInitExpr, InitListExpr, ParenListExpr>(Init))
+      addStoreConversions(Init, Allocated, /*Required=*/true,
+                          /*MayTrap=*/false);
     return true;
   }
 
@@ -2143,7 +2046,6 @@ public:
       addEscapes(VD->getInit(), VD->getType(), VD->getLocation(),
                  /*IntoThis=*/false, Constant);
     }
-    noteRecordViews(VD->getType());
     return true;
   }
 
@@ -2156,19 +2058,11 @@ public:
     return true;
   }
 
-  // Code with an object of a class, or a pointer to one, may write its
-  // fields without naming them (a copy, a default construction, `memset`).
-  bool VisitExpr(const Expr *E) override {
-    noteRecordViews(E->getType());
-    return true;
-  }
-
   // A default member initializer is charged to the class.
   bool VisitFieldDecl(const FieldDecl *FD) override {
     if (const Expr *Init = FD->getInClassInitializer())
       addStoreConversions(Init, FD->getType(),
-                          NullabilityModel::isNonNullPointer(
-                              FD->getType().getNonReferenceType()),
+                          isNonNullPointer(FD->getType().getNonReferenceType()),
                           /*MayTrap=*/false);
     return true;
   }
@@ -2180,9 +2074,8 @@ public:
     ReturnedValues.push_back(Value);
     if (const auto *FD = dyn_cast<FunctionDecl>(ReturnContext)) {
       SourceLocation Loc = Value->getExprLoc();
-      if (Nullability.requiresNonNullReturn(*FD))
+      if (requiresNonNullReturn(*FD))
         addNullConversion(Value, Loc, returnTraps(*FD, Loc));
-      addAliasMismatch(Value, FD->getReturnType(), Loc);
       return true;
     }
     // The return type of a block, when it is written.
@@ -2191,10 +2084,10 @@ public:
     const auto *FT =
         Signature ? Signature->getType()->getAs<FunctionType>() : nullptr;
     if (FT)
-      addStoreConversions(Value, FT->getReturnType(),
-                          NullabilityModel::isNonNullPointer(
-                              FT->getReturnType().getNonReferenceType()),
-                          /*MayTrap=*/false);
+      addStoreConversions(
+          Value, FT->getReturnType(),
+          isNonNullPointer(FT->getReturnType().getNonReferenceType()),
+          /*MayTrap=*/false);
     return true;
   }
 
@@ -2210,9 +2103,8 @@ public:
   }
   bool VisitCXXParenListInitExpr(const CXXParenListInitExpr *E) override {
     if (AggregateInits.insert(E).second)
-      addAggregateConversions(
-          E->getType(), E->getInitExprs(), E->getArrayFiller(),
-          E->getInitializedFieldInUnion(), E->getBeginLoc());
+      addAggregateConversions(E->getType(), E->getInitExprs(),
+                              E->getInitializedFieldInUnion());
     return true;
   }
 
@@ -2242,220 +2134,30 @@ private:
       addCast(Operand, /*Object=*/false, Loc);
   }
 
-  /// \returns \p E as it appears in the CFG: without parentheses and
-  /// full-expression wrappers.
-  static const Expr *asInCFG(const Expr *E) {
-    return ignoreParensAndFullExprs(E);
-  }
-
-  /// \returns the expression the pointer nullability model is asked about
-  /// for \p Pointer: its value before the implicit conversions to a pointer
-  /// declared non-null, which the model takes to be non-null for their type.
-  static const Expr *flowQuery(const Expr *Pointer) {
-    const Expr *E = asInCFG(Pointer);
-    while (const auto *ICE = dyn_cast<ImplicitCastExpr>(E)) {
-      if (ICE->getCastKind() == CK_ArrayToPointerDecay ||
-          !NullabilityModel::isNonNullPointer(ICE->getType()))
-        break;
-      E = asInCFG(ICE->getSubExpr());
-    }
-    return E;
-  }
-
   /// Adds the Null obligation of converting the value of \p Source to a
   /// pointer declared non-null at \p Loc, unless \p Source is declared
-  /// non-null too (decided by that if it relies on declarations other
-  /// translation units see). \p Trapped is whether a sanitizer stops the
-  /// program if it is null, provided the declarations \p TrapAssumes are
-  /// non-null everywhere.
+  /// non-null too. \p Trapped is whether a sanitizer stops the program if
+  /// it is null.
   void addNullConversion(const Expr *Source, SourceLocation Loc, bool Trapped) {
-    if (Source->isInstantiationDependent())
+    if (Source->isInstantiationDependent() || isDeclaredNonNull(Source))
       return;
-    std::vector<EntityId> Assumes;
-    bool Declared = declaredNonNull(Source, Assumes);
-    if (Declared && Assumes.empty())
+    if (!add(ObligationCategory::Null, Loc,
+             Trapped ? Mechanism::Sanitizer : Mechanism::None))
       return;
-    Mechanism By = Trapped    ? Mechanism::Sanitizer
-                   : Declared ? Mechanism::DeclaredNonNull
-                              : Mechanism::None;
-    if (!add(ObligationCategory::Null, Loc, By))
-      return;
-    if (By == Mechanism::DeclaredNonNull)
-      Out.Obligations.back().Assumes = sortUnique(std::move(Assumes));
-    const Expr *Value = asInCFG(Source);
+    // As it appears in the CFG.
+    const Expr *Value = ignoreParensAndFullExprs(Source);
     NullObligations.push_back({Value, Value, Out.Obligations.size() - 1});
   }
 
-  /// \returns \p V sorted, without duplicates.
-  static std::vector<EntityId> sortUnique(std::vector<EntityId> V) {
-    llvm::sort(V);
-    V.erase(llvm::unique(V), V.end());
-    return V;
-  }
-
-  /// Adds the entities of \p Decls to \p Assumes (and, for a parameter, that
-  /// of its function, whose view says how the parameter is declared), and
-  /// records how the contributor sees them. \returns false, adding none, if
-  /// one has no entity: nothing can rely on it.
-  bool assumeAll(llvm::ArrayRef<const NamedDecl *> Decls,
-                 std::vector<EntityId> &Assumes) {
-    size_t Before = Assumes.size();
-    const auto *Fn = dyn_cast_or_null<FunctionDecl>(Root);
-    for (const NamedDecl *D : Decls) {
-      const auto *P = dyn_cast<ParmVarDecl>(D);
-      const auto *Owner =
-          P ? dyn_cast<FunctionDecl>(P->getDeclContext()) : nullptr;
-      std::optional<EntityId> Id = AddEntity(D);
-      std::optional<EntityId> OwnerId = Owner ? AddEntity(Owner) : Id;
-      if (!Id || !OwnerId) {
-        Assumes.erase(Assumes.begin() + Before, Assumes.end());
-        return false;
-      }
-      Assumes.push_back(*Id);
-      if (P)
-        Assumes.push_back(*OwnerId);
-      noteView(D);
-      if (P && Fn && P->getDeclContext() == Fn)
-        OwnParams.try_emplace(*Id, P->getFunctionScopeIndex());
-    }
-    return true;
-  }
-
-  /// \returns whether the value of \p E is declared non-null (see
-  /// NullabilityModel::isDeclaredNonNull), adding to \p Assumes what that
-  /// relies on.
-  bool declaredNonNull(const Expr *E, std::vector<EntityId> &Assumes) {
-    NullabilityModel::Assumptions Decls;
-    return Nullability.isDeclaredNonNull(E, &Decls) &&
-           assumeAll(Decls, Assumes);
-  }
-
-  /// Records how the contributor sees \p D (a function, or a parameter for
-  /// its function; a variable; a field) if other translation units see it
-  /// too (UnsafetyScoreEntitySummary::Views), with where it is declared if
-  /// that view declares something non-null.
-  void noteView(const NamedDecl *D) {
-    if (const auto *P = dyn_cast<ParmVarDecl>(D))
-      D = dyn_cast<FunctionDecl>(P->getDeclContext());
-    if (!D || !isa<FunctionDecl, VarDecl, FieldDecl>(D) ||
-        Nullability.reachOf(D) != NullabilityModel::Reach::External)
-      return;
-    D = cast<NamedDecl>(D->getCanonicalDecl());
-    if (!Viewed.insert(D).second)
-      return;
-    std::string Shape = Nullability.viewOf(D);
-    std::optional<EntityId> Id;
-    if (Shape.empty() || !(Id = AddEntity(D)))
-      return;
-    NullabilityView V{*Id, std::move(Shape)};
-    if (V.Shape.find_first_of("!#") != std::string::npos)
-      if (std::optional<FileLocation> L = locate(D->getLocation()))
-        V.At = DeclarationLocation{L->File, L->Line, L->Column, L->Expansion};
-    Views.insert(std::move(V));
-  }
-
-  /// Records how the contributor sees the fields of the class of an object
-  /// of type \p T, or of what a value of type \p T points to.
-  void noteRecordViews(QualType T) {
-    if (T.isNull() || T->isDependentType())
-      return;
-    T = T.getNonReferenceType();
-    if (const auto *PT = T->getAs<PointerType>())
-      T = PT->getPointeeType();
-    while (const ArrayType *AT = Ctx.getAsArrayType(T))
-      T = AT->getElementType();
-    if (const RecordDecl *RD = T->getAsRecordDecl())
-      noteRecordViews(RD);
-  }
-
-  /// Likewise for the class \p RD, and the classes it holds by value.
-  void noteRecordViews(const RecordDecl *RD) {
-    if (!(RD = RD->getDefinition()) || !RecordsViewed.insert(RD).second)
-      return;
-    for (const FieldDecl *F : RD->fields()) {
-      noteView(F);
-      if (!F->getType()->isReferenceType() && !F->getType()->isPointerType())
-        noteRecordViews(F->getType());
-    }
-    if (const auto *CRD = dyn_cast<CXXRecordDecl>(RD))
-      for (const CXXBaseSpecifier &B : CRD->bases())
-        if (const RecordDecl *Base = B.getType()->getAsRecordDecl())
-          noteRecordViews(Base);
-  }
-
-  /// Records \p D, a variable or a field the contributor defines that code
-  /// outside the link unit may store to, if it is declared non-null at some
-  /// level (UnsafetyScoreEntitySummary::OpenNonNull).
-  void addOpenDeclaration(const NamedDecl *D) {
-    if (Nullability.reachOf(D) != NullabilityModel::Reach::External ||
-        Nullability.viewOf(D).find('!') == std::string::npos)
-      return;
-    if (std::optional<FileLocation> L = locate(D->getLocation()))
-      OpenNonNull.insert({L->File, L->Line, L->Column, L->Expansion});
-  }
-
-  /// \returns whether code outside the link unit may use \p D, a global
-  /// variable or a class, as it may call a function of FunctionVisibility::
-  /// External: a variable it may refer to this very definition of, an
-  /// inline variable or a class of a header that is visible.
-  bool isOpen(const NamedDecl *D) const {
-    bool InHeader = !SM.isInMainFile(SM.getExpansionLoc(D->getLocation())) &&
-                    D->isExternallyVisible() &&
-                    D->getVisibility() != HiddenVisibility &&
-                    !D->getParentFunctionOrMethod();
-    if (const auto *VD = dyn_cast<VarDecl>(D)) {
-      switch (Ctx.GetGVALinkageForVariable(VD)) {
-      case GVA_Internal:
-      case GVA_AvailableExternally:
-        return false;
-      case GVA_DiscardableODR:
-        return InHeader &&
-               VD->getTemplateSpecializationKind() != TSK_ImplicitInstantiation;
-      case GVA_StrongExternal:
-      case GVA_StrongODR:
-        return true;
-      }
-      llvm_unreachable("unknown GVALinkage");
-    }
-    const auto *RD = dyn_cast<CXXRecordDecl>(D);
-    return InHeader && !(RD && RD->getTemplateSpecializationKind() ==
-                                   TSK_ImplicitInstantiation);
-  }
-
-  /// Records in the definition of \p FD the parameters that the obligations
-  /// from \p First on rely on (FunctionDefinition::TrustedParams).
-  void addTrustedParams(const FunctionDecl &FD, size_t First) {
-    std::vector<unsigned> &Trusted = Out.Definition->TrustedParams;
-    for (size_t I = First; I < Out.Obligations.size(); ++I)
-      if (Out.Obligations[I].By != Mechanism::None)
-        for (EntityId Id : Out.Obligations[I].Assumes)
-          if (auto It = OwnParams.find(Id); It != OwnParams.end())
-            Trusted.push_back(It->second);
-    llvm::sort(Trusted);
-    Trusted.erase(llvm::unique(Trusted), Trusted.end());
-  }
-
-  /// Adds the Null obligation of storing \p Source where a value of type
-  /// \p Target is expected, if the two disagree about which pointers below
-  /// the outer one are declared non-null: one alias may then store null
-  /// where the other trusts non-null. Nothing discharges it.
-  void addAliasMismatch(const Expr *Source, QualType Target,
-                        SourceLocation Loc) {
-    if (!Source->isInstantiationDependent() &&
-        Nullability.aliasMismatch(Source, Target))
-      add(ObligationCategory::Null, Loc);
-  }
-
-  /// Adds the Null obligations of storing the value of \p Source where a
-  /// value of type \p Target is expected (initializing, assigning, casting):
-  /// of converting it if \p Required (the target is declared non-null), which
-  /// the nullability-assign sanitizer traps if \p MayTrap (code generation
-  /// checks this store), and of the alias it makes. \p Loc defaults to the
-  /// location of \p Source.
+  /// Adds the Null obligation of storing the value of \p Source where a
+  /// value of type \p Target is expected (initializing, assigning, casting)
+  /// if \p Required (the target is declared non-null), which the
+  /// nullability-assign sanitizer traps if \p MayTrap (code generation
+  /// checks this store). \p Loc defaults to the location of \p Source.
   void addStoreConversions(const Expr *Source, QualType Target, bool Required,
                            bool MayTrap,
                            SourceLocation Loc = SourceLocation()) {
-    if (Source->isInstantiationDependent() || Target.isNull() ||
+    if (!Required || Source->isInstantiationDependent() || Target.isNull() ||
         Target->isDependentType())
       return;
     // A scalar is initialized by the element of a braced list, or
@@ -2465,37 +2167,24 @@ private:
       Source = ILE->getInit(0);
     if (Loc.isInvalid())
       Loc = Source->getExprLoc();
-    if (Required)
-      addNullConversion(Source, Loc,
-                        MayTrap && !isa<ImplicitValueInitExpr>(Source) &&
-                            trappedBy(SanitizerKind::NullabilityAssign, Loc));
-    addAliasMismatch(Source, Target, Loc);
+    addNullConversion(Source, Loc,
+                      MayTrap && !isa<ImplicitValueInitExpr>(Source) &&
+                          trappedBy(SanitizerKind::NullabilityAssign, Loc));
   }
 
-  /// Adds the Null obligations of initializing the variable \p VD: of
-  /// converting its initializer, or, without one, of leaving the pointers
-  /// declared non-null it holds zero (static storage) or indeterminate.
+  /// Adds the Null obligation of converting the initializer of the variable
+  /// \p VD, if it is declared non-null.
   void addVarInitializationConversions(const VarDecl *VD) {
     if (isa<ParmVarDecl, ImplicitParamDecl>(VD) || VD->isInvalidDecl() ||
-        VD->getType()->isDependentType())
+        VD->getType()->isDependentType() || !VD->getInit())
       return;
-    const Expr *Init = VD->getInit();
-    bool Defines =
-        VD->isThisDeclarationADefinition() != VarDecl::DeclarationOnly;
-    if (Defines)
-      noteView(VD);
-    if (!Init) {
-      if (Defines && Nullability.holdsNonNull(VD->getType()))
-        add(ObligationCategory::Null, VD->getLocation());
-      return;
-    }
     // Code generation checks the initialization of automatic variables
     // (not the binding of a reference, nor that of a __weak one, which ARC
     // initializes its own way); it emits that of the others as constants
     // where it can.
     QualType T = VD->getType();
     addStoreConversions(
-        Init, T, NullabilityModel::isNonNullPointer(T.getNonReferenceType()),
+        VD->getInit(), T, isNonNullPointer(T.getNonReferenceType()),
         VD->hasLocalStorage() && !VD->isConstexpr() && !T->isReferenceType() &&
             T.getObjCLifetime() != Qualifiers::OCL_Weak);
   }
@@ -2595,11 +2284,10 @@ private:
   }
 
   /// Adds the Null obligations of passing the arguments of the call or
-  /// construction \p Call: to the parameters declared non-null by a
+  /// construction \p Call to the parameters declared non-null by a
   /// declaration of the callee (or by the type of the callee of an indirect
-  /// call), and of the aliases they make. Objective-C message sends, whose
-  /// methods do not trust their parameters (see NullabilityModel), are not
-  /// charged.
+  /// call). Objective-C message sends, whose methods do not trust their
+  /// parameters (see isDeclaredNonNull), are not charged.
   void addArgumentConversions(const Expr *Call) {
     if (Call->isInstantiationDependent())
       return;
@@ -2618,7 +2306,7 @@ private:
           if (I >= Proto->getNumParams())
             break;
           QualType T = Proto->getParamType(I);
-          addStoreConversions(Arg, T, NullabilityModel::isNonNullPointer(T),
+          addStoreConversions(Arg, T, isNonNullPointer(T),
                               /*MayTrap=*/false);
         }
         return;
@@ -2634,7 +2322,6 @@ private:
     }
     if (!Callee)
       return;
-    noteView(Callee);
     lifetimes::FunctionCallInfo Info(Call);
     for (auto [I, Arg] : llvm::enumerate(Info.Args)) {
       // A default argument is converted where it is written.
@@ -2644,142 +2331,62 @@ private:
       if (!Param)
         continue;
       SourceLocation Loc = Arg->getExprLoc();
-      if (Nullability.requiresNonNullArgument(*Callee,
-                                              Param->getFunctionScopeIndex()))
+      if (requiresNonNullArgument(*Callee, Param->getFunctionScopeIndex()))
         addNullConversion(Arg, Loc,
                           MayTrap && trapsOnNullArgument(Callee, Param, Loc));
-      addAliasMismatch(Arg, Param->getType(), Loc);
     }
-  }
-
-  /// Adds the Null obligation of the construction \p Construct by an implicit
-  /// or defaulted default constructor that leaves a pointer declared non-null
-  /// null or indeterminate.
-  void addDefaultConstruction(const CXXConstructExpr *Construct) {
-    const CXXConstructorDecl *Ctor = Construct->getConstructor();
-    if (!Ctor || !Ctor->isDefaultConstructor() || Ctor->isUserProvided() ||
-        Construct->isInstantiationDependent() ||
-        !CheckedConstructions.insert(Construct).second)
-      return;
-    if (Nullability.defaultConstructionLeavesNull(Ctor->getParent()))
-      add(ObligationCategory::Null, Construct->getExprLoc());
   }
 
   /// Adds the Null obligations of how the user-provided constructor \p Ctor
   /// initializes the pointers declared non-null among the members of its
-  /// class (and of the anonymous structs and unions in it): those it
-  /// converts, value-initializes (null) or leaves indeterminate without a
-  /// default member initializer. Members of class type are charged where
-  /// they are constructed, arrays where their braced list is.
+  /// class: those its initializers convert. Arrays are charged where their
+  /// braced list is.
   void addFieldInitializationConversions(const CXXConstructorDecl &Ctor) {
     if (Ctor.isDelegatingConstructor() || !Ctor.isUserProvided())
       return;
-    addFieldInitializationConversions(Ctor, Ctor.getParent());
-  }
-
-  void addFieldInitializationConversions(const CXXConstructorDecl &Ctor,
-                                         const RecordDecl *RD) {
-    auto InitOf = [&](const FieldDecl *F) -> const CXXCtorInitializer * {
-      const auto *It = llvm::find_if(Ctor.inits(), [&](const auto *Init) {
-        return Init->getAnyMember() == F;
-      });
-      return It == Ctor.init_end() ? nullptr : *It;
-    };
-    for (const FieldDecl *F : RD->fields()) {
-      if (F->isAnonymousStructOrUnion()) {
-        const RecordDecl *Anon = F->getType()->getAsRecordDecl();
-        if (!Anon)
-          continue;
-        if (!Anon->isUnion()) {
-          addFieldInitializationConversions(Ctor, Anon);
-          continue;
-        }
-        // One member of an anonymous union is initialized, if any.
-        auto Member = llvm::find_if(Anon->fields(), [&](const FieldDecl *M) {
-          return InitOf(M) || M->hasInClassInitializer();
-        });
-        if (Member != Anon->field_end())
-          addFieldInitialization(Ctor, *Member, InitOf(*Member));
-        else if (Nullability.holdsNonNull(F->getType()))
-          add(ObligationCategory::Null, Ctor.getLocation());
+    for (const CXXCtorInitializer *Init : Ctor.inits()) {
+      const FieldDecl *F = Init->getAnyMember();
+      if (!F || !isNonNullPointer(F->getType().getNonReferenceType()) ||
+          isa<CXXDefaultInitExpr>(Init->getInit()))
         continue;
-      }
-      addFieldInitialization(Ctor, F, InitOf(F));
-    }
-  }
-
-  /// Likewise for the field \p F, which \p Ctor initializes with \p Init
-  /// if any.
-  void addFieldInitialization(const CXXConstructorDecl &Ctor,
-                              const FieldDecl *F,
-                              const CXXCtorInitializer *Init) {
-    QualType T = F->getType().getNonReferenceType();
-    QualType Element = T;
-    while (const ArrayType *AT = Ctx.getAsArrayType(Element))
-      Element = AT->getElementType();
-    if (!NullabilityModel::isNonNullPointer(Element))
-      return;
-    if (!Init) {
-      if (!F->hasInClassInitializer())
-        add(ObligationCategory::Null, Ctor.getLocation());
-      return;
-    }
-    const Expr *E = Init->getInit();
-    if (isa<CXXDefaultInitExpr>(E))
-      return;
-    if (isa<ImplicitValueInitExpr>(E))
-      add(ObligationCategory::Null,
-          Init->isWritten() ? Init->getSourceLocation() : Ctor.getLocation());
-    else if (T == Element)
       // A constant evaluation of a constexpr constructor checks nothing; a
       // reference is bound unchecked.
-      addStoreConversions(E, F->getType(), /*Required=*/true,
+      addStoreConversions(Init->getInit(), F->getType(), /*Required=*/true,
                           /*MayTrap=*/!Ctor.isConstexpr() &&
                               !F->getType()->isReferenceType());
+    }
   }
 
   /// Adds the Null obligations of the braced list \p ILE (in semantic form):
   /// of the elements it converts to members (or elements) declared non-null,
-  /// and of those it value-initializes, unless done already.
+  /// unless done already.
   void addAggregateConversions(const InitListExpr *ILE) {
     if (ILE->isTransparent() || !AggregateInits.insert(ILE).second)
       return;
-    addAggregateConversions(
-        ILE->getType(), ILE->inits(),
-        ILE->hasArrayFiller() ? ILE->getArrayFiller() : nullptr,
-        ILE->getInitializedFieldInUnion(), ILE->getBeginLoc());
+    addAggregateConversions(ILE->getType(), ILE->inits(),
+                            ILE->getInitializedFieldInUnion());
   }
 
-  /// Likewise for the aggregate of type \p T initialized at \p Loc by
-  /// \p Inits (bases first), and \p ArrayFiller for the elements of an array
-  /// that have none; \p UnionField is the member of a union initialized.
+  /// Likewise for the aggregate of type \p T initialized by \p Inits (bases
+  /// first); \p UnionField is the member of a union initialized. What is
+  /// value-initialized converts nothing.
   void addAggregateConversions(QualType T, llvm::ArrayRef<const Expr *> Inits,
-                               const Expr *ArrayFiller,
-                               const FieldDecl *UnionField,
-                               SourceLocation Loc) {
+                               const FieldDecl *UnionField) {
     if (T->isDependentType())
       return;
     // The element \p Init of type \p Target.
     auto Element = [&](const Expr *Init, QualType Target) {
-      if (!Init)
-        return;
       if (const auto *Nested = dyn_cast<InitListExpr>(Init))
         addAggregateConversions(Nested);
-      else if (isa<ImplicitValueInitExpr>(Init)) {
-        if (Nullability.holdsNonNull(Target))
-          add(ObligationCategory::Null, Loc);
-      } else if (const auto *Construct = dyn_cast<CXXConstructExpr>(Init))
-        addDefaultConstruction(Construct);
-      else if (!isa<CXXDefaultInitExpr, CXXParenListInitExpr>(Init))
-        addStoreConversions(
-            Init, Target,
-            NullabilityModel::isNonNullPointer(Target.getNonReferenceType()),
-            /*MayTrap=*/false);
+      else if (!isa<ImplicitValueInitExpr, CXXConstructExpr, CXXDefaultInitExpr,
+                    CXXParenListInitExpr>(Init))
+        addStoreConversions(Init, Target,
+                            isNonNullPointer(Target.getNonReferenceType()),
+                            /*MayTrap=*/false);
     };
     if (const ArrayType *AT = Ctx.getAsArrayType(T)) {
       for (const Expr *Init : Inits)
         Element(Init, AT->getElementType());
-      Element(ArrayFiller, AT->getElementType());
       return;
     }
     const RecordDecl *RD = T->getAsRecordDecl();
@@ -2793,17 +2400,11 @@ private:
     size_t I = 0;
     if (const auto *CRD = dyn_cast<CXXRecordDecl>(RD))
       for (const CXXBaseSpecifier &B : CRD->bases())
-        Element(I < Inits.size() ? Inits[I++] : nullptr, B.getType());
-    for (const FieldDecl *F : RD->fields()) {
-      if (F->isUnnamedBitField())
-        continue;
-      if (I < Inits.size()) {
+        if (I < Inits.size())
+          Element(Inits[I++], B.getType());
+    for (const FieldDecl *F : RD->fields())
+      if (!F->isUnnamedBitField() && I < Inits.size())
         Element(Inits[I++], F->getType());
-      } else if (!F->hasInClassInitializer() &&
-                 Nullability.holdsNonNull(F->getType())) {
-        add(ObligationCategory::Null, Loc);
-      }
-    }
   }
 
   /// \returns whether returning null at \p Loc from \p FD stops the program:
@@ -2816,24 +2417,8 @@ private:
       return false;
     return (FD.hasAttr<ReturnsNonNullAttr>() &&
             trappedBy(SanitizerKind::ReturnsNonnullAttribute, Loc)) ||
-           (NullabilityModel::isNonNullPointer(FD.getReturnType()) &&
+           (isNonNullPointer(FD.getReturnType()) &&
             trappedBy(SanitizerKind::NullabilityReturn, Loc));
-  }
-
-  /// Adds, once per contributor, the Null obligations of the parameters of
-  /// \p Fn its body trusts to be non-null (or trusts what they point to to
-  /// be), where its name escapes, at \p Loc (that of the contributor if
-  /// invalid): the calls made through it are not seen, so converting their
-  /// arguments is not charged.
-  void addEscape(const FunctionDecl *Fn, SourceLocation Loc) {
-    if (!EscapedFunctions.insert(Fn->getCanonicalDecl()).second)
-      return;
-    noteView(Fn);
-    if (Loc.isInvalid() && Root)
-      Loc = Root->getLocation();
-    for (const ParmVarDecl *P : Fn->parameters())
-      if (Nullability.trustsParam(P) || Nullability.nonNullBelow(P->getType()))
-        add(ObligationCategory::Null, Loc);
   }
 
   /// \returns the value of the integer constant expression \p E, if it is one.
@@ -4755,7 +4340,7 @@ private:
   void noteFunctionReference(const Expr *E) {
     if (const FunctionDecl *Fn = getNamedFunction(E);
         Fn && !CalleeReferences.contains(E))
-      addAddressTaken(Fn, E->getExprLoc());
+      addAddressTaken(Fn);
   }
 
   static bool isDefinition(const NamedDecl *D) {
@@ -4775,12 +4360,10 @@ private:
   /// may call.
   void addDefinition(const FunctionDecl *FD) {
     const auto *MD = dyn_cast<CXXMethodDecl>(FD);
-    // The runtime calls `main` and the functions it runs before or after it
-    // with arguments; it converts none of those of `main` to what they are
-    // declared, as if `main` escaped.
+    // The runtime calls `main` and the functions it runs before or after it.
     if (FD->isMain() || FD->hasAttr<ConstructorAttr>() ||
         FD->hasAttr<DestructorAttr>() || (MD && overridesSystemMethod(MD)))
-      addAddressTaken(FD, SourceLocation(), /*Escapes=*/FD->isMain());
+      addAddressTaken(FD);
     std::optional<FileLocation> L = locate(FD->getLocation());
     if (!L)
       return;
@@ -4916,15 +4499,8 @@ private:
     return false;
   }
 
-  /// Notes that \p Fn may be called where no call shows it, from where its
-  /// name escapes at \p Loc (see addEscape) if \p Escapes. A function the
-  /// runtime calls (`main`), or system code calls as the override of its
-  /// method, does not trust more than what that code passes.
-  void addAddressTaken(const FunctionDecl *Fn,
-                       SourceLocation Loc = SourceLocation(),
-                       bool Escapes = true) {
-    if (Escapes)
-      addEscape(Fn, Loc);
+  /// Notes that \p Fn may be called where no call shows it.
+  void addAddressTaken(const FunctionDecl *Fn) {
     if (!mayExport(Fn))
       return;
     if (std::optional<EntityId> Id = AddEntity(Fn))
@@ -4932,36 +4508,35 @@ private:
   }
 
   /// Notes that the call operators of \p RD may be called where no call
-  /// shows it, from \p Loc.
-  void addCallOperators(const CXXRecordDecl *RD, SourceLocation Loc) {
+  /// shows it.
+  void addCallOperators(const CXXRecordDecl *RD) {
     if (!RD)
       return;
     for (const Decl *D : RD->decls()) {
       if (const auto *MD = dyn_cast<CXXMethodDecl>(D);
           MD && MD->getOverloadedOperator() == OO_Call && !MD->isTemplated())
-        addAddressTaken(MD, Loc);
+        addAddressTaken(MD);
       if (const auto *FTD = dyn_cast<FunctionTemplateDecl>(D);
           FTD && FTD->getTemplatedDecl()->getOverloadedOperator() == OO_Call)
         for (const FunctionDecl *Spec : FTD->specializations())
-          addAddressTaken(Spec, Loc);
+          addAddressTaken(Spec);
     }
   }
 
   /// Notes what the call of \p Callee, a function of a system header, with
   /// \p Args may call outside system headers: the call operators of the
   /// objects it is given (a comparator, a functor stored in a
-  /// `std::function`), and what its code calls, at \p Loc.
+  /// `std::function`), and what its code calls.
   void addSystemCall(const FunctionDecl *Callee,
-                     llvm::ArrayRef<const Expr *> Args,
-                     SourceLocation Loc = SourceLocation()) {
+                     llvm::ArrayRef<const Expr *> Args) {
     for (const Expr *Arg : Args) {
       const CXXRecordDecl *RD =
           Arg->getType().getNonReferenceType()->getAsCXXRecordDecl();
       if (RD && !RD->isLambda() && !System.isSystem(RD))
-        addCallOperators(RD, Loc);
+        addCallOperators(RD);
     }
     for (const FunctionDecl *Fn : System.reach(Callee))
-      addAddressTaken(Fn, Loc);
+      addAddressTaken(Fn);
   }
 
   /// Notes that \p Callee is called where no call is recorded: by implicit
@@ -5009,8 +4584,7 @@ private:
                            SourceLocation Loc) const {
     if (!Callee || !Param || !Param->getType()->isPointerType())
       return false;
-    if (NullabilityModel::hasNonNullAttribute(*Callee,
-                                              Param->getFunctionScopeIndex()) &&
+    if (hasNonNullAttribute(*Callee, Param->getFunctionScopeIndex()) &&
         trappedBy(SanitizerKind::NonnullAttribute, Loc))
       return true;
     return Param->getTypeSourceInfo() &&
@@ -5053,7 +4627,7 @@ private:
     } else {
       if (System.isSystem(Callee)) {
         addSystemCall(Callee,
-                      llvm::ArrayRef(Call->getArgs(), Call->getNumArgs()), Loc);
+                      llvm::ArrayRef(Call->getArgs(), Call->getNumArgs()));
         return;
       }
       // Functions without code of their own are not summarized: what they
@@ -5072,39 +4646,22 @@ private:
     }
 
     llvm::SmallVector<ChargedArgument, 4> Charged;
-    // The declaration of a callee the link unit may not define whose result
-    // it declares non-null.
-    const FunctionDecl *NonNullResult = nullptr;
     if (Kind == CallKind::Indirect) {
       if (!isa<BlockExpr>(
-              Call->getCallee()->IgnoreParenImpCasts()->IgnoreImplicit())) {
+              Call->getCallee()->IgnoreParenImpCasts()->IgnoreImplicit()))
         Charged =
             Signature
                 ? getIndirectArguments(Call, getArguments(Call, *Signature),
                                        nullptr)
                 : getIndirectArguments(Call, getPendingIndirectArguments(Call),
                                        getCalleePrototype(Call));
-        // No return of the callee converts to the non-null result its type
-        // declares: the call is charged it, unless it names the declaration
-        // holding the pointer, whose annotation is then trusted. (A
-        // type-erased callable's result is only `_Nonnull` by instantiating
-        // a system template, which is not trusted.)
-        if (!Signature && declaresNonNullResult(Call)) {
-          const DeclaratorDecl *Holder = getCalleeHolder(Call);
-          addTrustedNonNullResult(
-              Loc,
-              Holder ? trustUnchecked(Holder, /*Holder=*/true) : std::nullopt);
-        }
-      }
     } else if (mayBeUnresolved(*Callee)) {
       Charged = getUnresolvedArguments(Call, *Signature);
-      if (declaresNonNullResult(Call, Signature))
-        NonNullResult = Signature;
     }
     // A call of a function that exports nothing, and may do nothing with its
     // arguments that is charged, does not matter.
     if (Kind != CallKind::Indirect && Kind != CallKind::Virtual && !Contract &&
-        !mayExport(Callee) && !NonNullResult &&
+        !mayExport(Callee) &&
         llvm::none_of(Charged, [&](const ChargedArgument &A) {
           return argumentLevels(A) != 0;
         }))
@@ -5122,28 +4679,7 @@ private:
       Pending.Args = getPendingIndirectArguments(Call);
     }
     addCallSiteWithArguments(Kind, Callee, Loc, Contract, std::move(Pending),
-                             Charged, NonNullResult);
-  }
-
-  /// Adds the Null obligation, at \p Loc, of the result of a call that a
-  /// declaration of code the link unit does not have says is non-null:
-  /// decided by trusting it if it is \p Trusted (see Annotations outside the
-  /// link unit in UnsafetyScore.h), unsafe otherwise.
-  void addTrustedNonNullResult(SourceLocation Loc,
-                               std::optional<EntityId> Trusted) {
-    if (add(ObligationCategory::Null, Loc,
-            Trusted ? Mechanism::UncheckedAnnotation : Mechanism::None))
-      Out.Obligations.back().Trusts = Trusted;
-  }
-
-  /// \returns whether the type of what \p Call calls, or its declaration
-  /// \p Callee if known, says that its result is a non-null object pointer
-  /// (`_Nonnull`, `returns_nonnull`), which code using it then trusts.
-  static bool declaresNonNullResult(const CallExpr *Call,
-                                    const FunctionDecl *Callee = nullptr) {
-    return Call->getType()->isObjectPointerType() &&
-           (NullabilityModel::isNonNullPointer(Call->getType()) ||
-            (Callee && Callee->hasAttr<ReturnsNonNullAttr>()));
+                             Charged);
   }
 
   /// \returns the arguments of the indirect call \p Call, matched with the
@@ -5167,17 +4703,12 @@ private:
   /// which no summary can say anything about; otherwise, the callee may have
   /// no definition in the link unit, those of the call, charged only if the
   /// whole-program step finds none (CallSite::IfUnresolved). Unless the call
-  /// is recorded, those stay the contributor's. If \p NonNullResult, the
-  /// declaration of the callee says that the result of the call is
-  /// non-null: one Null obligation, which only applies if no definition
-  /// converting what it returns is in the link unit, trusting the
-  /// declaration (addTrustedNonNullResult).
+  /// is recorded, those stay the contributor's.
   void addCallSiteWithArguments(CallKind Kind, const FunctionDecl *Callee,
                                 SourceLocation Loc,
                                 std::optional<unsigned> Contract,
                                 PendingCall Pending,
-                                llvm::ArrayRef<ChargedArgument> Charged,
-                                const FunctionDecl *NonNullResult = nullptr) {
+                                llvm::ArrayRef<ChargedArgument> Charged) {
     const Expr *Call = Pending.Call;
     size_t Before = PendingCalls.size();
     addCallSite(Kind, Callee, Loc, Contract, std::move(Pending));
@@ -5189,14 +4720,12 @@ private:
       return;
     PendingCall &Recorded = PendingCalls.back();
     // Obligations of an unresolved call only exist with the call.
-    if (Charged.empty() && !NonNullResult)
+    if (Charged.empty())
       return;
     Recorded.UnresolvedBegin = Out.Obligations.size();
     bool Saved = InUnresolved;
     InUnresolved = true;
     addArgumentObligations(Call, Charged);
-    if (NonNullResult)
-      addTrustedNonNullResult(Loc, trustUncheckedCallee(*NonNullResult));
     InUnresolved = Saved;
     Recorded.UnresolvedEnd = Out.Obligations.size();
   }
@@ -5244,8 +4773,7 @@ private:
       return;
     if (System.isSystem(Ctor)) {
       addSystemCall(
-          Ctor, llvm::ArrayRef(Construct->getArgs(), Construct->getNumArgs()),
-          Construct->getExprLoc());
+          Ctor, llvm::ArrayRef(Construct->getArgs(), Construct->getNumArgs()));
       return;
     }
     if (Ctor->isImplicit()) {
@@ -5295,7 +4823,7 @@ private:
           const CXXConstructorDecl *Inner = Construct->getConstructor();
           if (Inner && System.isSystem(Inner)) {
             // Modeled as a system function only.
-            addSystemCall(Inner, {}, Loc);
+            addSystemCall(Inner, {});
           } else if (Inner && Inner->isImplicit()) {
             if (!Inner->isTrivial())
               addImplicitConstructorCalls(Inner, Outer, Depth + 1);
@@ -5588,20 +5116,12 @@ private:
   /// became non-null.
   void addDereference(const Expr *Site, const Expr *Pointer, SourceLocation Loc,
                       bool Trapped) {
-    // A pointer declared non-null by declarations other translation units
-    // see is decided by that, if they agree.
-    std::vector<EntityId> Assumes;
-    bool Declared = declaredNonNull(Pointer, Assumes);
     bool Owned = !isa<ArraySubscriptExpr>(Site) && isOwnedPointer(Pointer);
-    if (!(Declared && Assumes.empty()) &&
-        add(ObligationCategory::Null, Loc,
-            Trapped    ? Mechanism::Sanitizer
-            : Declared ? Mechanism::DeclaredNonNull
-            : Owned    ? Mechanism::OwnerInvariant
-                       : Mechanism::None)) {
-      if (Declared && !Trapped)
-        Out.Obligations.back().Assumes = sortUnique(std::move(Assumes));
-      else if (Owned && !Trapped)
+    if (!isDeclaredNonNull(Pointer) && add(ObligationCategory::Null, Loc,
+                                           Trapped ? Mechanism::Sanitizer
+                                           : Owned ? Mechanism::OwnerInvariant
+                                                   : Mechanism::None)) {
+      if (Owned && !Trapped)
         Out.Obligations.back().Trusts = OwnerId;
       NullObligations.push_back({Site, Pointer, Out.Obligations.size() - 1});
     }
@@ -5850,30 +5370,15 @@ private:
   LifetimeSafetyModel &Lifetimes;
   SaferCppModel &SaferCpp;
   SystemCodeScanner &System;
-  NullabilityModel &Nullability;
   IndirectionCounter &Indirection;
   llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity;
   /// Whether code generation assumes the strict aliasing rules.
   bool StrictAliasing;
   UnsafetyScoreEntitySummary &Out;
   const NamedDecl *Root = nullptr;
-  /// How the contributor sees the declarations it uses (see
-  /// UnsafetyScoreEntitySummary::Views).
-  std::set<NullabilityView> Views;
-  /// See UnsafetyScoreEntitySummary::OpenNonNull.
-  std::set<DeclarationLocation> OpenNonNull;
   /// See UnsafetyScoreEntitySummary::TrustedDeclarations: those trusted,
   /// some of which no obligation kept may trust (see finish).
   std::set<TrustedDeclaration> TrustedDeclarations;
-  /// The declarations (canonical) whose view noteView recorded.
-  llvm::DenseSet<const NamedDecl *> Viewed;
-  /// The classes whose fields noteRecordViews recorded.
-  llvm::DenseSet<const RecordDecl *> RecordsViewed;
-  /// The entities of the parameters of the current contributor, by index,
-  /// that what it relies on assumes.
-  llvm::DenseMap<EntityId, unsigned> OwnParams;
-  /// The blocks that are called where they are created.
-  llvm::DenseSet<const BlockExpr *> BlocksCalledAtOnce;
   /// The function or block whose return statements are being traversed.
   const Decl *ReturnContext = nullptr;
   /// The owner class whose member function the current contributor is, if
@@ -5884,12 +5389,8 @@ private:
   /// The fields of the owner class the current contributor may make null
   /// (findNulledFields), which it is not trusted for.
   llvm::DenseSet<const FieldDecl *> NulledFields;
-  /// The functions whose escape the current contributor is charged for.
-  llvm::DenseSet<const FunctionDecl *> EscapedFunctions;
-  /// The aggregate initializations (semantic forms) and default
-  /// constructions charged already.
+  /// The aggregate initializations (semantic forms) charged already.
   llvm::DenseSet<const Expr *> AggregateInits;
-  llvm::DenseSet<const CXXConstructExpr *> CheckedConstructions;
   /// The Null obligations of the current contributor: the dereference, the
   /// pointer it dereferences, and the index of the obligation in Out; or, for
   /// a conversion to a pointer declared non-null, the value converted (twice)
@@ -5993,16 +5494,9 @@ private:
     LifetimeSafetyModel Lifetimes(Ctx);
     SaferCppModel SaferCpp(Ctx);
     SystemCodeScanner System(Roots);
-    NullabilityModel Nullability(Ctx, Roots);
     IndirectionCounter Indirection(Ctx);
     // As extractAndAddSummaries (SSAFAnalysesCommon.h; keep the two in sync),
-    // but for the views (see TranslationUnitFacts::Views): each summary that
-    // would be added with all of its views gives them to the translation
-    // unit, and keeps those that declare something non-null. A summary left
-    // with nothing (not even a definition) has no entity of its own, yet
-    // still claims its name, as it did with its views. (A hook in
-    // extractAndAddSummaries would have to run after its duplicate check,
-    // which creates the entity.)
+    // but for the files each summary refers to.
     llvm::MapVector<const NamedDecl *, std::vector<const NamedDecl *>>
         Contributors;
     // System code is not the code being scored.
@@ -6010,7 +5504,6 @@ private:
                      /*ExtractFromSystemHeaders=*/false,
                      [&](const Decl *D) { return Roots.isSystem(D); });
     std::set<EntityName> Claimed;
-    std::set<NullabilityView> Views;
     for (const auto &[Canonical, Decls] : Contributors) {
       // Templates are skipped, but their instantiations are handled.
       if (Decls[0]->isTemplated())
@@ -6018,12 +5511,17 @@ private:
       auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
       auto AddEntity = [this](const NamedDecl *D) { return addEntity(D); };
       ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers, Lifetimes,
-                                    SaferCpp, System, Nullability, Indirection,
-                                    AddEntity, StrictAliasing, *Summary);
+                                    SaferCpp, System, Indirection, AddEntity,
+                                    StrictAliasing, *Summary);
       for (const NamedDecl *D : Decls)
         Collector.collect(D);
       Collector.finish();
-      if (Summary->empty())
+      // A definition other translation units may call with arguments their
+      // unresolved calls are charged for (mayExport) still tells the
+      // whole-program step that the link unit defines the function.
+      const auto *FD = dyn_cast<FunctionDecl>(Decls[0]);
+      if (Summary->empty() &&
+          !(Summary->Definition && !Summary->Internal && FD && mayExport(FD)))
         continue;
       std::optional<EntityName> Name = getEntityName(Decls[0]);
       if (!Name) {
@@ -6037,14 +5535,6 @@ private:
             Decls[0]->getNameAsString().c_str()));
         continue;
       }
-      for (const NullabilityView &V : Summary->Views)
-        Views.insert({V.Decl, V.Shape});
-      llvm::erase_if(Summary->Views,
-                     [](const NullabilityView &V) { return !V.At; });
-      // A definition kept for its views still tells the whole-program step
-      // that the link unit defines the function.
-      if (Summary->empty() && !Summary->Definition)
-        continue;
       if (std::optional<EntityId> Id = addEntity(Decls[0])) {
         for (const std::string &Path : Collector.getFiles())
           Summary->Files.push_back(addFileEntity(Path));
@@ -6056,7 +5546,6 @@ private:
     auto Marker = std::make_unique<UnsafetyScoreEntitySummary>();
     Marker->TranslationUnit.emplace();
     llvm::append_range(Marker->TranslationUnit->SystemRoots, Roots.roots());
-    Marker->TranslationUnit->Views.assign(Views.begin(), Views.end());
     SummaryBuilder.addSummary(
         SummaryBuilder.addEntity(EntityName(TranslationUnitMarkerUSR, "", {}),
                                  EntityLinkageType::Internal),

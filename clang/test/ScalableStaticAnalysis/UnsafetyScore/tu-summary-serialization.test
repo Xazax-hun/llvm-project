@@ -11,12 +11,6 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-calls.json --pretty -o %t/tu-summary-calls.json
 // RUN: diff %S/Inputs/tu-summary-calls.json %t/tu-summary-calls.json
 
-// What relies on declarations being non-null, how declarations are seen,
-// the declarations open to code outside the link unit, and the parameters a
-// definition relies on.
-// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-nullability.json --pretty -o %t/tu-summary-nullability.json
-// RUN: diff %S/Inputs/tu-summary-nullability.json %t/tu-summary-nullability.json
-
 // What trusts an owner class, and where the class is.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-owner-invariant.json --pretty -o %t/tu-summary-owner-invariant.json
 // RUN: diff %S/Inputs/tu-summary-owner-invariant.json %t/tu-summary-owner-invariant.json
@@ -113,14 +107,8 @@
 // RUNS-NEXT:   }
 // RUNS-NEXT: ]
 // RUNS:      "translation_unit": {
-// RUNS-NEXT:   "system_roots": [],
-// RUNS-NEXT:   "views": [
-// RUNS-NEXT:     {
-// RUNS-NEXT:       "decl": {
-// RUNS-NEXT:         "@": 0
-// RUNS-NEXT:       },
-// RUNS-NEXT:       "shape": "(;*)"
-// RUNS-NEXT:     },
+// RUNS-NEXT:   "system_roots": []
+// RUNS-NEXT: }
 // Negative tests:
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-annotations-unsorted.json 2>&1 \
@@ -158,30 +146,6 @@
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-lifetimebound-null.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-LIFETIMEBOUND-NULL
 // CHECK-LIFETIMEBOUND-NULL: but expected a lifetime obligation with a key 'trusts', with 'by' being 'lifetimebound'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-view-empty-shape.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-VIEW-EMPTY-SHAPE
-// CHECK-VIEW-EMPTY-SHAPE: but expected an object with an entity id at key 'decl' and a non-empty string at key 'shape'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-view-bad-file.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-VIEW-BAD-FILE
-// CHECK-VIEW-BAD-FILE: saw 3 but expected a file index less than 1
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-open-no-line.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-OPEN-NO-LINE
-// CHECK-OPEN-NO-LINE: but expected an object with a key 'line'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-assumes-unsafe.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ASSUMES-UNSAFE
-// CHECK-ASSUMES-UNSAFE: but expected a non-empty array at key 'assumes', in a null obligation decided by 'declared-non-null', 'known-non-null', 'flow-nullability' or 'sanitizer'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-declared-without-assumes.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-DECLARED-WITHOUT-ASSUMES
-// CHECK-DECLARED-WITHOUT-ASSUMES: expected an obligation with a key 'assumes', with 'by' being 'declared-non-null'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-trusted-params-unsorted.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-TRUSTED-PARAMS-UNSORTED
-// CHECK-TRUSTED-PARAMS-UNSORTED: saw 0 but expected a parameter index greater than the previous one, or "this"
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-files.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NO-FILES
@@ -322,14 +286,6 @@
 // CHECK-RUN-DEFAULT-NEXT:   lifetime {{.*}} (2 unsafe)
 // CHECK-RUN-DEFAULT-NEXT:     unsafe 2
 // CHECK-RUN-DEFAULT-NEXT: by origin:
-
-// The marker of a translation unit has its views, never located.
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-marker-without-views.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-MARKER-WITHOUT-VIEWS
-// CHECK-MARKER-WITHOUT-VIEWS: but expected an object with 'system_roots' and 'views' at key 'translation_unit'
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-marker-located-view.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-MARKER-LOCATED-VIEW
-// CHECK-MARKER-LOCATED-VIEW: but expected an object with nothing but an entity id at key 'decl' and a non-empty string at key 'shape'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-bad-into.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARG-BAD-INTO

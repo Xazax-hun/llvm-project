@@ -13,8 +13,7 @@
 //    "obligations": [{"category": "null", "line": 3, "column": 5,
 //                     "ordinal": 1, "by": "known-non-null"},
 //                    {"category": "null", "file": 1, "line": 4, "column": 9,
-//                     "by": "declared-non-null",
-//                     "assumes": [<entity id>]},
+//                     "by": "sanitizer"},
 //                    {"line": 6, "column": 7, "count": 3,
 //                     "by": "exported", "export": "opaque", "param": 0},
 //                    {"categories": ["lifetime", "escape"], "line": 8,
@@ -30,14 +29,11 @@
 //               "column": 5, "if_unresolved": [{"line": 9, "column": 3,
 //                                               "count": 2}]}],
 //    "address_taken": [<entity id>],
-//    "views": [{"decl": <entity id>, "shape": "(;*!)", "line": 1,
-//               "column": 5}],
-//    "open_non_null": [{"line": 2, "column": 15}],
 //    "owner_invariant": {"line": 1, "column": 21},
 //    "trusted_declarations": [{"decl": <entity id>, "name": "ext", "line": 2,
 //                              "column": 6}],
 //    "definition": {"line": 1, "column": 5, "visibility": "external",
-//                   "virtual": true, "trusted_params": [0],
+//                   "virtual": true,
 //                   "annotations": [{"kind": "noescape", "param": 0,
 //                                    "line": 1, "column": 12,
 //                                    "check": "checked"}]},
@@ -49,15 +45,11 @@
 //   {"files": [], "obligations": [],
 //    "translation_unit": {"system_roots": [
 //      {"path": "/path/sdk", "kind": "sysroot"},
-//      {"path": "/path/toolchain/include", "kind": "builtin"}],
-//      "views": [{"decl": <entity id>, "shape": "(;*)"}]}}
+//      {"path": "/path/toolchain/include", "kind": "builtin"}]}}
 //
 // its system roots (TranslationUnitFacts) sorted by path and unique, each
 // with its kind ("sysroot", "builtin", "toolchain-libcxx", "driver",
-// "given"); and
-// the views of its contributors (TranslationUnitFacts::Views, required, so
-// that summaries of older versions are rejected), never located, in any
-// order (linking rewrites their entity ids in place).
+// "given").
 //
 // The summary of the entity of a file (FileEntityUSRPrefix) has nothing but
 //
@@ -70,7 +62,7 @@
 // summaries of an entity that several translation units have are merged
 // by the linker without the marker of their translation units.
 //
-// A parameter ("param", "params", "forwards", "trusted_params") is its
+// A parameter ("param", "params", "forwards") is its
 // index, or "this" for the implicit object (ImplicitObjectParam). (The
 // whole-program result below still writes ImplicitObjectParam as
 // 4294967295, and an annotation's "param" is always an index.)
@@ -95,16 +87,13 @@
 // verdict, i.e. the obligation is unsafe. An exported obligation has
 // "by": "exported", how it is exported as "export" unless it is "argument",
 // and the parameter it depends on, if any, as "param", or else, for an
-// opaque export, the parameters it depends on as "params" (sorted). A Null
-// obligation decided by what declarations say lists them as "assumes"
-// (Obligation::Assumes): required with "declared-non-null", allowed with
-// "known-non-null", "flow-nullability" and "sanitizer". A Null or Lifetime
-// obligation decided by "owner-invariant" names the owner class it trusts
-// as "trusts" (Obligation::Trusts), and a Null or Escape obligation decided
-// by "unchecked-annotation" the declaration it trusts; a Lifetime obligation
-// decided by "lifetimebound" the callee whose `lifetimebound` annotations it
-// trusts, as does an argument export that relies on them; nothing else has
-// it.
+// opaque export, the parameters it depends on as "params" (sorted). A Null or
+// Lifetime obligation decided by "owner-invariant" names the owner class it
+// trusts as "trusts" (Obligation::Trusts), and a Null or Escape obligation
+// decided by "unchecked-annotation" the declaration it trusts; a Lifetime
+// obligation decided by "lifetimebound" the callee whose `lifetimebound`
+// annotations it trusts, as does an argument export that relies on them;
+// nothing else has it.
 //
 // Everything is located by "file", the index of a file in "files" (omitted
 // when 0), "line" and "column". A call is located as an obligation is. (An
@@ -128,8 +117,7 @@
 // (Obligation::Expansion) as "expansion", 16 hexadecimal digits (a string:
 // JSON numbers above 2^53 are not exact everywhere). "visibility" is omitted
 // when "discardable" (the most frequent: inline functions and template
-// instantiations), "virtual" when false, "trusted_params" when empty,
-// "definition" for a contributor
+// instantiations), "virtual" when false, "definition" for a contributor
 // that is not a function with a body. "annotations" (FunctionDefinition::
 // Annotations), omitted when empty, are sorted by kind and parameter, each
 // located where the parameter is declared, with how the warning checking it
@@ -150,8 +138,7 @@
 // omitted when none, which is all but always). The whole-program step takes
 // the first by path, line, column and expansion.
 //
-// "calls", "address_taken", "views" and "open_non_null" are omitted when
-// empty; so are, in a call,
+// "calls" and "address_taken" are omitted when empty; so are, in a call,
 // "callee" for an indirect call (which has no "args" or "this" either),
 // "contract" and "args", and in an argument every key that has its default
 // value. A call only records the arguments it knows something about, so an
@@ -159,18 +146,14 @@
 // "forwards". The arguments of a call are sorted by parameter: "args" has those
 // of explicit parameters, each with its "param" unless it is its position
 // in "args" (and the reader rejects a "param" that is), and "this" that of
-// the implicit object, without "param". A view
-// (NullabilityView) has a non-empty shape; a contributor only records those
-// located (as an obligation is) where they declare something non-null, the
-// others being its translation unit's. So is a declaration open to code
-// outside the link unit located. "owner_invariant", omitted for a contributor
-// that is not an owner class (UnsafetyScoreEntitySummary::OwnerInvariant), is
-// where the class is defined. "trusted_declarations" (TrustedDeclarations,
-// omitted when empty, in any order, sorted when read) lists each declaration
-// obligations trust unchecked as "decl", with its "name", "internal" and
-// "holder" (omitted when false) and where the contributor sees it, located
-// as an obligation is. Entity ids are written as the JSON format writes
-// them, so the linker can rewrite them.
+// the implicit object, without "param". "owner_invariant", omitted for a
+// contributor that is not an owner class (UnsafetyScoreEntitySummary::
+// OwnerInvariant), is where the class is defined. "trusted_declarations"
+// (TrustedDeclarations, omitted when empty, in any order, sorted when read)
+// lists each declaration obligations trust unchecked as "decl", with its
+// "name", "internal" and "holder" (omitted when false) and where the
+// contributor sees it, located as an obligation is. Entity ids are written as
+// the JSON format writes them, so the linker can rewrite them.
 //
 //===----------------------------------------------------------------------===//
 
@@ -309,9 +292,9 @@ static bool sameLocation(const Obligation &A, const Obligation &B) {
 /// category and ordinal.
 static bool sameButKey(const Obligation &A, const Obligation &B) {
   return std::tie(A.File, A.Line, A.Column, A.Expansion, A.By, A.Conditional,
-                  A.Export, A.Param, A.Params, A.Assumes, A.Trusts) ==
+                  A.Export, A.Param, A.Params, A.Trusts) ==
          std::tie(B.File, B.Line, B.Column, B.Expansion, B.By, B.Conditional,
-                  B.Export, B.Param, B.Params, B.Assumes, B.Trusts);
+                  B.Export, B.Param, B.Params, B.Trusts);
 }
 
 /// Writes the run of obligations of \p Categories that are \p First but for
@@ -348,12 +331,6 @@ static Object serializeRun(const Obligation &First,
     Obj["params"] = serializeParams(First.Params);
   serializeConditional(Obj, First.Conditional);
   serializeExpansion(Obj, First.Expansion);
-  if (!First.Assumes.empty()) {
-    Array Assumes;
-    for (EntityId Id : First.Assumes)
-      Assumes.push_back(ToJSON(Id));
-    Obj["assumes"] = std::move(Assumes);
-  }
   if (First.Trusts)
     Obj["trusts"] = ToJSON(*First.Trusts);
   return Obj;
@@ -499,25 +476,6 @@ static Object serialize(const EntitySummary &S,
   if (!AddressTaken.empty())
     Result["address_taken"] = std::move(AddressTaken);
 
-  Array Views;
-  for (const NullabilityView &V : Summary.Views) {
-    Object Obj{{"decl", ToJSON(V.Decl)}, {"shape", V.Shape}};
-    if (V.At)
-      serializeLocation(Obj, *V.At);
-    Views.push_back(std::move(Obj));
-  }
-  if (!Views.empty())
-    Result["views"] = std::move(Views);
-
-  Array Open;
-  for (const DeclarationLocation &D : Summary.OpenNonNull) {
-    Object Obj;
-    serializeLocation(Obj, D);
-    Open.push_back(std::move(Obj));
-  }
-  if (!Open.empty())
-    Result["open_non_null"] = std::move(Open);
-
   if (const std::optional<DeclarationLocation> &D = Summary.OwnerInvariant) {
     Object Obj;
     serializeLocation(Obj, *D);
@@ -546,8 +504,6 @@ static Object serialize(const EntitySummary &S,
     serializeExpansion(Def, D->Expansion);
     if (D->Virtual)
       Def["virtual"] = true;
-    if (!D->TrustedParams.empty())
-      Def["trusted_params"] = serializeParams(D->TrustedParams);
     Array Annotations;
     for (const CheckedAnnotation &A : D->Annotations) {
       Object Obj = serializeAnnotation(A);
@@ -567,14 +523,9 @@ static Object serialize(const EntitySummary &S,
     Result["name_files_elsewhere"] = Array(Summary.NameFilesElsewhere);
   if (Summary.Internal)
     Result["internal"] = true;
-  if (const std::optional<TranslationUnitFacts> &TU = Summary.TranslationUnit) {
-    Array TUViews;
-    for (const NullabilityView &V : TU->Views)
-      TUViews.push_back(Object{{"decl", ToJSON(V.Decl)}, {"shape", V.Shape}});
+  if (const std::optional<TranslationUnitFacts> &TU = Summary.TranslationUnit)
     Result["translation_unit"] =
-        Object{{"system_roots", serializeRoots(TU->SystemRoots)},
-               {"views", std::move(TUViews)}};
-  }
+        Object{{"system_roots", serializeRoots(TU->SystemRoots)}};
   return Result;
 }
 
@@ -760,33 +711,6 @@ static llvm::Error readConditional(const Object &Obj, bool Decided,
   return llvm::Error::success();
 }
 
-/// Reads the array of entity ids at \p Key of \p Obj, if there is one, into
-/// \p Out, sorted and unique. \returns whether there was one.
-static llvm::Expected<bool>
-readEntityIds(const Object &Obj, llvm::StringRef Key,
-              JSONFormat::EntityIdFromJSONFn FromJSON,
-              std::vector<EntityId> &Out) {
-  const llvm::json::Value *V = Obj.get(Key);
-  if (!V)
-    return false;
-  const Array *List = V->getAsArray();
-  if (!List)
-    return makeSawButExpectedError(*V, "an array at key '%s'",
-                                   Key.str().c_str());
-  for (const llvm::json::Value &Item : *List) {
-    const Object *IdObj = Item.getAsObject();
-    if (!IdObj)
-      return makeSawButExpectedError(Item, "an entity id");
-    llvm::Expected<EntityId> Id = FromJSON(*IdObj);
-    if (!Id)
-      return Id.takeError();
-    Out.push_back(*Id);
-  }
-  llvm::sort(Out);
-  Out.erase(llvm::unique(Out), Out.end());
-  return true;
-}
-
 /// \returns the parameter \p V written by serializeParam, if it is one.
 static std::optional<unsigned> readParam(const llvm::json::Value &V) {
   if (V.getAsString() == "this")
@@ -965,30 +889,6 @@ readObligation(const Object *Obj, ObligationCategory Category, size_t NumFiles,
     return std::move(Err);
   if (llvm::Error Err = readExpansion(*Obj, O.Expansion))
     return std::move(Err);
-  // Only what declarations decide about null relies on them; a decided
-  // verdict relying on none is not declared-non-null.
-  llvm::Expected<bool> HasAssumes =
-      readEntityIds(*Obj, "assumes", FromJSON, O.Assumes);
-  if (!HasAssumes)
-    return HasAssumes.takeError();
-  if (*HasAssumes &&
-      (O.Category != ObligationCategory::Null || O.Assumes.empty() ||
-       !llvm::is_contained({Mechanism::DeclaredNonNull, Mechanism::KnownNonNull,
-                            Mechanism::FlowNullability, Mechanism::Sanitizer},
-                           O.By)))
-    return makeSawButExpectedError(
-        *Obj->get("assumes"),
-        "a non-empty array at key 'assumes', in a null obligation decided by "
-        "'%s', '%s', '%s' or '%s'",
-        toString(Mechanism::DeclaredNonNull).str().c_str(),
-        toString(Mechanism::KnownNonNull).str().c_str(),
-        toString(Mechanism::FlowNullability).str().c_str(),
-        toString(Mechanism::Sanitizer).str().c_str());
-  if (O.By == Mechanism::DeclaredNonNull && O.Assumes.empty())
-    return makeSawButExpectedError(*Obj,
-                                   "an obligation with a key 'assumes', "
-                                   "with 'by' being '%s'",
-                                   toString(O.By).str().c_str());
   if (llvm::Error Err =
           readTrusts(*Obj, O.Category, O.By, O.Export, FromJSON, O.Trusts))
     return std::move(Err);
@@ -1297,54 +1197,6 @@ deserialize(const Object &Data, EntityIdTable &,
                                 Summary->AddressTaken.end());
   }
 
-  if (const llvm::json::Value *ViewsValue = Data.get("views")) {
-    const Array *Views = ViewsValue->getAsArray();
-    if (!Views)
-      return makeSawButExpectedError(*ViewsValue, "an array at key 'views'");
-    for (const llvm::json::Value &V : *Views) {
-      const Object *Obj = V.getAsObject();
-      const Object *DeclObj = Obj ? Obj->getObject("decl") : nullptr;
-      std::optional<llvm::StringRef> Shape =
-          Obj ? Obj->getString("shape") : std::nullopt;
-      if (!DeclObj || !Shape || Shape->empty())
-        return makeSawButExpectedError(
-            V, "an object with an entity id at key 'decl' and a non-empty "
-               "string at key 'shape'");
-      llvm::Expected<EntityId> Id = FromJSON(*DeclObj);
-      if (!Id)
-        return Id.takeError();
-      NullabilityView View{*Id, Shape->str()};
-      if (Obj->get("line")) {
-        llvm::Expected<DeclarationLocation> At =
-            readLocation(*Obj, Summary->Files.size());
-        if (!At)
-          return At.takeError();
-        View.At = *At;
-      }
-      Summary->Views.push_back(std::move(View));
-    }
-  }
-
-  if (const llvm::json::Value *OpenValue = Data.get("open_non_null")) {
-    const Array *Open = OpenValue->getAsArray();
-    if (!Open)
-      return makeSawButExpectedError(*OpenValue,
-                                     "an array at key 'open_non_null'");
-    for (const llvm::json::Value &V : *Open) {
-      const Object *Obj = V.getAsObject();
-      if (!Obj)
-        return makeSawButExpectedError(V, "an object");
-      llvm::Expected<DeclarationLocation> D =
-          readLocation(*Obj, Summary->Files.size());
-      if (!D)
-        return D.takeError();
-      Summary->OpenNonNull.push_back(*D);
-    }
-    llvm::sort(Summary->OpenNonNull);
-    Summary->OpenNonNull.erase(llvm::unique(Summary->OpenNonNull),
-                               Summary->OpenNonNull.end());
-  }
-
   if (const llvm::json::Value *OwnerValue = Data.get("owner_invariant")) {
     const Object *Obj = OwnerValue->getAsObject();
     if (!Obj)
@@ -1436,8 +1288,6 @@ deserialize(const Object &Data, EntityIdTable &,
         return makeSawButExpectedError(*Virtual, "a boolean at key 'virtual'");
       D.Virtual = *B;
     }
-    if (llvm::Error Err = readParams(*Def, "trusted_params", D.TrustedParams))
-      return std::move(Err);
     if (const llvm::json::Value *AnnotationsValue = Def->get("annotations")) {
       const Array *Annotations = AnnotationsValue->getAsArray();
       if (!Annotations)
@@ -1507,11 +1357,9 @@ deserialize(const Object &Data, EntityIdTable &,
   if (const llvm::json::Value *TU = Data.get("translation_unit")) {
     const Object *Obj = TU->getAsObject();
     const llvm::json::Value *Roots = Obj ? Obj->get("system_roots") : nullptr;
-    const Array *TUViews = Obj ? Obj->getArray("views") : nullptr;
-    if (!Roots || !TUViews)
+    if (!Roots)
       return makeSawButExpectedError(
-          *TU, "an object with 'system_roots' and 'views' at key "
-               "'translation_unit'");
+          *TU, "an object with 'system_roots' at key 'translation_unit'");
     if (!Summary->empty() || Summary->Definition || !Summary->Files.empty() ||
         !Summary->ReadableName.empty())
       return makeSawButExpectedError(
@@ -1520,22 +1368,6 @@ deserialize(const Object &Data, EntityIdTable &,
     if (llvm::Error Err =
             readRoots(*Roots, Summary->TranslationUnit->SystemRoots))
       return std::move(Err);
-    // As the views of a contributor, but never located: a marker has no
-    // files.
-    for (const llvm::json::Value &V : *TUViews) {
-      const Object *ViewObj = V.getAsObject();
-      const Object *DeclObj = ViewObj ? ViewObj->getObject("decl") : nullptr;
-      std::optional<llvm::StringRef> Shape =
-          ViewObj ? ViewObj->getString("shape") : std::nullopt;
-      if (!DeclObj || !Shape || Shape->empty() || ViewObj->size() != 2)
-        return makeSawButExpectedError(
-            V, "an object with nothing but an entity id at key 'decl' and a "
-               "non-empty string at key 'shape'");
-      llvm::Expected<EntityId> Id = FromJSON(*DeclObj);
-      if (!Id)
-        return Id.takeError();
-      Summary->TranslationUnit->Views.push_back({*Id, Shape->str()});
-    }
   }
   return std::move(Summary);
 }

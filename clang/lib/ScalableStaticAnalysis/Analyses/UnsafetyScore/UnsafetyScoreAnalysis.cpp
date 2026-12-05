@@ -87,8 +87,6 @@ ObligationCategory ExportCounts::getCategory(Slot S) {
   case EscapeOpaque:
   case EscapeInto:
     return ObligationCategory::Escape;
-  case NullTrusted:
-    return ObligationCategory::Null;
   case NumSlots:
     break;
   }
@@ -102,7 +100,6 @@ ExportKind ExportCounts::getKind(Slot S) {
   case CastArgument:
   case UnionArgument:
   case EscapeArgument:
-  case NullTrusted:
     return ExportKind::Argument;
   case LifetimeOpaque:
   case BoundsOpaque:
@@ -171,8 +168,6 @@ llvm::StringRef ExportCounts::getName(Slot S) {
     return "escape-opaque";
   case EscapeInto:
     return "escape-into";
-  case NullTrusted:
-    return "null-trusted";
   case NumSlots:
     break;
   }
@@ -362,8 +357,6 @@ struct Function {
   EntityId Id;
   /// With File an index into the files of the link unit.
   std::optional<FunctionDefinition> Definition;
-  /// UnsafetyScoreEntitySummary::OpenNonNull, located in the link unit.
-  std::vector<ChargeLocation> OpenNonNull;
   /// The exported obligations that depend on each parameter.
   std::map<unsigned, ExportCounts> Own;
   /// Those that depend on several parameters, and Contract exports.
@@ -591,22 +584,6 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
     R.SystemRoots.push_back({Roots, Count});
 
   std::vector<unsigned> FileMap;
-  // The declarations translation units see differently: what relies on them
-  // being non-null is unsafe.
-  std::map<EntityId, llvm::StringRef> Shapes;
-  llvm::DenseSet<EntityId> Inconsistent;
-  auto NoteShape = [&](const NullabilityView &V) {
-    auto [It, Inserted] = Shapes.try_emplace(V.Decl, V.Shape);
-    if ((!Inserted && It->second != V.Shape) ||
-        llvm::StringRef(V.Shape).contains('|'))
-      Inconsistent.insert(V.Decl);
-  };
-  for (const TranslationUnitFacts *TU : TranslationUnits)
-    for (const NullabilityView &V : TU->Views)
-      NoteShape(V);
-  for (const auto &[Id, S] : Summaries)
-    for (const NullabilityView &V : S->Views)
-      NoteShape(V);
   // The owner classes defined where a report can locate them: trusting any
   // other class (one no translation unit scores) decides nothing.
   llvm::DenseSet<EntityId> OwnerClasses;
@@ -698,9 +675,6 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
         O.Export = ExportKind::Opaque;
       O.Trusts.reset();
     };
-    for (const DeclarationLocation &D : S->OpenNonNull)
-      F.OpenNonNull.push_back(
-          Locate(D.File, D.Line, D.Column, D.Expansion, /*Ordinal=*/0));
     for (Obligation O : S->Obligations) {
       SettleExport(O);
       chargeTrustedNoEscape(O, NoEscape);
@@ -725,9 +699,7 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       C.By = O.By;
       C.Conditional = O.Conditional;
       C.Trusts = O.Trusts;
-      if (llvm::any_of(O.Assumes,
-                       [&](EntityId D) { return Inconsistent.contains(D); }) ||
-          Untrusted(O)) {
+      if (Untrusted(O)) {
         C.By = Mechanism::None;
         C.Conditional.clear();
         C.Trusts.reset();
@@ -735,17 +707,6 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       C.Owners = Owner;
       R.Body.push_back(std::move(C));
     }
-    // An inconsistent declaration is charged where the views trusting what
-    // it declares non-null see it.
-    for (const NullabilityView &V : S->Views)
-      if (V.At && Inconsistent.contains(V.Decl)) {
-        ChargedObligation C;
-        C.At = Locate(V.At->File, V.At->Line, V.At->Column, V.At->Expansion,
-                      /*Ordinal=*/0);
-        C.Category = ObligationCategory::Null;
-        C.Owners = Owner;
-        R.Body.push_back(std::move(C));
-      }
     llvm::sort(F.Exports);
     for (const CallSite &C : S->Calls) {
       Call &Made = F.Calls.emplace_back(
@@ -2275,19 +2236,6 @@ void Charger::chargeCalls() {
 }
 
 void Charger::chargeFallbacks() {
-  ExportCounts TrustedRow;
-  TrustedRow[ExportCounts::NullTrusted] = 1;
-  // For code outside the link unit, the stores to the declarations declared
-  // non-null that it may write unchecked.
-  for (const Function &F : Graph.Functions)
-    for (const ChargeLocation &At : F.OpenNonNull) {
-      ChargedObligation Charge;
-      Charge.Origin = ChargeOrigin::ApiFallback;
-      Charge.Callee = F.Id;
-      Charge.At = At;
-      Charge.Counts = addRow(TrustedRow);
-      Charges.push_back(std::move(Charge));
-    }
   for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
     ChargeOrigin Origin;
     switch (Fallbacks[Fn]) {
@@ -2326,48 +2274,17 @@ void Charger::chargeFallbacks() {
       NoParamCharge.Sources = sourcesOf(NoParamFrom, NoParamRow);
       Charges.push_back(std::move(NoParamCharge));
     }
-    // For unknown callers outside the link unit, the conversions to the
-    // parameters declared non-null that the body relies on. The callers
-    // that take its address are charged where they do, those outside the
-    // link unit not: a function both address-taken and external has them in
-    // API fallbacks of their own.
-    llvm::ArrayRef<unsigned> Trusted;
-    if (F.Definition && F.Definition->Vis == FunctionVisibility::External)
-      Trusted = F.Definition->TrustedParams;
-    llvm::SmallVector<unsigned, 4> Charged;
     for (auto It = ParamNodes.lower_bound({Fn, 0});
          It != ParamNodes.end() && It->first.first == Fn; ++It) {
-      unsigned Param = It->first.second;
-      bool IsTrusted = Origin == ChargeOrigin::ApiFallback &&
-                       llvm::is_contained(Trusted, Param);
-      if (Rows[It->second].empty() && !IsTrusted)
+      if (Rows[It->second].empty())
         continue;
       ChargedObligation ParamCharge = Charge;
-      ParamCharge.Param = Param;
+      ParamCharge.Param = It->first.second;
       ParamCharge.Counts = It->second;
-      ExportCounts OwnRow = Own[It->second];
-      if (IsTrusted) {
-        ExportCounts Row = Rows[It->second];
-        Row.add(TrustedRow);
-        OwnRow.add(TrustedRow);
-        ParamCharge.Counts = addRow(Row);
-        Charged.push_back(Param);
-      }
       const ThroughSet &Through = ThroughSets[NodeThrough[It->second]];
-      attribute(ParamCharge, OwnRow, Through.Functions, Through.Truncated);
-      ParamCharge.Sources =
-          ParamCharge.Counts == It->second
-              ? nodeSources(It->second)
-              : sourcesOf(NodeOrigins[It->second], Rows[ParamCharge.Counts]);
-      Charges.push_back(std::move(ParamCharge));
-    }
-    for (unsigned Param : Trusted) {
-      if (llvm::is_contained(Charged, Param))
-        continue;
-      ChargedObligation ParamCharge = Charge;
-      ParamCharge.Origin = ChargeOrigin::ApiFallback;
-      ParamCharge.Param = Param;
-      ParamCharge.Counts = addRow(TrustedRow);
+      attribute(ParamCharge, Own[It->second], Through.Functions,
+                Through.Truncated);
+      ParamCharge.Sources = nodeSources(It->second);
       Charges.push_back(std::move(ParamCharge));
     }
   }

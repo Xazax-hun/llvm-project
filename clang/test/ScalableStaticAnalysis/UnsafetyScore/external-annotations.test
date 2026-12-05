@@ -2,8 +2,9 @@
 // trusted: `noescape` on a parameter of a function the link unit does not
 // define (or of the method a virtual call none of whose overriders it
 // defines names), or in the type of a pointer to a function or block a call
-// names the holder of, discharges the escape of the argument; the non-null
-// result of such a callee is no Null obligation of the call. The report lists
+// names the holder of, discharges the escape of the argument (the non-null
+// result of such a callee is trusted as any value declared non-null is, and
+// not listed). The report lists
 // each as "unchecked (outside the link unit)" (functions) or "unchecked
 // (callee unknown)" (what holds a pointer) with what it discharges. Once
 // the link unit defines the function, its own annotation is credited only if
@@ -51,19 +52,14 @@
 // RUN: FileCheck %s --check-prefix=OFF --input-file=%t/off.txt
 
 // The escapes of what is given to `ext` (twice), to `fp`, to `B::v` and to
-// the block are discharged by the annotations, and so are the Null
-// obligations of the results of `make` and `makeFp`; each annotation is
-// listed with its credit.
+// the block are discharged by the annotations; each annotation is listed
+// with its credit. Nothing charges the results of `make` and `makeFp`.
 // UNDEFINED:      escape                                          0.000  (0 unsafe)
 // UNDEFINED-NEXT:   discharged:unchecked-annotation{{ +}}5  credit 5.000
-// UNDEFINED:      null                                            0.000  (0 unsafe)
-// UNDEFINED-NEXT:   discharged:declared-non-null{{ +}}1  credit 1.000
-// UNDEFINED-NEXT:   discharged:unchecked-annotation{{ +}}2  credit 2.000
+// UNDEFINED-NOT:  null
 // UNDEFINED:      Trusted annotations
 // UNDEFINED-NEXT:   noescape ext at {{.*}}ext.h:1:6: unchecked (outside the link unit), 2.000 points (2 obligations)
-// UNDEFINED-NEXT:   nonnull make at {{.*}}ext.h:2:15: unchecked (outside the link unit), 1.000 points (1 obligation)
 // UNDEFINED-NEXT:   noescape fp at {{.*}}ext.h:3:15: unchecked (callee unknown), 1.000 points (1 obligation)
-// UNDEFINED-NEXT:   nonnull makeFp at {{.*}}ext.h:4:24: unchecked (callee unknown), 1.000 points (1 obligation)
 // UNDEFINED-NEXT:   noescape B::v at {{.*}}ext.h:5:25: unchecked (outside the link unit), 1.000 points (1 obligation)
 // UNDEFINED-NEXT:   noescape viaBlock::b at {{.*}}use.cpp:11:22: unchecked (callee unknown), 1.000 points (1 obligation)
 // UNDEFINED-NOT:  Untrusted annotations
@@ -71,17 +67,15 @@
 // Defined, `ext` is charged what it exports: with its annotation checked,
 // the escape of its parameter in its body (once); unchecked, at each call
 // (twice). What `make` returns is converted (and proven non-null) where it
-// returns it. Neither is trusted unchecked any more.
+// returns it. `ext` is not trusted unchecked any more.
 // ON:      escape                                          1.000  (1 unsafe)
 // ON-NEXT:   discharged:unchecked-annotation{{ +}}3  credit 3.000
 // ON:      null                                            0.000  (0 unsafe)
-// ON-NEXT:   discharged:declared-non-null{{ +}}1  credit 1.000
 // ON-NEXT:   discharged:known-non-null{{ +}}1  credit 1.000
-// ON-NEXT:   discharged:unchecked-annotation{{ +}}1  credit 1.000
+// ON-NEXT:   overflow
 // ON:      Trusted annotations
 // ON-NEXT:   noescape ext param 0 at {{.*}}defined.cpp:3:41: checked
 // ON-NEXT:   noescape fp at {{.*}}ext.h:3:15: unchecked (callee unknown), 1.000 points (1 obligation)
-// ON-NEXT:   nonnull makeFp at {{.*}}ext.h:4:24: unchecked (callee unknown), 1.000 points (1 obligation)
 // ON-NEXT:   noescape B::v at {{.*}}ext.h:5:25: unchecked (outside the link unit), 1.000 points (1 obligation)
 // ON-NEXT:   noescape viaBlock::b at {{.*}}use.cpp:11:22: unchecked (callee unknown), 1.000 points (1 obligation)
 // ON-NOT:  Untrusted annotations
@@ -90,7 +84,6 @@
 // OFF-NEXT:   discharged:unchecked-annotation{{ +}}3  credit 3.000
 // OFF:      Trusted annotations
 // OFF-NEXT:   noescape fp at {{.*}}ext.h:3:15: unchecked (callee unknown), 1.000 points (1 obligation)
-// OFF-NEXT:   nonnull makeFp at {{.*}}ext.h:4:24: unchecked (callee unknown), 1.000 points (1 obligation)
 // OFF-NEXT:   noescape B::v at {{.*}}ext.h:5:25: unchecked (outside the link unit), 1.000 points (1 obligation)
 // OFF-NEXT:   noescape viaBlock::b at {{.*}}use.cpp:11:22: unchecked (callee unknown), 1.000 points (1 obligation)
 // OFF-EMPTY:
@@ -108,7 +101,7 @@
 // JSON-NEXT:     "name": "ext",
 // JSON-NEXT:     "obligations": "2"
 // JSON-NEXT:   },
-// JSON:      "unchecked_annotation": "7000"
+// JSON:      "unchecked_annotation": "5000"
 
 //--- ext.h
 void ext(__attribute__((noescape)) int *p);

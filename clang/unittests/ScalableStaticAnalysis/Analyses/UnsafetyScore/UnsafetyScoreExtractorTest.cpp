@@ -348,93 +348,6 @@ struct UnsafetyScoreExtractorTest : TestFixture {
     return Result;
   }
 
-  /// \returns the declaration \p Id stands for in what nullability relies
-  /// on: "f(p)" for the parameter p of f, "f()" for f, the qualified name of
-  /// a variable or a field.
-  std::string nullabilityDeclOf(EntityId Id) {
-    using namespace ast_matchers;
-    auto &Entities = getEntities(getIdTable(Summary));
-    auto Is = [&](std::optional<EntityName> EN) {
-      if (!EN)
-        return false;
-      auto It = Entities.find(*EN);
-      return It != Entities.end() && It->second == Id;
-    };
-    for (const auto &M : match(
-             namedDecl(anyOf(functionDecl(), varDecl(), fieldDecl())).bind("d"),
-             AST->getASTContext())) {
-      const auto *D = M.getNodeAs<NamedDecl>("d");
-      if (const auto *FD = dyn_cast<FunctionDecl>(D)) {
-        if (Is(getEntityName(FD)))
-          return FD->getQualifiedNameAsString() + "()";
-        continue;
-      }
-      if (const auto *P = dyn_cast<ParmVarDecl>(D)) {
-        if (const auto *FD = dyn_cast<FunctionDecl>(P->getDeclContext());
-            FD && Is(getEntityName(P)))
-          return FD->getQualifiedNameAsString() + "(" + P->getName().str() +
-                 ")";
-        continue;
-      }
-      if (Is(getEntityName(D)))
-        return D->getQualifiedNameAsString();
-    }
-    return "?";
-  }
-
-  /// \returns how the entity named \p Name sees declarations
-  /// (UnsafetyScoreEntitySummary::Views: those that declare something
-  /// non-null), as "declaration=shape@line:column" where it is declared.
-  std::vector<std::string> viewsOf(StringRef Name) {
-    std::vector<std::string> Result;
-    if (const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name)))
-      for (const NullabilityView &V : S->Views) {
-        std::string Str = nullabilityDeclOf(V.Decl) + "=" + V.Shape;
-        if (V.At)
-          Str += llvm::formatv("@{0}:{1}", V.At->Line, V.At->Column).str();
-        Result.push_back(std::move(Str));
-      }
-    return Result;
-  }
-
-  /// \returns how the translation unit sees declarations
-  /// (TranslationUnitFacts::Views), as "declaration=shape".
-  std::vector<std::string> translationUnitViews() {
-    std::vector<std::string> Result;
-    if (const TranslationUnitFacts *TU = translationUnitFacts())
-      for (const NullabilityView &V : TU->Views)
-        Result.push_back(nullabilityDeclOf(V.Decl) + "=" + V.Shape);
-    return Result;
-  }
-
-  /// \returns the obligations of the entity named \p Name that rely on
-  /// declarations (Obligation::Assumes), as "line:column " followed by
-  /// them, sorted and separated by commas.
-  std::vector<std::string> assumesOf(StringRef Name) {
-    std::vector<std::string> Result;
-    if (const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name)))
-      for (const Obligation &O : S->Obligations) {
-        if (O.Assumes.empty())
-          continue;
-        std::vector<std::string> Decls;
-        for (EntityId Id : O.Assumes)
-          Decls.push_back(nullabilityDeclOf(Id));
-        llvm::sort(Decls);
-        Result.push_back(llvm::formatv("{0}:{1} {2}", O.Line, O.Column,
-                                       llvm::join(Decls, ","))
-                             .str());
-      }
-    return Result;
-  }
-
-  /// \returns FunctionDefinition::TrustedParams of the function \p Name.
-  std::vector<unsigned> trustedParamsOf(StringRef Name) {
-    const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name));
-    if (!S || !S->Definition)
-      return {};
-    return S->Definition->TrustedParams;
-  }
-
   /// \returns the name, with its template arguments, of the class \p Id
   /// stands for.
   std::string classNameOf(EntityId Id) {
@@ -3730,12 +3643,10 @@ int proven(int x, int *q) {
   return deref(&x);
 }
 )cpp");
-  // The callee dereferences what it was promised (provided no other
-  // translation unit sees `deref` without it); each call converts its
+  // The callee dereferences what it was promised; each call converts its
   // argument, and a second conversion of the same variable cannot be the
   // first to find it null.
-  EXPECT_THAT(obligationsOf("deref"), ElementsAre("null@2:37=declared-non-null",
-                                                  "lifetime@2:37=exported:0"));
+  EXPECT_THAT(obligationsOf("deref"), ElementsAre("lifetime@2:37=exported:0"));
   EXPECT_THAT(obligationsOf("once"), ElementsAre("null@3:33"));
   EXPECT_THAT(obligationsOf("twice"),
               UnorderedElementsAre("null@4:34", "null@4:45=known-non-null",
@@ -3772,9 +3683,8 @@ int conv(S *s) {
                   "overflow@12:13", "lifetime@12:15", "overflow@12:18",
                   "null@12:20=known-non-null", "lifetime@12:20",
                   "overflow@12:23", "lifetime@12:25", "overflow@12:28",
-                  "null@12:30=declared-non-null", "lifetime@12:30=opaque:0",
-                  "null@12:32=known-non-null", "lifetime@12:32=exported:0",
-                  "overflow@12:36", "null@12:38=declared-non-null",
+                  "lifetime@12:30=opaque:0", "null@12:32=known-non-null",
+                  "lifetime@12:32=exported:0", "overflow@12:36",
                   "lifetime@12:38"));
 }
 
@@ -3787,9 +3697,8 @@ int assumed(int *p);
 #pragma clang assume_nonnull end
 int calls(int *q, int *r) { return viaTypedef(q) + assumed(r); }
 )cpp");
-  EXPECT_THAT(
-      obligationsOf("viaTypedef"),
-      ElementsAre("null@3:39=declared-non-null", "lifetime@3:39=exported:0"));
+  EXPECT_THAT(obligationsOf("viaTypedef"),
+              ElementsAre("lifetime@3:39=exported:0"));
   EXPECT_THAT(obligationsOf("calls"),
               UnorderedElementsAre("null@7:47", "null@7:60", "overflow@7:50"));
 }
@@ -3802,41 +3711,15 @@ int reset(int *p __attribute__((nonnull)), int *q) { p = q; return *p; }
 __attribute__((returns_nonnull)) int *make(int *p) { return p; }
 int use(int *a, int *b, int *c) { return all(a) + one(b) + *make(c); }
 )cpp");
-  // The attribute does not make the parameter's type non-null, so a body
-  // that assigns it is not trusted.
-  EXPECT_THAT(obligationsOf("all"), ElementsAre("null@2:51=declared-non-null",
-                                                "lifetime@2:51=exported:0"));
-  EXPECT_THAT(obligationsOf("one"), ElementsAre("null@3:51=declared-non-null",
-                                                "lifetime@3:51=exported:0"));
-  EXPECT_THAT(obligationsOf("reset"),
-              UnorderedElementsAre("null@4:68", "lifetime@4:68=opaque"));
+  // The attribute declares the parameter non-null, even where the body
+  // assigns it (which is not a conversion: its type is not non-null).
+  EXPECT_THAT(obligationsOf("all"), ElementsAre("lifetime@2:51=exported:0"));
+  EXPECT_THAT(obligationsOf("one"), ElementsAre("lifetime@3:51=exported:0"));
+  EXPECT_THAT(obligationsOf("reset"), ElementsAre("lifetime@4:68=opaque"));
   EXPECT_THAT(obligationsOf("make"), ElementsAre("null@5:61"));
   EXPECT_THAT(obligationsOf("use"),
-              UnorderedElementsAre(
-                  "null@6:46", "null@6:55", "overflow@6:49", "overflow@6:58",
-                  "null@6:60=declared-non-null", "lifetime@6:60=opaque:2"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, NonNullThatIsNotTrusted) {
-  extract(R"cpp(
-struct B { virtual int f(int *p); };
-struct D : B { int f(int *_Nonnull p) override { return *p; } };
-int redeclared(int *p);
-int redeclared(int *_Nonnull p) { return *p; }
-int main(int argc, char *_Nonnull *_Nonnull argv) { return **argv; }
-)cpp");
-  // Calls through B, calls that see the first declaration and the runtime do
-  // not convert to non-null. What `main` reads through its parameters is
-  // trusted, the runtime calling it being charged as an escape.
-  EXPECT_THAT(obligationsOf("D::f"),
-              UnorderedElementsAre("null@3:57", "lifetime@3:57=exported:0"));
-  EXPECT_THAT(obligationsOf("redeclared"),
-              UnorderedElementsAre("null@5:42", "lifetime@5:42=exported:0"));
-  EXPECT_THAT(obligationsOf("main"),
-              UnorderedElementsAre(
-                  "null@6:5", "null@6:61", "lifetime@6:61=exported:1",
-                  "null@6:60=declared-non-null", "lifetime@6:60=opaque:1"));
-  EXPECT_THAT(assumesOf("main"), ElementsAre("6:60 main(),main(argv)"));
+              UnorderedElementsAre("null@6:46", "null@6:55", "overflow@6:49",
+                                   "overflow@6:58", "lifetime@6:60=opaque:2"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NonNullCastsAndAliases) {
@@ -3854,42 +3737,11 @@ void aliases(int *_Nonnull *pp, int **qq, int *_Nonnull p) {
   int *const *ok = qq;
 }
 )cpp");
-  // Casting to non-null is a conversion. A pointer that may store null where
-  // another trusts non-null (or the other way around) is charged.
+  // Casting to non-null is a conversion. Aliases that disagree about what is
+  // non-null below the outer pointer are not charged: the rule is local.
   EXPECT_THAT(obligationsOf("viaCast"),
               UnorderedElementsAre("null@4:21", "lifetime@5:9=exported:0"));
-  EXPECT_THAT(obligationsOf("aliases"),
-              UnorderedElementsAre("null@8:13", "null@9:22", "null@10:15",
-                                   "null@11:8"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, NonNullLeftNullOrIndeterminate) {
-  extract(R"cpp(
-struct S { int *_Nonnull p; };
-struct T { int *_Nonnull p; T() {} };
-struct U { int *_Nonnull p = nullptr; };
-struct V { int *_Nonnull p; V(int *q) : p(q) {} };
-S global;
-void locals(int *q) {
-  S s{};
-  S t;
-  int *_Nonnull u;
-  int *_Nonnull arr[2] = {q};
-  int *_Nonnull *heap = new int *_Nonnull;
-  V v(q);
-}
-)cpp");
-  // Zero- and default-initialization leave a pointer declared non-null null
-  // or indeterminate.
-  EXPECT_THAT(obligationsOf("global"), ElementsAre("null@6:3"));
-  EXPECT_THAT(obligationsOf("T::T"), ElementsAre("null@3:29"));
-  EXPECT_THAT(obligationsOf("U"), ElementsAre("null@4:30"));
-  // The constructor also lets `q` escape into the object it constructs.
-  EXPECT_THAT(obligationsOf("V::V"),
-              ElementsAre("null@5:43", "escape@5:41=into:this"));
-  EXPECT_THAT(obligationsOf("locals"),
-              UnorderedElementsAre("null@8:6", "null@9:5", "null@10:17",
-                                   "null@11:27", "null@11:26", "null@12:25"));
+  EXPECT_THAT(obligationsOf("aliases"), IsEmpty());
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NonNullGlobals) {
@@ -3906,26 +3758,8 @@ int *_Nonnull zero;
   EXPECT_THAT(obligationsOf("c"), ElementsAre("null@5:29"));
   EXPECT_THAT(obligationsOf("ok"), ElementsAre("null@6:20=known-non-null",
                                                "escape@6:15=static-storage"));
-  EXPECT_THAT(obligationsOf("zero"), ElementsAre("null@7:15"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, NonNullEscapingFunctions) {
-  extract(R"cpp(
-int cb(int *_Nonnull p) { return *p; }
-void take(int (*)(int *));
-void takeNonNull(int (*)(int *_Nonnull));
-void escapes() {
-  take(cb);
-  takeNonNull(cb);
-  auto l = [](int *_Nonnull p) { return *p; };
-  (void)l;
-}
-)cpp");
-  // Whoever calls a function whose address escapes is not seen converting
-  // its argument: the escape is charged (once per function), and converting
-  // to a type that does not declare the parameter non-null too.
-  EXPECT_THAT(obligationsOf("escapes"),
-              UnorderedElementsAre("null@6:8", "null@6:8#1", "null@8:12"));
+  // Zero-initialization converts nothing.
+  EXPECT_THAT(obligationsOf("zero"), IsEmpty());
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NonNullFromSystemTemplates) {
@@ -3977,183 +3811,9 @@ int deduced() {
   // conversion (if every translation unit sees `nn` returning non-null),
   // but `deref<int *>` drops it, so its body is charged.
   EXPECT_THAT(obligationsOf("deduced"),
-              UnorderedElementsAre("null@5:12=declared-non-null",
-                                   "overflow@6:13", "lifetime@6:10"));
+              UnorderedElementsAre("overflow@6:13", "lifetime@6:10"));
   EXPECT_THAT(obligationsOf(declNamed("deref")),
               UnorderedElementsAre("null@3:44", "lifetime@3:44=exported:0"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, NonNullOfDeclarationsOtherUnitsSee) {
-  extract(R"cpp(
-int f(int *_Nonnull p);
-int g(int *q);
-extern int *ug;
-struct S { int *_Nonnull nn; int *m; };
-int *_Nonnull nret();
-static int sf(int *_Nonnull p) { return *p; }
-int *ret(int *a) { return a; }
-void use(int *a, S *s) {
-  f(a);
-  g(a);
-  ug = a;
-  s->m = a;
-  int *r = ug + (*s->nn + *nret());
-}
-)cpp");
-  // What relies on a declaration with external linkage says so, and how the
-  // translation unit sees each declaration it uses is recorded (where it is
-  // declared, if it declares something non-null), with the fields of the
-  // classes it has objects of or pointers to: once for the translation unit,
-  // and, where they declare something non-null, by the contributor seeing
-  // them, where it is charged for them.
-  EXPECT_THAT(viewsOf("use"),
-              UnorderedElementsAre("f()=(;*!)@2:5", "S::nn=*!@5:26",
-                                   "nret()=(*!;)@6:15"));
-  EXPECT_THAT(
-      translationUnitViews(),
-      IsSupersetOf({"f()=(;*!)", "g()=(;*)", "ug=*", "S::nn=*!", "S::m=*",
-                    "nret()=(*!;)", "use()=(;*,*)", "ret()=(*;*)"}));
-  EXPECT_THAT(assumesOf("use"),
-              UnorderedElementsAre("14:18 S::nn", "14:27 nret()"));
-  EXPECT_THAT(viewsOf("ret"), IsEmpty());
-  // A definition kept for its views still says the link unit defines it.
-  ASSERT_NE(summaryOf(declNamed("ret")), nullptr);
-  EXPECT_TRUE(summaryOf(declNamed("ret"))->Definition);
-  // Only its translation unit calls a static function.
-  EXPECT_THAT(obligationsOf("sf"), ElementsAre("lifetime@7:41=exported:0"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, NullabilityViewShapes) {
-  extract(R"cpp(
-struct S { int *_Nonnull *pp; int *_Nonnull S::*mp; int (*fp)(int *_Nonnull, ...); int &r; };
-extern int *_Nonnull arr[4];
-int *_Nonnull *get(int *p, int n) __attribute__((nonnull(1)));
-int *h(int *p) __attribute__((returns_nonnull));
-void redecl(int *p);
-void redecl(int *_Nonnull p);
-void plain(int);
-int use(S *s) {
-  redecl(nullptr);
-  plain(0);
-  return **get(arr[0], 1) + *h(nullptr);
-}
-)cpp",
-          {"-std=c++20", "-Wno-everything"});
-  // Every pointer level, array elements, member pointers, the parameters
-  // and result of function pointers, the attributes, and declarations that
-  // differ; not what has no pointer.
-  EXPECT_THAT(viewsOf("use"),
-              UnorderedElementsAre("S::pp=**!@2:27", "S::mp=M*!@2:49",
-                                   "S::fp=*(;*!,...)@2:59", "arr=[*!@3:22",
-                                   "get()=(**!;*#,)@4:16", "h()=(*#;*)@5:6",
-                                   "redecl()=(;*!)|(;*)@6:6"));
-  EXPECT_THAT(translationUnitViews(),
-              UnorderedElementsAre("S::pp=**!", "S::mp=M*!", "S::fp=*(;*!,...)",
-                                   "S::r=&", "arr=[*!", "get()=(**!;*#,)",
-                                   "h()=(*#;*)", "redecl()=(;*!)|(;*)",
-                                   "use()=(;*)"));
-  // What is read through a pointer relies on the declaration it comes from.
-  EXPECT_THAT(assumesOf("use"),
-              UnorderedElementsAre("12:16 arr", "12:10 get()", "12:29 h()"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest,
-       NullabilityViewsOfFunctionsWithoutPrototype) {
-  extract(R"c(
-int f();
-int g(int *_Nonnull p);
-int k(p) int *p; { return *p; }
-int use(void) { return f(0) + g(0) + k(0); }
-)c",
-          {"-xc", "-Wno-everything"});
-  // A call converts none of the arguments of a function without prototype.
-  EXPECT_THAT(viewsOf("use"), ElementsAre("g()=(;*!)@3:5"));
-  EXPECT_THAT(translationUnitViews(),
-              IsSupersetOf({"f()=(;?)", "g()=(;*!)", "k()=(;?*)"}));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, NonNullBelowTheTopLevel) {
-  extract(R"cpp(
-int read(int *_Nonnull *pp) { return **pp; }
-int (*escape())(int *_Nonnull *) { return read; }
-struct S { int *_Nonnull *pp; };
-int field(S &s) { return **s.pp; }
-int local(int **p) {
-  int *_Nonnull *q = (int *_Nonnull *)p;
-  return **q;
-}
-extern "C" void *memset(void *, int, unsigned long);
-void wipe(S *s) { memset(s, 0, sizeof *s); }
-)cpp",
-          {"-std=c++20", "-Wno-everything"});
-  // The callers of `read` convert their arguments to `int *_Nonnull *`, so
-  // `**pp` relies on every translation unit seeing `read` so (and so do the
-  // callers outside the link unit); where its name escapes, what is read
-  // through `pp` is charged.
-  EXPECT_THAT(assumesOf("read"), ElementsAre("2:38 read(),read(pp)"));
-  EXPECT_THAT(trustedParamsOf("read"), ElementsAre(0u));
-  EXPECT_THAT(obligationsOf("escape"), ElementsAre("null@3:43"));
-  EXPECT_THAT(assumesOf("field"), ElementsAre("5:26 S::pp"));
-  // A pointer a cast makes is charged where it is made.
-  EXPECT_THAT(obligationsOf("local"),
-              UnorderedElementsAre("null@7:22", "null@8:11",
-                                   "lifetime@8:11=exported:0",
-                                   "lifetime@8:10=opaque:0"));
-  // Code with a pointer to `S` records how it sees its fields.
-  EXPECT_THAT(viewsOf("wipe"), ElementsAre("S::pp=**!@4:27"));
-  EXPECT_THAT(translationUnitViews(), Contains("wipe()=(;*)"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, DeclarationsOpenToCodeOutsideTheLinkUnit) {
-  extract(R"cpp(
-# 1 "api.h" 1
-extern int *_Nonnull exported;
-struct Api { int *_Nonnull p; int *q; };
-struct __attribute__((visibility("hidden"))) Hidden { int *_Nonnull p; };
-# 6 "input.cc" 2
-static int x;
-int *_Nonnull exported = &x;
-static int *_Nonnull internal = &x;
-struct Local { int *_Nonnull p; };
-int use(Api &a, Hidden &h, Local &l) { return *a.p + *h.p + *l.p + *internal; }
-)cpp",
-          {"-std=c++20", "-Wno-everything"});
-  // An exported global and the fields of a visible class of a header that
-  // are declared non-null; not those of a hidden class or one of the main
-  // file, nor a static global.
-  auto Open = [&](StringRef Name) {
-    std::vector<unsigned> Lines;
-    if (const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name)))
-      for (const DeclarationLocation &L : S->OpenNonNull)
-        Lines.push_back(L.Line);
-    return Lines;
-  };
-  EXPECT_THAT(Open("exported"), ElementsAre(8u));
-  EXPECT_THAT(Open("Api"), ElementsAre(4u));
-  EXPECT_THAT(Open("Hidden"), IsEmpty());
-  EXPECT_THAT(Open("Local"), IsEmpty());
-  EXPECT_THAT(Open("internal"), IsEmpty());
-}
-
-TEST_F(UnsafetyScoreExtractorTest, NonNullParametersOfMethods) {
-  extract(R"cpp(
-struct B { virtual int f(int *_Nonnull p); virtual int *g(); };
-struct D : B {
-  int f(int *_Nonnull p) override { return *p; }
-  int *g() override { return nullptr; }
-};
-int both(int *_Nonnull p, int *_Nonnull q) { return *p; }
-)cpp");
-  // A call through B converts to what B declares: the override relies on
-  // both declarations. Defining an override records how the methods it
-  // overrides are seen, whose returns its returns convert to.
-  EXPECT_THAT(assumesOf("D::f"),
-              ElementsAre("4:44 B::f(),B::f(p),D::f(),D::f(p)"));
-  EXPECT_THAT(trustedParamsOf("D::f"), ElementsAre(0u));
-  EXPECT_THAT(viewsOf("D::g"), IsEmpty());
-  EXPECT_THAT(translationUnitViews(),
-              IsSupersetOf({"B::g()=(*;)", "D::g()=(*;)"}));
-  EXPECT_THAT(trustedParamsOf("both"), ElementsAre(0u));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NonNullBlocks) {
@@ -4166,31 +3826,13 @@ void blocks(int *q) {
 }
 )cpp",
           {"-std=c++20", "-fblocks"});
-  // A block not called at once may be called by what does not convert to
-  // its parameters; viewing it as `void *` loses them.
-  EXPECT_THAT(obligationsOf("blocks"),
-              UnorderedElementsAre("null@4:29", "lifetime@4:57", "null@5:8",
-                                   "null@6:37", "lifetime@6:31"));
+  // A block trusts its parameters declared non-null, wherever it is called
+  // from; a call converts its arguments.
+  EXPECT_THAT(
+      obligationsOf("blocks"),
+      UnorderedElementsAre("lifetime@4:57", "null@6:37", "lifetime@6:31"));
   // The block called at once is code of the function: what it does with its
   // argument is charged in it, not as an indirect call's.
-}
-
-TEST_F(UnsafetyScoreExtractorTest, NonNullBlocksAsObjects) {
-  extract(R"objc(
-@interface Obj
-- (void)take:(void (^)(int *_Nonnull))b;
-@end
-void keep(id);
-void blocks(Obj *o, int (^b)(int *_Nonnull)) {
-  keep(b);
-  [o take:^(int *_Nonnull p) { (void)*p; }];
-}
-)objc",
-          {"-xobjective-c", "-fblocks", "-Wno-everything"});
-  // Viewing a block as an object loses its parameters; a block given to a
-  // method (which is not scored) escapes.
-  EXPECT_THAT(obligationsOf("blocks"),
-              UnorderedElementsAre("null@7:8", "null@8:11", "lifetime@8:38"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NonNullThroughReferences) {
@@ -4212,72 +3854,40 @@ static int refs(int *q) {
   EXPECT_THAT(obligationsOf("bad"), ElementsAre("null@6:44"));
   EXPECT_THAT(obligationsOf("refs"),
               UnorderedElementsAre("null@8:28", "null@9:7=known-non-null",
-                                   "null@10:23=declared-non-null",
                                    "lifetime@10:10=opaque:0", "overflow@10:13",
                                    "lifetime@10:15", "overflow@10:21",
                                    "lifetime@10:23=opaque:0"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, NonNullInAnonymousStructs) {
+TEST_F(UnsafetyScoreExtractorTest, NonNullIsTrustedAsDeclared) {
   extract(R"cpp(
-static int x;
-struct T { struct { int *_Nonnull p; }; T() {} };
-struct U { union { int *_Nonnull p; int i; }; U() {} };
-struct V { struct { int *_Nonnull p; }; V() : p(&x) {} };
+struct S { int *_Nonnull p; };
+int f(int *_Nonnull p);
+int (*fp)(int *) = (int (*)(int *))f;
+int *_Nonnull g();
+int read(S &s, int *_Nonnull *pp) { return *s.p + **pp + *g(); }
+void left() {
+  S s{};
+  int *_Nonnull u;
+  (void)s; (void)u;
+}
+int none(int *p) { return 0; }
+static int internal(int *p) { return 0; }
 )cpp");
-  EXPECT_THAT(obligationsOf("T::T"), ElementsAre("null@3:41"));
-  EXPECT_THAT(obligationsOf("U::U"), ElementsAre("null@4:47"));
-  EXPECT_THAT(obligationsOf("V::V"), ElementsAre("null@5:49=known-non-null",
-                                                 "escape@5:47=static-storage"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, NonNullReadBeforeInitialized) {
-  extract(R"cpp(
-static int x;
-static int self() {
-  int *_Nonnull p = p;
-  return *p;
-}
-struct M {
-  int *_Nonnull a, *_Nonnull b;
-  M(int *_Nonnull v) : a(b), b(v) {}
-};
-struct N {
-  int *_Nonnull a = b;
-  int *_Nonnull b = &x;
-};
-)cpp",
-          {"-std=c++20", "-Wno-everything"});
-  // Clang's uninitialized-values analysis finds the self-initialization;
-  // members are initialized in order.
-  EXPECT_THAT(obligationsOf("self"),
-              UnorderedElementsAre("null@4:21", "null@5:10=known-non-null",
-                                   "lifetime@5:10"));
-  // What the members are initialized with escapes into the object: `this`
-  // is the constructor's own concern, `v` its callers'.
-  EXPECT_THAT(obligationsOf("M::M"),
-              UnorderedElementsAre("null@9:26", "null@9:32=declared-non-null",
-                                   "escape@9:24=into:this",
-                                   "escape@9:30=into:this"));
-  EXPECT_THAT(obligationsOf("N"),
-              UnorderedElementsAre("null@12:21", "null@13:21=known-non-null"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, NonNullJumpedOver) {
-  extract(R"c(
-static int jump(int c) {
-  int x = 0;
-  if (c)
-    goto L;
-  int *_Nonnull p = &x;
-L:
-  return *p;
-}
-)c",
-          {"-xc", "-Wno-everything"});
-  EXPECT_THAT(obligationsOf("jump"),
-              UnorderedElementsAre("null@6:21=known-non-null", "null@8:10",
-                                   "lifetime@8:10"));
+  // A value declared non-null is trusted, however it got there: only
+  // conversions are charged, not zero- or default-initialization, nor
+  // what is called through a pointer of another type.
+  EXPECT_THAT(obligationsOf("read"),
+              UnorderedElementsAre("lifetime@6:44=opaque:0", "overflow@6:49",
+                                   "lifetime@6:51=opaque:1", "null@6:52",
+                                   "lifetime@6:52=exported:1", "overflow@6:56",
+                                   "lifetime@6:58"));
+  EXPECT_THAT(obligationsOf("left"), IsEmpty());
+  // A definition other translation units may call says the link unit
+  // defines it.
+  ASSERT_NE(summaryOf(declNamed("none")), nullptr);
+  EXPECT_TRUE(summaryOf(declNamed("none"))->Definition);
+  EXPECT_EQ(summaryOf(declNamed("internal")), nullptr);
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NonNullPointerArithmetic) {
@@ -4361,43 +3971,6 @@ void conversions() { both(unknown()); }
           {"-std=c++20", "-fsanitize=nullability-arg,nonnull-attribute"});
   // Either check that stops traps.
   EXPECT_THAT(obligationsOf("conversions"), ElementsAre("null@4:27=sanitizer"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, FlowNullabilityModel) {
-  extract(R"cpp(
-# 1 "box.h" 1 3
-template <class T> struct Box { T v; T &get() { return v; } };
-# 4 "input.cc" 2
-struct H { int *p; };
-void take(int *_Nonnull);
-extern int w __attribute__((weak));
-void field(H h, int x) {
-  h.p = &x; H k = h;
-  take(k.p);
-}
-void loop(H h, int x, int n) {
-  h.p = &x;
-  for (int i = 0; i < n; ++i)
-    take(h.p);
-}
-void weak(H h) {
-  h.p = &w;
-  take(h.p);
-}
-void untrusted(H h, Box<int *_Nonnull> &b) {
-  h.p = b.get();
-  take(h.p);
-}
-)cpp");
-  // Only the dataflow model follows the field through the copy; it does not
-  // analyze loops, nor functions where it would trust more than the score
-  // does.
-  EXPECT_THAT(obligationsOf("field"),
-              ElementsAre("null@10:8=flow-nullability"));
-  EXPECT_THAT(obligationsOf("loop"),
-              UnorderedElementsAre("overflow@14:26", "null@15:10"));
-  EXPECT_THAT(obligationsOf("weak"), ElementsAre("null@19:8"));
-  EXPECT_THAT(obligationsOf("untrusted"), ElementsAre("null@23:8"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, CallKinds) {
@@ -5059,69 +4632,6 @@ TEST(UnsafetyScoreSummaryMergeTest, UnionWithTheWorseCopy) {
   EXPECT_EQ(AB.Calls[0].Arguments[0].Lifetime, Mechanism::None);
   EXPECT_EQ(AB.AddressTaken,
             (std::vector<EntityId>{std::min(G, H), std::max(G, H)}));
-}
-
-TEST(UnsafetyScoreSummaryMergeTest, NullabilityAssumptionsAndViews) {
-  constexpr auto Null = ObligationCategory::Null;
-  EntityIdTable Ids;
-  EntityId P = Ids.getId(EntityName("f", "1", {}));
-  EntityId G = Ids.getId(EntityName("g", "", {}));
-  UnsafetyScoreEntitySummary A, B;
-  A.Files = {fileEntity("a.cpp")};
-  B.Files = {fileEntity("b.h"), fileEntity("a.cpp")};
-  // Decided by what declarations say in both copies, relying on different
-  // ones: the merged copy relies on both. Unsafe in one copy: on none.
-  // Trapped in one copy that relies on nothing, discharged in the other: on
-  // what the trapped one relies on.
-  A.Obligations.push_back({Null, 0, 3, 5});
-  A.Obligations.back().By = Mechanism::DeclaredNonNull;
-  A.Obligations.back().Assumes = {P};
-  B.Obligations.push_back({Null, 1, 3, 5});
-  B.Obligations.back().By = Mechanism::KnownNonNull;
-  B.Obligations.back().Assumes = {G};
-  A.Obligations.push_back({Null, 0, 4, 5});
-  A.Obligations.back().By = Mechanism::DeclaredNonNull;
-  A.Obligations.back().Assumes = {P};
-  B.Obligations.push_back({Null, 1, 4, 5});
-  A.Obligations.push_back({Null, 0, 5, 5});
-  A.Obligations.back().By = Mechanism::DeclaredNonNull;
-  A.Obligations.back().Assumes = {P};
-  B.Obligations.push_back({Null, 1, 5, 5});
-  B.Obligations.back().By = Mechanism::Sanitizer;
-  A.Views = {{G, "*!", DeclarationLocation{0, 1, 5}}};
-  B.Views = {{G, "*"}, {P, "(;*!)", DeclarationLocation{1, 2, 3}}};
-  A.OpenNonNull = {{0, 1, 2}};
-  B.OpenNonNull = {{0, 7, 2}, {1, 1, 2}};
-  A.Definition = FunctionDefinition();
-  A.Definition->TrustedParams = {1};
-  B.Definition = FunctionDefinition();
-  B.Definition->TrustedParams = {0};
-
-  UnsafetyScoreEntitySummary AB = A, BA = B;
-  mergeSummaries(AB, B);
-  mergeSummaries(BA, A);
-  EXPECT_EQ(AB, BA);
-  ASSERT_EQ(AB.Files,
-            (std::vector<EntityId>{fileEntity("a.cpp"), fileEntity("b.h")}));
-  ASSERT_EQ(AB.Obligations.size(), 3u);
-  EXPECT_EQ(AB.Obligations[0].By, Mechanism::KnownNonNull);
-  EXPECT_EQ(AB.Obligations[0].Assumes,
-            (std::vector<EntityId>{std::min(P, G), std::max(P, G)}));
-  EXPECT_EQ(AB.Obligations[1].By, Mechanism::None);
-  EXPECT_TRUE(AB.Obligations[1].Assumes.empty());
-  EXPECT_EQ(AB.Obligations[2].By, Mechanism::Sanitizer);
-  EXPECT_TRUE(AB.Obligations[2].Assumes.empty());
-  // Both views of g are kept: they differ. Their places are in the merged
-  // files.
-  std::vector<NullabilityView> Views{
-      {G, "*"},
-      {G, "*!", DeclarationLocation{0, 1, 5}},
-      {P, "(;*!)", DeclarationLocation{0, 2, 3}}};
-  llvm::sort(Views);
-  EXPECT_EQ(AB.Views, Views);
-  EXPECT_EQ(AB.OpenNonNull,
-            (std::vector<DeclarationLocation>{{0, 1, 2}, {1, 7, 2}}));
-  EXPECT_EQ(AB.Definition->TrustedParams, (std::vector<unsigned>{0, 1}));
 }
 
 TEST(UnsafetyScoreSummaryMergeTest, ExportedCopies) {
@@ -6107,44 +5617,21 @@ void forwards(__attribute__((noescape)) int *p) { ext(p); }
               ElementsAre("noescape:0@18:46=checked"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, NonNullResultsOfFunctionsNotDefinedHere) {
+TEST_F(UnsafetyScoreExtractorTest, NonNullResultsAreTrusted) {
   extract(R"cpp(
 int *_Nonnull declared();
 int *attributed() __attribute__((returns_nonnull));
-int *_Nonnull defined() { static int x; return &x; }
 int *nullable();
-int use() { return *declared() + *attributed() + *defined() + *nullable(); }
-)cpp");
-  // Nothing in the translation unit converts what a function it does not
-  // define returns: if the link unit does not define it either, its call has
-  // one Null obligation, as a conversion, which trusts the declaration (an
-  // annotation outside the link unit). The dereferences trust the
-  // declarations.
-  EXPECT_THAT(unresolvedOf("use"),
-              ElementsAre("declared:null@6:21=unchecked-annotation",
-                          "attributed:null@6:35=unchecked-annotation"));
-  EXPECT_THAT(trustsOf("use"), ElementsAre("null@6:21 declared@2:15",
-                                           "null@6:35 attributed@3:6"));
-  EXPECT_THAT(ofCategory(obligationsOf("use"), "null"),
-              ElementsAre("null@6:20=declared-non-null",
-                          "null@6:34=declared-non-null",
-                          "null@6:50=declared-non-null", "null@6:63"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, NonNullResultsOfIndirectCalls) {
-  extract(R"cpp(
 int *_Nonnull (*fp)();
-int *(*nullable)();
-int *_Nonnull (*fps[1])();
-int use() { return *fp() + *nullable() + *fps[0](); }
+int use() { return *declared() + *attributed() + *nullable() + *fp(); }
 )cpp");
-  // No return converts to what the type of an indirect callee declares: the
-  // call has a Null obligation, which trusts the declaration of what holds
-  // the pointer if the call names it (its dereference trusts the type).
-  EXPECT_THAT(
-      ofCategory(obligationsOf("use"), "null"),
-      ElementsAre("null@5:21=unchecked-annotation", "null@5:28", "null@5:43"));
-  EXPECT_THAT(trustsOf("use"), ElementsAre("null@5:21 fp@2:17"));
+  // What a callee declares it returns is trusted, whether or not the link
+  // unit defines it (whose returns are converted then), and through a
+  // pointer as well; it is not listed.
+  EXPECT_THAT(unresolvedOf("use"), IsEmpty());
+  EXPECT_THAT(trustsOf("use"), IsEmpty());
+  EXPECT_THAT(ofCategory(obligationsOf("use"), "null"),
+              ElementsAre("null@6:50"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NoEscapeOfLargeFunctionsIsNotAnalyzed) {
