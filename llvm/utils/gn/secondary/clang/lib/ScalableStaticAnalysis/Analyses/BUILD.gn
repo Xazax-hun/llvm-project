@@ -43,6 +43,7 @@ static_library("Analyses") {
     "UnsafetyScore/UnsafetyScoreReport.cpp",
     "UnsafetyScore/UnsafetyScoreSafeBuffers.cpp",
     "UnsafetyScore/UnsafetyScoreToolchain.cpp",
+    "UnsafetyScore/UnsafetyScoreUtils.cpp",
     "UnsafetyScore/UnsafetyScoreWebKit.cpp",
     "VirtualMethodFamily/VirtualMethodEntityExtractor.cpp",
     "VirtualMethodFamily/VirtualMethodFamilyAnalysis.cpp",

@@ -1,0 +1,61 @@
+//===- UnsafetyScoreUtils.h -------------------------------------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Small helpers the parts of the unsafety score share: looking through
+// expression wrappers, classifying types, and saturating counts.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREUTILS_H
+#define LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREUTILS_H
+
+#include "clang/AST/Type.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/MathExtras.h"
+#include <cstdint>
+
+namespace clang {
+class CXXRecordDecl;
+class Expr;
+class RecordDecl;
+
+namespace ssaf {
+
+/// \returns \p E without its parentheses and full-expression wrappers.
+const Expr *ignoreParensAndFullExprs(const Expr *E);
+
+/// \returns \p E without parentheses and qualification conversions.
+const Expr *ignoreParenNoOpCasts(const Expr *E);
+
+/// \returns \p E without parentheses, full-expression wrappers, the
+/// materialization and binding of temporaries, and the implicit conversions
+/// that keep the object (qualification and constructor conversions).
+const Expr *ignoreTemporaries(const Expr *E);
+
+/// \returns whether a value of type \p T is a pointer to an object, or a
+/// reference to one.
+bool isPointerLike(QualType T);
+
+/// \returns whether \p RD is a standard smart pointer: `std::unique_ptr`,
+/// `std::shared_ptr` or `std::weak_ptr`.
+bool isStdSmartPointer(const CXXRecordDecl *RD);
+
+/// \returns whether \p Pred holds for the type of a field of the record
+/// definition \p RD or, failing that, of one of its bases.
+bool anyFieldOrBaseType(const RecordDecl &RD,
+                        llvm::function_ref<bool(QualType)> Pred);
+
+/// Adds \p N to \p Into, saturating.
+inline void addTo(uint64_t &Into, uint64_t N) {
+  Into = llvm::SaturatingAdd(Into, N);
+}
+
+} // namespace ssaf
+} // namespace clang
+
+#endif // LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREUTILS_H

@@ -20,6 +20,7 @@
 
 #include "UnsafetyScoreParameters.h"
 #include "UnsafetyScoreLibrary.h"
+#include "UnsafetyScoreUtils.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DynamicRecursiveASTVisitor.h"
@@ -141,14 +142,6 @@ std::optional<unsigned> ParameterOrigin::getParam() const {
 }
 
 namespace {
-
-/// \returns whether a value of type \p T is a pointer to an object, or a
-/// reference to one.
-bool isPointerLike(QualType T) {
-  if (const auto *Ref = T->getAs<ReferenceType>())
-    T = Ref->getPointeeType();
-  return T->isObjectPointerType();
-}
 
 /// \returns whether \p RD (or a base of it) declares a mutable field, which
 /// its const member functions may change.
@@ -699,18 +692,11 @@ private:
 
     void allow(const Expr *E) {
       while (true) {
-        E = E->IgnoreParens();
-        if (const auto *Cast = dyn_cast<ImplicitCastExpr>(E);
-            Cast && Cast->getCastKind() == CK_NoOp) {
-          E = Cast->getSubExpr();
-          continue;
-        }
-        if (const auto *BO = dyn_cast<BinaryOperator>(E);
-            BO && BO->getOpcode() == BO_Comma) {
-          E = BO->getRHS();
-          continue;
-        }
-        break;
+        E = ignoreParenNoOpCasts(E);
+        const auto *BO = dyn_cast<BinaryOperator>(E);
+        if (!BO || BO->getOpcode() != BO_Comma)
+          break;
+        E = BO->getRHS();
       }
       // A conditional glvalue is either of its operands.
       if (const auto *CO = dyn_cast<ConditionalOperator>(E)) {

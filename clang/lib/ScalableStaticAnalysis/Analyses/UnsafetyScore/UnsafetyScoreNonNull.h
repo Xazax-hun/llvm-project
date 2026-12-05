@@ -21,6 +21,7 @@
 
 namespace clang {
 class ASTContext;
+class CXXRecordDecl;
 class Expr;
 class FunctionDecl;
 class QualType;
@@ -66,10 +67,11 @@ analyzeNonNull(const FunctionDecl *FD, const DereferenceSites &Sites,
                llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx,
                llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull);
 
-/// \returns whether \p T is a standard smart pointer whose null checks the
-/// analysis follows: a `std::shared_ptr`, or a `std::unique_ptr` holding a
-/// raw pointer (not one whose deleter names a fancy `pointer` type).
+/// \returns whether \p T (or \p RD) is a standard smart pointer whose null
+/// checks the analysis follows: a `std::shared_ptr`, or a `std::unique_ptr`
+/// holding a raw pointer (not one whose deleter names a fancy `pointer` type).
 bool isTrackedSmartPointer(QualType T);
+bool isTrackedSmartPointer(const CXXRecordDecl *RD);
 
 /// \returns whether \p E designates (part of) a weak declaration, whose
 /// address may be null: `w`, `w.m`, `w.a[i]`.
