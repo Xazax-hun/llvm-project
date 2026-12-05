@@ -5,7 +5,8 @@
 // pointer costs (`p[i]` and `s[i]` below), with or without -Wlifetime-safety,
 // which proves the local array both helpers are given where they are called.
 // A view of the scored code exports what its const member functions
-// dereference through its pointer field, so each call is charged. A
+// dereference through its pointer field, as opaque exports: each call is
+// charged. A
 // range-based for over a view is one access through it; over an owner (an
 // array, a container) it is not charged.
 
@@ -89,38 +90,34 @@
 // ON-NEXT:     discharged:lifetime-safety{{ +}}1  credit 1.000
 // ON-NEXT:     not-counted{{ +}}1  credit 1.000
 
-// The accesses in `local` (2) and the call in `callForward` are proven, that
-// in `string` trusts the conversion, the two calls in `statics` pass static
+// The accesses in `local` (2) and `string` (the view borrows from the
+// string through its `lifetimebound` conversion) and the call in
+// `callForward` are credited, the two calls in `statics` pass static
 // storage. The two accesses `unknown` forwards to `callUnknown` are unsafe.
 // CREDITS:      by category (penalty, and obligations by outcome):
 // CREDITS:        lifetime{{ +}}2.000  (2 unsafe)
-// CREDITS-NEXT:     discharged:lifetime-safety{{ +}}3  credit 3.000
-// CREDITS-NEXT:     discharged:lifetimebound{{ +}}1  credit 1.000
+// CREDITS-NEXT:     discharged:lifetime-safety{{ +}}4  credit 4.000
 // CREDITS-NEXT:     discharged:static-storage{{ +}}2  credit 2.000
 // CREDITS-NEXT:     not-counted{{ +}}5  credit 5.000
 // CREDITS-NEXT:     unsafe{{ +}}2
 
-// `twice` exports its two accesses to its calls: that in `local` proves the
-// view of a live local array, that in `use` does not prove a view of what a
-// parameter points to. `get` is not const (it may change the view first), so
-// its dereference is charged once, in its body.
+// What `operator[]` dereferences through the view's pointer is exported for
+// the object as an opaque export: each of the two calls in `twice` is
+// charged, whatever the view views. `get` is not const (it may change the
+// view first), so its dereference is charged once, in its body.
 // USER:      by category (penalty, and obligations by outcome):
 // USER:        lifetime{{ +}}3.000  (3 unsafe)
-// USER-NEXT:     discharged:lifetime-safety{{ +}}2  credit 2.000
-// USER-NEXT:     not-counted{{ +}}2  credit 2.000
 // USER-NEXT:     unsafe{{ +}}3
 
 // The loop in `sum` is exported to its two calls, which pass a live local
-// array and static storage; that in `local` is proven. In `ended`, a call
-// given an element may end the array (the loop is charged), and is an
-// unresolved call charged a Lifetime and an Escape obligation. The loop over
-// the array in `owner` is not charged.
+// array and static storage; those in `local` and `ended` are credited, as is
+// the argument of the unresolved call in `ended` (also charged an Escape
+// obligation). The loop over the array in `owner` is not charged.
 // RANGE:      by category (penalty, and obligations by outcome):
-// RANGE:        lifetime{{ +}}2.000  (2 unsafe)
-// RANGE-NEXT:     discharged:lifetime-safety{{ +}}2  credit 2.000
+// RANGE:        lifetime{{ +}}0.000  (0 unsafe)
+// RANGE-NEXT:     discharged:lifetime-safety{{ +}}4  credit 4.000
 // RANGE-NEXT:     discharged:static-storage{{ +}}1  credit 1.000
 // RANGE-NEXT:     not-counted{{ +}}1  credit 1.000
-// RANGE-NEXT:     unsafe{{ +}}2
 
 //--- sys/span.h
 namespace std {
@@ -178,8 +175,8 @@ static int G[4];
 // Exported to the calls, which decide them by what they pass.
 int at(std::span<int> s, unsigned long i) { return s[i]; }
 int first(std::string_view v) { return v[0]; }
-// Proven where they are: the span views a live local array; the view borrows
-// from the string through its `lifetimebound` conversion, trusted.
+// Credited where they are: the span views a live local array; the view
+// borrows from the string through its `lifetimebound` conversion.
 int local() {
   int a[4] = {};
   std::span<int> s = a;

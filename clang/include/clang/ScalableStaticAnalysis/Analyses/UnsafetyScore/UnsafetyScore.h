@@ -51,8 +51,8 @@
 //    charged where the call names the object, as the dereference in
 //    `p->f()`. A const member function of a view (a class annotated
 //    `[[gsl::Pointer]]`) exports for the object the Lifetime obligations of
-//    dereferencing the pointer fields of the view: they are about what the
-//    view views, which the call decides as it would for a pointer.
+//    dereferencing the pointer fields of the view, as Opaque exports: they
+//    are about what the view views, which each call pays.
 //
 // Views: accessing an element through a view of the library (`s[i]` and
 // `s.front()` of a `std::span`, the same of a `std::string_view`, `*it` of an
@@ -446,21 +446,14 @@
 // Lifetimebound: the score is an estimate, and `lifetimebound` is credited
 // as the lifetime safety analysis uses it. The analysis propagates the
 // borrows of the arguments of a call for `lifetimebound` parameters (or of
-// its object, for a method so declared) into its result; taking the result
-// to borrow only from them (what it may borrow from the other arguments is
-// ignored), a value a call returns is as exact as those arguments, and the
-// call is trusted not to end the object it is given for such a parameter
-// (its result would dangle at once), though it may invalidate what the
-// object owns: every other borrow of the object made before the call (what
-// an earlier call returned, `int *a = grow(v); grow(v); *a`) stops being
-// proven there. So:
-//  - a dereference of the result (`*pickp(&x)`, `*v.data()`), or of a local
-//    copy of it, is proven when the arguments are borrows of local storage
-//    the analysis proves alive there (it warns otherwise), relying on the
-//    callee's annotations (Mechanism::LifetimeBound, naming the callee in
-//    Obligation::Trusts, located by TrustedDeclarations); one relying on
-//    several callees is not, nor is an argument of a call relying on any
-//    (nothing records the trust there);
+// its object, for a method so declared) into its result, so what the call
+// returns holds their loans, and is credited as they would be (see
+// UnsafetyScoreLifetime.h). So:
+//  - a dereference of the result itself (`*pickp(&x)`, `*v.data()`) is
+//    credited relying on the callee's annotations (Mechanism::LifetimeBound,
+//    naming the callee in Obligation::Trusts, located by
+//    TrustedDeclarations); one of a variable holding the result is plain
+//    LifetimeSafety, relying on nothing the score records;
 //  - a call returning such an argument that is exactly a parameter of the
 //    caller (`as<Foo>(a)->x`, `as` annotated) is an Argument export of that
 //    parameter relying on them (an exported obligation with Trusts), so that
@@ -480,21 +473,15 @@
 // not model: a global, what a parameter points to, the result of an
 // unannotated call; nor a function returning the annotated parameter on
 // some paths and a global, a `new` allocation or an unannotated field on
-// others, which no warning reports). A proof whose call is given an
-// argument whose use the analysis reports is not credited. Those of a callee
-// the link unit does not define, or of system code, are trusted unchecked, as
-// annotations outside the link unit. An untrusted proof is unsafe; an untrusted
-// Argument export is Opaque. Reports list every annotated declaration with what
-// it discharges.
+// others, which no warning reports). Those of a callee the link unit does
+// not define, or of system code, are trusted unchecked, as annotations
+// outside the link unit. An untrusted dereference is unsafe; an untrusted
+// Argument export is Opaque. Reports list every annotated declaration with
+// what it discharges.
 //
-// Fields of by-value aggregates: a pointer field of a parameter of
-// aggregate class type passed by value that the function never changes
-// (`*b.p` for `Box b`) is the parameter's (ParameterOrigin::Exact): an
-// Argument export, which a call decides for its argument when every pointer
-// the argument's fields are initialized with (a braced list, `Box{&x}`, or a
-// local variable initialized by one and only copied, `Box b{&x}; f(b);`) is
-// proven alive, null or static storage (CallArgument::Lifetime), as the
-// pointer passed itself would be (`f(&x)`).
+// Fields of by-value parameters: a pointer field of a parameter passed by
+// value (`*b.p` for `Box b`) is what the caller passed, but what a call
+// knows about a struct is not looked into: it is an Opaque export.
 //
 //===----------------------------------------------------------------------===//
 
@@ -600,9 +587,10 @@ enum class Mechanism : uint8_t {
   Trapv,
   /// The hardened standard library checks the precondition.
   Hardening,
-  /// The lifetime safety analysis (-Wlifetime-safety), which would warn about
-  /// a violation, shows that the pointer only holds addresses of local
-  /// storage that has not ended.
+  /// The lifetime safety analysis (-Wlifetime-safety) runs on the function,
+  /// reports nothing in it, and the pointer only holds loans of local (or
+  /// static) storage, whose end it would warn about (see
+  /// UnsafetyScoreLifetime.h).
   LifetimeSafety,
   /// WebKit's rules for raw pointers and references to ref-counted objects,
   /// which the WebKit "Uncounted" static analyzer checkers enforce, keep the
@@ -650,13 +638,11 @@ enum class Mechanism : uint8_t {
   /// the summary locates (UnsafetyScoreEntitySummary::TrustedDeclarations),
   /// so that reports list what each is credited.
   UncheckedAnnotation,
-  /// As LifetimeSafety, the analysis relying on the `lifetimebound`
-  /// annotations of one callee (Obligation::Trusts): the pointer holds what
-  /// a call of it returns, which only borrows from its arguments for
-  /// `lifetimebound` parameters (or its object, for a method declared
-  /// `lifetimebound`), so it is alive while they are; or what the analysis
-  /// proved alive was given to such a parameter, which the call is then
-  /// trusted not to end. Only decides Lifetime obligations of dereferences.
+  /// As LifetimeSafety, for the dereference of what a call of one callee
+  /// (Obligation::Trusts) returns, which the analysis takes to borrow only
+  /// from its arguments for `lifetimebound` parameters (or its object, for a
+  /// method declared `lifetimebound`). Only decides Lifetime obligations of
+  /// dereferences.
   /// The whole-program step decides whether the annotations are trusted: if
   /// the link unit defines the callee, only if a warning checks them there
   /// (FunctionDefinition::Annotations, AnnotationKind::LifetimeBound);
@@ -692,9 +678,8 @@ enum class ExportKind : uint8_t {
   /// through it, converted from an integer, a union passed by value, say),
   /// or from several parameters or the captures of the lambda
   /// (Obligation::Params), or, for a Lifetime obligation, the function is a
-  /// coroutine or may end the object before the dereference (other than
-  /// by the call of an unknown callee the obligation is about, whose own
-  /// business that is); an Escape
+  /// coroutine, or it is about a pointer field of a by-value parameter or
+  /// of the object a view's accessor is called on; an Escape
   /// obligation of a level below the outer one of what escapes is always
   /// one. A call is charged it unless it forwards (one of) what it depends
   /// on.
@@ -895,10 +880,10 @@ struct CallArgument {
   /// object a constructor constructs), which is only recorded when it
   /// forwards the caller's own or is storage of the caller's own.
   unsigned Param;
-  /// What decides the Lifetime obligations: LifetimeSafety when every value
-  /// the argument may have is the address of an object of the caller's own
-  /// automatic storage that has not ended; StaticStorage when it only points
-  /// to objects of static storage duration.
+  /// What decides the Lifetime obligations: LifetimeSafety when the
+  /// argument only holds loans of local storage of a caller the analysis
+  /// runs on silently (see UnsafetyScoreLifetime.h); StaticStorage when it
+  /// only points to objects of static storage duration.
   Mechanism Lifetime = Mechanism::None;
   /// What conditional mechanisms would decide about the Lifetime
   /// obligations, as Obligation::Conditional. Only consulted when

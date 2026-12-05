@@ -388,12 +388,6 @@ private:
     if (isa<CXXNullPtrLiteralExpr, GNUNullExpr, IntegerLiteral,
             CXXDefaultArgExpr, StringLiteral>(E))
       return ParameterOrigin::independent();
-    if (const auto *ME = dyn_cast<MemberExpr>(E)) {
-      if (std::optional<ParameterOrigin> O = traceParameterField(ME))
-        return *O;
-      if (readsViewField(ME))
-        return traceThis();
-    }
     if (isa<CallExpr>(E))
       if (std::optional<ParameterOrigin> O = traceLifetimeBound(E))
         return *O;
@@ -421,53 +415,6 @@ private:
         Arg->getType()->isPointerType())
       return Arg;
     return nullptr;
-  }
-
-  /// \returns whether \p ME reads a pointer (or view) field that the class
-  /// of the function declares, of `this`, in a const member function of a
-  /// view: what the view holds where it is called (see isViewType), which the
-  /// function does not change.
-  bool readsViewField(const MemberExpr *ME) const {
-    const auto *MD = dyn_cast_or_null<CXXMethodDecl>(FD);
-    const auto *Field = dyn_cast<FieldDecl>(ME->getMemberDecl());
-    if (!HasThis || !MD->isConst() || !Field || Field->isMutable() ||
-        Field->getParent()->getCanonicalDecl() !=
-            MD->getParent()->getCanonicalDecl() ||
-        !isViewType(MD->getFunctionObjectParameterType()) ||
-        !(Field->getType()->isObjectPointerType() ||
-          isViewType(Field->getType())))
-      return false;
-    // `this->p`, or `(*this).p`.
-    const Expr *Base = ME->getBase()->IgnoreParenImpCasts();
-    if (const auto *UO = dyn_cast<UnaryOperator>(Base);
-        !ME->isArrow() && UO && UO->getOpcode() == UO_Deref)
-      Base = UO->getSubExpr()->IgnoreParenImpCasts();
-    else if (!ME->isArrow())
-      return false;
-    return isa<CXXThisExpr>(Base);
-  }
-
-  /// \returns the origin of the field \p ME reads of a parameter of class
-  /// type passed by value (through the fields of what it holds by value),
-  /// if it reads one: the parameter's, while it is Exact (nothing changes
-  /// it).
-  std::optional<ParameterOrigin>
-  traceParameterField(const MemberExpr *ME) const {
-    const Expr *Base = ME;
-    while (const auto *Member = dyn_cast<MemberExpr>(Base)) {
-      if (Member->isArrow() || !isa<FieldDecl>(Member->getMemberDecl()))
-        return std::nullopt;
-      Base = Member->getBase()->IgnoreParens();
-    }
-    const auto *DRE = dyn_cast<DeclRefExpr>(Base);
-    const auto *P = DRE ? dyn_cast<ParmVarDecl>(DRE->getDecl()) : nullptr;
-    if (!P || !isOwn(P) || !P->getType()->isRecordType() ||
-        (IsLambda && DRE->refersToEnclosingVariableOrCapture()))
-      return std::nullopt;
-    ParameterOrigin O = traceVar(DRE);
-    if (O.K != ParameterOrigin::Exact || O.Via)
-      return std::nullopt;
-    return O;
   }
 
   /// \returns the origin of the result of the call \p E (a pointer, or a

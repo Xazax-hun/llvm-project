@@ -1,7 +1,8 @@
 // Where -Wlifetime-safety warns about uses after scope, the analysis vouches
-// for the dereferences of local pointers that only hold addresses of local
-// storage that has not ended: their Lifetime obligation is discharged by the
-// lifetime-safety mechanism. Without the warning nothing is discharged.
+// for the dereferences of pointers that only hold loans of local storage, in
+// functions where it reports nothing: their Lifetime obligation is
+// discharged by the lifetime-safety mechanism. Without the warning nothing
+// is discharged.
 
 // RUN: rm -rf %t
 // RUN: mkdir -p %t
@@ -23,24 +24,36 @@
 // COUNT: 2
 
 int *unknown();
+extern int *gp;
 
-int f(int n, bool c) {
+int live(int n, bool c) {
   int s = 0;
   for (int i = 0; i < n; ++i) {
     int x = i;
     int *p = c ? &x : &s;
     s += *p;
   }
-  int *q = c ? &s : unknown();
-  s += *q;
+  return s;
+}
+
+// The analysis' warning withdraws every credit of the function.
+int dangling() {
+  int s = 0;
+  int *p = &s;
   int *r;
   {
     int y = 1;
     r = &y; // expected-warning{{local variable 'y' does not live long enough}}
   } // expected-note{{destroyed here}}
-  return s + *r; // expected-note{{later used here}}
+  return *p + *r; // expected-note{{later used here}}
 }
 
+// What a call returns, a global holds or `new` allocates is not local.
+int notLocal() {
+  int *q = unknown();
+  int *h = new int(1);
+  return *q + *gp + *h;
+}
 
 void mayThrow();
 
@@ -58,30 +71,20 @@ int caught() {
   return *p;
 }
 
-struct T { ~T(); int m; };
-void end(T &t);
-
-// `end` may end `t`.
-int ended() { T t; T *p = &t; end(t); return p->m; }
-
-// Moving a pointer leaves its object, unless it moves within an array.
-int moved() { int x = 0; int *p = &x; p++; return *p; }
 int inArray() { int a[2] = {}; int *p = a; p++; return *p; }
 
 // The obligations are matched whole: a discharged one has a "by" key before
 // its "category"; one that is not has none.
 
-// `p` in `f` only ever holds the address of `x` or `s`, both alive where it
-// is dereferenced.
-// WARNED-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"line": 32{{$}}
-// PLAIN-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"line": 32{{$}}
-// WARNED-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 56,{{[[:space:]]+}}"line": 69{{$}}
-// PLAIN-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 56,{{[[:space:]]+}}"line": 69{{$}}
+// `p` in `live` only ever holds the address of `x` or `s`.
+// WARNED-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"line": 34{{$}}
+// PLAIN-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"line": 34{{$}}
+// WARNED-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 56,{{[[:space:]]+}}"line": 74{{$}}
+// PLAIN-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 56,{{[[:space:]]+}}"line": 74{{$}}
 
-// `q` may hold what `unknown` returns, which the analysis does not track.
-// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 8,{{[[:space:]]+}}"line": 35{{$}}
-// `r` dangles, as the analysis warns.
-// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 14,{{[[:space:]]+}}"line": 41{{$}}
-// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"line": 58{{$}}
-// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 47,{{[[:space:]]+}}"line": 65{{$}}
-// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 51,{{[[:space:]]+}}"line": 68{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"line": 48{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 15,{{[[:space:]]+}}"line": 48{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"line": 55{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 15,{{[[:space:]]+}}"line": 55{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 21,{{[[:space:]]+}}"line": 55{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+("category": "lifetime"|"categories": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"column": 10,{{[[:space:]]+}}"line": 71{{$}}

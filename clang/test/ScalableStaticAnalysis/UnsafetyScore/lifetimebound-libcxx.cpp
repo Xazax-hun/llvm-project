@@ -1,8 +1,9 @@
 // The `lifetimebound` annotations of libc++ (`_LIBCPP_LIFETIMEBOUND`) are
 // system code: trusted unchecked, and listed. `v.data()` and `s.c_str()`
 // borrow from the local container, so dereferencing what they return is
-// proven while it is alive; `push_back` may invalidate it. `v[0]` returns a
-// reference, whose read is no dereference.
+// credited; through a variable holding it, without relying on the callee.
+// The analysis reports the use after `push_back` invalidates it. `v[0]`
+// returns a reference, whose read is no dereference.
 
 // REQUIRES: system-darwin
 
@@ -18,10 +19,11 @@
 // RUN: FileCheck %s --input-file=%t/report.txt
 
 // CHECK:      lifetime                                        1.000  (1 unsafe)
-// CHECK-NEXT:   discharged:lifetimebound{{ +}}4  credit 4.000
+// CHECK-NEXT:   discharged:lifetime-safety{{ +}}1  credit 1.000
+// CHECK-NEXT:   discharged:lifetimebound{{ +}}3  credit 3.000
 // CHECK-NEXT:   unsafe{{ +}}1
 // CHECK:      Trusted annotations
-// CHECK-NEXT:   lifetimebound std::vector::data at {{.*}}: unchecked (outside the link unit), 2.000 points (2 obligations)
+// CHECK-NEXT:   lifetimebound std::vector::data at {{.*}}: unchecked (outside the link unit), 1.000 points (1 obligation)
 // CHECK-NEXT:   lifetimebound std::basic_string::c_str at {{.*}}: unchecked (outside the link unit), 2.000 points (2 obligations)
 
 #include <string>
