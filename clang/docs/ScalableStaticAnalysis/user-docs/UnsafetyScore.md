@@ -190,8 +190,8 @@ The caps affect only attribution, never the score.
 ### Baselines
 
 Keep the JSON report of the main branch as a baseline. The delta compares
-weights, configuration sections, system root identities (SDK name and
-version, not path), and the analysis version. A baseline from another
+weights, configuration sections, system roots (kind and path), and the
+analysis version. A baseline from another
 analysis version or another environment attributes the unexplained part to
 "analysis" or "environment" instead of "code". When the configuration
 changed, pass the old configuration with `--baseline-config` to get an exact

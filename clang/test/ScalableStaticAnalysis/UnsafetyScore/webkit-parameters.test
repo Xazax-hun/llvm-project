@@ -1,0 +1,105 @@
+// WebKit's checkers accept a raw pointer parameter because they check the
+// arguments of its callers. The Lifetime obligation of dereferencing it is
+// therefore exported, not decided in the body: each caller pays for, or
+// discharges, what it passes, whether the checkers are in force or not.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -I %t/src \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   %t/src/callee.cpp --ssaf-compilation-unit-id=callee \
+// RUN:   --ssaf-tu-summary-file=%t/callee.summary.json
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -I %t/src \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   %t/src/checked.cpp --ssaf-compilation-unit-id=checked \
+// RUN:   --ssaf-tu-summary-file=%t/checked.summary.json
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -I %t/src \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   %t/src/unchecked.cpp --ssaf-compilation-unit-id=unchecked \
+// RUN:   --ssaf-tu-summary-file=%t/unchecked.summary.json
+// RUN: clang-ssaf-linker %t/callee.summary.json %t/checked.summary.json \
+// RUN:   %t/unchecked.summary.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-format --encoding --pretty %t/callee.summary.json \
+// RUN:   -o %t/callee.pretty.json
+// RUN: FileCheck %s --check-prefix=CALLEE --input-file=%t/callee.pretty.json
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/webkit.yaml \
+// RUN:   --text -o %t/webkit.txt
+// RUN: FileCheck %s --check-prefix=WEBKIT --input-file=%t/webkit.txt
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/plain.yaml \
+// RUN:   --text -o %t/plain.txt
+// RUN: FileCheck %s --check-prefix=PLAIN --input-file=%t/plain.txt
+
+// The dereference of the parameter is exported (as an argument export, the
+// default), whatever the checkers do.
+// CALLEE: "by": "exported",{{[[:space:]]+}}"category": "lifetime",{{[[:space:]]+}}"column": 29,{{[[:space:]]+}}"line": 2,{{[[:space:]]+}}"param": 0{{$}}
+
+// With the checkers in force but in unchecked.cpp, the argument of the call
+// they check is discharged by them, the one in the file they do not check is
+// charged at its call, and the argument of static storage is discharged
+// either way. What callers outside the link unit pass is not counted (the
+// exported API is closed). Only the Null obligation stays in the body of read.
+// WEBKIT:      lifetime                                        1.000  (1 unsafe)
+// WEBKIT-NEXT:   discharged:static-storage               1  credit 1.000
+// WEBKIT-NEXT:   discharged:webkit-ref-counted           1  credit 1.000
+// WEBKIT-NEXT:   not-counted                             1  credit 1.000
+// WEBKIT-NEXT:   unsafe                                  1
+// WEBKIT:      by origin:
+// WEBKIT-NEXT:   body                                            1.000  (1 obligations)
+// WEBKIT-NEXT:   call                                            1.000  (1 obligations)
+// WEBKIT:      Top functions
+// WEBKIT-NEXT:   read [(unassigned)]                             1.000  (1 unsafe)
+// WEBKIT-NEXT:   viaUnchecked [(unassigned)]                     1.000  (1 unsafe)
+// WEBKIT-EMPTY:
+
+// Without them, both raw arguments are charged at their calls.
+// PLAIN:      lifetime                                        2.000  (2 unsafe)
+// PLAIN-NEXT:   discharged:static-storage               1  credit 1.000
+// PLAIN-NEXT:   not-counted                             1  credit 1.000
+// PLAIN-NEXT:   unsafe                                  2
+// PLAIN:      by origin:
+// PLAIN-NEXT:   body                                            1.000  (1 obligations)
+// PLAIN-NEXT:   call                                            2.000  (2 obligations)
+// PLAIN:      Top functions
+// PLAIN-NEXT:   read [(unassigned)]                             1.000  (1 unsafe)
+// PLAIN-NEXT:   viaChecked [(unassigned)]                       1.000  (1 unsafe)
+// PLAIN-NEXT:   viaUnchecked [(unassigned)]                     1.000  (1 unsafe)
+// PLAIN-EMPTY:
+
+//--- src/Node.h
+struct Node {
+  void ref() const;
+  void deref() const;
+  int x;
+};
+Node *getNode();
+int read(Node *n);
+
+//--- src/callee.cpp
+#include "Node.h"
+int read(Node *n) { return n->x; }
+
+//--- src/checked.cpp
+#include "Node.h"
+int viaChecked() { return read(getNode()); }
+Node global;
+int viaStatic() { return read(&global); }
+
+//--- src/unchecked.cpp
+#include "Node.h"
+int viaUnchecked() { return read(getNode()); }
+
+//--- src/Expectations
+unchecked.cpp
+
+//--- webkit.yaml
+version: 1
+root: src
+conditional:
+  - family: webkit-ref-counted
+    expectations:
+      - { file: Expectations, prefix: "" }
+
+//--- plain.yaml
+version: 1
+root: src

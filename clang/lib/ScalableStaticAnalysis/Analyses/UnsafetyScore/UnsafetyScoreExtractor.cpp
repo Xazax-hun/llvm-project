@@ -1494,19 +1494,19 @@ public:
       }
     }
 
-    // What WebKit's checkers would decide matters only for what nothing
-    // else decides.
-    for (auto [Site, Pointer, Index] : LifetimeObligations)
-      if (Out.Obligations[Index].By == Mechanism::None)
-        SaferCpp.decide(*FD, {Site, Pointer, CallOn.lookup(Site)},
-                        Out.Obligations[Index]);
-
     // What proves an obligation is preferred to trusting an annotation.
     for (size_t I = FirstObligation; I < Out.Obligations.size(); ++I)
       if (!trustsAnnotation(Out.Obligations[I].By))
         Out.Obligations[I].Trusts.reset();
 
     exportObligations(*FD, Origins, FirstObligation);
+    // What WebKit's checkers would decide matters only for what nothing
+    // else decides, and is not the callers' (exported): the checkers accept
+    // a parameter because they check its callers' arguments.
+    for (auto [Site, Pointer, Index] : LifetimeObligations)
+      if (Out.Obligations[Index].By == Mechanism::None)
+        SaferCpp.decide(*FD, {Site, Pointer, CallOn.lookup(Site)},
+                        Out.Obligations[Index]);
     finishCalls(FD, &Proven, Origins);
     addAnnotations(*FD);
   }
@@ -5485,6 +5485,16 @@ private:
       Derived = getDefaultSystemRoots(
           PP->getHeaderSearchInfo().getHeaderSearchOpts(), SM.getFileManager());
     SystemRoots Roots(SM, std::move(Derived), getOptions().UnsafetySystemRoots);
+    // A main file under a root (e.g. `-isysroot` naming the project) is not
+    // scored at all: tell rather than silently score 0.
+    if (SourceLocation Main = SM.getLocForStartOfFile(SM.getMainFileID());
+        Roots.isSystem(Main)) {
+      DiagnosticsEngine &Diags = Ctx.getDiagnostics();
+      Diags.Report(Main, Diags.getCustomDiagID(
+                             DiagnosticsEngine::Warning,
+                             "the main file is under a system root of the "
+                             "unsafety score; its code is not scored"));
+    }
     TrapOracle Traps(Ctx, SummaryBuilder.getCodeGenOptions());
     // Without code generation options, clang's default.
     const CodeGenOptions *CodeGenOpts = SummaryBuilder.getCodeGenOptions();
