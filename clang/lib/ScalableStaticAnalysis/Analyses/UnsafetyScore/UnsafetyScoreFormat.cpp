@@ -26,8 +26,9 @@
 //                        {"param": 3, "forwards": "this"}],
 //               "this": {"lifetime": "static-storage"}},
 //              {"kind": "virtual", "callee": <entity id>, "line": 9,
-//               "column": 5, "if_unresolved": [{"line": 9, "column": 3,
-//                                               "count": 2}]}],
+//               "column": 5, "args": [{"unknown": "pointer",
+//                                      "noescape": <entity id>}],
+//               "this": {"unknown": "reference"}}],
 //    "address_taken": [<entity id>],
 //    "owner_invariant": {"line": 1, "column": 21},
 //    "trusted_declarations": [{"decl": <entity id>, "name": "ext", "line": 2,
@@ -69,12 +70,9 @@
 // An entry of "obligations" is a run of obligations: those of each of its
 // categories at its location whose ordinals are "ordinal" (omitted when
 // zero) up to "ordinal" + "count" - 1 ("count" omitted when 1, and the
-// ordinals less than UnresolvedOrdinalBase, which bounds the count), and
-// that are otherwise the same. Its categories are "category", or
-// "categories" (at least two, in the order of ObligationCategory), or, if it
-// has neither, lifetime, bounds and escape: those of each level of
-// indirection of an argument of a callee that is not known, the levels of
-// indirection of one argument being consecutive ordinals at one location.
+// ordinals less than 2^30, which bounds the count), and that are otherwise
+// the same. Its categories are "category", or "categories" (at least two,
+// in the order of ObligationCategory).
 // The writer joins what it can (in any order of the obligations), and the
 // reader expands the runs into obligations sorted by key, so a summary does
 // not depend on the order in which its obligations were found. Runs may
@@ -88,18 +86,16 @@
 // and the parameter it depends on, if any, as "param", or else, for an
 // opaque export, the parameters it depends on as "params" (sorted). A Null or
 // Lifetime obligation decided by "owner-invariant" names the owner class it
-// trusts as "trusts" (Obligation::Trusts), and a Null or Escape obligation
-// decided by "unchecked-annotation" the declaration it trusts; nothing else
-// has it.
+// trusts as "trusts" (Obligation::Trusts), and a Null obligation decided by
+// "unchecked-annotation" the declaration it trusts; nothing else has it.
 //
 // Everything is located by "file", the index of a file in "files" (omitted
 // when 0), "line" and "column". A call is located as an obligation is. (An
 // array, "at": [file, line, column], was measured to be larger as the
 // summaries are pretty-printed, one element per line.) Its "kind" is
-// omitted when "direct". Its "if_unresolved"
-// lists, as "obligations" does, those charged if the link unit defines no
-// function it may reach (CallSite::IfUnresolved), their ordinals written
-// relative to UnresolvedOrdinalBase; never in an indirect call.
+// omitted when "direct". Its "nonnull_result" names the declaration of a
+// callee the translation unit does not define trusted for its non-null
+// result (CallSite::NonNullResult).
 //
 // What conditional mechanisms would decide, if they are in force, is listed
 // (when "by" is omitted and there is any) as
@@ -134,21 +130,24 @@
 // the first by path, line, column and expansion.
 //
 // "calls" and "address_taken" are omitted when empty; so are, in a call,
-// "callee" for an indirect call (which has no "args" or "this" either),
-// and "args", and in an argument every key that has its default
-// value. A call only records the arguments it knows something about, so an
-// argument has at least one of "lifetime", "if", "escape", "into" and
-// "forwards". The arguments of a call are sorted by parameter: "args" has those
-// of explicit parameters, each with its "param" unless it is its position
-// in "args" (and the reader rejects a "param" that is), and "this" that of
-// the implicit object, without "param". "owner_invariant", omitted for a
-// contributor that is not an owner class (UnsafetyScoreEntitySummary::
-// OwnerInvariant), is where the class is defined. "trusted_declarations"
-// (TrustedDeclarations, omitted when empty, in any order, sorted when read)
-// lists each declaration obligations trust unchecked as "decl", with its
-// "name", "internal" and "holder" (omitted when false) and where the
-// contributor sees it, located as an obligation is. Entity ids are written as
-// the JSON format writes them, so the linker can rewrite them.
+// "callee" for an indirect call, and "args", and in an argument every key
+// that has its default value. A call only records the arguments it knows
+// something about, so an argument has at least one of "lifetime", "if",
+// "escape", "into", "forwards" (with "opaque": true if it is only computed
+// from the parameter) and "unknown" (CallArgument::IfUnknown, what
+// it passes a callee that may not be known: "pointer" or "reference"; with
+// it, "noescape" names the declaration whose `noescape` is
+// trusted, CallArgument::NoEscape). The arguments of a call are sorted by
+// parameter: "args" has those of explicit parameters, each with its "param"
+// unless it is its position in "args" (and the reader rejects a "param" that
+// is), and "this" that of the implicit object, without "param".
+// "owner_invariant", omitted for a contributor that is not an owner class
+// (UnsafetyScoreEntitySummary:: OwnerInvariant), is where the class is defined.
+// "trusted_declarations" (TrustedDeclarations, omitted when empty, in any
+// order, sorted when read) lists each declaration obligations trust unchecked
+// as "decl", with its "name", "internal" and "holder" (omitted when false) and
+// where the contributor sees it, located as an obligation is. Entity ids are
+// written as the JSON format writes them, so the linker can rewrite them.
 //
 //===----------------------------------------------------------------------===//
 
@@ -276,11 +275,9 @@ static llvm::Error readRoots(const llvm::json::Value &V,
   return llvm::Error::success();
 }
 
-/// The categories of a run of obligations that names none: those of each
-/// level of indirection of an argument of a callee that is not known.
-static constexpr ObligationCategory DefaultRunCategories[] = {
-    ObligationCategory::Lifetime, ObligationCategory::Bounds,
-    ObligationCategory::Escape};
+/// The ordinals of a run are less than this, which bounds how many
+/// obligations a run stands for.
+static constexpr unsigned MaxRunOrdinal = 1u << 30;
 
 static bool sameLocation(const Obligation &A, const Obligation &B) {
   return std::tie(A.File, A.Line, A.Column, A.Expansion) ==
@@ -298,16 +295,15 @@ static bool sameButKey(const Obligation &A, const Obligation &B) {
 
 /// Writes the run of obligations of \p Categories that are \p First but for
 /// their category and ordinal, \p Count of each from the ordinal of
-/// \p First, written relative to \p Base.
+/// \p First.
 static Object serializeRun(const Obligation &First,
                            llvm::ArrayRef<ObligationCategory> Categories,
-                           unsigned Count, unsigned Base,
+                           unsigned Count,
                            JSONFormat::EntityIdToJSONFn ToJSON) {
-  assert(First.Ordinal >= Base && "an ordinal below the base");
   Object Obj;
   if (Categories.size() == 1) {
     Obj["category"] = toString(Categories.front());
-  } else if (!llvm::equal(Categories, DefaultRunCategories)) {
+  } else {
     Array Names;
     for (ObligationCategory C : Categories)
       Names.push_back(toString(C));
@@ -316,8 +312,8 @@ static Object serializeRun(const Obligation &First,
   serializeFile(Obj, First.File);
   Obj["line"] = First.Line;
   Obj["column"] = First.Column;
-  if (First.Ordinal != Base)
-    Obj["ordinal"] = First.Ordinal - Base;
+  if (First.Ordinal)
+    Obj["ordinal"] = First.Ordinal;
   if (Count != 1)
     Obj["count"] = Count;
   if (First.By != Mechanism::None)
@@ -335,14 +331,12 @@ static Object serializeRun(const Obligation &First,
   return Obj;
 }
 
-/// Writes \p Obligations, whose ordinals are from \p Base on, as runs: the
-/// obligations of one category at one location with consecutive ordinals and
-/// the same verdict are one run, and the runs of several categories at one
-/// location with the same ordinals and verdict are one, as those of the
-/// levels of indirection of an argument are. Sorted by location, ordinal
-/// and categories; the order of \p Obligations does not matter.
+/// Writes \p Obligations as runs: the obligations of one category at one
+/// location with consecutive ordinals and the same verdict are one run, and
+/// the runs of several categories at one location with the same ordinals
+/// and verdict are one. Sorted by location, ordinal and categories; the
+/// order of \p Obligations does not matter.
 static Array serializeObligations(const std::vector<Obligation> &Obligations,
-                                  unsigned Base,
                                   JSONFormat::EntityIdToJSONFn ToJSON) {
   std::vector<const Obligation *> Sorted;
   for (const Obligation &O : Obligations)
@@ -403,13 +397,13 @@ static Array serializeObligations(const std::vector<Obligation> &Obligations,
   });
   Array Result;
   for (const Run &R : Runs)
-    Result.push_back(
-        serializeRun(*R.First, R.Categories, R.Count, Base, ToJSON));
+    Result.push_back(serializeRun(*R.First, R.Categories, R.Count, ToJSON));
   return Result;
 }
 
 /// Writes what a call knows about its argument \p A but its parameter.
-static Object serializeArgument(const CallArgument &A) {
+static Object serializeArgument(const CallArgument &A,
+                                JSONFormat::EntityIdToJSONFn ToJSON) {
   Object Arg;
   if (A.Lifetime != Mechanism::None)
     Arg["lifetime"] = toString(A.Lifetime);
@@ -420,6 +414,12 @@ static Object serializeArgument(const CallArgument &A) {
     Arg["into"] = toString(A.Into);
   if (A.Forwards)
     Arg["forwards"] = serializeParam(*A.Forwards);
+  if (A.ForwardsOpaque)
+    Arg["opaque"] = true;
+  if (A.IfUnknown)
+    Arg["unknown"] = toString(*A.IfUnknown);
+  if (A.NoEscape)
+    Arg["noescape"] = ToJSON(*A.NoEscape);
   return Arg;
 }
 
@@ -431,9 +431,9 @@ static Object serialize(const EntitySummary &S,
   Array Files;
   for (EntityId F : Summary.Files)
     Files.push_back(ToJSON(F));
-  Object Result{{"files", std::move(Files)},
-                {"obligations", serializeObligations(Summary.Obligations,
-                                                     /*Base=*/0, ToJSON)}};
+  Object Result{
+      {"files", std::move(Files)},
+      {"obligations", serializeObligations(Summary.Obligations, ToJSON)}};
 
   Array Calls;
   for (const CallSite &C : Summary.Calls) {
@@ -448,7 +448,7 @@ static Object serialize(const EntitySummary &S,
     serializeExpansion(Obj, C.Expansion);
     Array Args;
     for (const CallArgument &A : C.Arguments) {
-      Object Arg = serializeArgument(A);
+      Object Arg = serializeArgument(A, ToJSON);
       if (A.Param == ImplicitObjectParam) {
         Obj["this"] = std::move(Arg);
         continue;
@@ -459,9 +459,8 @@ static Object serialize(const EntitySummary &S,
     }
     if (!Args.empty())
       Obj["args"] = std::move(Args);
-    if (!C.IfUnresolved.empty())
-      Obj["if_unresolved"] =
-          serializeObligations(C.IfUnresolved, UnresolvedOrdinalBase, ToJSON);
+    if (C.NonNullResult)
+      Obj["nonnull_result"] = ToJSON(*C.NonNullResult);
     Calls.push_back(std::move(Obj));
   }
   if (!Calls.empty())
@@ -884,13 +883,10 @@ readCategory(const llvm::json::Value &V) {
 }
 
 /// Reads the runs of obligations of the array \p V (see serializeObligations)
-/// into \p Out, their ordinals relative to \p Base, sorted by key. The
-/// ordinals of a run must be less than \p Base + UnresolvedOrdinalBase: those
-/// of the body below the base of those of unresolved calls, which bounds how
-/// many obligations a run stands for too.
+/// into \p Out, sorted by key. The ordinals of a run must be less than
+/// MaxRunOrdinal.
 static llvm::Error readObligations(const llvm::json::Value &V, size_t NumFiles,
                                    JSONFormat::EntityIdFromJSONFn FromJSON,
-                                   unsigned Base,
                                    std::vector<Obligation> &Out) {
   const Array *Runs = V.getAsArray();
   if (!Runs)
@@ -926,8 +922,8 @@ static llvm::Error readObligations(const llvm::json::Value &V, size_t NumFiles,
             *Several, "an array of at least two obligation categories, in "
                       "increasing order, at key 'categories'");
     } else {
-      Categories.append(std::begin(DefaultRunCategories),
-                        std::end(DefaultRunCategories));
+      return makeSawButExpectedError(
+          *Obj, "an object with a key 'category' or 'categories'");
     }
     std::optional<unsigned> Count;
     if (llvm::Error Err = readOptionalUnsigned(*Obj, "count", Count))
@@ -939,15 +935,15 @@ static llvm::Error readObligations(const llvm::json::Value &V, size_t NumFiles,
       llvm::Expected<Obligation> O = readObligation(Obj, C, NumFiles, FromJSON);
       if (!O)
         return O.takeError();
-      if (uint64_t(O->Ordinal) + Count.value_or(1) > UnresolvedOrdinalBase)
+      if (uint64_t(O->Ordinal) + Count.value_or(1) > MaxRunOrdinal)
         return makeSawButExpectedError(
             *Obj,
-            "an ordinal (relative to %u) and a count of obligations whose "
-            "ordinals are less than %u from it",
-            Base, UnresolvedOrdinalBase);
+            "an ordinal and a count of obligations whose ordinals are less "
+            "than %u",
+            MaxRunOrdinal);
       for (unsigned I = 0; I < Count.value_or(1); ++I) {
         Out.push_back(*O);
-        Out.back().Ordinal = Base + O->Ordinal + I;
+        Out.back().Ordinal = O->Ordinal + I;
       }
     }
   }
@@ -962,8 +958,9 @@ static llvm::Error readObligations(const llvm::json::Value &V, size_t NumFiles,
 /// Reads the argument \p V: that at \p Position of "args", whose parameter
 /// is \p Position unless "param" (another explicit parameter) says, or, if
 /// \p Position is ImplicitObjectParam, that at "this", without "param".
-static llvm::Expected<CallArgument> readArgument(const llvm::json::Value &V,
-                                                 unsigned Position) {
+static llvm::Expected<CallArgument>
+readArgument(const llvm::json::Value &V, unsigned Position,
+             JSONFormat::EntityIdFromJSONFn FromJSON) {
   const Object *Obj = V.getAsObject();
   if (!Obj)
     return makeSawButExpectedError(V, "an object");
@@ -992,12 +989,36 @@ static llvm::Expected<CallArgument> readArgument(const llvm::json::Value &V,
     return std::move(Err);
   if (llvm::Error Err = readOptionalParam(*Obj, "forwards", A.Forwards))
     return std::move(Err);
+  if (const llvm::json::Value *Opaque = Obj->get("opaque")) {
+    if (Opaque->getAsBoolean() != true || !A.Forwards)
+      return makeSawButExpectedError(
+          *Opaque, "true at key 'opaque', with a key 'forwards'");
+    A.ForwardsOpaque = true;
+  }
+  if (const llvm::json::Value *Unknown = Obj->get("unknown")) {
+    std::optional<llvm::StringRef> Name = Unknown->getAsString();
+    A.IfUnknown = Name ? unknownArgumentFromString(*Name) : std::nullopt;
+    if (!A.IfUnknown)
+      return makeSawButExpectedError(
+          *Unknown, "'pointer' or 'reference' at key 'unknown'");
+  }
+  if (const llvm::json::Value *NoEscape = Obj->get("noescape")) {
+    const Object *IdObj = NoEscape->getAsObject();
+    if (!IdObj || !A.IfUnknown)
+      return makeSawButExpectedError(
+          *NoEscape, "an entity id at key 'noescape', with a key 'unknown'");
+    llvm::Expected<EntityId> Id = FromJSON(*IdObj);
+    if (!Id)
+      return Id.takeError();
+    A.NoEscape = *Id;
+  }
   // A call records only the arguments it knows something about.
   if (A.Lifetime == Mechanism::None && A.Conditional.empty() &&
-      A.Escape == Mechanism::None && A.Into == Mechanism::None && !A.Forwards)
+      A.Escape == Mechanism::None && A.Into == Mechanism::None && !A.Forwards &&
+      !A.IfUnknown)
     return makeSawButExpectedError(
-        V, "an argument with a key 'lifetime', 'if', 'escape', 'into' or "
-           "'forwards'");
+        V, "an argument with a key 'lifetime', 'if', 'escape', 'into', "
+           "'forwards' or 'unknown'");
   return A;
 }
 
@@ -1055,12 +1076,9 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
     const Array *Args = ArgsValue->getAsArray();
     if (!Args)
       return makeSawButExpectedError(*ArgsValue, "an array at key 'args'");
-    if (Kind == CallKind::Indirect)
-      return makeSawButExpectedError(*ArgsValue,
-                                     "no key 'args' in an indirect call");
     for (const llvm::json::Value &ArgValue : *Args) {
       llvm::Expected<CallArgument> A =
-          readArgument(ArgValue, &ArgValue - Args->data());
+          readArgument(ArgValue, &ArgValue - Args->data(), FromJSON);
       if (!A)
         return A.takeError();
       if (!C.Arguments.empty() && C.Arguments.back().Param >= A->Param)
@@ -1071,24 +1089,24 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
     }
   }
   if (const llvm::json::Value *This = Obj->get("this")) {
-    if (Kind == CallKind::Indirect)
-      return makeSawButExpectedError(*This,
-                                     "no key 'this' in an indirect call");
-    llvm::Expected<CallArgument> A = readArgument(*This, ImplicitObjectParam);
+    llvm::Expected<CallArgument> A =
+        readArgument(*This, ImplicitObjectParam, FromJSON);
     if (!A)
       return A.takeError();
     C.Arguments.push_back(std::move(*A));
   }
-
-  if (const llvm::json::Value *Value = Obj->get("if_unresolved")) {
-    if (Kind == CallKind::Indirect)
+  if (const llvm::json::Value *NonNull = Obj->get("nonnull_result")) {
+    const Object *IdObj = NonNull->getAsObject();
+    if (!IdObj || !C.Callee)
       return makeSawButExpectedError(
-          *Value, "an array at key 'if_unresolved', in a call with a callee");
-    if (llvm::Error Err =
-            readObligations(*Value, Summary.Files.size(), FromJSON,
-                            UnresolvedOrdinalBase, C.IfUnresolved))
-      return std::move(Err);
+          *NonNull,
+          "an entity id at key 'nonnull_result', in a call with a callee");
+    llvm::Expected<EntityId> Id = FromJSON(*IdObj);
+    if (!Id)
+      return Id.takeError();
+    C.NonNullResult = *Id;
   }
+
   return C;
 }
 
@@ -1128,9 +1146,8 @@ deserialize(const Object &Data, EntityIdTable &,
   const llvm::json::Value *Obligations = Data.get("obligations");
   if (!Obligations || !Obligations->getAsArray())
     return makeSawButExpectedError(Data, "an array at key 'obligations'");
-  if (llvm::Error Err =
-          readObligations(*Obligations, Summary->Files.size(), FromJSON,
-                          /*Base=*/0, Summary->Obligations))
+  if (llvm::Error Err = readObligations(*Obligations, Summary->Files.size(),
+                                        FromJSON, Summary->Obligations))
     return std::move(Err);
 
   if (const llvm::json::Value *CallsValue = Data.get("calls")) {
@@ -1392,8 +1409,11 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // name of each slot of ExportCounts to its count, omitted when 0: a number,
 // or a string of decimal digits above 2^53, which JSON numbers do not
 // represent exactly everywhere. A call has what its argument knows as an
-// argument of a summary does, and, for a virtual call charged one method of
-// the family, that method as "override" (one of "entities"). The charges in
+// argument of a summary does (its "escape" may also be
+// "unchecked-annotation", for a callee that is not known, with the
+// declaration trusted as "trusts"), and, for a virtual call charged one
+// method of the family, that method as "override" (one of "entities"). The
+// charges in
 // code have the index of the set of their owners in "owners". "entities"
 // names the entities with a summary
 // that the charges refer to, sorted by id ("file" and "internal" omitted when
@@ -1467,6 +1487,8 @@ static Object serializeResult(const UnsafetyScoreResult &R,
       serializeConditional(Obj, C.Conditional);
       if (C.EscapeBy != Mechanism::None)
         Obj["escape"] = toString(C.EscapeBy);
+      if (C.Trusts)
+        Obj["trusts"] = ToJSON(*C.Trusts);
       if (C.IntoBy != Mechanism::None)
         Obj["into"] = toString(C.IntoBy);
       if (C.Forwards)
@@ -1653,8 +1675,8 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     break;
   }
   case ChargeOrigin::Call: {
-    Allowed.append(
-        {"lifetime", "if", "escape", "into", "forwards", "override", "owners"});
+    Allowed.append({"lifetime", "if", "escape", "trusts", "into", "forwards",
+                    "override", "owners"});
     CallArgument A{0};
     if (llvm::Error Err = readMechanism(
             *Obj, "lifetime",
@@ -1663,14 +1685,32 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     if (llvm::Error Err =
             readConditional(*Obj, A.Lifetime != Mechanism::None, "lifetime", A))
       return std::move(Err);
-    if (llvm::Error Err =
-            readMechanism(*Obj, "escape", {Mechanism::StaticStorage}, A.Escape))
+    if (llvm::Error Err = readMechanism(
+            *Obj, "escape",
+            {Mechanism::StaticStorage, Mechanism::UncheckedAnnotation},
+            A.Escape))
       return std::move(Err);
     if (llvm::Error Err =
             readMechanism(*Obj, "into", {Mechanism::OwnStorage}, A.Into))
       return std::move(Err);
     if (llvm::Error Err = readOptionalUnsigned(*Obj, "forwards", A.Forwards))
       return std::move(Err);
+    // What a `noescape` trusted unchecked decides names the declaration.
+    if (const llvm::json::Value *Trusts = Obj->get("trusts")) {
+      const Object *IdObj = Trusts->getAsObject();
+      if (!IdObj || A.Escape != Mechanism::UncheckedAnnotation)
+        return makeSawButExpectedError(
+            *Trusts, "an entity id at key 'trusts', with 'escape' being '%s'",
+            toString(Mechanism::UncheckedAnnotation).str().c_str());
+      llvm::Expected<EntityId> Id = FromJSON(*IdObj);
+      if (!Id)
+        return Id.takeError();
+      C.Trusts = *Id;
+    } else if (A.Escape == Mechanism::UncheckedAnnotation) {
+      return makeSawButExpectedError(
+          *Obj, "a key 'trusts', with 'escape' being '%s'",
+          toString(Mechanism::UncheckedAnnotation).str().c_str());
+    }
     C.LifetimeBy = A.Lifetime;
     C.EscapeBy = A.Escape;
     C.IntoBy = A.Into;

@@ -74,8 +74,8 @@
 // forwarding the parameter brings in Escape Argument exports does not
 // propagate to it either: it is charged at that call (with what the
 // argument decides), as an escape in the body would be. So a callee the link
-// unit defines costs the same as one it does not define (whose escapes the
-// call records as the caller's, CallSite::IfUnresolved). What the parameter
+// unit defines costs the same as one it does not define (whose escapes are
+// charged at the call, see below). What the parameter
 // points to, and Opaque exports, stay exported, as do the escapes of an
 // annotation that is not trusted. Every such annotation is listed
 // (UnsafetyScoreResult::Annotations) for reports.
@@ -104,16 +104,32 @@
 // as an indirect call.
 //
 // Indirect calls charge an IndirectCall record, which the report weighs as
-// one call whose callee is not known; what the callee may do with its
-// arguments is charged as obligations of the caller (see UnsafetyScore.h).
+// one call whose callee is not known.
 //
-// Unresolved calls: the obligations a call records in case no function it
-// may reach is defined in the link unit (CallSite::IfUnresolved) are
-// charged when none is: a direct call whose callee has no summary with a
-// definition, or a virtual call charged as an indirect call. Those the
-// caller exports are added to its exports before they propagate, the
-// others are charged as body obligations of the caller. A call that reaches
-// a definition is charged what that function exports instead.
+// Calls of unknown callees (see UnsafetyScore.h): a call that may reach no
+// function the link unit defines (an indirect call, a virtual call charged
+// as one, a direct call whose callee has no summary with a definition) is
+// charged, for each argument recording what it passes
+// (CallArgument::IfUnknown), what any callee may do with it: as a call of a
+// callee whose parameter exports one Lifetime, one Bounds and one Escape
+// Argument obligation (for a pointer), or one Escape
+// Argument obligation (for a reference), decided by what the argument knows
+// as for a known callee, its Escape also by a `noescape` trusted unchecked
+// (CallArgument::NoEscape, Mechanism::UncheckedAnnotation, naming the
+// declaration in the charge's Trusts, if a summary locates it). An argument
+// forwarding a parameter of the caller exports what it does not decide, as
+// for a known callee. The declaration such a call names, if it says the
+// result is non-null (CallSite::NonNullResult), is listed as trusted with a
+// Null obligation of the caller at the call, decided by
+// Mechanism::UncheckedAnnotation (its ordinal counted down from the largest,
+// apart from those of the body). A call that reaches a definition is charged
+// what that function exports instead.
+//
+// An argument only computed from a parameter of the caller
+// (CallArgument::ForwardsOpaque: `s.p`, `*pp`) exports what the call does
+// not decide as Opaque exports of that parameter: the Argument exports of
+// the callee become Opaque ones of the caller, so that the helper costs its
+// callers what the call inline costs.
 //
 // Every charge is deduplicated by its key (origin, location, category,
 // parameter). The callee is not part of the key, so that a call in a header to
@@ -136,11 +152,11 @@
 //    summary locates (UnsafetyScoreEntitySummary::OwnerInvariant) decides
 //    nothing: the charge is unsafe.
 //  - Likewise, the declaration outside the link unit whose annotation a
-//    body charge decided by Mechanism::UncheckedAnnotation trusts, named and
+//    charge decided by Mechanism::UncheckedAnnotation trusts, named and
 //    located by the summaries trusting it (UnsafetyScoreEntitySummary::
-//    TrustedDeclarations, the first by path). Such a charge of an
-//    unresolved call only exists if the call is charged as unresolved: a
-//    call reaching a definition is charged what it exports, and its
+//    TrustedDeclarations, the first by path). Such a charge of a call only
+//    exists if the call's callee is not known: a call reaching a definition
+//    is charged what it exports, and its
 //    annotations are checked ones.
 //
 //===----------------------------------------------------------------------===//
@@ -265,7 +281,9 @@ struct ChargedObligation {
   std::vector<ConditionalVerdict> Conditional;
   /// Body: the entity whose annotation the verdict trusts, as
   /// Obligation::Trusts (the smallest, when copies trust several
-  /// specializations of a template).
+  /// specializations of a template). Call: the declaration whose `noescape`
+  /// decides the Escape Argument exports of a callee that is not known
+  /// (EscapeBy is UncheckedAnnotation, CallArgument::NoEscape).
   std::optional<EntityId> Trusts;
 
   /// Call: the callee the call names; the fallbacks: the function. Left out
@@ -283,7 +301,8 @@ struct ChargedObligation {
   unsigned Counts = 0;
   /// Call: what decides the Lifetime Argument exports.
   Mechanism LifetimeBy = Mechanism::None;
-  /// Call: what decides the Escape Argument exports.
+  /// Call: what decides the Escape Argument exports (for a callee that is
+  /// not known, UncheckedAnnotation if a `noescape` trusted unchecked does).
   Mechanism EscapeBy = Mechanism::None;
   /// Call: what decides the Escape Into exports.
   Mechanism IntoBy = Mechanism::None;

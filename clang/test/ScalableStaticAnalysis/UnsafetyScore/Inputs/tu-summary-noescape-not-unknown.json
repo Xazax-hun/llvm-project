@@ -33,27 +33,6 @@
                 "file": 0,
                 "line": 2,
                 "param": 0
-              },
-              {
-                "by": "exported",
-                "category": "lifetime",
-                "column": 10,
-                "export": "opaque",
-                "file": 0,
-                "line": 4,
-                "params": [
-                  0,
-                  "this"
-                ]
-              },
-              {
-                "by": "exported",
-                "category": "escape",
-                "column": 7,
-                "export": "into",
-                "file": 0,
-                "line": 5,
-                "param": "this"
               }
             ]
           }
@@ -70,7 +49,6 @@
               {
                 "args": [
                   {
-                    "escape": "static-storage",
                     "forwards": 1,
                     "lifetime": "lifetime-safety"
                   },
@@ -79,11 +57,6 @@
                       "webkit-ref-counted": "discharged"
                     },
                     "param": 2
-                  },
-                  {
-                    "into": "own-storage",
-                    "lifetime": "static-storage",
-                    "param": 3
                   }
                 ],
                 "callee": {
@@ -91,25 +64,6 @@
                 },
                 "column": 3,
                 "file": 0,
-                "if_unresolved": [
-                  {
-                    "category": "lifetime",
-                    "column": 5,
-                    "count": 2,
-                    "file": 0,
-                    "line": 3,
-                    "ordinal": 4294967295
-                  },
-                  {
-                    "by": "exported",
-                    "category": "escape",
-                    "column": 5,
-                    "file": 0,
-                    "line": 3,
-                    "ordinal": 1073741824,
-                    "param": 0
-                  }
-                ],
                 "kind": "direct",
                 "line": 6,
                 "ordinal": 1
@@ -124,6 +78,14 @@
                 "line": 7
               },
               {
+                "args": [
+                  {
+                    "forwards": 0,
+                    "noescape": {
+                      "@": 0
+                    }
+                  }
+                ],
                 "column": 4,
                 "file": 0,
                 "kind": "indirect",

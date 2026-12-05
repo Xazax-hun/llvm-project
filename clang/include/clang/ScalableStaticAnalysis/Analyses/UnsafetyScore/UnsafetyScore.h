@@ -71,62 +71,52 @@
 // recorded in its FunctionDefinition, and virtual calls are resolved with the
 // VirtualMethod summaries.
 //
-// Indirect calls: the callee of a call through a pointer to a function or
-// to a member function, a block or a type-erased callable (`std::function`)
-// is not known, so what it exports is not either. What any callee may do
-// with a pointer it is given, and what only the caller can make safe, is
-// charged at the call as obligations of the caller, one per level of
-// indirection of each argument (and of the object of a call through a
-// member pointer): its pointers, references and views, those of the fields
-// of what it holds or points to (IndirectionCounter in the extractor: only
-// pointers and references nest, a cycle counts as one more), and what a
-// conversion to `void *` hides. For each, a Lifetime obligation (the callee
-// may dereference it), a Bounds obligation (it may index it) and an Escape
-// obligation (it may store it), but for the outer level of a parameter the
-// type of the callee declares `noescape`, whose annotation is trusted
-// unchecked when the call names what holds the pointer (see Annotations
-// outside the link unit), and only the Escape obligation for
-// the object a reference designates (a body is charged neither a
-// dereference nor indexing of a reference parameter). A null pointer
-// constant passes nothing; a `void *`, or an owner that is not a template
-// (`std::any`), counts one level. They are obligations as any other: what
-// the call knows about its argument (CallArgument) decides those of the outer
-// level as it decides the exports of a known callee (an argument only pointing
-// to static storage is alive and outlives anything, Mechanism::StaticStorage),
-// and they are exported if the argument depends on a parameter, so that an
-// indirect call in a helper costs as much as written in its callers. A cast
-// or a union read is the callee's own: charged in its body, if it is in the
-// link unit (once, at its BodyFallback, since its address is taken), and not
-// at all otherwise. (Each pointer a field of what an argument holds or points
-// to holds is a level of its own, so an object of a class rich in pointers
-// counts many: 63 for the object of a method of LLVM's `Function`. Whether
-// those should rather count as one level is an open question; summaries write
-// the obligations of consecutive levels with the same verdict as one record, so
-// the count costs little space.)
-//
-// Unresolved calls: a call of a function that the link unit does not define
-// and that is not declared in a system header (whose functions are modeled
-// where they are called), and a virtual call none of whose overriders the
-// link unit defines, are charged the same obligations about their arguments
-// (and about the object of a member function, or the object a constructor
-// constructs, of which only the escape: the call is charged the
-// dereference, `p->f()`), decided the same way
-// (static storage, null, what the lifetime analysis or WebKit's rules prove
-// about the outer level; `noescape` on the parameter of the declaration the
-// call names, trusted unchecked, see Annotations outside the link unit) and
-// exported the same way
-// (a helper calling such a function costs as much as the call inline). The
-// result of such a call that its declaration says is non-null (`_Nonnull`,
+// Calls of unknown callees: the callee of a call through a pointer to a
+// function or to a member function, a block or a type-erased callable
+// (`std::function`) is not known (an indirect call), nor is that of a call
+// of a function the link unit does not define and that is not declared in
+// a system header (whose functions are modeled where they are called), nor
+// that of a virtual call none of whose overriders the link unit defines. What
+// any callee may do with a pointer it is given, and what only the caller can
+// make safe, is charged at the call by one generic rule, an estimate: each
+// argument that is a pointer, or a value of a class holding pointers (a
+// struct with pointer fields, a view, a closure, a block: one argument
+// however many it holds), costs one Lifetime obligation (the callee may
+// dereference it), one Bounds obligation (it may index it) and one Escape
+// obligation (it may store it); one that is a reference (and the object of a
+// member function, or the one a constructor constructs, or the object of a
+// call through a member pointer) only the Escape obligation, as a body is
+// charged neither a dereference nor indexing of a reference parameter (the
+// call is charged the dereference, `p->f()`). A null pointer constant passes
+// nothing; a conversion to `void *` or to an integer hides no pointer. They
+// are decided by what the call knows about its argument (CallArgument) as
+// the exports of a known callee are: an argument only pointing to static
+// storage is alive and outlives anything (Mechanism::StaticStorage), the
+// lifetime analysis or WebKit's rules may decide the Lifetime obligation,
+// and `noescape` on the parameter, trusted unchecked (see Annotations
+// outside the link unit), the Escape obligation (of the declaration the
+// call names; for an indirect call, of the type of the callee where the
+// call names what holds the pointer). An argument forwarding a parameter of
+// the caller exports what it does not decide, as for a known callee, so
+// that such a call in a helper costs as much as written in its callers (one
+// computed from a parameter otherwise, `s.p`, exports it as Opaque). The result
+// of such a call that its declaration says is non-null (`_Nonnull`,
 // `returns_nonnull`) is trusted, as any value declared non-null is, and
-// listed (see Annotations outside the link unit). Only
-// the whole-program step knows what the link unit defines, so a translation
-// unit records them with each call of a function it does not define itself
-// (CallSite::IfUnresolved), and the whole-program step charges them only if
-// no function the call may reach has a definition in the link unit; one
-// that does is charged what it exports (and, if code outside the link unit
-// may call it, its API fallback), never both. A virtual call so charged is
-// also an indirect call; a direct one is not. A cast or a union read is the
-// callee's own, as for an indirect call: not charged.
+// listed (see Annotations outside the link unit; for a function the call
+// names, CallSite::NonNullResult, only if no definition is found). A cast
+// or a union read is the callee's own: charged in its body, if it is in the
+// link unit (once, at its BodyFallback, if its address is taken), and not at
+// all otherwise.
+//
+// Only the whole-program step knows what the link unit defines, so a
+// translation unit records with each call whose callee it does not define
+// (and each indirect call) what each argument passes (CallArgument::
+// IfUnknown: a pointer or a reference) next to what it knows
+// about it, and the whole-program step charges the rule above only if no
+// function the call may reach has a definition in the link unit; one that
+// does is charged what it exports (and, if code outside the link unit may
+// call it, its API fallback), never both. A virtual call so charged is also
+// an indirect call (charged its base weight); a direct one is not.
 //
 // Escapes: a pointer (or an object holding pointers: a view, a struct, a
 // closure or a block capturing them) escapes the function when it is stored
@@ -214,8 +204,8 @@
 // every escape. What escapes through a call of a function in the link unit
 // is that function's own escape, exported to the call; through a call of a
 // function the link unit does not define, an escape of what it is given
-// (see Unresolved calls). Returning a pointer is not an escape: the caller
-// receives it and is charged where it uses (a call result is only proven
+// (see Calls of unknown callees). Returning a pointer is not an escape: the
+// caller receives it and is charged where it uses (a call result is only proven
 // alive through `lifetimebound`, see Lifetimebound) or stores it; but a
 // lambda returned (possibly converted, to a `std::function` say) that
 // captures a local by reference (or binds an init-capture by reference to
@@ -378,10 +368,10 @@
 // does not have cannot be checked, and is trusted, the score being an
 // estimate; what each is credited is listed by reports, for review
 // (Mechanism::UncheckedAnnotation, naming the declaration trusted,
-// Obligation::Trusts, located by UnsafetyScoreEntitySummary::
-// TrustedDeclarations). Code the link unit does not have is that of a
-// function it does not define (the declaration a call names, recorded with
-// the call, CallSite::IfUnresolved, and only charged, so only credited, if
+// Obligation::Trusts or CallArgument::NoEscape, located by
+// UnsafetyScoreEntitySummary::TrustedDeclarations). Code the link unit does
+// not have is that of a function it does not define (the declaration a call
+// names, recorded with the call, and only charged, so only credited, if
 // the whole-program step finds no definition: one it finds is charged what
 // it exports, its own `noescape` gated as above), of a virtual call none of
 // whose overriders it defines, and of what a pointer to a function, a member
@@ -604,11 +594,10 @@ enum class Mechanism : uint8_t {
   OwnStorage,
   /// An annotation of code outside the link unit, which nothing can check,
   /// is trusted (see Annotations outside the link unit in the file comment):
-  /// the Escape obligation of the outer level of an argument of a parameter
-  /// declared `noescape`, at a call of a function the link unit does not
-  /// define (in CallSite::IfUnresolved) or through a pointer to a function or
-  /// a block.
-  /// The obligation names the declaration trusted (Obligation::Trusts), which
+  /// the Escape obligation of an argument of a parameter declared
+  /// `noescape`, at a call of a function the link unit does not define or
+  /// through a pointer to a function or a block (CallArgument::NoEscape).
+  /// The charge names the declaration trusted (Obligation::Trusts), which
   /// the summary locates (UnsafetyScoreEntitySummary::TrustedDeclarations),
   /// so that reports list what each is credited.
   UncheckedAnnotation,
@@ -794,6 +783,26 @@ enum class CallKind : uint8_t {
 llvm::StringRef toString(CallKind K);
 std::optional<CallKind> callKindFromString(llvm::StringRef Name);
 
+/// What an argument of a call whose callee may not be known passes (see
+/// Calls of unknown callees in the file comment), each charged as one
+/// argument, whatever it holds.
+enum class UnknownArgument : uint8_t {
+  /// A pointer to an object (`void *` among them, or an integer a pointer is
+  /// converted to), or a value of a class (or a block) holding pointers (a
+  /// struct with pointer fields, a view, a closure, a smart pointer to what
+  /// holds pointers), charged as one pointer: the callee may dereference it
+  /// (Lifetime), index it (Bounds) and store it (Escape).
+  Pointer,
+  /// The object a reference designates (or the object of a member function,
+  /// or the one a constructor constructs): the callee may only store its
+  /// address (Escape), as a body is charged neither a dereference nor
+  /// indexing of a reference parameter.
+  Reference,
+};
+
+llvm::StringRef toString(UnknownArgument K);
+std::optional<UnknownArgument> unknownArgumentFromString(llvm::StringRef Name);
+
 /// What a call knows about one of its arguments, which decides the
 /// obligations the callee exports for the parameter it initializes. An
 /// exported obligation of category C for parameter k is, at a call:
@@ -810,10 +819,11 @@ std::optional<CallKind> callKindFromString(llvm::StringRef Name);
 /// Whether the argument is null decides no exported obligation (the callee
 /// checks for null itself), so it is not recorded.
 ///
-/// The arguments of an indirect call are not recorded: its callee exports
-/// nothing known, and what any callee may do with them is charged at the
-/// call as obligations of the caller, which what the call knows about them
-/// decides likewise (see the file comment).
+/// The arguments of a call whose callee may not be known (an indirect call,
+/// or one of a function the translation unit does not define) also record
+/// what they pass (IfUnknown), so that the whole-program step can charge
+/// what any callee may do with them if no definition is found (see Calls of
+/// unknown callees in the file comment), decided by the same facts.
 ///
 /// A cast the callee exports is not decided at calls: that the argument's
 /// static type is already the target type, or that it is the address of an
@@ -854,22 +864,32 @@ struct CallArgument {
   Mechanism Into = Mechanism::None;
   /// The index of the caller's own parameter whose value the argument has
   /// exactly (as for ExportKind::Argument): an obligation the call does not
-  /// decide is exported by the caller for it.
+  /// decide is exported by the caller for it. With ForwardsOpaque, the
+  /// argument is only computed from it (a field of it, what it points to,
+  /// `s.p`, `*pp`): the caller exports what the call does not decide as
+  /// Opaque exports.
   std::optional<unsigned> Forwards = std::nullopt;
+  bool ForwardsOpaque = false;
+  /// For a call whose callee may not be known, what the argument passes, if
+  /// a callee may do anything with it that only the caller can make safe.
+  std::optional<UnknownArgument> IfUnknown = std::nullopt;
+  /// With IfUnknown: the declaration whose `noescape` on the parameter is
+  /// trusted unchecked (Mechanism::UncheckedAnnotation, see Annotations
+  /// outside the link unit), which decides the Escape obligation of an
+  /// unknown callee: the function the call names, or what holds the pointer
+  /// to the function or block called.
+  std::optional<EntityId> NoEscape = std::nullopt;
 
   void addConditional(Mechanism M);
 
   bool operator==(const CallArgument &Other) const {
-    return std::tie(Param, Lifetime, Conditional, Escape, Into, Forwards) ==
+    return std::tie(Param, Lifetime, Conditional, Escape, Into, Forwards,
+                    ForwardsOpaque, IfUnknown, NoEscape) ==
            std::tie(Other.Param, Other.Lifetime, Other.Conditional,
-                    Other.Escape, Other.Into, Other.Forwards);
+                    Other.Escape, Other.Into, Other.Forwards,
+                    Other.ForwardsOpaque, Other.IfUnknown, Other.NoEscape);
   }
 };
-
-/// The first ordinal of the obligations of a call whose callee may have no
-/// definition in the link unit (CallSite::IfUnresolved). Summaries write
-/// them relative to it.
-constexpr unsigned UnresolvedOrdinalBase = 1u << 30;
 
 /// A call made by a contributor.
 struct CallSite {
@@ -885,29 +905,23 @@ struct CallSite {
   unsigned Column;
   /// Distinguishes calls at the same location within one contributor.
   unsigned Ordinal = 0;
-  /// The arguments about which something is known, sorted by parameter;
-  /// none for an indirect call.
+  /// The arguments about which something is known, sorted by parameter.
   std::vector<CallArgument> Arguments = {};
   /// As Obligation::Expansion.
   uint64_t Expansion = 0;
-  /// For a call whose callee may have no definition in the link unit (see
-  /// the file comment): the obligations of the caller about what the callee
-  /// may do with its arguments (and with the object of a member function),
-  /// as an indirect call is charged them, decided and exported as any
-  /// obligation of the caller. The whole-program step charges them only if
-  /// no function the call may reach is defined in the link unit (the
-  /// callee's own exports apply otherwise). Their ordinals start at
-  /// UnresolvedOrdinalBase, so that they are never merged with obligations
-  /// of the body at the same place. Sorted by key; none for an indirect
-  /// call, whose obligations are the body's.
-  std::vector<Obligation> IfUnresolved = {};
+  /// For a call of a function the translation unit does not define whose
+  /// declaration says its result is non-null: that declaration, trusted
+  /// unchecked, as the whole-program step lists it (a Null obligation of
+  /// the caller at the call, decided by Mechanism::UncheckedAnnotation) only
+  /// if it finds no definition, whose returns are otherwise charged for it.
+  std::optional<EntityId> NonNullResult = std::nullopt;
 
   bool operator==(const CallSite &Other) const {
     return std::tie(Kind, Callee, File, Line, Column, Ordinal, Arguments,
-                    Expansion, IfUnresolved) ==
+                    Expansion, NonNullResult) ==
            std::tie(Other.Kind, Other.Callee, Other.File, Other.Line,
                     Other.Column, Other.Ordinal, Other.Arguments,
-                    Other.Expansion, Other.IfUnresolved);
+                    Other.Expansion, Other.NonNullResult);
   }
 };
 

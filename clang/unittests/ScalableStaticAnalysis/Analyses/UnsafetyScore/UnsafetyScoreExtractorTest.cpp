@@ -222,11 +222,6 @@ struct UnsafetyScoreExtractorTest : TestFixture {
     return Keys.size();
   }
 
-  /// \returns the obligations of \p D as obligationsOf(StringRef) does.
-  /// \returns the obligations of the calls of \p Name whose callee may have
-  /// no definition in the link unit (CallSite::IfUnresolved), each as
-  /// "callee:" and the obligation, its ordinal counted from
-  /// UnresolvedOrdinalBase.
   /// \returns the annotations of the definition of \p Name, as
   /// "kind:param=trusted", or "kind:param=" and why it is not trusted.
   std::vector<std::string> annotationsOf(StringRef Name) {
@@ -239,43 +234,68 @@ struct UnsafetyScoreExtractorTest : TestFixture {
     return Result;
   }
 
+  /// \returns what the arguments of the calls of \p Name whose callee may
+  /// not be known pass (CallArgument::IfUnknown), each as
+  /// "callee:param=kind" ("indirect" without a callee), followed by
+  /// ",noescape" if a `noescape` is trusted for it, and by the facts of
+  /// callsOf that decide what it is charged.
   std::vector<std::string> unresolvedOf(StringRef Name) {
     std::vector<std::string> Result;
     if (const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name)))
       for (const CallSite &C : S->Calls)
-        for (Obligation O : C.IfUnresolved) {
-          O.Ordinal -= UnresolvedOrdinalBase;
-          Result.push_back((C.Callee ? nameOf(*C.Callee) : "") + ":" +
-                           toTestString(O));
+        for (const CallArgument &A : C.Arguments) {
+          if (!A.IfUnknown)
+            continue;
+          std::string Str = (C.Callee ? nameOf(*C.Callee) : "indirect") + ":" +
+                            paramString(A.Param) + "=" +
+                            toString(*A.IfUnknown).str();
+          if (A.NoEscape)
+            Str += ",noescape";
+          for (const std::string &F : factsOf(A))
+            if (!StringRef(F).starts_with("forwards") &&
+                !StringRef(F).starts_with("opaque"))
+              Str += "," + F;
+          Result.push_back(Str);
         }
     return Result;
   }
 
-  /// \returns the obligations of the entity named \p Name (those of its
-  /// unresolved calls too) that trust a declaration unchecked
-  /// (Mechanism::UncheckedAnnotation), or the `lifetimebound` annotations of
-  /// a callee (an Argument export relying on them), as "category@line:column"
-  /// followed by the declaration they trust, as the summary records it
-  /// (TrustedDeclarations): "name@line:column".
+  /// \returns the obligations of the entity named \p Name that trust a
+  /// declaration unchecked (Mechanism::UncheckedAnnotation), or the
+  /// `lifetimebound` annotations of a callee (an Argument export relying on
+  /// them), as "category@line:column" followed by
+  /// the declaration they trust, as the summary records it
+  /// (TrustedDeclarations): "name@line:column"; and likewise the arguments
+  /// of its calls whose `noescape` is trusted unchecked
+  /// (CallArgument::NoEscape), as "escape@line:column" of the call, and the
+  /// declarations trusted for the non-null results of its calls
+  /// (CallSite::NonNullResult), as "null@line:column" of the call.
   std::vector<std::string> trustsOf(StringRef Name) {
     std::vector<std::string> Result;
     const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name));
     if (!S)
       return Result;
-    auto Add = [&](const Obligation &O) {
-      if (O.By != Mechanism::UncheckedAnnotation &&
-          !(O.By == Mechanism::Exported && O.Trusts))
-        return;
+    auto DeclOf = [&](std::optional<EntityId> Id) {
       std::string Decl = "?";
       for (const TrustedDeclaration &D : S->TrustedDeclarations)
-        if (O.Trusts && D.Decl == *O.Trusts)
+        if (Id && D.Decl == *Id)
           Decl = llvm::formatv("{0}@{1}:{2}", D.Name, D.At.Line, D.At.Column);
-      Result.push_back(llvm::formatv("{0}@{1}:{2} {3}", toString(O.Category),
-                                     O.Line, O.Column, Decl));
+      return Decl;
     };
-    llvm::for_each(S->Obligations, Add);
-    for (const CallSite &C : S->Calls)
-      llvm::for_each(C.IfUnresolved, Add);
+    for (const Obligation &O : S->Obligations)
+      if (O.By == Mechanism::UncheckedAnnotation ||
+          (O.By == Mechanism::Exported && O.Trusts))
+        Result.push_back(llvm::formatv("{0}@{1}:{2} {3}", toString(O.Category),
+                                       O.Line, O.Column, DeclOf(O.Trusts)));
+    for (const CallSite &C : S->Calls) {
+      for (const CallArgument &A : C.Arguments)
+        if (A.NoEscape)
+          Result.push_back(llvm::formatv("escape@{0}:{1} {2}", C.Line, C.Column,
+                                         DeclOf(A.NoEscape)));
+      if (C.NonNullResult)
+        Result.push_back(llvm::formatv("null@{0}:{1} {2}", C.Line, C.Column,
+                                       DeclOf(C.NonNullResult)));
+    }
     return Result;
   }
 
@@ -293,7 +313,8 @@ struct UnsafetyScoreExtractorTest : TestFixture {
   /// " param:facts" for each argument about which something is known, where
   /// the facts are a comma-separated list of "non-null" or "null-trapped",
   /// "live", "if:mechanism", "static" and
-  /// "forwards=k" (with "this" for the implicit object).
+  /// "forwards=k" (with "this" for the implicit object), or "opaque=k" for
+  /// an argument only computed from parameter k (CallArgument::ForwardsOpaque).
   std::vector<std::string> callsOf(StringRef Name) {
     std::vector<std::string> Result;
     const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name));
@@ -306,25 +327,32 @@ struct UnsafetyScoreExtractorTest : TestFixture {
       Str += llvm::formatv("@{0}:{1}", C.Line, C.Column).str();
       if (C.Ordinal)
         Str += "#" + std::to_string(C.Ordinal);
-      for (const CallArgument &A : C.Arguments) {
-        std::vector<std::string> Facts;
-        if (A.Lifetime == Mechanism::LifetimeSafety)
-          Facts.push_back("live");
-        else if (A.Lifetime == Mechanism::StaticStorage)
-          Facts.push_back("live:static");
-        for (const ConditionalVerdict &V : A.Conditional)
-          Facts.push_back("if:" + toString(V.By).str());
-        if (A.Escape == Mechanism::StaticStorage)
-          Facts.push_back("static");
-        if (A.Into == Mechanism::OwnStorage)
-          Facts.push_back("own");
-        if (A.Forwards)
-          Facts.push_back("forwards=" + paramString(*A.Forwards));
-        Str += " " + paramString(A.Param) + ":" + llvm::join(Facts, ",");
-      }
+      // What an argument passes a callee that may not be known is listed
+      // by unresolvedOf.
+      for (const CallArgument &A : C.Arguments)
+        if (std::vector<std::string> Facts = factsOf(A); !Facts.empty())
+          Str += " " + paramString(A.Param) + ":" + llvm::join(Facts, ",");
       Result.push_back(Str);
     }
     return Result;
+  }
+
+  static std::vector<std::string> factsOf(const CallArgument &A) {
+    std::vector<std::string> Facts;
+    if (A.Lifetime == Mechanism::LifetimeSafety)
+      Facts.push_back("live");
+    else if (A.Lifetime == Mechanism::StaticStorage)
+      Facts.push_back("live:static");
+    for (const ConditionalVerdict &V : A.Conditional)
+      Facts.push_back("if:" + toString(V.By).str());
+    if (A.Escape == Mechanism::StaticStorage)
+      Facts.push_back("static");
+    if (A.Into == Mechanism::OwnStorage)
+      Facts.push_back("own");
+    if (A.Forwards)
+      Facts.push_back((A.ForwardsOpaque ? "opaque=" : "forwards=") +
+                      paramString(*A.Forwards));
+    return Facts;
   }
 
   /// \returns the qualified names of the functions whose address the entity
@@ -945,8 +973,10 @@ int mp(S *p, S &r, int S::*field, int (S::*method)()) {
 )cpp");
   EXPECT_THAT(obligationsOf("mp"),
               UnorderedElementsAre("null@4:11", "lifetime@4:11=opaque:0",
-                                   "null@4:11#1", "null@4:24", "overflow@4:20",
-                                   "escape@4:23=exported:1"));
+                                   "null@4:11#1", "null@4:24",
+                                   "overflow@4:20"));
+  // The object of the call through a member pointer may escape.
+  EXPECT_THAT(unresolvedOf("mp"), ElementsAre("indirect:this=reference"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, OverloadedArrowAndStaticMembers) {
@@ -2523,14 +2553,16 @@ int callers(int *p) {
               .str(),
           LifetimeSafetyArgs);
   // A view of a live local array is credited, one of static storage decides
-  // it too; a parameter forwards it.
+  // it too; a parameter forwards it. (The local array is used in an
+  // expression with `p`, which it may therefore depend on: what the calls do
+  // not decide is exported opaquely.)
   EXPECT_THAT(callsOf("forward"),
               ElementsAre("direct:param@34:40 0:forwards=0"));
   EXPECT_THAT(callsOf("callers"),
-              ElementsAre("direct:param@38:10 0:live",
-                          "direct:param@38:21 0:live:static",
+              ElementsAre("direct:param@38:10 0:live,opaque=0",
+                          "direct:param@38:21 0:live:static,static,opaque=0",
                           "direct:param@38:32 0:forwards=0",
-                          "direct:forward@38:62 0:live"));
+                          "direct:forward@38:62 0:live,opaque=0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, RangeForOverViewsHasLifetime) {
@@ -3365,8 +3397,9 @@ void args(int *p, int &r) {
 }
 )cpp");
   // `this`, the address of an object, arrays and `new` are never null.
-  // Variadic arguments have no obligations. `p + 1` forwards `p`, as it is
-  // offset within the same buffer; `&r` and `r` forward the object `r`
+  // Variadic arguments are recorded only for a callee the translation unit
+  // does not define, which any callee may stand for. `p + 1` forwards `p`, as
+  // it is offset within the same buffer; `&r` and `r` forward the object `r`
   // designates, and `this`, `m` and `&m` the object `self` is called on.
   // `make` exports nothing, so its call is not recorded.
   EXPECT_THAT(callsOf("self"), ElementsAre("direct:g@9:18 0:forwards=this "
@@ -3376,7 +3409,7 @@ void args(int *p, int &r) {
                           "direct:f@14:3", "direct:f@15:3",
                           "direct:f@16:3 0:forwards=0",
                           "direct:g@17:3 0:live:static,static 1:forwards=1 "
-                          "2:forwards=0"));
+                          "2:forwards=0 3:forwards=0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, CallSiteArgumentsProvenLive) {
@@ -3846,28 +3879,73 @@ void calls(void (*fp)(int *, int **, int &), std::function<void(int *)> &fn,
   (s.*mp)(nullptr);
 }
 )cpp");
-  // An indirect call records nothing about its arguments: what its callee
-  // may do with them is charged at the argument, per level of indirection,
-  // as Lifetime, Bounds and Escape obligations of the caller. Without the
-  // lifetime safety analysis, no argument is known to be live. The argument
-  // `p` is the caller's parameter: exported to its callers (that the callee
-  // may end it is its own, as for a known callee). The object a reference
-  // designates (`x`, and `s` for the call through a member pointer) is neither
-  // dereferenced nor indexed, as a reference parameter is not in a body: it may
-  // only escape. Null passes nothing.
-  EXPECT_THAT(callsOf("calls"),
-              ElementsAre("indirect@14:3", "indirect@15:7", "indirect@16:3"));
-  std::vector<std::string> O = obligationsOf("calls");
-  EXPECT_THAT(lifetimes(O),
-              ElementsAre("lifetime@14:6", "lifetime@14:10", "lifetime@14:10#1",
-                          "lifetime@15:6=opaque:4"));
-  EXPECT_THAT(ofCategory(O, "bounds"),
-              ElementsAre("bounds@14:6", "bounds@14:10", "bounds@14:10#1",
-                          "bounds@15:6=exported:4"));
-  EXPECT_THAT(ofCategory(O, "escape"),
-              ElementsAre("escape@14:6", "escape@14:10", "escape@14:10#1",
-                          "escape@14:14", "escape@15:6=exported:4",
-                          "escape@16:4=exported:3"));
+  // An indirect call records what each argument passes, for the
+  // whole-program step to charge what any callee may do with it, one
+  // Lifetime, Bounds and Escape obligation for a pointer (however many
+  // levels it has), one Escape obligation for the object a reference
+  // designates (`x`, and `s` for the call through a member pointer, neither
+  // dereferenced nor indexed, as a reference parameter is not in a body).
+  // Without the lifetime safety analysis, no argument is known to be live.
+  // The argument `p` is the caller's parameter: forwarded to its callers
+  // (that the callee may end it is its own, as for a known callee). Null
+  // passes nothing.
+  EXPECT_THAT(
+      callsOf("calls"),
+      ElementsAre("indirect@14:3", "indirect@15:7 0:forwards=4",
+                  "indirect@16:3 0:live:static,static this:forwards=3"));
+  EXPECT_THAT(unresolvedOf("calls"),
+              ElementsAre("indirect:0=pointer", "indirect:1=pointer",
+                          "indirect:2=reference", "indirect:0=pointer",
+                          "indirect:this=reference"));
+  EXPECT_THAT(ofCategory(obligationsOf("calls"), "escape"), IsEmpty());
+}
+
+TEST_F(UnsafetyScoreExtractorTest, IndirectCallsPassHolders) {
+  extract(R"cpp(
+struct Pair { int *a; int *b; };
+struct Plain { int a; };
+extern void (*sink)(Pair, Plain, int);
+void calls(Pair p) { sink(p, Plain{}, 1); sink(Pair{}, {}, 2); }
+)cpp");
+  // A value holding pointers is one argument, however many it holds; one
+  // holding none passes nothing a callee may make unsafe.
+  EXPECT_THAT(unresolvedOf("calls"),
+              ElementsAre("indirect:0=pointer", "indirect:0=pointer"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, UnknownCalleesOfClosuresAndStaticStorage) {
+  extract(R"cpp(
+# 1 "system.h" 3
+namespace std {
+template <class> class function;
+template <class R, class... A> class function<R(A...)> {
+public:
+  template <class F> function(F);
+};
+template <class C> struct [[gsl::Pointer]] basic_string_view {
+  basic_string_view(const C *);
+  const C *p;
+};
+} // namespace std
+# 14 "input.cc"
+struct Obj { Obj(); };
+Obj gobj;
+void extfn(std::function<void()>);
+void extsv(std::basic_string_view<char>);
+void byValue() { int x = 0; extfn([x] { (void)x; }); }
+void byRef() { int x = 0; extfn([&x] { ++x; }); }
+void literal() { extsv("lit"); }
+)cpp");
+  // A type-erased callable passes what it wraps: a closure copying an `int`
+  // holds no pointer, one capturing by reference does. A view of a string
+  // literal, and the object of a construction of a variable of static
+  // storage duration, are alive and outlive anything.
+  EXPECT_THAT(unresolvedOf("byValue"), IsEmpty());
+  EXPECT_THAT(unresolvedOf("byRef"), ElementsAre("extfn:0=pointer"));
+  EXPECT_THAT(unresolvedOf("literal"),
+              ElementsAre("extsv:0=pointer,live:static,static"));
+  EXPECT_THAT(unresolvedOf("gobj"),
+              ElementsAre("Obj::Obj:this=reference,static"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, IndirectCallsProtectedArguments) {
@@ -3879,13 +3957,10 @@ void calls(void (*fp)(int *, int **)) {
 }
 )cpp",
           LifetimeSafetyArgs);
-  // Only the outer level of an argument is ever protected, and only its
-  // Lifetime obligation: a local may not outlive where the callee stores it.
-  EXPECT_THAT(lifetimes(obligationsOf("calls")),
-              ElementsAre("lifetime@5:6=lifetime-safety",
-                          "lifetime@5:10=lifetime-safety", "lifetime@5:10#1"));
-  EXPECT_THAT(ofCategory(obligationsOf("calls"), "escape"),
-              ElementsAre("escape@5:6", "escape@5:10", "escape@5:10#1"));
+  // Only the Lifetime obligation of an argument is protected: a local may
+  // not outlive where the callee stores it.
+  EXPECT_THAT(unresolvedOf("calls"), ElementsAre("indirect:0=pointer,live",
+                                                 "indirect:1=pointer,live"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, AddressTaken) {
@@ -4154,9 +4229,8 @@ int byRvalueReference() { int x = 0; return moved(&x); }
   EXPECT_THAT(callsOf("byRvalueReference"),
               ElementsAre("direct:moved@17:45 0:live"));
   // Passing `q` by non-const reference lets the callee change it, so the
-  // call does not forward it (conservatively: it is charged at this call).
-  EXPECT_THAT(callsOf("parameter"),
-              ElementsAre(testing::Not(testing::HasSubstr("forwards"))));
+  // call does not forward it as it is: only what it is computed from.
+  EXPECT_THAT(callsOf("parameter"), ElementsAre("direct:fwd@15:32 0:opaque=0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, CallablesEscapingToSystemCode) {
@@ -5048,78 +5122,6 @@ int address(int *p) { int **pp = &(++p); *pp = nullptr; return *p; }
       EXPECT_THAT(O, testing::Not(testing::HasSubstr("exported"))) << Name;
 }
 
-TEST_F(UnsafetyScoreExtractorTest, IndirectCallsSeePointersInPointees) {
-  extract(R"cpp(
-struct Box { int *p; };
-struct Deep { int *a[4]; };
-void viaPointer(void (*fp)(Box *), int *d) { Box b{d}; fp(&b); }
-void viaArray(void (*fp)(Deep), Deep d) { fp(d); }
-)cpp");
-  // The pointer passed, and the one in what it points to; the pointers in an
-  // array held by value (one level for the elements). What a by-value
-  // parameter holds is up to the callers: exported, opaque.
-  EXPECT_THAT(lifetimes(obligationsOf("viaPointer")),
-              ElementsAre("lifetime@4:59", "lifetime@4:59#1"));
-  EXPECT_THAT(lifetimes(obligationsOf("viaArray")),
-              ElementsAre("lifetime@5:46=opaque:1"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, IndirectCallsChargeEachPointerField) {
-  extract(R"cpp(
-struct Pair { int *a; const char *b; };
-void local(void (*fp)(Pair)) { int x; Pair p{&x, "s"}; fp(p); }
-void param(void (*fp)(Pair), Pair p) { fp(p); }
-void ref(void (*fp)(const Pair &), const Pair &p) { fp(p); }
-)cpp");
-  // Two pointer fields: two levels, each a Lifetime, a Bounds and an Escape
-  // obligation. Nothing below the outer level is decided by the argument.
-  std::vector<std::string> O = obligationsOf("local");
-  EXPECT_THAT(lifetimes(O), ElementsAre("lifetime@3:59", "lifetime@3:59#1"));
-  EXPECT_THAT(ofCategory(O, "bounds"),
-              ElementsAre("bounds@3:59", "bounds@3:59#1"));
-  EXPECT_THAT(ofCategory(O, "escape"),
-              ElementsAre("escape@3:59", "escape@3:59#1"));
-  // What a parameter holds is up to the callers.
-  EXPECT_THAT(obligationsOf("param"),
-              ElementsAre("lifetime@4:43=opaque:1", "bounds@4:43=opaque:1",
-                          "escape@4:43=opaque:1", "lifetime@4:43#1=opaque:1",
-                          "bounds@4:43#1=opaque:1", "escape@4:43#1=opaque:1"));
-  // A reference is one more level: the object it designates, which is the
-  // caller's argument exactly, and which may only escape (a reference
-  // parameter is neither dereferenced nor indexed).
-  EXPECT_THAT(
-      lifetimes(obligationsOf("ref")),
-      ElementsAre("lifetime@5:56=opaque:1", "lifetime@5:56#1=opaque:1"));
-  EXPECT_THAT(ofCategory(obligationsOf("ref"), "escape"),
-              ElementsAre("escape@5:56=exported:1", "escape@5:56#1=opaque:1",
-                          "escape@5:56#2=opaque:1"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, IndirectCallsLevelsAreBounded) {
-  extract(R"cpp(
-struct Node { Node *next; int *value; };
-struct Owner { int **p; };
-namespace std {
-template <class T> struct [[gsl::Owner]] vector { T *data; };
-template <class T> struct unique_ptr { T *ptr; };
-} // namespace std
-void cycle(void (*fp)(Node)) { Node n{}; fp(n); }
-void owners(void (*fp)(std::vector<int *>, std::unique_ptr<Node>,
-                       std::vector<int>)) {
-  fp({}, {}, {});
-}
-)cpp");
-  // A class holding itself again through a pointer counts as one more: the
-  // pointer to the next node and its pointee, and the value.
-  EXPECT_THAT(
-      lifetimes(obligationsOf("cycle")),
-      ElementsAre("lifetime@8:45", "lifetime@8:45#1", "lifetime@8:45#2"));
-  // An owner counts what it holds, not the pointer to it it owns.
-  EXPECT_THAT(lifetimes(obligationsOf("owners")),
-              ElementsAre("lifetime@11:6", "lifetime@11:10", "lifetime@11:10#1",
-                          "lifetime@11:10#2"));
-}
-
 TEST_F(UnsafetyScoreExtractorTest, NoEscapeParametersOfIndirectCalls) {
   extract(R"cpp(
 void calls(void (*fp)(__attribute__((noescape)) int *, int *), int *p) {
@@ -5129,15 +5131,14 @@ void calls(void (*fp)(__attribute__((noescape)) int *, int *), int *p) {
           {"-std=c++20", "-Wlifetime-safety-noescape"});
   // `noescape` in the type of the callee is trusted unchecked, as that of
   // the parameter holding the pointer: the escape of the argument it is
-  // given (only its outer level) is decided, not exported. That the callee
-  // may end the object it is given is the callee's own: the lifetime of what
-  // the call passes is decided by what it passes.
-  EXPECT_THAT(obligationsOf("calls"),
-              ElementsAre("lifetime@3:6=opaque:1", "bounds@3:6=exported:1",
-                          "escape@3:6=unchecked-annotation",
-                          "lifetime@3:9=opaque:1", "bounds@3:9=exported:1",
-                          "escape@3:9=exported:1"));
-  EXPECT_THAT(trustsOf("calls"), ElementsAre("escape@3:6 calls::fp@2:19"));
+  // given is decided by it, the rest forwarded. That the callee may end the
+  // object it is given is the callee's own: the lifetime of what the call
+  // passes is decided by what it passes.
+  EXPECT_THAT(callsOf("calls"),
+              ElementsAre("indirect@3:3 0:forwards=1 1:forwards=1"));
+  EXPECT_THAT(unresolvedOf("calls"),
+              ElementsAre("indirect:0=pointer,noescape", "indirect:1=pointer"));
+  EXPECT_THAT(trustsOf("calls"), ElementsAre("escape@3:3 calls::fp@2:19"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, AnnotationsOutsideTheLinkUnit) {
@@ -5162,27 +5163,19 @@ void calls(S s, S *ps, Pair *q) {
           {"-std=c++20", "-fblocks"});
   // What holds the pointer called (a field, a local, through `*`) is trusted
   // for the annotation of its type; a pointer computed otherwise (a call
-  // result, an array element) is not credited. Only the outer level of the
-  // argument is decided; what proves an escape harmless (a pointer to static
-  // storage) is preferred to the annotation.
-  EXPECT_THAT(ofCategory(obligationsOf("calls"), "escape"),
-              ElementsAre("escape@11:11=unchecked-annotation",
-                          "escape@11:11#1=opaque:2", "escape@11:11#2=opaque:2",
-                          "escape@12:13=unchecked-annotation",
-                          "escape@12:13#1=opaque:2", "escape@12:13#2=opaque:2",
-                          "escape@13:12=unchecked-annotation",
-                          "escape@13:12#1=opaque:2", "escape@13:12#2=opaque:2",
-                          "escape@14:9=exported:2", "escape@14:9#1=opaque:2",
-                          "escape@14:9#2=opaque:2", "escape@15:10=exported:2",
-                          "escape@15:10#1=opaque:2",
-                          "escape@15:10#2=opaque:2"));
+  // result, an array element) is not credited. What proves an escape
+  // harmless (a pointer to static storage) is preferred to the annotation.
+  EXPECT_THAT(ofCategory(obligationsOf("calls"), "escape"), IsEmpty());
   EXPECT_THAT(unresolvedOf("calls"),
-              testing::IsSupersetOf({"ext:escape@16:7=unchecked-annotation",
-                                     "ext:escape@16:10=static-storage"}));
-  EXPECT_THAT(trustsOf("calls"), ElementsAre("escape@11:11 S::field@4:15",
-                                             "escape@12:13 S::field@4:15",
-                                             "escape@13:12 calls::local@10:6",
-                                             "escape@16:7 ext@8:6"));
+              ElementsAre("indirect:0=pointer,noescape",
+                          "indirect:0=pointer,noescape",
+                          "indirect:0=pointer,noescape", "indirect:0=pointer",
+                          "indirect:0=pointer", "ext:0=pointer,noescape",
+                          "ext:1=pointer,live:static,static"));
+  EXPECT_THAT(trustsOf("calls"), ElementsAre("escape@11:3 S::field@4:15",
+                                             "escape@12:3 S::field@4:15",
+                                             "escape@13:3 calls::local@10:6",
+                                             "escape@16:3 ext@8:6"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, EscapesToGlobalsAndFields) {
@@ -5298,8 +5291,8 @@ void call(int *q) { keep(q); }
   // whole-program step only trusts, and then charges the function, if it is
   // checked: the extractor exports it as for any parameter, and records
   // whether it is trusted.
-  EXPECT_THAT(unresolvedOf("keep"),
-              testing::Contains("ext:escape@4:51=exported:0"));
+  EXPECT_THAT(unresolvedOf("keep"), ElementsAre("ext:0=pointer"));
+  EXPECT_THAT(callsOf("keep"), ElementsAre("direct:ext@4:47 0:forwards=0"));
   EXPECT_THAT(annotationsOf("keep"), ElementsAre("noescape:0=disabled"));
   EXPECT_THAT(obligationsOf("store"), ElementsAre("escape@5:50=exported:0"));
   EXPECT_THAT(annotationsOf("store"), ElementsAre("noescape:0=disabled"));
@@ -5349,12 +5342,9 @@ int use() { return *declared() + *attributed() + *nullable() + *fp(); }
   // What a callee declares it returns is trusted, whether or not the link
   // unit defines it (whose returns are converted then), and through a
   // pointer as well. Each call relying on it is one Null obligation the
-  // declaration discharges, so that reports list it: with the call, applying
-  // only if the link unit does not define the callee, or, through a pointer,
-  // naming what holds it.
-  EXPECT_THAT(unresolvedOf("use"),
-              ElementsAre("declared:null@6:21=unchecked-annotation",
-                          "attributed:null@6:35=unchecked-annotation"));
+  // declaration discharges, so that reports list it: recorded with the call
+  // (CallSite::NonNullResult), listed only if the link unit does not define
+  // the callee, or, through a pointer, naming what holds it.
   EXPECT_THAT(trustsOf("use"),
               UnorderedElementsAre("null@6:65 fp@5:17",
                                    "null@6:21 declared@2:15",
@@ -5530,37 +5520,8 @@ void laundered() { gi = (uintptr_t)unknown(); }
   // A conversion to `void *` hides no escape; an integer a pointer is
   // converted to still holds it.
   EXPECT_THAT(obligationsOf("erased"), ElementsAre("escape@9:20"));
-  EXPECT_THAT(ofCategory(obligationsOf("passed"), "escape"),
-              ElementsAre("escape@10:26", "escape@10:26#1", "escape@10:26#2"));
+  EXPECT_THAT(unresolvedOf("passed"), ElementsAre("indirect:0=pointer"));
   EXPECT_THAT(obligationsOf("laundered"), ElementsAre("escape@11:23"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, IndirectionLevelsCountPointersNotNesting) {
-  extract(R"cpp(
-struct L0 { int x; };
-struct L1 { L0 a, b, c; };
-struct L2 { L1 a, b, c; };
-struct L3 { L2 a, b, c; };
-struct L4 { L3 a, b, c; };
-struct L5 { L4 a, b, c; };
-struct L6 { L5 a, b, c; };
-struct L7 { L6 a, b, c; };
-struct L8 { L7 a, b, c; };
-struct L9 { L8 a, b, c; };
-template <class T> struct Box { T *p; };
-template <class T> struct Plain { T v; };
-extern void (*deep)(L9 *);
-extern void (*box)(Box<int> *);
-extern void (*plain)(Plain<int> *);
-void f(L9 *d, Box<int> *b, Plain<int> *p) { deep(d); box(b); plain(p); }
-)cpp");
-  // Classes held by value add no level, however deep they nest. A
-  // specialization not instantiated counts the pointers its template
-  // declares.
-  std::vector<std::string> O = ofCategory(obligationsOf("f"), "escape");
-  EXPECT_THAT(
-      O, ElementsAre("escape@17:50=exported:0", "escape@17:58=exported:1",
-                     "escape@17:58#1=opaque:1", "escape@17:68=exported:2"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, StoresIntoTheObjectAreDecidedByItsCallers) {
@@ -5670,13 +5631,10 @@ S gs;
 extern void (*fp)(S *);
 void f() { fp(&gs); fp(nullptr); }
 )cpp");
-  // An object of static storage duration is alive and outlives anything;
-  // what it holds may not be. Null passes nothing.
-  std::vector<std::string> O = obligationsOf("f");
-  EXPECT_THAT(lifetimes(O),
-              ElementsAre("lifetime@5:15=static-storage", "lifetime@5:15#1"));
-  EXPECT_THAT(ofCategory(O, "escape"),
-              ElementsAre("escape@5:15=static-storage", "escape@5:15#1"));
+  // An object of static storage duration is alive and outlives anything.
+  // Null passes nothing.
+  EXPECT_THAT(unresolvedOf("f"),
+              ElementsAre("indirect:0=pointer,live:static,static"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, StoresIntoOwnStorage) {
@@ -5714,30 +5672,21 @@ void calls(int *q, O &o, O *po) {
   po->v(nullptr);
 }
 )cpp");
-  // What a callee the translation unit does not define may do with its
-  // arguments is recorded with the call, as an indirect call charges it,
-  // for the whole-program step to charge if the link unit does not define
-  // it either: a parameter's (exported), the object a reference designates
-  // (only its escape), a `noescape` parameter's (whose escape the
+  // What the arguments of a callee the translation unit does not define
+  // pass is recorded with the call, as for an indirect call, for the
+  // whole-program step to charge if the link unit does not define it
+  // either: a pointer, the object a reference designates (charged only its
+  // escape), a pointer for a `noescape` parameter (whose escape the
   // annotation decides, trusted unchecked: the call is only charged if no
-  // definition is in the link unit), the address of a global
-  // (alive and outliving anything), the object of a member function (only
-  // its escape). Nothing for a callee defined here, nor for a system one.
-  EXPECT_THAT(
-      unresolvedOf("calls"),
-      ElementsAre(
-          "declared:lifetime@12:12=opaque:0",
-          "declared:bounds@12:12=exported:0",
-          "declared:escape@12:12=exported:0", "declared:lifetime@12:15=opaque",
-          "declared:bounds@12:15=opaque", "declared:escape@12:15",
-          "declared:escape@12:15#1=opaque", "declared:lifetime@12:22",
-          "declared:bounds@12:22", "declared:escape@12:22=unchecked-annotation",
-          "declared:lifetime@13:12=static-storage", "declared:bounds@13:12",
-          "declared:escape@13:12=static-storage", "declared:lifetime@13:16",
-          "declared:bounds@13:16", "declared:escape@13:16",
-          "declared:escape@13:16#1", "O::m:escape@16:3=exported:1",
-          "O::m:lifetime@16:7", "O::m:bounds@16:7", "O::m:escape@16:7",
-          "O::v:escape@17:3=exported:2"));
+  // definition is in the link unit), the address of a global (alive and
+  // outliving anything), the object of a member function (only its escape).
+  // Nothing for a callee defined here, nor for a system one, nor for null.
+  EXPECT_THAT(unresolvedOf("calls"),
+              ElementsAre("declared:0=pointer", "declared:1=reference",
+                          "declared:2=pointer,noescape",
+                          "declared:0=pointer,live:static,static",
+                          "declared:1=reference", "O::m:0=pointer",
+                          "O::m:this=reference", "O::v:this=reference"));
   EXPECT_THAT(callsOf("calls"), testing::Contains("direct:defined@14:3"));
 }
 
@@ -5960,7 +5909,8 @@ void allocate() { gp = new H; }
   // may escape, as the object of a member function. What a `new` allocates
   // escapes with its pointer only: what it holds escapes where it is
   // initialized (here, with nothing).
-  EXPECT_THAT(unresolvedOf("construct"), ElementsAre("N::N:escape@5:22"));
+  EXPECT_THAT(unresolvedOf("construct"),
+              ElementsAre("N::N:this=reference,own"));
   EXPECT_THAT(obligationsOf("allocate"), ElementsAre("escape@6:22"));
 }
 
@@ -6276,11 +6226,11 @@ void viaConditional(Fn a, Fn b, bool c) { (c ? a : b)(getNode()); }
 )cpp");
   // The checker reports the argument of a call through a variable, but
   // does not look at the others. What it would decide is about the Lifetime
-  // obligation of the argument, charged to the caller.
-  EXPECT_THAT(lifetimes(obligationsOf("viaVariable")),
+  // obligation of what any callee may do with the argument.
+  EXPECT_THAT(unresolvedOf("viaVariable"),
               ElementsAre(testing::HasSubstr("if:webkit-ref-counted")));
   for (const char *Name : {"viaCall", "viaElement", "viaConditional"})
-    for (const std::string &O : obligationsOf(Name))
+    for (const std::string &O : unresolvedOf(Name))
       EXPECT_THAT(O, testing::Not(testing::HasSubstr("webkit"))) << Name;
 }
 

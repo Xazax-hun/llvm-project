@@ -212,6 +212,24 @@ std::optional<ExportKind> ssaf::exportKindFromString(llvm::StringRef Name) {
       .Default(std::nullopt);
 }
 
+llvm::StringRef ssaf::toString(UnknownArgument K) {
+  switch (K) {
+  case UnknownArgument::Pointer:
+    return "pointer";
+  case UnknownArgument::Reference:
+    return "reference";
+  }
+  llvm_unreachable("unknown UnknownArgument");
+}
+
+std::optional<UnknownArgument>
+ssaf::unknownArgumentFromString(llvm::StringRef Name) {
+  return llvm::StringSwitch<std::optional<UnknownArgument>>(Name)
+      .Case("pointer", UnknownArgument::Pointer)
+      .Case("reference", UnknownArgument::Reference)
+      .Default(std::nullopt);
+}
+
 llvm::StringRef ssaf::toString(CallKind K) {
   switch (K) {
   case CallKind::Direct:
@@ -525,12 +543,22 @@ void mergeArgument(CallArgument &Into, const CallArgument *From) {
   mergeVerdict(Into.Into, None, Other.Into, {});
   if (Into.Forwards != Other.Forwards)
     Into.Forwards = std::nullopt;
+  Into.ForwardsOpaque =
+      Into.Forwards && (Into.ForwardsOpaque || Other.ForwardsOpaque);
+  // What a copy that does not see the callee's definition records of what
+  // the argument passes is kept (a copy that sees it records nothing): the
+  // larger, for a deterministic merge.
+  if (Other.IfUnknown &&
+      (!Into.IfUnknown || *Into.IfUnknown < *Other.IfUnknown))
+    Into.IfUnknown = Other.IfUnknown;
+  if (Into.NoEscape != Other.NoEscape)
+    Into.NoEscape = std::nullopt;
 }
 
 bool knowsNothing(const CallArgument &A) {
   return A.Lifetime == Mechanism::None && A.Conditional.empty() &&
          A.Escape == Mechanism::None && A.Into == Mechanism::None &&
-         !A.Forwards;
+         !A.Forwards && !A.IfUnknown;
 }
 
 void mergeCall(CallSite &Into, const CallSite &From) {
@@ -573,20 +601,10 @@ void mergeCall(CallSite &Into, const CallSite &From) {
       Merged.push_back(std::move(A));
   }
   Into.Arguments = std::move(Merged);
-  // A copy that records no obligations for an unresolved callee sees its
-  // definition: the whole-program step finds it too.
-  std::map<decltype(obligationKey(std::declval<Obligation>())), Obligation>
-      Unresolved;
-  for (Obligation &O : Into.IfUnresolved)
-    Unresolved.emplace(obligationKey(O), std::move(O));
-  for (const Obligation &O : From.IfUnresolved) {
-    auto [It, Inserted] = Unresolved.try_emplace(obligationKey(O), O);
-    if (!Inserted)
-      mergeObligation(It->second, O);
-  }
-  Into.IfUnresolved.clear();
-  for (auto &[Key, O] : Unresolved)
-    Into.IfUnresolved.push_back(std::move(O));
+  // Deterministically, whichever copy comes first.
+  if (From.NonNullResult &&
+      (!Into.NonNullResult || *From.NonNullResult < *Into.NonNullResult))
+    Into.NonNullResult = From.NonNullResult;
 }
 } // namespace
 
@@ -617,14 +635,10 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
   std::map<decltype(callKey(std::declval<CallSite>())), CallSite> Calls;
   for (CallSite C : Into.Calls) {
     C.File = Files.IntoMap[C.File];
-    for (Obligation &O : C.IfUnresolved)
-      O.File = Files.IntoMap[O.File];
     Calls.emplace(callKey(C), std::move(C));
   }
   for (CallSite C : From.Calls) {
     C.File = Files.FromMap[C.File];
-    for (Obligation &O : C.IfUnresolved)
-      O.File = Files.FromMap[O.File];
     auto [It, Inserted] = Calls.try_emplace(callKey(C), C);
     if (!Inserted)
       mergeCall(It->second, C);

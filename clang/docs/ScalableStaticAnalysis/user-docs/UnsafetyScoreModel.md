@@ -24,8 +24,8 @@ expressions or lines.
 | Category | Created by | Charged |
 |---|---|---|
 | `null` | Dereferencing a raw pointer (`*p`, `p->m`, `p[i]`, `p->*m`). Dereferencing a `std::unique_ptr` or `std::shared_ptr`. A conversion to a pointer declared non-null (see [Nullability](#nullability)). | callee-checkable |
-| `lifetime` | Dereferencing a raw pointer. Accessing an element through a view (`s[i]`, `s.front()`, `*it`; see [Views](#views)). One per level of indirection of each argument of an indirect or unresolved call. | caller-only |
-| `bounds` | Raw pointer arithmetic or indexing, unless the index is a constant inside the array. Element access of standard containers (`operator[]`, `front`, `back`, `pop_back`, `subspan`, ...). Arithmetic and dereference of standard library iterators. Operations that `-Wunsafe-buffer-usage` reports (`memcpy`, ...). Calls of system functions annotated `[[clang::unsafe_buffer_usage]]` (a function of the scored code so annotated is scored as any other, and its calls are charged what it exports: the annotation costs nothing more). One per level of each argument of an indirect or unresolved call. | caller-only |
+| `lifetime` | Dereferencing a raw pointer. Accessing an element through a view (`s[i]`, `s.front()`, `*it`; see [Views](#views)). One per pointer-like argument of an indirect or unresolved call. | caller-only |
+| `bounds` | Raw pointer arithmetic or indexing, unless the index is a constant inside the array. Element access of standard containers (`operator[]`, `front`, `back`, `pop_back`, `subspan`, ...). Arithmetic and dereference of standard library iterators. Operations that `-Wunsafe-buffer-usage` reports (`memcpy`, ...). Calls of system functions annotated `[[clang::unsafe_buffer_usage]]` (a function of the scored code so annotated is scored as any other, and its calls are charged what it exports: the annotation costs nothing more). One per pointer-like argument of an indirect or unresolved call. | caller-only |
 | `cast` | A cast that the type system does not check (see [Casts](#casts)). | caller-only |
 | `union` | Accessing a union member that may not be active (`u.i`, `p->s`, `u.*m`): one obligation per access, whatever was stored before, unless it is stored to (by `=`, or a trivial `operator=`, also to a part of it: `u.s.a = 1`). Reading it, copying it, binding a reference to it, taking its address, calling its member functions, a compound assignment and constructing an object in it all count. In C, only loads of values of a type that [may hold invalid values](#types-that-may-hold-invalid-values) count. | caller-only |
 | `escape` | Storing a pointer, or an object that holds pointers, where it outlives the function. One per store (see [Escapes](#escapes)). | caller-only |
@@ -440,28 +440,37 @@ calls.
   This assumes that the link unit has every overrider.
 - **Indirect calls** go through a function pointer, a member-function pointer,
   a block, or `std::function`-like type erasure. Each costs the
-  `indirect_call.base` weight. For each argument, and for each level of
-  indirection of that argument, the call is charged one Lifetime, one Bounds
-  and one Escape obligation of the caller. Levels count pointers, references,
-  views, fields of what the argument holds, and what a conversion to `void *`
-  hides (`void *` counts as one level). A reference argument is charged only
-  the Escape obligation. A null pointer constant passes nothing. These are
-  ordinary obligations: the outer level can be decided (static storage, the
-  lifetime analysis, WebKit rules), and they are exported if the argument
-  depends on a parameter. A `noescape` in the callee's type decides the Escape
-  obligation of the outer level of its argument (`unchecked-annotation`) when
-  the call names the variable, parameter or field holding the pointer
-  (through `*` and `.*`); a call through another expression (a call result,
-  an array element) gets no credit.
+  `indirect_call.base` weight. Each pointer-like argument is charged one
+  Lifetime, one Bounds and one Escape obligation: a pointer (through a
+  conversion to `void *` or to an integer), or a value of a class holding
+  pointers (a struct with pointer fields, a view, a closure, a block), which
+  counts as one argument however many pointers it holds. A reference
+  argument, the object of a call through a member pointer, is charged only
+  the Escape obligation. A null pointer constant passes nothing. They are
+  decided by what the call knows about the argument, as the exports of a
+  known callee are (static storage, the lifetime analysis, WebKit rules), and
+  an argument forwarding a parameter of the caller exports what it does not
+  decide. A `noescape` in the callee's type decides the Escape obligation
+  (`unchecked-annotation`) when the call names the variable, parameter or
+  field holding the pointer (through `*` and `.*`); a call through another
+  expression (a call result, an array element) gets no credit. A pointer
+  offset from a parameter (`p + 1`) forwards it; an argument only computed
+  from one (`s.p`, `*pp`) exports what the call does not decide as `opaque`
+  exports of it. A pointer only to static storage (a string literal, a
+  global) is charged neither its Lifetime nor its Escape obligation; its
+  Bounds obligation stays (what it points to may still be overrun), as at
+  the calls of a helper it is given to.
 - **Unresolved calls** are direct calls of a non-system function that the link
   unit does not define, and virtual calls whose family has no definition.
   They are charged like indirect calls, without the base weight for direct
-  calls. A `noescape` on a parameter of the declaration the call names decides
-  the Escape obligation of the outer level of its argument. The translation
-  unit records these obligations conditionally
-  (`if_unresolved`). The whole-program step charges them only if no reachable
-  function is defined in the link unit; otherwise the callee's exports apply,
-  and its own `noescape` gives credit only if checked (see
+  calls (the object of a member function, and the one a constructor
+  constructs, is charged its Escape obligation). A `noescape` on a parameter
+  of the declaration the call names decides the Escape obligation of its
+  argument. The translation unit records, with each call whose callee it
+  does not define, what each argument passes (`"unknown": "pointer"`
+  or `"reference"`). The whole-program step charges them only if
+  no reachable function is defined in the link unit; otherwise the callee's
+  exports apply, and its own `noescape` gives credit only if checked (see
   [Annotations](#annotations)).
   A `_Nonnull` or `returns_nonnull` result of such a callee (or of an indirect
   call whose function type declares it) is trusted, as any value declared
@@ -866,8 +875,8 @@ exceptions for caller-only categories are:
   globals, fields of non-local objects, or heap objects.
 - New calls to helpers that export obligations. Each call is charged.
 - New indirect calls (function pointers, `std::function`, blocks) and calls of
-  functions outside the link unit. Each argument level costs Lifetime, Bounds
-  and Escape.
+  functions outside the link unit. Each pointer-like argument costs Lifetime,
+  Bounds and Escape.
 - Taking the address of a function, passing it or a functor to system code,
   or letting a lambda escape. Each adds a body fallback that charges the
   function's exports at its definition, on top of the known calls.

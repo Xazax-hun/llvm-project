@@ -25,8 +25,9 @@
 // RUN: FileCheck %s --check-prefix=SAME --input-file=%t/inline.txt
 // RUN: FileCheck %s --check-prefix=SAME --input-file=%t/helper.txt
 
-// The indirect call passing a struct with two pointer fields: two Lifetime,
-// two Bounds and two Escape obligations; the one through a `noescape`
+// The indirect call passing a struct with two pointer fields: one Lifetime,
+// one Bounds and one Escape obligation, as one pointer; the one through a
+// `noescape`
 // parameter: one Lifetime and one Bounds obligation, its Escape obligation
 // trusting the type of `keep` (an annotation outside the link unit, listed).
 // Storing an unknown
@@ -37,14 +38,14 @@
 // a local object (through a helper given a reference to it) does not. The
 // lambda's dereference is charged once, for its unknown callers.
 // SAME:      by category (penalty, and obligations by outcome):
-// SAME-NEXT:   bounds                                          3.000  (3 unsafe)
-// SAME-NEXT:     unsafe                                  3
-// SAME-NEXT:   escape                                          5.000  (5 unsafe)
+// SAME-NEXT:   bounds                                          2.000  (2 unsafe)
+// SAME-NEXT:     unsafe                                  2
+// SAME-NEXT:   escape                                          4.000  (4 unsafe)
 // SAME-NEXT:     discharged:{{own|static}}-storage{{ +}}1  credit 1.000
 // SAME:          discharged:unchecked-annotation{{ +}}1  credit 1.000
-// SAME:          unsafe                                  5
-// SAME-NEXT:   lifetime                                        4.000  (4 unsafe)
-// SAME-NEXT:     unsafe                                  4
+// SAME:          unsafe                                  4
+// SAME-NEXT:   lifetime                                        3.000  (3 unsafe)
+// SAME-NEXT:     unsafe                                  3
 // SAME-NEXT:   null                                            1.000  (1 unsafe)
 // SAME-NEXT:     unsafe                                  1
 // SAME:      Trusted annotations

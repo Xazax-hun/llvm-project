@@ -803,71 +803,98 @@ TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsWithoutDefinitionsAreIndirect) {
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, CallsReachingNoDefinitionChargeArguments) {
-  // What a callee may do with an argument (here, dereference it), as the
-  // call records it in case the link unit does not define the callee.
-  auto IfUnresolved = [](unsigned Line, std::optional<unsigned> Param) {
-    Obligation O{Lifetime, 0, Line, 5};
-    O.Ordinal = UnresolvedOrdinalBase;
-    if (Param) {
-      O.By = Mechanism::Exported;
-      O.Param = Param;
-    }
-    return std::vector<Obligation>{O};
+  // What an argument passes a callee that may not be known, as the call
+  // records it in case the link unit does not define the callee.
+  auto Passes = [](UnknownArgument K,
+                   std::optional<unsigned> From = std::nullopt) {
+    CallArgument A{0};
+    A.IfUnknown = K;
+    A.Forwards = From;
+    return std::vector<CallArgument>{A};
   };
-  // `ext` has no summary, `declared` one without a definition: charged.
-  call("use", "ext", 10).IfUnresolved = IfUnresolved(10, std::nullopt);
+  const UnknownArgument Pointer = UnknownArgument::Pointer;
+  // `ext` has no summary, `declared` one without a definition: charged a
+  // Lifetime, a Bounds and an Escape obligation for a pointer (or a value
+  // holding pointers, however many), an Escape one for a reference. A
+  // pointer to static storage is still charged its bounds.
+  call("use", "ext", 10, Passes(Pointer));
   summary("declared").Definition.reset();
-  call("use", "declared", 15).IfUnresolved = IfUnresolved(15, std::nullopt);
+  call("use", "declared", 15, Passes(Pointer));
+  call("use", "ext", 16, Passes(UnknownArgument::Reference));
+  std::vector<CallArgument> Static = Passes(Pointer);
+  Static[0].Lifetime = Static[0].Escape = Mechanism::StaticStorage;
+  call("use", "ext", 17, Static);
   // `lib` is defined: what it exports applies instead.
   exported("lib", Bounds, 1, 0);
-  call("use", "lib", 20).IfUnresolved = IfUnresolved(20, std::nullopt);
+  call("use", "lib", 20, Passes(Pointer));
   // A virtual call of a family without a definition is also an indirect
   // call; one of a family with a definition is the family's.
   virtualMethod("Pure::f", {}, /*Defined=*/false);
-  call("use", "Pure::f", 30, {}, CallKind::Virtual).IfUnresolved =
-      IfUnresolved(30, std::nullopt);
+  call("use", "Pure::f", 30, Passes(Pointer), CallKind::Virtual);
   virtualMethod("Impl::g");
-  call("use", "Impl::g", 35, {}, CallKind::Virtual).IfUnresolved =
-      IfUnresolved(35, std::nullopt);
+  call("use", "Impl::g", 35, Passes(Pointer), CallKind::Virtual);
   // helper(q) { ext(q); }: exported for helper's parameter, charged at its
-  // calls as if inlined.
-  call("helper", "ext", 40).IfUnresolved = IfUnresolved(40, 0);
+  // calls as if inlined; field(s) { ext(s.p); }, as Opaque exports.
+  call("helper", "ext", 40, Passes(Pointer, 0));
   call("top", "helper", 50);
-  EXPECT_EQ(
-      charges(),
-      (Charges{"body:lifetime@10:5.1073741824", "body:lifetime@15:5.1073741824",
-               "body:lifetime@30:5.1073741824", "call@20#0 [bounds=1]",
-               "call@50#0 [lifetime=1]", "indirect-call@30"}));
+  std::vector<CallArgument> Field = Passes(Pointer, 0);
+  Field[0].ForwardsOpaque = true;
+  call("field", "ext", 60, Field);
+  call("top", "field", 70);
+  call("top", "field", 71);
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=1,bounds=1,escape=1]",
+                                "call@15#0 [lifetime=1,bounds=1,escape=1]",
+                                "call@16#0 [escape=1]",
+                                "call@17#0 [lifetime=1,bounds=1,escape=1] "
+                                "lifetime=static-storage escape=static-storage",
+                                "call@20#0 [bounds=1]",
+                                "call@30#0 [lifetime=1,bounds=1,escape=1]",
+                                "call@50#0 [lifetime=1,bounds=1,escape=1]",
+                                "call@70#0 [lifetime-opaque=1,bounds=1,"
+                                "escape-opaque=1]",
+                                "call@71#0 [lifetime-opaque=1,bounds=1,"
+                                "escape-opaque=1]",
+                                "indirect-call@30"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest,
        AnnotationsOutsideTheLinkUnitWhereUnresolved) {
-  // An escape a call records in case the link unit does not define the
-  // callee, decided by the callee's `noescape`, trusted unchecked.
+  // An escape a callee that may not be known may do, decided by the
+  // callee's `noescape`, trusted unchecked.
   auto Trusting = [&](llvm::StringRef Fn, unsigned Line, llvm::StringRef Decl) {
-    Obligation O{Escape, 0, Line, 5};
-    O.Ordinal = UnresolvedOrdinalBase;
-    O.By = Mechanism::UncheckedAnnotation;
-    O.Trusts = entity(Decl);
+    CallArgument A{0};
+    A.IfUnknown = UnknownArgument::Reference;
+    A.NoEscape = entity(Decl);
     summary(Fn).TrustedDeclarations.push_back(
         {entity(Decl), Decl.str(), false, {0, Line + 100, 6, 0}});
-    return std::vector<Obligation>{O};
+    return std::vector<CallArgument>{A};
   };
   // Credited where nothing defines `ext`; two callers see it declared in
   // two places, the first of which locates it.
-  call("a", "ext", 10).IfUnresolved = Trusting("a", 10, "ext");
-  call("b", "ext", 5).IfUnresolved = Trusting("b", 5, "ext");
+  call("a", "ext", 10, Trusting("a", 10, "ext"));
+  call("b", "ext", 5, Trusting("b", 5, "ext"));
   // `lib` is defined: what it exports applies (its own annotation is
   // checked, or not, as any of the link unit), and nothing is credited.
   exported("lib", Escape, 1, 0);
-  call("a", "lib", 20).IfUnresolved = Trusting("a", 20, "lib");
+  call("a", "lib", 20, Trusting("a", 20, "lib"));
   // Trusting a declaration no summary locates decides nothing.
   body("a", Escape, 30, Mechanism::UncheckedAnnotation).Trusts =
       entity("nowhere");
-  EXPECT_EQ(charges(),
-            (Charges{"body:escape@5:5.1073741824=unchecked-annotation",
-                     "body:escape@10:5.1073741824=unchecked-annotation",
-                     "body:escape@30", "call@20#0 [escape=1]"}));
+  CallArgument Nowhere{0};
+  Nowhere.IfUnknown = UnknownArgument::Reference;
+  Nowhere.NoEscape = entity("nowhere");
+  call("a", "ext", 40, {Nowhere});
+  // A non-null result is listed as trusted, with a Null obligation at the
+  // call, only where nothing defines the callee.
+  call("a", "ext", 50).NonNullResult = entity("ext");
+  call("a", "lib", 55).NonNullResult = entity("lib");
+  EXPECT_EQ(
+      charges(),
+      (Charges{"body:escape@30", "body:null@50.4294967295=unchecked-annotation",
+               "call@5#0 [escape=1] escape=unchecked-annotation",
+               "call@10#0 [escape=1] escape=unchecked-annotation",
+               "call@20#0 [escape=1]", "call@40#0 [escape=1]",
+               "call@55#0 [escape=1]"}));
   const ChargedEntity *Ext = R.getEntity(entity("ext"));
   ASSERT_TRUE(Ext);
   EXPECT_EQ(Ext->Name, "ext");
@@ -1001,26 +1028,26 @@ TEST_F(UnsafetyScoreAnalysisTest, CheckedNoEscapeKeepsEscapesOfItsCallees) {
   CheckedAnnotation A;
   // defined(noescape p) { keep(p); }, keep storing its parameter and
   // dereferencing it; undefined(noescape p) { unknown(p); }, whose call
-  // records the escape as the caller's export in case unknown has no
-  // definition.
+  // records that it passes a pointer, in case unknown has no definition.
   for (llvm::StringRef Fn : {"defined", "undefined"})
     summary(Fn).Definition->Annotations.push_back(A);
   exported("keep", Escape, 1, 0);
   exported("keep", Lifetime, 2, 0);
   call("defined", "keep", 10, {forwards(0, 0)});
-  Obligation Unresolved{Escape, 0, 20, 1, UnresolvedOrdinalBase};
-  Unresolved.By = Mechanism::Exported;
-  Unresolved.Param = 0;
-  call("undefined", "unknown", 20).IfUnresolved.push_back(Unresolved);
+  CallArgument Unknown = forwards(0, 0);
+  Unknown.IfUnknown = UnknownArgument::Pointer;
+  call("undefined", "unknown", 20, {Unknown});
   for (llvm::StringRef Fn : {"defined", "undefined"})
     for (unsigned I = 0; I < 2; ++I)
       call("use", Fn, Fn.size() * 10 + I);
   // Either way the escape is charged once, in the function trusting its
-  // parameter (at its call of keep, or as its body's); the dereference keep
-  // exports is still its callers'.
+  // parameter (at its call of keep or of unknown); the dereference (and the
+  // indexing unknown may do) is still its callers'.
   EXPECT_EQ(charges(),
-            (Charges{"body:escape@20.1073741824", "call@10#0 [escape=1]",
-                     "call@70#0 [lifetime=1]", "call@71#0 [lifetime=1]"}));
+            (Charges{"call@10#0 [escape=1]", "call@20#0 [escape=1]",
+                     "call@70#0 [lifetime=1]", "call@71#0 [lifetime=1]",
+                     "call@90#0 [lifetime=1,bounds=1]",
+                     "call@91#0 [lifetime=1,bounds=1]"}));
   EXPECT_EQ(unsafe(Escape, AtCall) + unsafe(Escape, ChargeOrigin::Body), 2u);
 }
 

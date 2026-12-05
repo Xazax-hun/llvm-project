@@ -1,7 +1,6 @@
 // A call of a function that the link unit does not define, and that is not
-// a system function, is charged as an indirect call is (for each level of
-// indirection of each argument, a Lifetime, a Bounds and an Escape
-// obligation), as is a virtual call none of whose overriders the link unit
+// a system function, is charged as an indirect call is (for each pointer
+// argument, a Lifetime, a Bounds and an Escape obligation), as is a virtual call none of whose overriders the link unit
 // defines; a call of a function another translation unit of the link unit
 // defines is charged what that function exports instead. Written inline or
 // moved into helpers, the calls cost the same.
@@ -21,14 +20,13 @@
 // RUN: %{extract} %t/helper.cpp --ssaf-compilation-unit-id=helper \
 // RUN:   --ssaf-tu-summary-file=%t/helper.summary.json
 
-// The translation unit records what the callees it does not define may do,
-// for the whole-program step to charge if the link unit does not define
-// them either: the lifetime, bounds and escape of each level of indirection
-// of an argument, written as one entry without categories.
+// The translation unit records, with each call of a callee it does not
+// define, what each argument passes, for the whole-program step to charge
+// if the link unit does not define the callee either.
 // RUN: FileCheck %s --check-prefix=TU --input-file=%t/inline.summary.pretty.json
-// TU:      "if_unresolved": [
+// TU:      "args": [
 // TU-NEXT:   {
-// TU-NEXT:     "column": {{[0-9]+}},
+// TU-NEXT:     "unknown": "pointer"
 
 // RUN: clang-ssaf-linker %t/lib.summary.json %t/inline.summary.json \
 // RUN:   -o %t/inline.lu.json

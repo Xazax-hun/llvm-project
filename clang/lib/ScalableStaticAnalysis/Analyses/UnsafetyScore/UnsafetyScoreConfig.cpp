@@ -408,8 +408,8 @@ UnsafetyScoreConfig::parse(llvm::StringRef Text, llvm::StringRef Path,
     if (Raw.Weights->IndirectCall && Raw.Weights->IndirectCall->PerLevel)
       C.Warnings.push_back(
           "'weights.indirect_call.per_level' is deprecated and ignored: the "
-          "levels of indirection of the arguments of an indirect call are "
-          "charged as lifetime, bounds and escape obligations");
+          "arguments of an indirect call are charged as lifetime, bounds and "
+          "escape obligations");
   }
   for (uint64_t W : C.Weight.Category)
     OS << W << ",";
