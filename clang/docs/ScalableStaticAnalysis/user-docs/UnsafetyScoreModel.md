@@ -404,35 +404,28 @@ calls.
 
 - **Virtual calls** are charged what the worst defined method of the override
   family exports, as if that one method were inlined. The worst method is the
-  one that would bring the call the most obligations: those the arguments
-  discharge or trap do not count, and what the call forwards to its caller
-  counts like what it is charged. A method's cost includes its own virtual
-  calls charged their worst method.
+  one that exports the most obligations in total, for all its parameters; the
+  same method is charged at every call into the family, whatever the call's
+  arguments or its callers decide. The methods are costed by what they
+  export except through their own virtual calls (so that a decorator, which
+  only forwards to its own family, is not chosen and does not make the
+  family cost nothing); then every call is charged its family's chosen
+  method.
   - **Counted, not weighed.** The analysis counts obligations because the
-    weights belong to the report, and the choice also decides what the callers
-    inherit through forwarding. With uneven weights the chosen method can
+    weights belong to the report. With uneven weights the chosen method can
     therefore cost fewer points than another one.
-  - **Choices that callers could undo.** The method chosen must stay the worst
-    whatever is decided later: the Lifetime, Escape and Into obligations that
-    the call forwards to its caller may be discharged by the caller's callers
-    (static storage, the lifetime analysis), and a conditional mechanism in
-    force (WebKit rules) may discharge the Lifetime obligations of what the
-    call passes. If no method brings at least as much as every other one in
-    every such case, the call is charged the sum of what every method
-    exports, as before. So the score of a forwarding chain is never below
-    that of the same code inlined.
-  - **Recursion.** A virtual call that may come back to its caller is charged
-    the sum too, because the recursion may dispatch to a different method each
-    time. The analysis treats every virtual call as reaching every method of
-    its family when it decides this: if some method of the family is in the
-    caller's call-graph SCC, so built, the call is charged the sum. This may
-    over-charge a call whose recursion only some other method makes.
+  - **An estimate.** What remains under-charged: the other methods of the
+    family; a call whose arguments discharge what made a method the worst
+    (static storage, the lifetime analysis, a WebKit rule in force) is still
+    charged that method, which may then cost less than another one would
+    have; a method that does most of its work through virtual calls is
+    costed low; and a recursive virtual call is charged the one method, not
+    every overrider the recursion may dispatch to.
   - **Ties** go to the method defined first (by path, line and column), then
     by name, so the choice does not depend on the link order. Specializations
-    of one template share their definition and name: when they also bring the
-    same obligations, the score does not depend on which is chosen, but the
-    method the charge records, and so the attribution, may depend on the link
-    order.
+    of one template share their definition and name: when they also export
+    the same number of obligations, the method the charge records may depend
+    on the link order.
   - **Allowlists.** An allowlist entry for the method the call names covers
     the charge, whichever method was chosen.
   - **Where to see the choice.** The analysis result records the chosen method

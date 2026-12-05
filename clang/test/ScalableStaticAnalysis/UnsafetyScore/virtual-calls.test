@@ -58,10 +58,11 @@
 // RUN:   2>&1 | FileCheck %s --check-prefix=UNNAMED
 // UNNAMED: but expected a charge whose 'override' is one of 'entities'
 
-// A caller of a function forwarding its parameter to a virtual call may
-// decide what made a method the worst: E::f's escapes of what is passed
-// are decided by the static storage `outer` passes, N::f's index is not.
-// The chain is charged as the same code inlined, so every method.
+// The method is chosen by what it exports, whatever the call or its callers
+// decide: E::f's two escapes make it the worst, both when a function
+// forwards its parameter to the virtual call and when the code is inlined,
+// even though `outer` passes static storage, which decides them (N::f's
+// index would cost). The chain is charged as the same code inlined.
 // RUN: %{extract} %t/src/chain.cpp --ssaf-compilation-unit-id=chain \
 // RUN:   --ssaf-tu-summary-file=%t/chain.json
 // RUN: %{extract} %t/src/inline.cpp --ssaf-compilation-unit-id=inline \
@@ -74,11 +75,10 @@
 // RUN: %{link}
 // RUN: FileCheck %s --check-prefix=SAME --input-file=%t/chain.txt
 // RUN: FileCheck %s --check-prefix=SAME --input-file=%t/inline.txt
-// SAME:      Unsafety score: 3.000 points
-// SAME:      bounds {{.*}}1.000  (1 unsafe)
+// SAME:      Unsafety score: 2.000 points
+// SAME:      bounds {{.*}}0.000  (0 unsafe)
 // SAME:      escape {{.*}}0.000  (0 unsafe)
-// RUN: FileCheck %s --check-prefix=CHAIN-WPA --input-file=%t/chain.wpa.json
-// CHAIN-WPA-NOT: "override":
+// SAME-NEXT:   discharged:static-storage 2
 
 //--- config.yaml
 version: 1

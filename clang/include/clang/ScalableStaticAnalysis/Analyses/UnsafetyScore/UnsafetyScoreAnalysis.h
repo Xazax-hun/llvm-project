@@ -97,31 +97,22 @@
 // charges what the worst method of its override family
 // (VirtualMethodFamilyAnalysisResult::MethodFamilies) that has a definition
 // exports, as if that one were inlined, and is a call of it (Override). The
-// worst is the one bringing the most obligations, those the arguments of
-// the call discharge or trap not counted, charged at the call or forwarded
-// to the caller alike. Obligations are counted, not weighed: the weights are
-// a report's, and what the choice brings propagates through the forwarding
-// chains of the callers. The method must stay the worst whatever may still
-// decide what it brings: the callers of the caller, of the Lifetime and
-// Escape Argument and Into exports forwarded to them (each parameter of the
-// caller reaching its callers by its own chains, maybe none), and the
-// conditional mechanisms, of the Lifetime exports the call charges. If no
-// method brings at least as much as each other in every such case, every
-// method is charged, so that a chain of forwarding calls is never charged
-// less than the same code inlined. Ties go to the method defined first by
-// path, line and column, then by name, then by what it brings; only methods
-// alike in all of these (specializations of a template) may be chosen by
-// link order, which changes the attribution only. What each method brings
-// counts its own virtual calls as charged: a method choosing its own worst
-// override is costed after it, so the choices are recomputed until none
-// changes, which ends because a choice only depends on the methods its call
-// reaches (and is bounded by the number of functions). A virtual call that
-// may reach its caller again (some method of the family is in the caller's
-// component of the call graph, every virtual call reaching every method) is
-// charged every method too, as the component is one inlined body: a
-// recursion may dispatch to a different overrider each time. An allowlist
-// covers a virtual call if it covers the method the call names. This assumes
-// the link unit has every overrider. A virtual call
+// worst is the one exporting the most obligations in total (for all its
+// parameters, Contract exports not counted), whatever the arguments of the
+// call decide: it is the same for every call into the family. Obligations
+// are counted, not weighed: the weights are a report's. The methods are
+// costed once with no virtual call charged anything (by what they export
+// but through virtual calls: a decorator forwarding to its own family would
+// otherwise be costed at least as the worst method, be chosen, and make its
+// family a cycle exporting nothing), then the exports are computed again
+// with each call charged the method chosen. What a call may reach but is
+// not charged stays under-charged: the other methods, what a chosen method
+// brings only through its own virtual calls, and the other overriders a
+// recursion may dispatch to. Ties go to
+// the method defined first by path, line and column, then by name; only
+// methods alike in these (specializations of a template) may be chosen by
+// link order. An allowlist covers a virtual call if it covers the method the
+// call names. This assumes the link unit has every overrider. A virtual call
 // whose callee has no family, or whose family has no definition, is charged
 // as an indirect call.
 //
