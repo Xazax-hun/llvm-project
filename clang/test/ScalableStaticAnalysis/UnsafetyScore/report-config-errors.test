@@ -85,7 +85,7 @@
 // A report cannot be compared with something that is not a report.
 // RUN: not clang-ssaf-unsafety-report %t/wpa.json --baseline %t/wpa.json \
 // RUN:   2>&1 | FileCheck %s --check-prefix=BASELINE
-// BASELINE: error: baseline report: expected a report of version 1
+// BASELINE: error: baseline report: expected a report of version 2
 
 //--- a.cpp
 int f(int *p) { return *p; }
