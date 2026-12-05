@@ -5,17 +5,17 @@
         {
           "entity_id": 0,
           "entity_summary": {
-            "files": [
+            "fs": [
               {
                 "@": 1
               }
             ],
-            "obligations": [
+            "o": [
               {
-                "category": "null",
-                "column": 1,
-                "file": 0,
-                "line": 1
+                "c": 1,
+                "fi": 0,
+                "k": "null",
+                "l": 1
               }
             ],
             "translation_unit": {

@@ -34,29 +34,29 @@
         "charges": [
           {
             "by": "owner-invariant",
-            "category": "bounds",
-            "column": 22,
-            "file": 0,
-            "line": 3,
+            "c": 22,
+            "fi": 0,
+            "k": "bounds",
+            "l": 3,
             "owners": 0
           }
         ],
         "counts": [],
         "entities": [
           {
-            "file": 0,
+            "fi": 0,
             "id": {
               "@": 0
             },
             "name": "Box",
             "owner_invariant": {
-              "column": 23,
-              "file": 0,
-              "line": 1
+              "c": 23,
+              "fi": 0,
+              "l": 1
             }
           },
           {
-            "file": 0,
+            "fi": 0,
             "id": {
               "@": 1
             },

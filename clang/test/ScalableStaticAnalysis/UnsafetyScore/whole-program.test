@@ -27,10 +27,10 @@
 // RUN: FileCheck %s --check-prefixes=SAME,INLINE --input-file=%t/inline.wpa.json
 // RUN: FileCheck %s --check-prefixes=SAME,HELPER --input-file=%t/helper.wpa.json
 // The summaries are internal to the analysis: they are not in the output.
-// RUN: not grep -q '"obligations"' %t/helper.wpa.json
-// RUN: grep -c '"category": "null"' %t/inline.wpa.json \
+// RUN: not grep -q '"fs"' %t/helper.wpa.json
+// RUN: grep -c '"k": "null"' %t/inline.wpa.json \
 // RUN:   | FileCheck %s --check-prefix=TWO
-// RUN: grep -c '"category": "null"' %t/helper.wpa.json \
+// RUN: grep -c '"k": "null"' %t/helper.wpa.json \
 // RUN:   | FileCheck %s --check-prefix=ONE
 // TWO: {{^}}2{{$}}
 // ONE: {{^}}1{{$}}
@@ -47,23 +47,22 @@ int g(int *p, int *d) { return deref(p) + deref(d); }
 int use() { return g(unknown(), unknown()); }
 
 // SAME:        "analysis_name": "UnsafetyScoreResult",
-// SAME:          "callee": {
-// SAME:          "column": 20,
+// SAME:          "c": 20,
 // SAME-NEXT:     "counts": [[ROW:[0-9]+]],
-// INLINE-NEXT:   "file": 0,
-// INLINE-NEXT:   "line": 3,
-// HELPER-NEXT:   "file": 0,
-// HELPER-NEXT:   "line": 4,
+// SAME-NEXT:     "f": {
+// SAME:          "fi": 0,
+// INLINE-NEXT:   "l": 3,
+// HELPER-NEXT:   "l": 4,
 // SAME-NEXT:     "origin": "call",
 // SAME-NEXT:     "owners": [[#]],
-// SAME-NEXT:     "param": 0
+// SAME-NEXT:     "p": 0
 // SAME-NEXT:   },
-// SAME:          "callee": {
-// SAME:          "column": 20,
+// SAME:          "c": 20,
 // SAME-NEXT:     "counts": [[ROW]],
+// SAME-NEXT:     "f": {
 // SAME:          "origin": "call",
 // SAME:          "owners": [[#]],
-// SAME-NEXT:     "param": 1
+// SAME-NEXT:     "p": 1
 // The functions are external: what code outside the link unit would be
 // charged, a report may count.
 // SAME:          "origin": "api-fallback",
@@ -103,7 +102,7 @@ int use() { return g(unknown(), unknown()); }
 // RUN: FileCheck %s --check-prefix=LU --input-file=%t/wpa.json
 // The call of sderef in scall, whose copies in each translation unit call
 // the copy of sderef of their own, is charged once.
-// RUN: grep -c '"line": 7,' %t/wpa.json | FileCheck %s --check-prefix=SINGLE
+// RUN: grep -c '"l": 7,' %t/wpa.json | FileCheck %s --check-prefix=SINGLE
 // SINGLE: {{^}}1{{$}}
 
 // The result can be read back.
@@ -141,71 +140,83 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 
 // The call of sderef in scall, once, with the shared row of what a parameter
 // with one Lifetime export is charged.
-// LU:          "column": 36,
+// LU:          "c": 36,
 // LU-NEXT:     "counts": [[ROW1:[0-9]+]],
-// LU-NEXT:     "file": 0,
-// LU-NEXT:     "line": 7,
+// LU-NEXT:     "fi": 0,
+// LU-NEXT:     "l": 7,
 // LU-NEXT:     "origin": "call",
 // LU-NEXT:     "owners": [[#]],
-// LU-NEXT:     "param": 0
+// LU-NEXT:     "p": 0
 
 // The call of deref with the address of a local decides what deref exports.
-// LU:          "column": 32,
+// LU:          "c": 32,
 // LU-NEXT:     "counts": [[ROW1]],
-// LU-NEXT:     "file": 1,
-// LU-NEXT:     "lifetime": "lifetime-safety",
-// LU-NEXT:     "line": 2,
+// LU-NEXT:     "f": {
+// LU-NEXT:       "@": {{[0-9]+}}
+// LU-NEXT:     },
+// LU-NEXT:     "fi": 1,
+// LU-NEXT:     "l": 2,
+// LU-NEXT:     "lt": "lifetime-safety",
 // LU-NEXT:     "origin": "call",
 // LU-NEXT:     "owners": [[#]],
-// LU-NEXT:     "param": 0
+// LU-NEXT:     "p": 0
 
 // The call with an unknown pointer does not.
-// LU:          "column": 21,
+// LU:          "c": 21,
 // LU-NEXT:     "counts": [[ROW1]],
-// LU-NEXT:     "file": 2,
-// LU-NEXT:     "line": 2,
+// LU-NEXT:     "f": {
+// LU-NEXT:       "@": {{[0-9]+}}
+// LU-NEXT:     },
+// LU-NEXT:     "fi": 2,
+// LU-NEXT:     "l": 2,
 // LU-NEXT:     "origin": "call",
 // LU-NEXT:     "owners": [[#]],
-// LU-NEXT:     "param": 0
+// LU-NEXT:     "p": 0
 
 // The parameter of twice reaches the dereference in deref twice, so its call
 // is charged its Lifetime obligation twice.
-// LU:          "column": 21,
+// LU:          "c": 21,
 // LU-NEXT:     "counts": [[ROW2:[0-9]+]],
-// LU-NEXT:     "file": 2,
-// LU-NEXT:     "line": 4,
+// LU-NEXT:     "f": {
+// LU-NEXT:       "@": {{[0-9]+}}
+// LU-NEXT:     },
+// LU-NEXT:     "fi": 2,
+// LU-NEXT:     "l": 4,
 // LU-NEXT:     "origin": "call",
 // LU-NEXT:     "owners": [[#]],
-// LU-NEXT:     "param": 0
+// LU-NEXT:     "p": 0
 // LU-NEXT:   },
 
 // The virtual call is charged what the worst method of the family of
 // Base::get exports, Derived::get's dereference, and records that method.
-// LU:          "column": 31,
+// LU:          "c": 31,
 // LU-NEXT:     "counts": [[ROW1]],
-// LU-NEXT:     "file": 3,
-// LU-NEXT:     "line": 5,
+// LU-NEXT:     "f": {
+// LU-NEXT:       "@": {{[0-9]+}}
+// LU-NEXT:     },
+// LU-NEXT:     "fi": 3,
+// LU-NEXT:     "l": 5,
 // LU-NEXT:     "origin": "call",
 // LU-NEXT:     "override": {
 // LU-NEXT:       "@": [[DERIVED:[0-9]+]]
 // LU-NEXT:     },
 // LU-NEXT:     "owners": [[#]],
-// LU-NEXT:     "param": 0
+// LU-NEXT:     "p": 0
 // LU-NEXT:   },
 
 // The indirect call; what its callee may do with the pointer it passes
 // (dereference, index or store it) is charged at the call, as the parameter
 // of a callee exporting one Lifetime, one Bounds and one Escape obligation.
-// LU:          "column": 40,
+// LU:          "c": 40,
 // LU-NEXT:     "counts": [[#]],
-// LU-NEXT:     "file": 3,
-// LU-NEXT:     "line": 6,
+// LU-NEXT:     "fi": 3,
+// LU-NEXT:     "l": 6,
 // LU-NEXT:     "origin": "call",
 // LU-NEXT:     "owners": [[#]],
-// LU-NEXT:     "param": 0
-// LU:          "column": 40,
-// LU-NEXT:     "file": 3,
-// LU-NEXT:     "line": 6,
+// LU-NEXT:     "p": 0
+// LU:          "c": 40,
+// LU-NEXT:     "fi": 3,
+// LU-NEXT:     "l": 6,
 // LU-NEXT:     "origin": "indirect-call",
 // LU-NEXT:     "owners": [[#]]
 // LU-NEXT:   }
@@ -225,7 +236,7 @@ int callind(int (*fp)(int *)) { return fp(unknown()); }
 // LU-NEXT:     "{{.*}}tu2.cpp",
 // LU-NEXT:     "{{.*}}tu3.cpp"
 // LU-NEXT:   ]
-// LU-NOT:    "line": 9,
+// LU-NOT:    "l": 9,
 
 // The same inline function compiled with a check that stops the program in
 // one translation unit only: whatever the link order, the copy without the
@@ -259,10 +270,10 @@ int a() { return rd(); }
 int b() { return rd(); }
 
 // TRAP-NOT:  "by"
-// TRAP:      "category": "null",
-// TRAP-NEXT: "column": 26,
-// TRAP-NEXT: "file": 0,
-// TRAP-NEXT: "line": 2
+// TRAP:      "c": 26,
+// TRAP-NEXT: "fi": 0,
+// TRAP-NEXT: "k": "null",
+// TRAP-NEXT: "l": 2
 
 // Each function a macro expansion defines has obligations of its own.
 // RUN: %{extract} %t/macro.cpp --ssaf-compilation-unit-id=macro \
@@ -273,7 +284,7 @@ int b() { return rd(); }
 // RUN: clang-ssaf-linker %t/macro.summary.json -o %t/macro.lu.json
 // RUN: clang-ssaf-analyzer %t/macro.lu.json --pretty -o %t/macro.wpa.json \
 // RUN:   -a UnsafetyScoreResult
-// RUN: grep -c '"category": "null"' %t/macro.wpa.json \
+// RUN: grep -c '"k": "null"' %t/macro.wpa.json \
 // RUN:   | FileCheck %s --check-prefix=FOUR
 // FOUR: {{^}}4{{$}}
 

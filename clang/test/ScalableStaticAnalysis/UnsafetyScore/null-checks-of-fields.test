@@ -23,99 +23,100 @@
 
 // SUMMARY:      "name": "Holder::checked",
 // SUMMARY-NEXT: "name_file": 0,
-// SUMMARY-NEXT: "obligations": [
+// SUMMARY-NEXT: "o": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "by": "known-non-null",
-// SUMMARY-NEXT:     "category": "null",
-// SUMMARY-NEXT:     "column": 31,
-// SUMMARY-NEXT:     "line": 7
+// SUMMARY-NEXT:     "c": 31,
+// SUMMARY-NEXT:     "k": "null",
+// SUMMARY-NEXT:     "l": 7
 // SUMMARY-NEXT:   },
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "by": "owner-invariant",
-// SUMMARY-NEXT:     "category": "lifetime",
+// SUMMARY-NEXT:     "c": {{[0-9]+}},
+// SUMMARY-NEXT:     "k": "lifetime",
 
 // The call may change `m`.
 // SUMMARY:      "name": "Holder::called",
 // SUMMARY-NEXT: "name_file": 0,
-// SUMMARY-NEXT: "obligations": [
+// SUMMARY-NEXT: "o": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "by": "owner-invariant",
-// SUMMARY-NEXT:     "categories": [
+// SUMMARY-NEXT:     "c": 53,
+// SUMMARY-NEXT:     "ks": [
 // SUMMARY-NEXT:       "null",
 // SUMMARY-NEXT:       "lifetime"
 // SUMMARY-NEXT:     ],
-// SUMMARY-NEXT:     "column": 53,
-// SUMMARY-NEXT:     "line": 8
+// SUMMARY-NEXT:     "l": 8
 
 // SUMMARY:      "name": "Holder::smart",
 // SUMMARY-NEXT: "name_file": 0,
-// SUMMARY-NEXT: "obligations": [
+// SUMMARY-NEXT: "o": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "by": "known-non-null",
-// SUMMARY-NEXT:     "category": "null",
-// SUMMARY-NEXT:     "column": 43,
-// SUMMARY-NEXT:     "line": 9
+// SUMMARY-NEXT:     "c": 43,
+// SUMMARY-NEXT:     "k": "null",
+// SUMMARY-NEXT:     "l": 9
 
 // An owner class is not trusted for a field its member function may make
 // null, wherever it does (here, after the check).
 // SUMMARY:      "name": "Holder::resetOwned",
 // SUMMARY-NEXT: "name_file": 0,
-// SUMMARY-NEXT: "obligations": [
+// SUMMARY-NEXT: "o": [
 // SUMMARY-NEXT:   {
-// SUMMARY-NEXT:     "category": "null",
-// SUMMARY-NEXT:     "column": 59,
-// SUMMARY-NEXT:     "line": 10
+// SUMMARY-NEXT:     "c": 59,
+// SUMMARY-NEXT:     "k": "null",
+// SUMMARY-NEXT:     "l": 10
 
 // Resetting the smart pointer forgets the check.
 // PLAIN:      "name": "Plain::reset",
 // PLAIN-NEXT: "name_file": 0,
-// PLAIN-NEXT: "obligations": [
+// PLAIN-NEXT: "o": [
 // PLAIN-NEXT:   {
-// PLAIN-NEXT:     "category": "null",
-// PLAIN-NEXT:     "column": 54,
-// PLAIN-NEXT:     "line": 23
+// PLAIN-NEXT:     "c": 54,
+// PLAIN-NEXT:     "k": "null",
+// PLAIN-NEXT:     "l": 23
 
 // SUMMARY:      "name": "fields",
 // SUMMARY-NEXT: "name_file": 0,
-// SUMMARY-NEXT: "obligations": [
+// SUMMARY-NEXT: "o": [
 // `p->` in the condition, then `p->`, `p->next->` and `r.next->` after it.
 // SUMMARY-NEXT:   {
-// SUMMARY-NEXT:     "category": "null",
-// SUMMARY-NEXT:     "column": 8,
-// SUMMARY-NEXT:     "line": 15
+// SUMMARY-NEXT:     "c": 8,
+// SUMMARY-NEXT:     "k": "null",
+// SUMMARY-NEXT:     "l": 15
 // SUMMARY:          "by": "known-non-null",
-// SUMMARY-NEXT:     "category": "null",
-// SUMMARY-NEXT:     "column": 22,
-// SUMMARY-NEXT:     "line": 15
+// SUMMARY-NEXT:     "c": 22,
+// SUMMARY-NEXT:     "k": "null",
+// SUMMARY-NEXT:     "l": 15
 // SUMMARY:          "by": "known-non-null",
-// SUMMARY-NEXT:     "category": "null",
-// SUMMARY-NEXT:     "column": 28,
-// SUMMARY-NEXT:     "line": 15
+// SUMMARY-NEXT:     "c": 28,
+// SUMMARY-NEXT:     "k": "null",
+// SUMMARY-NEXT:     "l": 15
 // SUMMARY:          "by": "known-non-null",
-// SUMMARY-NEXT:     "category": "null",
-// SUMMARY-NEXT:     "column": 26,
-// SUMMARY-NEXT:     "line": 16
+// SUMMARY-NEXT:     "c": 26,
+// SUMMARY-NEXT:     "k": "null",
+// SUMMARY-NEXT:     "l": 16
 // SUMMARY:          "by": "known-non-null",
-// SUMMARY-NEXT:     "category": "null",
-// SUMMARY-NEXT:     "column": 8,
-// SUMMARY-NEXT:     "line": 17
+// SUMMARY-NEXT:     "c": 8,
+// SUMMARY-NEXT:     "k": "null",
+// SUMMARY-NEXT:     "l": 17
 // SUMMARY:          "by": "known-non-null",
-// SUMMARY-NEXT:     "category": "null",
-// SUMMARY-NEXT:     "column": 42,
-// SUMMARY-NEXT:     "line": 17
+// SUMMARY-NEXT:     "c": 42,
+// SUMMARY-NEXT:     "k": "null",
+// SUMMARY-NEXT:     "l": 17
 // The store through `alias` may change `p->next`.
-// SUMMARY:          "category": "null",
-// SUMMARY-NEXT:     "column": 48,
-// SUMMARY-NEXT:     "line": 17
+// SUMMARY:          "c": 48,
+// SUMMARY-NEXT:     "k": "null",
+// SUMMARY-NEXT:     "l": 17
 
 // SUMMARY:      "name": "global",
 // SUMMARY-NEXT: "name_file": 0,
-// SUMMARY-NEXT: "obligations": [
+// SUMMARY-NEXT: "o": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "by": "known-non-null",
-// SUMMARY-NEXT:     "category": "null",
-// SUMMARY-NEXT:     "column": 28,
-// SUMMARY-NEXT:     "line": 20
+// SUMMARY-NEXT:     "c": 28,
+// SUMMARY-NEXT:     "k": "null",
+// SUMMARY-NEXT:     "l": 20
 
 // TEXT:      null 5.000 (5 unsafe)
 // TEXT-NEXT:   discharged:known-non-null 8 credit 8.000

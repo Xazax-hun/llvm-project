@@ -5,58 +5,58 @@
         {
           "entity_id": 0,
           "entity_summary": {
-            "files": [
+            "fs": [
               {
                 "@": 1
               }
             ],
-            "obligations": [
+            "o": [
               {
                 "by": "known-non-null",
-                "category": "null",
-                "column": 5,
-                "line": 3
+                "c": 5,
+                "k": "null",
+                "l": 3
               },
               {
-                "category": "lifetime",
-                "column": 5,
-                "line": 3,
-                "ordinal": 1
+                "c": 5,
+                "k": "lifetime",
+                "l": 3,
+                "n": 1
               },
               {
                 "by": "sanitizer",
-                "category": "overflow",
-                "column": 7,
-                "line": 3
+                "c": 7,
+                "k": "overflow",
+                "l": 3
               },
               {
                 "by": "hardening",
-                "category": "bounds",
-                "column": 3,
-                "line": 4
+                "c": 3,
+                "k": "bounds",
+                "l": 4
               },
               {
                 "by": "lifetime-safety",
-                "category": "lifetime",
-                "column": 4,
-                "line": 5
+                "c": 4,
+                "k": "lifetime",
+                "l": 5
               },
               {
-                "category": "lifetime",
-                "column": 6,
+                "c": 6,
                 "if": {
                   "webkit-checked": "trapped",
                   "webkit-ref-counted": "discharged"
                 },
-                "line": 6
+                "k": "lifetime",
+                "l": 6
               },
               {
-                "category": "lifetime",
-                "column": 6,
+                "c": 6,
                 "if": {
                   "webkit-ref-counted": "discharged"
                 },
-                "line": 7
+                "k": "lifetime",
+                "l": 7
               }
             ]
           }

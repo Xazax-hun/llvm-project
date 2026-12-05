@@ -43,49 +43,49 @@
 // RUN: FileCheck %s --check-prefix=RUNS --input-file=%t/tu-summary-runs.json
 // RUN: clang-ssaf-format --type tu %t/tu-summary-runs.json --pretty -o %t/tu-summary-runs.2.json
 // RUN: diff %t/tu-summary-runs.json %t/tu-summary-runs.2.json
-// RUNS:      "obligations": [
+// RUNS:      "o": [
 // RUNS-NEXT:   {
-// RUNS-NEXT:     "categories": [
+// RUNS-NEXT:     "c": 7,
+// RUNS-NEXT:     "cnt": 3,
+// RUNS-NEXT:     "ks": [
 // RUNS-NEXT:       "lifetime",
 // RUNS-NEXT:       "bounds",
 // RUNS-NEXT:       "escape"
 // RUNS-NEXT:     ],
-// RUNS-NEXT:     "column": 7,
-// RUNS-NEXT:     "count": 3,
-// RUNS-NEXT:     "line": 5
+// RUNS-NEXT:     "l": 5
 // RUNS-NEXT:   },
 // RUNS-NEXT:   {
-// RUNS-NEXT:     "categories": [
+// RUNS-NEXT:     "c": 3,
+// RUNS-NEXT:     "ks": [
 // RUNS-NEXT:       "lifetime",
 // RUNS-NEXT:       "escape"
 // RUNS-NEXT:     ],
-// RUNS-NEXT:     "column": 3,
-// RUNS-NEXT:     "line": 6,
-// RUNS-NEXT:     "param": 0
+// RUNS-NEXT:     "l": 6,
+// RUNS-NEXT:     "p": 0
 // RUNS-NEXT:   },
 // RUNS-NEXT:   {
-// RUNS-NEXT:     "category": "lifetime",
-// RUNS-NEXT:     "column": 3,
-// RUNS-NEXT:     "export": "opaque",
-// RUNS-NEXT:     "line": 6,
-// RUNS-NEXT:     "ordinal": 1,
-// RUNS-NEXT:     "param": 0
+// RUNS-NEXT:     "c": 3,
+// RUNS-NEXT:     "ex": "opaque",
+// RUNS-NEXT:     "k": "lifetime",
+// RUNS-NEXT:     "l": 6,
+// RUNS-NEXT:     "n": 1,
+// RUNS-NEXT:     "p": 0
 // RUNS-NEXT:   },
 // RUNS-NEXT:   {
-// RUNS-NEXT:     "category": "escape",
-// RUNS-NEXT:     "column": 1,
-// RUNS-NEXT:     "line": 7
+// RUNS-NEXT:     "c": 1,
+// RUNS-NEXT:     "k": "escape",
+// RUNS-NEXT:     "l": 7
 // RUNS-NEXT:   },
 // RUNS-NEXT:   {
-// RUNS-NEXT:     "category": "escape",
-// RUNS-NEXT:     "column": 1,
-// RUNS-NEXT:     "line": 7
+// RUNS-NEXT:     "c": 1,
+// RUNS-NEXT:     "k": "escape",
+// RUNS-NEXT:     "l": 7
 // RUNS-NEXT:   },
 // RUNS-NEXT:   {
-// RUNS-NEXT:     "category": "null",
-// RUNS-NEXT:     "column": 7,
-// RUNS-NEXT:     "file": 1,
-// RUNS-NEXT:     "line": 5
+// RUNS-NEXT:     "c": 7,
+// RUNS-NEXT:     "fi": 1,
+// RUNS-NEXT:     "k": "null",
+// RUNS-NEXT:     "l": 5
 // RUNS-NEXT:   }
 // RUNS-NEXT: ]
 // RUNS:      "translation_unit": {
@@ -127,7 +127,7 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-files.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NO-FILES
-// CHECK-NO-FILES: saw an object of 1 key(s) but expected an array at key 'files'
+// CHECK-NO-FILES: saw an object of 1 key(s) but expected an array at key 'fs'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-file.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-BAD-FILE
@@ -135,7 +135,7 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-obligations.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NO-OBLIGATIONS
-// CHECK-NO-OBLIGATIONS: saw an object of 1 key(s) but expected an array at key 'obligations'
+// CHECK-NO-OBLIGATIONS: saw an object of 1 key(s) but expected an array at key 'o'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-not-object.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NOT-OBJECT
@@ -144,7 +144,7 @@
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-category.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NO-CATEGORY
 // Several categories are listed in order.
-// CHECK-NO-CATEGORY: but expected an array of at least two obligation categories, in increasing order, at key 'categories'
+// CHECK-NO-CATEGORY: but expected an array of at least two obligation categories, in increasing order, at key 'ks'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-category.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-BAD-CATEGORY
@@ -152,11 +152,11 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-negative-line.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NEGATIVE-LINE
-// CHECK-NEGATIVE-LINE: saw -3 but expected an unsigned integer at key 'line'
+// CHECK-NEGATIVE-LINE: saw -3 but expected an unsigned integer at key 'l'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-ordinal.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-BAD-ORDINAL
-// CHECK-BAD-ORDINAL: saw "x" but expected an unsigned integer at key 'ordinal'
+// CHECK-BAD-ORDINAL: saw "x" but expected an unsigned integer at key 'n'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-file-index.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-BAD-FILE-INDEX
@@ -192,7 +192,7 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-param-not-exported.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-PARAM-NOT-EXPORTED
-// CHECK-PARAM-NOT-EXPORTED: saw 0 but expected no key 'param' unless 'by' is 'exported'
+// CHECK-PARAM-NOT-EXPORTED: saw 0 but expected no key 'p' unless 'by' is 'exported'
 
 // What the function can check itself (here, null) is never exported.
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-exported-null.json 2>&1 \
@@ -201,7 +201,7 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-calls-not-array.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-CALLS-NOT-ARRAY
-// CHECK-CALLS-NOT-ARRAY: saw 7 but expected an array at key 'calls'
+// CHECK-CALLS-NOT-ARRAY: saw 7 but expected an array at key 'x'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-call-bad-kind.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-CALL-BAD-KIND
@@ -209,11 +209,11 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-call-no-callee.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-CALL-NO-CALLEE
-// CHECK-CALL-NO-CALLEE: but expected an object with a key 'callee'
+// CHECK-CALL-NO-CALLEE: but expected an object with a key 'f'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-indirect-callee.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-INDIRECT-CALLEE
-// CHECK-INDIRECT-CALLEE: but expected no key 'callee' in an indirect call
+// CHECK-INDIRECT-CALLEE: but expected no key 'f' in an indirect call
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-call-bad-file.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-CALL-BAD-FILE
@@ -224,7 +224,7 @@
 // several are "categories", and a run has one or the other.
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-zero-count.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-RUN-ZERO-COUNT
-// CHECK-RUN-ZERO-COUNT: saw 0 but expected a positive count at key 'count'
+// CHECK-RUN-ZERO-COUNT: saw 0 but expected a positive count at key 'cnt'
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-ordinal-overflow.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-RUN-RANGE
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-reaches-limit.json 2>&1 \
@@ -234,10 +234,10 @@
 // CHECK-RUN-RANGE: but expected an ordinal and a count of obligations whose ordinals are less than 1073741824
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-both-categories.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-RUN-BOTH-CATEGORIES
-// CHECK-RUN-BOTH-CATEGORIES: but expected an object with a key 'category' or 'categories'
+// CHECK-RUN-BOTH-CATEGORIES: but expected an object with a key 'k' or 'ks'
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-one-category.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-RUN-ONE-CATEGORY
-// CHECK-RUN-ONE-CATEGORY: but expected an array of at least two obligation categories, in increasing order, at key 'categories'
+// CHECK-RUN-ONE-CATEGORY: but expected an array of at least two obligation categories, in increasing order, at key 'ks'
 
 // A run names its categories.
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-no-category.json 2>&1 \
@@ -245,7 +245,7 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-bad-into.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARG-BAD-INTO
-// CHECK-ARG-BAD-INTO: saw "lifetime-safety" but expected a mechanism at key 'into'
+// CHECK-ARG-BAD-INTO: saw "lifetime-safety" but expected a mechanism at key 'in'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-unsorted.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARG-UNSORTED
@@ -253,11 +253,11 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-bad-escape.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARG-BAD-ESCAPE
-// CHECK-ARG-BAD-ESCAPE: saw "lifetime-safety" but expected a mechanism at key 'escape'
+// CHECK-ARG-BAD-ESCAPE: saw "lifetime-safety" but expected a mechanism at key 'es'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-if-with-lifetime.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARG-IF-WITH-LIFETIME
-// CHECK-ARG-IF-WITH-LIFETIME: but expected no key 'if' with a key 'lifetime'
+// CHECK-ARG-IF-WITH-LIFETIME: but expected no key 'if' with a key 'lt'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-address-taken-not-id.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ADDRESS-TAKEN-NOT-ID
@@ -277,7 +277,7 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-opaque-without-params.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-OPAQUE-WITHOUT-PARAMS
-// CHECK-OPAQUE-WITHOUT-PARAMS: but expected an opaque export with a key 'param' or 'params'
+// CHECK-OPAQUE-WITHOUT-PARAMS: but expected an opaque export with a key 'p' or 'ps'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-params-unsorted.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-PARAMS-UNSORTED
@@ -285,7 +285,7 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-noescape-not-unknown.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NOESCAPE-NOT-UNKNOWN
-// CHECK-NOESCAPE-NOT-UNKNOWN: but expected an entity id at key 'noescape', with a key 'unknown'
+// CHECK-NOESCAPE-NOT-UNKNOWN: but expected an entity id at key 'ne', with a key 'u'
 
 // The summary of a file entity has nothing but a non-empty path; the other
 // summaries refer to file entities, once each (paths are an older format).
@@ -318,17 +318,17 @@
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARG-PARAM -DSAW=4294967295
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-this-with-param.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARG-PARAM -DSAW=1
-// CHECK-ARG-PARAM: saw [[SAW]] but expected a parameter index other than the position of the argument at key 'param', in an argument at key 'args'
+// CHECK-ARG-PARAM: saw [[SAW]] but expected a parameter index other than the position of the argument at key 'p', in an argument at key 'a'
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-param-numeric-this.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-PARAM-NUMERIC-THIS
-// CHECK-PARAM-NUMERIC-THIS: saw 4294967295 but expected a parameter index or "this" at key 'param'
+// CHECK-PARAM-NUMERIC-THIS: saw 4294967295 but expected a parameter index or "this" at key 'p'
 
 // A call records only the arguments it knows something about.
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-knows-nothing.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-KNOWS-NOTHING
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-this-knows-nothing.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-KNOWS-NOTHING
-// CHECK-KNOWS-NOTHING: saw {} but expected an argument with a key 'lifetime', 'if', 'escape', 'into', 'forwards' or 'unknown'
+// CHECK-KNOWS-NOTHING: saw {} but expected an argument with a key 'lt', 'if', 'es', 'in', 'fw' or 'u'
 
 // Where merged copies of an entity are named, defined, declare an annotated
 // parameter or define an owner class in other files: the candidates the

@@ -21,14 +21,14 @@
 // RUN:   -fsanitize-trap=signed-integer-overflow,null | FileCheck %s --check-prefix=IR
 
 // TRAP:      "by": "sanitizer",
-// TRAP-NEXT: "category": "overflow",
-// TRAP-NEXT: "column": 27,
+// TRAP-NEXT: "c": 27,
+// TRAP-NEXT: "k": "overflow",
 // TRAP:      "by": "sanitizer",
-// TRAP-NEXT: "category": "null",
-// TRAP-NEXT: "column": 27,
-// TRAP:      "category": "null",
-// TRAP-NEXT: "column": 32,
-// TRAP-NEXT: "line": 45
+// TRAP-NEXT: "c": 27,
+// TRAP-NEXT: "k": "null",
+// TRAP:      "c": 32,
+// TRAP-NEXT: "k": "null",
+// TRAP-NEXT: "l": 45
 
 // RECOVER-NOT: "by": "sanitizer"
 

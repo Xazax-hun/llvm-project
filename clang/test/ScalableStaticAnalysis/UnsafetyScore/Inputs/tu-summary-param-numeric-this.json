@@ -5,18 +5,18 @@
         {
           "entity_id": 0,
           "entity_summary": {
-            "files": [
+            "fs": [
               {
                 "@": 1
               }
             ],
-            "obligations": [
+            "o": [
               {
                 "by": "exported",
-                "category": "lifetime",
-                "column": 1,
-                "line": 1,
-                "param": 4294967295
+                "c": 1,
+                "k": "lifetime",
+                "l": 1,
+                "p": 4294967295
               }
             ]
           }

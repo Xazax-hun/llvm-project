@@ -5,17 +5,17 @@
         {
           "entity_id": 1,
           "entity_summary": {
-            "files": [
+            "fs": [
               {
                 "@": 2
               }
             ],
-            "obligations": [
+            "o": [
               {
                 "by": "unchecked-annotation",
-                "category": "escape",
-                "column": 22,
-                "line": 3,
+                "c": 22,
+                "k": "escape",
+                "l": 3,
                 "trusts": {
                   "@": 3
                 }
@@ -23,13 +23,13 @@
             ],
             "trusted_declarations": [
               {
-                "column": 6,
+                "c": 6,
                 "decl": {
                   "@": 3
                 },
                 "holder": true,
                 "internal": true,
-                "line": 1,
+                "l": 1,
                 "name": "ext"
               }
             ]

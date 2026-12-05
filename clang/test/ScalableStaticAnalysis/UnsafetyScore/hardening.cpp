@@ -23,13 +23,13 @@
 
 // The library's own code is not scored, so the summary only has `get`.
 // HARDENED:      "by": "hardening",
-// HARDENED-NEXT: "category": "bounds",
-// HARDENED-NEXT: "column": 59,
+// HARDENED-NEXT: "c": 59,
+// HARDENED-NEXT: "k": "bounds",
 // HARDENED:      "usr": "c:@F@get#&$@N@std@S@vector>#I#l#"
 // HARDENED-NOT:  "usr":
 
 // PLAIN-NOT: "by":
-// PLAIN:     "category": "bounds",
+// PLAIN:     "k": "bounds",
 
 //--- include/vector
 [[noreturn]] void __verbose_abort(const char *);

@@ -5,18 +5,18 @@
         {
           "entity_id": 0,
           "entity_summary": {
-            "files": [
+            "fs": [
               {
                 "@": 1
               }
             ],
-            "obligations": [
+            "o": [
               {
                 "by": "webkit-checked",
-                "category": "lifetime",
-                "column": 6,
-                "file": 0,
-                "line": 6
+                "c": 6,
+                "fi": 0,
+                "k": "lifetime",
+                "l": 6
               }
             ]
           }

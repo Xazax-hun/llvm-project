@@ -33,16 +33,16 @@
       "result": {
         "charges": [
           {
-            "column": 5,
+            "c": 5,
             "counts": 0,
-            "file": 0,
-            "line": 3,
+            "fi": 0,
+            "l": 3,
             "origin": "call",
             "override": {
               "@": 0
             },
             "owners": 0,
-            "param": 0
+            "p": 0
           }
         ],
         "counts": [
@@ -52,7 +52,7 @@
         ],
         "entities": [
           {
-            "file": 0,
+            "fi": 0,
             "id": {
               "@": 1
             },

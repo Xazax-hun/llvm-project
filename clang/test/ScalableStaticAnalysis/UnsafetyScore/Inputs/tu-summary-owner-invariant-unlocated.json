@@ -5,36 +5,36 @@
         {
           "entity_id": 1,
           "entity_summary": {
-            "definition": {
-              "column": 7,
-              "file": 0,
-              "line": 3,
+            "d": {
+              "c": 7,
+              "fi": 0,
+              "l": 3,
               "visibility": "discardable"
             },
-            "files": [
+            "fs": [
               {
                 "@": 2
               }
             ],
             "name": "Box::get",
             "name_file": 0,
-            "obligations": [
+            "o": [
               {
                 "by": "owner-invariant",
-                "category": "null",
-                "column": 22,
-                "file": 0,
-                "line": 3,
+                "c": 22,
+                "fi": 0,
+                "k": "null",
+                "l": 3,
                 "trusts": {
                   "@": 0
                 }
               },
               {
                 "by": "owner-invariant",
-                "category": "lifetime",
-                "column": 22,
-                "file": 0,
-                "line": 3,
+                "c": 22,
+                "fi": 0,
+                "k": "lifetime",
+                "l": 3,
                 "trusts": {
                   "@": 0
                 }

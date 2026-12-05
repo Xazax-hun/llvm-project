@@ -26,39 +26,39 @@
 // Entities are emitted in the order they are first seen, each file the
 // first time a summary refers to it: an entity whose summary has its path.
 // CHECK:      "entity_id": 0,
-// CHECK:      "files": [
+// CHECK:      "fs": [
 // CHECK-NEXT:   {
 // CHECK-NEXT:     "@": 1
-// CHECK:      "category": "null",
-// CHECK-NEXT: "column": 41,
-// CHECK-NEXT: "line": 1
-// CHECK:      "category": "lifetime",
-// CHECK-NEXT: "column": 41,
-// CHECK-NEXT: "export": "opaque",
-// CHECK-NEXT: "line": 1
+// CHECK:      "c": 41,
+// CHECK-NEXT: "k": "null",
+// CHECK-NEXT: "l": 1
+// CHECK:      "c": 41,
+// CHECK-NEXT: "ex": "opaque",
+// CHECK-NEXT: "k": "lifetime",
+// CHECK-NEXT: "l": 1
 // CHECK:      "entity_id": 1,
 // CHECK-NEXT: "entity_summary": {
 // CHECK-NEXT:   "path": "{{.*}}header.h"
 // CHECK-NEXT: }
 // CHECK:      "entity_id": 2,
-// CHECK:      "files": [
+// CHECK:      "fs": [
 // CHECK-NEXT:   {
 // CHECK-NEXT:     "@": 3
-// CHECK:      "category": "overflow",
-// CHECK-NEXT: "column": 29,
-// CHECK-NEXT: "line": 2
+// CHECK:      "c": 29,
+// CHECK-NEXT: "k": "overflow",
+// CHECK-NEXT: "l": 2
 // CHECK:      "entity_id": 3,
 // CHECK-NEXT: "entity_summary": {
 // CHECK-NEXT:   "path": "{{.*}}tu1.cpp"
 // CHECK-NEXT: }
 // CHECK:      "entity_id": 4,
-// CHECK:      "files": [
+// CHECK:      "fs": [
 // CHECK-NEXT:   {
 // CHECK-NEXT:     "@": 3
 // CHECK:      "by": "known-non-null",
-// CHECK-NEXT: "category": "null",
-// CHECK-NEXT: "column": 34,
-// CHECK-NEXT: "line": 3
+// CHECK-NEXT: "c": 34,
+// CHECK-NEXT: "k": "null",
+// CHECK-NEXT: "l": 3
 // CHECK:      "id": 3,
 // CHECK-NEXT: "name": {
 // CHECK-NEXT:   "suffix": "",

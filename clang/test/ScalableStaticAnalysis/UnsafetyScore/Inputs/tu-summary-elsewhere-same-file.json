@@ -5,17 +5,17 @@
         {
           "entity_id": 0,
           "entity_summary": {
-            "definition": {
-              "column": 5,
+            "d": {
+              "c": 5,
               "elsewhere": [
                 {
-                  "column": 9,
-                  "line": 3
+                  "c": 9,
+                  "l": 3
                 }
               ],
-              "line": 1
+              "l": 1
             },
-            "files": [
+            "fs": [
               {
                 "@": 1
               },
@@ -28,17 +28,17 @@
             "name_files_elsewhere": [
               1
             ],
-            "obligations": [],
+            "o": [],
             "owner_invariant": {
-              "column": 8,
+              "c": 8,
               "elsewhere": [
                 {
-                  "column": 8,
-                  "file": 1,
-                  "line": 2
+                  "c": 8,
+                  "fi": 1,
+                  "l": 2
                 }
               ],
-              "line": 2
+              "l": 2
             }
           }
         },

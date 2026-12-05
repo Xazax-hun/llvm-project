@@ -39,30 +39,30 @@ void f(char *d, const char *s, int i) {
 // The obligations of `f`, sorted by location (after its calls of `memcpy`,
 // which is declared here, not in a system header, and defined nowhere: what
 // it may do with its arguments is recorded for the whole-program step).
-// CHECK:       "obligations": [
-// CHECK:       "category": "bounds",
-// CHECK-NEXT:  "column": 3,
-// CHECK-NEXT:  "line": 30
-// CHECK:       "category": "null",
-// CHECK:       "category": "lifetime",
-// CHECK-NEXT:  "column": 6,
-// CHECK-NEXT:  "export": "opaque",
-// CHECK-NEXT:  "line": 31
-// CHECK:       "category": "bounds",
-// CHECK-NEXT:  "column": 6,
-// CHECK-NEXT:  "line": 31
-// CHECK:       "category": "bounds",
-// CHECK-NEXT:  "column": 3,
-// CHECK-NEXT:  "expansion": "{{[0-9a-f]+}}",
-// CHECK-NEXT:  "line": 32
+// CHECK:       "o": [
+// CHECK:       "c": 3,
+// CHECK-NEXT:  "k": "bounds",
+// CHECK-NEXT:  "l": 30
+// CHECK:       "k": "null",
+// CHECK:       "c": 6,
+// CHECK-NEXT:  "ex": "opaque",
+// CHECK-NEXT:  "k": "lifetime",
+// CHECK-NEXT:  "l": 31
+// CHECK:       "c": 6,
+// CHECK-NEXT:  "k": "bounds",
+// CHECK-NEXT:  "l": 31
+// CHECK:       "c": 3,
+// CHECK-NEXT:  "e": "{{[0-9a-f]+}}",
+// CHECK-NEXT:  "k": "bounds",
+// CHECK-NEXT:  "l": 32
 // CHECK-NOT:   "by"
-// CHECK:       "category": "bounds",
-// CHECK-NEXT:  "column": 3,
-// CHECK-NEXT:  "line": 34
+// CHECK:       "c": 3,
+// CHECK-NEXT:  "k": "bounds",
+// CHECK-NEXT:  "l": 34
 // CHECK-NOT:   "by"
-// CHECK:       "category": "bounds",
-// CHECK-NEXT:  "column": 3,
-// CHECK-NEXT:  "expansion": "{{[0-9a-f]+}}",
-// CHECK-NEXT:  "line": 36
-// CHECK-NOT:   "category"
+// CHECK:       "c": 3,
+// CHECK-NEXT:  "e": "{{[0-9a-f]+}}",
+// CHECK-NEXT:  "k": "bounds",
+// CHECK-NEXT:  "l": 36
+// CHECK-NOT:   "k"
 // CHECK:       "usr": "c:@F@f#*C#*1C#I#"
