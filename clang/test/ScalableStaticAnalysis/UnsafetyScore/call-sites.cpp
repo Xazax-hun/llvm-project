@@ -127,7 +127,7 @@ int use(int *q) {
 // LU-NEXT:   {
 // LU-NEXT:     "@": [[DEREF]]
 // LU-NEXT:   }
-// LU-NEXT: ],
+// LU-NEXT: ]
 
 // The ids are those of the entities; the file is one too.
 // LU:      "id_table": [

@@ -335,7 +335,7 @@ getTrustedNoEscape(const std::optional<FunctionDefinition> &D) {
 /// computed from it (an Opaque export), is not what the annotation covers.
 void chargeTrustedNoEscape(Obligation &O, llvm::ArrayRef<unsigned> NoEscape) {
   if (O.By != Mechanism::Exported || O.Category != ObligationCategory::Escape ||
-      O.Export != ExportKind::Argument || !O.Param ||
+      O.Export != ExportKind::Argument ||
       !llvm::is_contained(NoEscape, *O.Param))
     return;
   O.By = Mechanism::None;

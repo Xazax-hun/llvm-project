@@ -53,8 +53,7 @@
 // and the summary of the marker entity of a translation unit
 // (TranslationUnitMarkerUSR) has nothing but
 //
-//   {"fs": [], "o": [],
-//    "translation_unit": {"system_roots": [
+//   {"translation_unit": {"system_roots": [
 //      {"path": "/path/sdk", "kind": "sysroot"},
 //      {"path": "/path/toolchain/include", "kind": "builtin"}]}}
 //
@@ -71,7 +70,9 @@
 // unit (and for a link unit, whose linker merges the entities of a file;
 // their paths must be the same). A summary still has its own list, as the
 // summaries of an entity that several translation units have are merged
-// by the linker without the marker of their translation units.
+// by the linker without the marker of their translation units. The files
+// and the obligations are omitted when empty, like every array of a summary,
+// and the reader reads a missing one as empty.
 //
 // A parameter (param, forwards) is its
 // index, or "this" for the implicit object (ImplicitObjectParam). (The
@@ -111,7 +112,8 @@
 //
 //   "d": {"fi": <entity id>, "l": 1, "c": 5}
 //
-// and every other location is in it. A call is located as an obligation is.
+// and every other location is in it; the reader rejects such a file listed in
+// the files. A call is located as an obligation is.
 // Its "kind" is omitted when "direct".
 //
 // What conditional mechanisms would decide, if they are in force, is listed
@@ -164,7 +166,8 @@
 // that is), and this that of the implicit object, without param. An
 // argument without param that only forwards a parameter is written as that
 // parameter (`0` for {"fw": 0}, "this" for {"fw": "this"}), and one that
-// only has into "own-storage" as "own".
+// only has into "own-storage" as "own"; the reader rejects the objects that
+// have a code.
 // "owner_invariant", omitted for a contributor that is not an owner class
 // (UnsafetyScoreEntitySummary:: OwnerInvariant), is where the class is defined.
 // "trusted_declarations" (TrustedDeclarations, omitted when empty, in any
@@ -465,7 +468,7 @@ getCountedSlot(const Obligation &O,
   if (O.By != Mechanism::Exported)
     return std::nullopt;
   if (O.Category == ObligationCategory::Escape &&
-      O.Export == ExportKind::Argument && O.Param && D &&
+      O.Export == ExportKind::Argument && D &&
       llvm::any_of(D->Annotations, [&](const CheckedAnnotation &A) {
         return A.Kind == AnnotationKind::NoEscape && A.Param == *O.Param;
       }))
@@ -501,14 +504,16 @@ static Object serialize(const EntitySummary &S,
       ExportCounts &Row = For[*O.Param];
       Row[*Slot] = llvm::SaturatingAdd(Row[*Slot], uint64_t(1));
     }
-  Object Result{{keys::Obligations,
-                 serializeObligations(
-                     Summary.Obligations,
-                     [&](const Obligation &O) {
-                       return getCountedSlot(O, Summary.Definition).has_value();
-                     },
-                     ToJSON)}};
-  if (!FilesInDefinition)
+  Object Result;
+  Array Obligations = serializeObligations(
+      Summary.Obligations,
+      [&](const Obligation &O) {
+        return getCountedSlot(O, Summary.Definition).has_value();
+      },
+      ToJSON);
+  if (!Obligations.empty())
+    Result[keys::Obligations] = std::move(Obligations);
+  if (!FilesInDefinition && !Files.empty())
     Result[keys::Files] = std::move(Files);
   Array Counts;
   for (const auto &[Param, Row] : For) {
@@ -1033,6 +1038,11 @@ readArgument(const llvm::json::Value &V, unsigned Position,
       return Id.takeError();
     A.NoEscape = *Id;
   }
+  // The writer writes these as their codes, as it does not write a param
+  // that is the position.
+  if (Obj->size() == 1 && (A.Forwards || A.Into != Mechanism::None))
+    return makeSawButExpectedError(
+        V, "the code of an argument that only has a key 'fw' or 'in'");
   // A call records only the arguments it knows something about.
   if (A.Lifetime == Mechanism::None && A.Conditional.empty() &&
       A.Escape == Mechanism::None && A.Into == Mechanism::None && !A.Forwards &&
@@ -1134,17 +1144,23 @@ deserialize(const Object &Data, EntityIdTable &,
     return std::move(Summary);
   }
 
-  // The only file of a function may be written as the file of its
-  // definition, an entity id rather than an index.
+  // The only file of a function is written as the file of its definition,
+  // an entity id rather than an index.
   const Object *DefObj = Data.getObject(keys::Definition);
   const Object *DefFile = DefObj ? DefObj->getObject(keys::File) : nullptr;
-  const Array *Files = Data.getArray(keys::Files);
-  if (!Files && !DefFile)
-    return makeSawButExpectedError(Data, "an array at key 'fs'");
+  const llvm::json::Value *FilesValue = Data.get(keys::Files);
+  const Array *Files = FilesValue ? FilesValue->getAsArray() : nullptr;
+  if (FilesValue && !Files)
+    return makeSawButExpectedError(*FilesValue, "an array at key 'fs'");
   if (Files && DefFile)
     return makeSawButExpectedError(
         *DefObj->get(keys::File),
         "a file index at key 'fi' of the definition, with a key 'fs'");
+  // The writer folds it into the definition.
+  if (Files && Files->size() == 1 && DefObj)
+    return makeSawButExpectedError(
+        *FilesValue, "the only file of a function at key 'fi' of the "
+                     "definition, not at key 'fs'");
   const Array NoFiles;
   if (DefFile) {
     llvm::Expected<EntityId> Id = FromJSON(*DefFile);
@@ -1167,12 +1183,13 @@ deserialize(const Object &Data, EntityIdTable &,
     return makeSawButExpectedError(*Data.get(keys::Files),
                                    "the entity ids of files, unique");
 
-  const llvm::json::Value *Obligations = Data.get(keys::Obligations);
-  if (!Obligations || !Obligations->getAsArray())
-    return makeSawButExpectedError(Data, "an array at key 'o'");
-  if (llvm::Error Err = readObligations(*Obligations, Summary->Files.size(),
-                                        FromJSON, Summary->Obligations))
-    return std::move(Err);
+  if (const llvm::json::Value *Obligations = Data.get(keys::Obligations)) {
+    if (!Obligations->getAsArray())
+      return makeSawButExpectedError(*Obligations, "an array at key 'o'");
+    if (llvm::Error Err = readObligations(*Obligations, Summary->Files.size(),
+                                          FromJSON, Summary->Obligations))
+      return std::move(Err);
+  }
 
   if (const llvm::json::Value *CountsValue = Data.get(keys::ExportCounts)) {
     const Array *Rows = CountsValue->getAsArray();

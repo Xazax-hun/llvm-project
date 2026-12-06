@@ -14,15 +14,12 @@
                 }
               ],
               "c": 6,
-              "fi": 0,
+              "fi": {
+                "@": 1
+              },
               "l": 2,
               "visibility": "external"
             },
-            "fs": [
-              {
-                "@": 1
-              }
-            ],
             "o": [
               {
                 "by": "exported",
