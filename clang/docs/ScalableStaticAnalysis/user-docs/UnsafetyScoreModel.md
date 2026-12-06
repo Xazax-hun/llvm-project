@@ -110,13 +110,11 @@ These functions copy bytes, and are charged as described above:
   first), their `std::` forms, their `__builtin_` forms, the fortified
   `__builtin___memcpy_chk`, `__builtin___memmove_chk`,
   `__builtin___mempcpy_chk` and `__builtin___memccpy_chk`, and
-  `__builtin_memcpy_inline`;
-- the standard algorithms `std::copy`, `std::copy_n`, `std::copy_backward`,
-  `std::move` (the three-argument algorithm), `std::move_backward`, their
-  `std::ranges` forms, and `std::char_traits<C>::copy` and `move`, but only
-  when the destination is a byte pointer (`char *`, `unsigned char *`,
-  `std::byte *`). Copying into elements of another type assigns them, and the
-  type system checks the assignment.
+  `__builtin_memcpy_inline`.
+
+The standard algorithms (`std::copy` and the like) are not: copying into a
+byte pointer with them is rare, and copying into elements of another type
+assigns them, which the type system checks.
 
 These functions set bytes:
 

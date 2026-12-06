@@ -5159,65 +5159,6 @@ void sets(int c) {
               ElementsAre("cast@12:3", "cast@13:3", "cast@14:3", "cast@15:3"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, StandardAlgorithmsCopyingIntoBytes) {
-  extract(R"cpp(
-# 1 "algorithm.h" 3
-namespace std {
-template <class In, class Out> Out copy(In first, In last, Out out) {
-  while (first != last)
-    *out++ = *first++;
-  return out;
-}
-template <class In, class N, class Out> Out copy_n(In first, N n, Out out) {
-  for (; n > 0; --n)
-    *out++ = *first++;
-  return out;
-}
-template <class C> struct char_traits {
-  static C *copy(C *d, const C *s, unsigned long n) {
-    for (unsigned long i = 0; i < n; ++i)
-      d[i] = s[i];
-    return d;
-  }
-};
-namespace ranges {
-struct __copy {
-  template <class In, class Out> Out operator()(In f, In l, Out o) const {
-    while (f != l)
-      *o++ = *f++;
-    return o;
-  }
-};
-inline namespace __cpo {
-inline constexpr __copy copy{};
-}
-}
-}
-# 34 "input.cc" 2
-struct B {};
-struct D : B {};
-void algorithms(long l, const char *bytes, int **pp, D **dd) {
-  int *p;
-  std::copy((char *)&l, (char *)&l + sizeof l, (char *)&p);
-  std::copy_n(bytes, sizeof p, (char *)&p);
-  std::char_traits<char>::copy((char *)&p, bytes, sizeof p);
-  std::ranges::copy((char *)&l, (char *)&l + sizeof l, (char *)&p);
-  std::copy((char *)pp, (char *)(pp + 1), (char *)&p);
-  char buf[8];
-  std::copy((char *)&p, (char *)&p + sizeof p, buf);
-  B *bs[1];
-  std::copy(dd, dd + 1, bs);
-}
-)cpp");
-  // Copying bytes into an object viewed as bytes is copying them as
-  // `memcpy` does; copying into bytes, or elements of another type that
-  // their assignment converts to, is not. The call of the `std::ranges` object
-  // is located at its parenthesis, as other operator calls are.
-  EXPECT_THAT(castsAmong(obligationsOf("algorithms")),
-              ElementsAre("cast@39:3", "cast@40:3=exported:1",
-                          "cast@41:3=exported:1", "cast@42:66"));
-}
-
 TEST_F(UnsafetyScoreExtractorTest, ImplicitCastsFromVoidPointerInC) {
   AST = tooling::buildASTFromCodeWithArgs(R"c(
 int *fromVoid(void *p) { return p; }

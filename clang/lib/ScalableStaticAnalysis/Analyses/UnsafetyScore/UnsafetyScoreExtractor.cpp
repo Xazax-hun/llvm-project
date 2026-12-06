@@ -363,10 +363,10 @@ QualType getTrapDestination(const Expr *Dest, const ASTContext &Ctx) {
   return To;
 }
 
-/// \returns the source of copying the bytes \p Source points to (or holds,
-/// for a range) into the objects \p Dest points to, if that is a bit cast:
-/// those objects may have a trap representation, and the source points to
-/// another type (bytes of no known type, a range, are another type).
+/// \returns the source of copying the bytes \p Source points to into the
+/// objects \p Dest points to, if that is a bit cast: those objects may have a
+/// trap representation, and the source points to another type (bytes of no
+/// known type are another type).
 const Expr *getByteCopyCastSource(const Expr *Dest, const Expr *Source,
                                   const ASTContext &Ctx) {
   QualType To = getTrapDestination(Dest, Ctx);
@@ -378,71 +378,6 @@ const Expr *getByteCopyCastSource(const Expr *Dest, const Expr *Source,
           To, Ctx.getBaseElementType(Source->getType()->getPointeeType())))
     return nullptr;
   return Source;
-}
-
-/// \returns whether \p DC is the namespace `std::ranges`, or one inline in
-/// it.
-bool isStdRanges(const DeclContext *DC) {
-  while (const auto *NS = dyn_cast<NamespaceDecl>(DC)) {
-    if (!NS->isInline())
-      return NS->getIdentifier() && NS->getName() == "ranges" &&
-             NS->getParent()->isStdNamespace();
-    DC = NS->getParent();
-  }
-  return false;
-}
-
-/// \returns the source of the call \p Call of the system function \p FD, if
-/// it is a standard algorithm copying elements into bytes (`std::copy`,
-/// `std::copy_n`, `std::copy_backward`, `std::move`, `std::move_backward`,
-/// their `std::ranges` objects, `std::char_traits<C>::copy` and `move`) and
-/// so copies the bytes of another type into objects that may have a trap
-/// representation, as `memcpy` would (getByteCopyCastSource). A copy into
-/// elements of another type assigns them as the type system checks.
-const Expr *getByteAlgorithmCastSource(const CallExpr &Call,
-                                       const FunctionDecl &FD,
-                                       const ASTContext &Ctx) {
-  llvm::ArrayRef<const Expr *> Args(Call.getArgs(), Call.getNumArgs());
-  StringRef Name;
-  const Expr *Dest = nullptr;
-  const Expr *Source = nullptr;
-  if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(&Call)) {
-    // `std::ranges::copy(...)` calls an object.
-    if (Op->getOperator() != OO_Call || Args.empty())
-      return nullptr;
-    const auto *DRE = dyn_cast<DeclRefExpr>(Args[0]->IgnoreParenImpCasts());
-    const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
-    if (!VD || !VD->getIdentifier() || !isStdRanges(VD->getDeclContext()))
-      return nullptr;
-    Name = VD->getName();
-    Args = Args.drop_front();
-  } else if (const auto *MD = dyn_cast<CXXMethodDecl>(&FD)) {
-    const CXXRecordDecl *RD = MD->getParent();
-    if (!MD->isStatic() || !RD->isInStdNamespace() || !RD->getIdentifier() ||
-        RD->getName() != "char_traits" || !MD->getIdentifier() ||
-        (MD->getName() != "copy" && MD->getName() != "move") ||
-        Args.size() != 3)
-      return nullptr;
-    Dest = Args[0];
-    Source = Args[1];
-  } else {
-    if (!FD.isInStdNamespace() || !FD.getIdentifier())
-      return nullptr;
-    Name = FD.getName();
-  }
-  if (!Dest) {
-    if (Args.size() < 2 ||
-        !llvm::is_contained(
-            {"copy", "copy_n", "copy_backward", "move", "move_backward"}, Name))
-      return nullptr;
-    Dest = Args.back();
-    Source = Args.front();
-  }
-  QualType DestType = Dest->IgnoreParenImpCasts()->getType();
-  if (!DestType->isPointerType() || DestType->isVoidPointerType() ||
-      !accessesAnyObject(DestType->getPointeeType(), Ctx))
-    return nullptr;
-  return getByteCopyCastSource(Dest, Source, Ctx);
 }
 
 /// \returns the operand whose value the call \p Call of \p FD converts (a
@@ -479,8 +414,6 @@ const Expr *getLibraryCastOperand(const CallExpr &Call, const FunctionDecl &FD,
   }
   if (!System)
     return nullptr;
-  if (const Expr *Source = getByteAlgorithmCastSource(Call, FD, Ctx))
-    return Source;
   if (!FD.isInStdNamespace() || !FD.getIdentifier() || Call.getNumArgs() > 2)
     return nullptr;
   StringRef Name = FD.getName();
