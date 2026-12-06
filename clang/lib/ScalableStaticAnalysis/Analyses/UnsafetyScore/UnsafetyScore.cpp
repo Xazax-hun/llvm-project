@@ -510,8 +510,6 @@ std::optional<EntityId> ssaf::mergeTrusts(Mechanism By, Mechanism IntoBy,
                                           std::optional<EntityId> Into,
                                           Mechanism FromBy,
                                           std::optional<EntityId> From) {
-  if (By == Mechanism::Exported)
-    return std::nullopt;
   if (!trustsAnnotation(By))
     return std::nullopt;
   if (IntoBy != By)

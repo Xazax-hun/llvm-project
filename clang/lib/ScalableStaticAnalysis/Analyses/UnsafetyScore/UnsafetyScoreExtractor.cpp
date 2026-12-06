@@ -497,64 +497,6 @@ const FunctionDecl *getNamedFunction(const Expr *E) {
   return nullptr;
 }
 
-/// \returns the name of the scope or entity \p D in a readable name (see
-/// TrustedDeclaration::Name), if it has a part in it.
-std::optional<std::string> getNamePart(const Decl *D) {
-  if (const auto *NS = dyn_cast<NamespaceDecl>(D)) {
-    if (NS->isAnonymousNamespace())
-      return "(anonymous namespace)";
-    // Inline namespaces (std::__1) are transparent to lookup.
-    if (NS->isInline())
-      return std::nullopt;
-    return NS->getName().str();
-  }
-  if (const auto *RD = dyn_cast<RecordDecl>(D)) {
-    if (const auto *CRD = dyn_cast<CXXRecordDecl>(RD); CRD && CRD->isLambda())
-      return "(lambda)";
-    // A specialization is named as its template, without its arguments.
-    if (const auto *Spec = dyn_cast<ClassTemplateSpecializationDecl>(RD))
-      return Spec->getSpecializedTemplate()->getName().str();
-    if (const IdentifierInfo *II = RD->getIdentifier())
-      return II->getName().str();
-    if (const TypedefNameDecl *TD = RD->getTypedefNameForAnonDecl())
-      return TD->getName().str();
-    return "(anonymous)";
-  }
-  if (isa<BlockDecl>(D))
-    return "(block)";
-  if (const auto *ND = dyn_cast<NamedDecl>(D)) {
-    // The type a conversion function converts to may be qualified and
-    // depend on the template arguments of its class.
-    if (ND->getDeclName().getNameKind() ==
-        DeclarationName::CXXConversionFunctionName)
-      return "operator (conversion)";
-    // The name of a function is its identifier or operator, without its
-    // template arguments or parameters.
-    std::string Name = ND->getDeclName().getAsString();
-    if (Name.empty())
-      return "(anonymous)";
-    return Name;
-  }
-  // Linkage specifications, export declarations and the like.
-  return std::nullopt;
-}
-
-/// \returns the readable name of \p D (TrustedDeclaration::Name), as
-/// getReadableNameFromUSR decodes the names of other entities.
-/// It is printed here rather than with NamedDecl::getQualifiedNameAsString,
-/// which prints the template arguments of the enclosing classes (and so the
-/// names of the classes they are, nested or not) and, with some printing
-/// policies, parameters; a name must be the same for every specialization.
-std::string getReadableName(const NamedDecl *D) {
-  llvm::SmallVector<std::string, 8> Parts;
-  for (const Decl *X = D; X && !isa<TranslationUnitDecl>(X);
-       X = cast_or_null<Decl>(X->getDeclContext()))
-    if (std::optional<std::string> Part = getNamePart(X))
-      Parts.push_back(std::move(*Part));
-  std::reverse(Parts.begin(), Parts.end());
-  return llvm::join(Parts, "::");
-}
-
 /// \returns whether \p D or a scope enclosing it is not visible outside the
 /// translation unit: it has internal linkage, is in an anonymous namespace,
 /// or is a specialization for, or a function of, a type that is.
@@ -887,9 +829,7 @@ public:
     // The declarations some obligation still trusts.
     llvm::DenseSet<EntityId> Trusted;
     auto Note = [&](const Obligation &O) {
-      if ((O.By == Mechanism::UncheckedAnnotation ||
-           O.By == Mechanism::Exported) &&
-          O.Trusts)
+      if (O.By == Mechanism::UncheckedAnnotation && O.Trusts)
         Trusted.insert(*O.Trusts);
     };
     llvm::for_each(Out.Obligations, Note);
@@ -2397,7 +2337,7 @@ private:
     std::optional<EntityId> Id = L ? AddEntity(D) : std::nullopt;
     if (Id)
       TrustedDeclarations.insert(
-          {*Id, getReadableName(D), hasInternalLinkage(D),
+          {*Id, "", hasInternalLinkage(D),
            DeclarationLocation{L->File, L->Line, L->Column, L->Expansion},
            Holder});
     return Id;
@@ -3155,8 +3095,7 @@ private:
     auto Export = [&](size_t Index, const ParameterOrigin &Origin) {
       Obligation &O = Out.Obligations[Index];
       assert(isCallerOnly(O.Category) && "exporting what the callee checks");
-      if (O.By != Mechanism::None || !O.Conditional.empty() ||
-          !Origin.dependsOnCaller())
+      if (O.By != Mechanism::None || !Origin.dependsOnCaller())
         return;
       // Only the parameters that may carry what the obligation is about. A
       // parameter declared `noescape` promises the callers that it does not
@@ -3229,8 +3168,7 @@ private:
       // A store into the object a member function is called on is up to
       // where its callers have the object, whatever is stored.
       Obligation &O = Out.Obligations[V.Index];
-      if (O.By == Mechanism::None && O.Conditional.empty() &&
-          exportsForObject(&FD)) {
+      if (O.By == Mechanism::None && exportsForObject(&FD)) {
         O.By = Mechanism::Exported;
         O.Export = ExportKind::Into;
         O.Param = ImplicitObjectParam;

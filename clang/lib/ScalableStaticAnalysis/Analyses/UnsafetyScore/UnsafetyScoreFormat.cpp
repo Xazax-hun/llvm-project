@@ -44,8 +44,7 @@
 //           "t": {"u": "reference"}}],
 //    "address_taken": [<entity id>],
 //    "owner_invariant": {"l": 1, "c": 21},
-//    "trusted_declarations": [{"decl": <entity id>, "name": "ext", "l": 2,
-//                              "c": 6}],
+//    "trusted_declarations": [{"decl": <entity id>, "l": 2, "c": 6}],
 //    "d": {"l": 1, "c": 5, "visibility": "external", "virtual": true,
 //          "annotations": [{"kind": "noescape", "p": 0,
 //                           "param_name": "p"}]},
@@ -164,7 +163,8 @@
 // (UnsafetyScoreEntitySummary:: OwnerInvariant), is where the class is defined.
 // "trusted_declarations" (TrustedDeclarations, omitted when empty, in any
 // order, sorted when read) lists each declaration obligations trust unchecked
-// as "decl", with its "name", "internal" and "holder" (omitted when false) and
+// as "decl", with its "name" (omitted when empty: reports name it from its
+// entity), "internal" and "holder" (omitted when false) and
 // where the contributor sees it, located as an obligation is. Entity ids are
 // written as the JSON format writes them, so the linker can rewrite them.
 //
@@ -538,7 +538,9 @@ static Object serialize(const EntitySummary &S,
 
   Array Trusted;
   for (const TrustedDeclaration &D : Summary.TrustedDeclarations) {
-    Object Obj{{"decl", ToJSON(D.Decl)}, {"name", D.Name}};
+    Object Obj{{"decl", ToJSON(D.Decl)}};
+    if (!D.Name.empty())
+      Obj["name"] = D.Name;
     if (D.Internal)
       Obj["internal"] = true;
     if (D.Holder)
@@ -1200,12 +1202,16 @@ deserialize(const Object &Data, EntityIdTable &,
     for (const llvm::json::Value &V : *Trusted) {
       const Object *Obj = V.getAsObject();
       const Object *DeclObj = Obj ? Obj->getObject("decl") : nullptr;
-      std::optional<llvm::StringRef> Name =
-          Obj ? Obj->getString("name") : std::nullopt;
-      if (!DeclObj || !Name || Name->empty())
+      if (!DeclObj)
         return makeSawButExpectedError(
-            V, "an object with an entity id at key 'decl' and a non-empty "
-               "string at key 'name'");
+            V, "an object with an entity id at key 'decl'");
+      std::optional<llvm::StringRef> Name = "";
+      if (const llvm::json::Value *NameValue = Obj->get("name")) {
+        Name = NameValue->getAsString();
+        if (!Name || Name->empty())
+          return makeSawButExpectedError(*NameValue,
+                                         "a non-empty string at key 'name'");
+      }
       llvm::Expected<EntityId> Id = FromJSON(*DeclObj);
       if (!Id)
         return Id.takeError();
@@ -1420,11 +1426,7 @@ static Object serializeResult(const UnsafetyScoreResult &R,
   Array Counts;
   for (const ExportCounts &Row : R.Counts) {
     Object Obj;
-    for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
-      auto S = static_cast<ExportCounts::Slot>(I);
-      if (Row[S])
-        Obj[ExportCounts::getName(S)] = serializeCount(Row[S]);
-    }
+    serializeCounts(Obj, Row);
     Counts.push_back(std::move(Obj));
   }
   Array Charges;

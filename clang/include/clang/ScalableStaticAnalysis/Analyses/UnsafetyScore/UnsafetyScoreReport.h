@@ -161,6 +161,7 @@
 
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreAnalysis.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityName.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
@@ -401,9 +402,6 @@ struct UnsafetyScoreConfig {
   /// written, the allowlist without justifications and owners, the
   /// expectations files by their SHA-256), keyed by section name.
   std::map<std::string, std::string> SectionTexts;
-  /// What parsing found to warn about (keys it accepts but ignores), which
-  /// reports repeat.
-  std::vector<std::string> Warnings;
 
   /// Reads a file the configuration refers to.
   using FileReader =
@@ -634,13 +632,17 @@ struct UnsafetyScoreReport {
 /// in a template argument ends, so the name of an entity of a template
 /// specialized with a lambda may have more scopes; empty if nothing is
 /// understood. The file of a declaration with internal linkage is dropped.
-std::string getReadableNameFromUSR(llvm::StringRef USR);
+/// \p Suffix is that of the entity name: for a parameter, whose USR is its
+/// function's, its index from 1, named "(parameter N)" with N from 0.
+std::string getReadableNameFromUSR(llvm::StringRef USR,
+                                   llvm::StringRef Suffix = "");
 
-/// Names the entities of \p Result that have no name (functions and
-/// classes, whose summaries do not name them; see ChargedEntity::Name) from
-/// their USRs, \p USROf (empty if not known), with getReadableNameFromUSR.
-void nameEntitiesFromUSRs(UnsafetyScoreResult &Result,
-                          llvm::function_ref<llvm::StringRef(EntityId)> USROf);
+/// Names the entities of \p Result that have no name (functions, classes and
+/// the declarations trusted unchecked; see ChargedEntity::Name) from their
+/// entity names, \p NameOf (null if not known), with getReadableNameFromUSR.
+void nameEntitiesFromUSRs(
+    UnsafetyScoreResult &Result,
+    llvm::function_ref<const EntityName *(EntityId)> NameOf);
 
 /// Computes the report of \p Result under \p Config. Only the \p Top files
 /// and functions that cost the most are kept, all if 0. Fails if no line of

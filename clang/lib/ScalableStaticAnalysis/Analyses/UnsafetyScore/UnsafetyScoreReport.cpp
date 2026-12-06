@@ -167,10 +167,8 @@ private:
   std::pair<Verdict, Mechanism>
   verdict(Mechanism By, llvm::ArrayRef<ConditionalVerdict> Conditional,
           llvm::function_ref<bool(Mechanism)> InForce) const {
-    if (By != Mechanism::None) {
-      Verdict V = getVerdict(By);
-      return {V == Verdict::Exported ? Verdict::Unsafe : V, By};
-    }
+    if (By != Mechanism::None)
+      return {getVerdict(By), By};
     // A conditional mechanism discharges or traps.
     for (const ConditionalVerdict &CV : Conditional)
       if (InForce(CV.By))
@@ -638,7 +636,6 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
     for (auto [I, M] : llvm::enumerate(ConditionalMechanisms))
       F.InForce[I] = C.isInForce(M, F.Rel);
   }
-  llvm::append_range(Out.Warnings, C.Warnings);
   Out.SystemRoots = R.SystemRoots;
   for (const SystemRootSet &Set : Out.SystemRoots)
     Out.TranslationUnits += Set.TranslationUnits;
@@ -1057,12 +1054,13 @@ llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
   for (const auto &[K, V] : R.SectionTexts)
     if (!Sections || Sections->getString(K) != llvm::StringRef(V))
       D.ChangedSections.push_back(K);
-  // Reports before the version of the analysis was recorded are version 1.
-  int64_t AnalysisVersion = Root->getInteger("analysis_version").value_or(1);
-  if (AnalysisVersion != UnsafetyScoreAnalysisVersion) {
-    D.BaselineAnalysisVersion = static_cast<unsigned>(AnalysisVersion);
+  std::optional<int64_t> AnalysisVersion = Root->getInteger("analysis_version");
+  if (!AnalysisVersion)
+    return llvm::createStringError("baseline report: missing sections");
+  if (*AnalysisVersion != UnsafetyScoreAnalysisVersion) {
+    D.BaselineAnalysisVersion = static_cast<unsigned>(*AnalysisVersion);
     R.Warnings.push_back("the baseline is a report of version " +
-                         std::to_string(AnalysisVersion) +
+                         std::to_string(*AnalysisVersion) +
                          " of the analysis, not " +
                          std::to_string(UnsafetyScoreAnalysisVersion) +
                          ": the change is the analysis' as well as the code's");

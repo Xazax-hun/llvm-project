@@ -30,9 +30,6 @@ namespace {
 /// The configuration as written.
 struct RawIndirect {
   std::optional<uint64_t> Base;
-  /// No longer used (indirect calls charge the levels of their arguments as
-  /// obligations); accepted so that older configurations still parse.
-  std::optional<uint64_t> PerLevel;
 };
 
 struct RawWeights {
@@ -102,7 +99,6 @@ namespace llvm::yaml {
 template <> struct MappingTraits<RawIndirect> {
   static void mapping(IO &IO, RawIndirect &R) {
     IO.mapOptional("base", R.Base);
-    IO.mapOptional("per_level", R.PerLevel);
   }
 };
 
@@ -405,11 +401,6 @@ UnsafetyScoreConfig::parse(llvm::StringRef Text, llvm::StringRef Path,
           Weight;
     if (Raw.Weights->IndirectCall && Raw.Weights->IndirectCall->Base)
       C.Weight.IndirectBase = *Raw.Weights->IndirectCall->Base;
-    if (Raw.Weights->IndirectCall && Raw.Weights->IndirectCall->PerLevel)
-      C.Warnings.push_back(
-          "'weights.indirect_call.per_level' is deprecated and ignored: the "
-          "arguments of an indirect call are charged as lifetime, bounds and "
-          "escape obligations");
   }
   for (uint64_t W : C.Weight.Category)
     OS << W << ",";
