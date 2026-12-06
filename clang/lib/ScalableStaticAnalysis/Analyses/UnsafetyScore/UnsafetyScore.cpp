@@ -646,9 +646,10 @@ void mergeArgument(CallArgument &Into, const CallArgument *From) {
       Into.Forwards && (Into.ForwardsOpaque || Other.ForwardsOpaque);
   // What a copy that does not see the callee's definition records of what
   // the argument passes is kept (a copy that sees it records nothing): the
-  // larger, for a deterministic merge.
+  // more severe (a pointer, charged more than a reference), for a
+  // deterministic merge.
   if (Other.IfUnknown &&
-      (!Into.IfUnknown || *Into.IfUnknown < *Other.IfUnknown))
+      (!Into.IfUnknown || *Other.IfUnknown < *Into.IfUnknown))
     Into.IfUnknown = Other.IfUnknown;
   if (Into.NoEscape != Other.NoEscape)
     Into.NoEscape = std::nullopt;

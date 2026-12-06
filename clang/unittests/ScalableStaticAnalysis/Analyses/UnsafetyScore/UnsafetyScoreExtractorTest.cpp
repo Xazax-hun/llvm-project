@@ -4730,6 +4730,26 @@ TEST(UnsafetyScoreSummaryMergeTest, CallsMergeCommutatively) {
   EXPECT_EQ(AB.Calls[0].Arguments[0].Escape, Mechanism::StaticStorage);
 }
 
+TEST(UnsafetyScoreSummaryMergeTest, UnknownArgumentsKeepTheMoreSevere) {
+  EntityIdTable Ids;
+  EntityId G = Ids.getId(EntityName("g", "", {}));
+  UnsafetyScoreEntitySummary A, B;
+  A.Files = B.Files = {fileEntity("a.cpp")};
+  CallSite Call{CallKind::Direct, G, 0, 4, 2};
+  CallArgument Arg{0};
+  Arg.IfUnknown = UnknownArgument::Reference;
+  Call.Arguments = {Arg};
+  A.Calls.push_back(Call);
+  Call.Arguments[0].IfUnknown = UnknownArgument::Pointer;
+  B.Calls.push_back(Call);
+  UnsafetyScoreEntitySummary AB = A, BA = B;
+  mergeSummaries(AB, B);
+  mergeSummaries(BA, A);
+  EXPECT_EQ(AB, BA);
+  ASSERT_EQ(AB.Calls[0].Arguments.size(), 1u);
+  EXPECT_EQ(AB.Calls[0].Arguments[0].IfUnknown, UnknownArgument::Pointer);
+}
+
 TEST(UnsafetyScoreSummaryMergeTest, VouchedOnlyIfEveryCopyIs) {
   UnsafetyScoreEntitySummary A, B;
   A.Files = B.Files = {fileEntity("a.h")};
