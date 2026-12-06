@@ -4,9 +4,7 @@
       "summary_data": [
         {
           "entity_id": 0,
-          "entity_summary": {
-            "o": []
-          }
+          "entity_summary": {}
         }
       ],
       "summary_name": "UnsafetyScore"

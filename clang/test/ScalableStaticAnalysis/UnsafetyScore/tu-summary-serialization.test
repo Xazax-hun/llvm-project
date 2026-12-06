@@ -18,10 +18,11 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-owner-invariant.json --pretty -o %t/tu-summary-owner-invariant.json
 // RUN: diff %S/Inputs/tu-summary-owner-invariant.json %t/tu-summary-owner-invariant.json
 
-// A function's only file may be listed in its files too; it is written as the
-// file of its definition, not in both.
-// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-files-listed.json --pretty -o %t/tu-summary-files-listed.json
-// RUN: diff %S/Inputs/tu-summary-owner-invariant.json %t/tu-summary-files-listed.json
+// A function's only file is written as the file of its definition, neither
+// listed in its files nor in both.
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-files-listed.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-FILES-LISTED
+// CHECK-FILES-LISTED: but expected the only file of a function at key 'fi' of the definition, not at key 'fs'
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-files-twice.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-FILES-TWICE
 // CHECK-FILES-TWICE: but expected a file index at key 'fi' of the definition, with a key 'fs'
@@ -167,17 +168,15 @@
 // RUN:   | FileCheck %s --check-prefix=CHECK-UNCHECKED-LIFETIME
 // CHECK-UNCHECKED-LIFETIME: but expected a null or escape obligation with a key 'trusts', with 'by' being 'unchecked-annotation'
 
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-files.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-NO-FILES
-// CHECK-NO-FILES: saw an object of 1 key(s) but expected an array at key 'fs'
+// No files and no obligations are written as no keys 'fs' and 'o'.
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-no-files.json --pretty -o %t/tu-summary-no-files.json
+// RUN: diff %S/Inputs/tu-summary-no-files.json %t/tu-summary-no-files.json
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-no-obligations.json --pretty -o %t/tu-summary-no-obligations.json
+// RUN: diff %S/Inputs/tu-summary-no-obligations.json %t/tu-summary-no-obligations.json
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-file.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-BAD-FILE
 // CHECK-BAD-FILE: saw 7 but expected the entity id of a file
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-obligations.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-NO-OBLIGATIONS
-// CHECK-NO-OBLIGATIONS: saw an object of 1 key(s) but expected an array at key 'o'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-not-object.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NOT-OBJECT
@@ -339,6 +338,14 @@
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-param-numeric-this.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-PARAM-NUMERIC-THIS
 // CHECK-PARAM-NUMERIC-THIS: saw 4294967295 but expected a parameter index or "this" at key 'p'
+
+// An argument that only forwards a parameter, or only has into
+// "own-storage", is written as its code, not as an object.
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-long-forwards.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-LONG
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-this-long-own.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-LONG
+// CHECK-ARG-LONG: but expected the code of an argument that only has a key 'fw' or 'in'
 
 // A call records only the arguments it knows something about.
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-knows-nothing.json 2>&1 \

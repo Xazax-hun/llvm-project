@@ -7,20 +7,15 @@
           "entity_summary": {
             "d": {
               "c": 7,
-              "fi": 0,
-              "l": 3,
-              "visibility": "discardable"
-            },
-            "fs": [
-              {
+              "fi": {
                 "@": 2
-              }
-            ],
+              },
+              "l": 3
+            },
             "o": [
               {
                 "by": "owner-invariant",
                 "c": 22,
-                "fi": 0,
                 "k": "null",
                 "l": 3,
                 "trusts": {
@@ -30,7 +25,6 @@
               {
                 "by": "owner-invariant",
                 "c": 22,
-                "fi": 0,
                 "k": "lifetime",
                 "l": 3,
                 "trusts": {

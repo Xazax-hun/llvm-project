@@ -819,7 +819,10 @@ The following are excluded:
 
 What a member function does to the fields (`p = nullptr`, `m.reset()`,
 `std::move(m)`) is part of what the class is trusted for, as is what it does
-between calls; the report lists the trusted class.
+between calls; the report lists the trusted class. This includes using a
+field the same function has just nulled or freed: `p = nullptr; return *p;`
+and `delete p; return *p;` are discharged by `owner-invariant`. The analysis
+does not look for them, to stay simple.
 
 A non-null value assigned in the same function, such as
 `m = std::make_unique<T>()`, `m.reset(new T)` or `p = new T`, is proven by
@@ -997,7 +1000,11 @@ Notes:
   and stay silent on those files.
 - **Owner annotations** (`[[gsl::Owner]]`, `SWIFT_SELF_CONTAINED`) appear in
   "Trusted annotations" as `owner ... unchecked`. They are code, not
-  configuration: the delta lists no section for them.
+  configuration: the delta lists no section for them. Adding one trusts
+  everything the class's member functions do with its own fields, including
+  obvious misuse such as dereferencing a field just nulled or freed
+  (`p = nullptr; return *p;`, see [Owner invariants](#owner-invariants)); the
+  class is listed in the report.
 - **Annotations outside the link unit** are trusted without any check: anyone
   can declare an external function or a function pointer type `noescape`.
   Each is listed per declaration, with what it discharges. They are code,
@@ -1024,6 +1031,10 @@ Notes:
 - One lifetime warning in a function withdraws every lifetime credit of it.
 - A lambda stored in a variable is assumed to escape, which adds a body
   fallback.
+- What a lambda exports for its captures is charged at its calls, and also
+  as a body fallback, as a lambda is address-taken (its call operator is
+  reached through the closure object). The same code outlined into a named
+  function is charged only at its calls.
 - A sanitizer that checks dereferences of a `_Nonnull` parameter in the callee
   does not discharge the conversion at the call.
 - Out-parameters (`*out = q` into the caller's local) are charged as escapes.
@@ -1108,7 +1119,9 @@ written at the call. These copies cost no Cast:
   [outlining exceptions](#exceptions-to-outlining-invariance)), even when the
   destination is later read as its original type without a cast;
 - bytes copied with a hand-written loop, or with a library function that is
-  not in the list.
+  not in the list: the standard algorithms `std::copy`, `std::copy_n` and
+  `std::ranges::copy` are not byte copies (see [Byte copies](#byte-copies)),
+  even from or into a `char` or `std::byte` range over an object.
 
 The Bounds obligation of `__builtin_memcpy_inline` and
 `__builtin_memset_inline` comes from `-Wunsafe-buffer-usage`, which does not

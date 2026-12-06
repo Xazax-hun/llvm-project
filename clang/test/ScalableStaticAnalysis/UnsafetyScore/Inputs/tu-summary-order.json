@@ -104,8 +104,6 @@
         {
           "entity_id": 2,
           "entity_summary": {
-            "fs": [],
-            "o": [],
             "translation_unit": {
               "system_roots": []
             }

@@ -167,8 +167,9 @@ the report fails: the `prefix` is probably wrong.
   Annotations of code outside the link unit, trusted unchecked, are listed
   among the trusted ones with what they discharge.
 - **Excluded**: what `exclude` removed.
-- **Warnings**: configuration patterns that match nothing, and differing
-  system root sets.
+- **Warnings**: configuration patterns that match nothing, differing
+  system root sets, files outside the root, and amounts saturated at
+  2^64-1.
 - **Change from the baseline**: the totals before and after, the changed
   configuration sections, and the change of each category, component,
   allowlist entry, and ranked file and function.
@@ -214,7 +215,7 @@ mechanisms, kinds) and rare keys keep their names:
 | `o` | obligations | `p` | param | `t` | this (the implicit object's argument) |
 | `x` | calls | `ec` | export counts | `fw` | forwards |
 | `d` | definition | `ex` | export | `op` | opaque |
-| `fi` | file (an index into `fs`) | `f` | callee | `u` | unknown |
+| `fi` | file (in `d`, the entity of the file if there is no `fs`; elsewhere an index into `fs`) | `f` | callee | `u` | unknown |
 | `l` | line | `n` | ordinal | `lt` | lifetime |
 | `c` | column | `ne` | noescape | `es` | escape |
 | `e` | expansion | `lv` | lifetime vouched (of a definition) | `in` | into |
@@ -233,7 +234,10 @@ the caller is written as that parameter, `0` for `{"fw": 0}` and `"this"`
 for `{"fw": "this"}`, and one that is only storage of the caller's own as
 `"own"` for `{"in": "own-storage"}`. A function's summary that refers to
 one file only has no `fs`: the `fi` of its definition (`d`) is the entity
-of the file instead of an index.
+of the file instead of an index. Keys whose value would be empty (`o`, `fs`) are
+omitted, and the readers reject the long forms of what has a short one (an
+object that has a code, a single file listed in `fs` of a function, a `p`
+equal to the argument's position).
 
 The whole-program result (`wpa.json`) uses the same short keys for
 locations, `f`, `p`, `k`, `fw`, `lt`, `es` and `in`. The format is

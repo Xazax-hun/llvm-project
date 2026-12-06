@@ -4373,9 +4373,6 @@ void dropCallsCarryingNothing(
   };
   std::vector<llvm::SmallVector<Forwarding, 2>> ForwardingCallers(
       Summaries.size() + 1);
-  // The functions with an exported obligation depending on no parameter,
-  // which carry everything for every parameter.
-  std::vector<bool> CarriesAll(Summaries.size() + 1);
   llvm::SmallVector<unsigned, 16> Worklist;
   auto Carry = [&](unsigned Fn, unsigned Param, Slots S) {
     Slots &Mine = Carried[Fn][Param];
@@ -4391,12 +4388,7 @@ void dropCallsCarryingNothing(
         continue;
       std::optional<ExportCounts::Slot> Slot =
           ExportCounts::getSlot(O.Category, O.Export);
-      if (!O.Param && !CarriesAll[I]) {
-        CarriesAll[I] = true;
-        Worklist.push_back(I);
-      } else if (O.Param) {
-        Carry(I, *O.Param, Slot ? Bit(*Slot) : All);
-      }
+      Carry(I, *O.Param, Slot ? Bit(*Slot) : All);
     }
     for (const auto &[Param, Counts] : S.ExportedFor)
       for (unsigned Slot = 0; Slot < ExportCounts::NumSlots; ++Slot)
@@ -4431,13 +4423,10 @@ void dropCallsCarryingNothing(
           .set(ExportCounts::EscapeOpaque);
     return R;
   };
-  auto CalleeCarries = [&](unsigned Fn, unsigned Param) {
-    return CarriesAll[Fn] ? All : CarriedFor(Fn, Param);
-  };
   while (!Worklist.empty()) {
     unsigned Callee = Worklist.pop_back_val();
     for (const Forwarding &F : ForwardingCallers[Callee])
-      if (Slots S = CalleeCarries(Callee, F.To); S.any())
+      if (Slots S = CarriedFor(Callee, F.To); S.any())
         Carry(F.Caller, F.From, Brings(S, F.Opaque));
   }
   for (auto [Id, S] : Summaries)
@@ -4445,12 +4434,11 @@ void dropCallsCarryingNothing(
       std::optional<unsigned> Callee = CalleeOf(C);
       if (!Callee)
         return false;
-      if (!CarriesAll[*Callee] &&
-          llvm::none_of(Carried[*Callee],
+      if (llvm::none_of(Carried[*Callee],
                         [](const auto &Entry) { return Entry.second.any(); }))
         return true;
       llvm::erase_if(C.Arguments, [&](CallArgument &A) {
-        Slots S = CalleeCarries(*Callee, A.Param);
+        Slots S = CarriedFor(*Callee, A.Param);
         if (S.none())
           return true;
         if (!S[ExportCounts::EscapeInto])
