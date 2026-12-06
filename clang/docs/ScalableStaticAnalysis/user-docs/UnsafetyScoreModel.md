@@ -439,7 +439,9 @@ calls.
   a block, or `std::function`-like type erasure. Each costs the
   `indirect_call.base` weight. Each pointer-like argument is charged one
   Lifetime, one Bounds and one Escape obligation: a pointer (through a
-  conversion to `void *` or to an integer), or a value of a class holding
+  conversion to `void *` or to an integer, also an integer local initialized
+  so: `long v = (long)p; f(v);`, though only the initializer is followed, not
+  what is assigned later), or a value of a class holding
   pointers (a struct with pointer fields, a view, a closure, a block), which
   counts as one argument however many pointers it holds. A reference
   argument, the object of a call through a member pointer, is charged only
@@ -489,7 +491,11 @@ exception, a coroutine frame, or a system function that keeps it. Each store
 is one Escape obligation, however many pointers it stores (a struct holding
 two, a braced list, a pointer to pointers). It is decided if all it stores
 points only to static storage or is null. Escapes that depend on a parameter
-are exported.
+are exported. A temporary built by a user-provided constructor is the
+caller's own (what the constructor stores into it is decided at the
+construction); storing it, if its class holds pointers, stores what the
+constructor was given, as for a braced list: `G = Holder(&local)`, `*out = Holder(&local)` and
+`gv.push_back(Holder(&local))` cost one escape each.
 
 The system function models are deliberately coarse:
 

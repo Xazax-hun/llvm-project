@@ -5900,6 +5900,49 @@ void append() { char buf[4] = {}; gs.append(buf); }
   EXPECT_THAT(obligationsOf("append"), IsEmpty());
 }
 
+TEST_F(UnsafetyScoreExtractorTest, StoredTemporariesOfUserConstructors) {
+  extract(R"cpp(
+# 1 "system.h" 3
+namespace std {
+template <class T> struct vector { void push_back(T &&); };
+} // namespace std
+# 6 "input.cc"
+struct Holder { Holder(int *p) : p(p) {} int *p; };
+Holder G(nullptr);
+std::vector<Holder> gv;
+void global() { int x; G = Holder(&x); }
+void out(Holder *o) { int x; *o = Holder(&x); }
+void pushed() { int x; gv.push_back(Holder(&x)); }
+void local() { int x; Holder h(&x); Holder k = Holder(&x); }
+struct Value { Value(int *p) : v(*p) {} int v; };
+Value GV(nullptr);
+std::vector<Value> vv;
+void value() { int x; GV = Value(&x); vv.push_back(Value(&x)); }
+)cpp");
+  // A temporary a user-provided constructor constructs is the caller's own
+  // (its Into exports are decided), and what stores it stores what it was
+  // given: one escape per store, as for a braced list.
+  EXPECT_EQ(countOf(obligationsOf("global"), "escape"), 1u);
+  EXPECT_EQ(countOf(obligationsOf("out"), "escape"), 1u);
+  EXPECT_EQ(countOf(obligationsOf("pushed"), "escape"), 1u);
+  EXPECT_EQ(countOf(obligationsOf("local"), "escape"), 0u);
+  // A class holding no pointers keeps none of what it is given.
+  EXPECT_EQ(countOf(obligationsOf("value"), "escape"), 0u);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, IntegerLocalsPassPointersToUnknownCallees) {
+  extract(R"cpp(
+void ext(long);
+int *gp;
+void viaLocal() { long v = (long)gp; ext(v); }
+void plain() { long n = 3; ext(n); }
+)cpp");
+  // The integer a pointer is converted to where a local is initialized
+  // passes the pointer, as `ext((long)gp)` would.
+  EXPECT_THAT(unresolvedOf("viaLocal"), ElementsAre("ext:0=pointer"));
+  EXPECT_THAT(unresolvedOf("plain"), IsEmpty());
+}
+
 TEST_F(UnsafetyScoreExtractorTest, ForwardedStoresInSystemContainers) {
   extract(R"cpp(
 # 1 "system.h" 3

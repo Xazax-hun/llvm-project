@@ -2461,7 +2461,8 @@ private:
   /// \p ParamType, passes a callee that may not be known, if it may do
   /// anything with it that only the caller can make safe (see Calls of
   /// unknown callees in UnsafetyScore.h): the object a reference designates,
-  /// or a pointer (through a conversion to `void *` or to an integer), as
+  /// or a pointer (through a conversion to `void *` or to an integer, also
+  /// one an integer local is initialized with), as
   /// which a value holding pointers counts; nothing for a null pointer
   /// constant.
   std::optional<UnknownArgument> getUnknownArgument(const Expr *Arg,
@@ -2471,6 +2472,13 @@ private:
     if (ParamType->isReferenceType())
       return UnknownArgument::Reference;
     const Expr *Value = withoutErasure(Arg);
+    // An integer local a pointer is converted to where it is initialized
+    // (`long v = (long)p; ext(v);`) passes the pointer.
+    if (Value->getType()->isIntegerType())
+      if (const auto *DRE = dyn_cast<DeclRefExpr>(Value->IgnoreParenImpCasts()))
+        if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+            VD && VD->isLocalVarDecl() && VD->getInit())
+          Value = withoutErasure(VD->getInit());
     if (Value->getType()->isObjectPointerType())
       return UnknownArgument::Pointer;
     // A type-erased callable constructed here holds what it wraps (whose
@@ -2690,12 +2698,29 @@ private:
   /// a system header), or the object it constructs (by another constructor
   /// of a system header given arguments; for a type-erased callable, what
   /// it wraps, whose levels its type does not show). Nothing for a
-  /// construction given nothing, nor for one by a user-provided
+  /// construction given nothing, nor for one in place by a user-provided
   /// constructor, whose code stores what it is given in the object it
   /// constructs, a field of its `this`: those are its Into exports, charged
   /// at the construction unless the object is storage of the caller's own.
+  /// A temporary such a constructor constructs is the caller's own, and what
+  /// stores it copies what it was given, if its class holds pointers: its
+  /// arguments, as for a braced list (`G = Holder(&local)`).
   llvm::SmallVector<const Expr *, 1> escapedValues(const Expr *E) const {
+    bool Temporary = false;
     while (true) {
+      for (const Expr *S = E->IgnoreParens(); !Temporary;
+           S = S->IgnoreParens()) {
+        if (isa<MaterializeTemporaryExpr, CXXBindTemporaryExpr>(S))
+          Temporary = true;
+        else if (const auto *FE = dyn_cast<FullExpr>(S))
+          S = FE->getSubExpr();
+        else if (const auto *CE = dyn_cast<CastExpr>(S);
+                 CE && (CE->getCastKind() == CK_NoOp ||
+                        CE->getCastKind() == CK_ConstructorConversion))
+          S = CE->getSubExpr();
+        else
+          break;
+      }
       E = ignoreTemporaries(E);
       if (const auto *DIE = dyn_cast<CXXDefaultInitExpr>(E))
         E = DIE->getExpr();
@@ -2741,8 +2766,19 @@ private:
     if (!Ctor)
       return {E};
     bool IsSystem = System.isSystem(Ctor);
-    if (!Construct->getNumArgs() || (!IsSystem && Ctor->isUserProvided()))
+    if (!Construct->getNumArgs())
       return {};
+    if (!IsSystem && Ctor->isUserProvided()) {
+      // What a class holding no pointers is given does not escape into it.
+      if (Ctor->isCopyOrMoveConstructor() ||
+          (!Temporary && !isa<CXXTemporaryObjectExpr>(Construct)) ||
+          !Holders.holds(Construct->getType()))
+        return {};
+      llvm::SmallVector<const Expr *, 1> Values;
+      for (const Expr *Arg : Construct->arguments())
+        llvm::append_range(Values, escapedValues(Arg));
+      return Values;
+    }
     if (Ctor->isCopyOrMoveConstructor())
       return escapedValues(Construct->getArg(0));
     if (!IsSystem)
