@@ -925,16 +925,23 @@ TEST_F(UnsafetyScoreAnalysisTest,
   Nowhere.NoEscape = entity("nowhere");
   call("a", "ext", 40, {Nowhere});
   // A non-null result is listed as trusted, with a Null obligation at the
-  // call, only where nothing defines the callee.
+  // call, unless the definitions of the callee charge their returns for it
+  // (`lib` declares it where it is defined; `bare` does not).
+  summary("lib").Definition->NonNullReturn = true;
   call("a", "ext", 50).NonNullResult = entity("ext");
   call("a", "lib", 55).NonNullResult = entity("lib");
+  exported("bare", Escape, 2, 0);
+  call("a", "bare", 60).NonNullResult = entity("bare");
+  summary("a").TrustedDeclarations.push_back(
+      {entity("bare"), "bare", false, {0, 160, 6, 0}});
   EXPECT_EQ(
       charges(),
       (Charges{"body:escape@30", "body:null@50.4294967295=unchecked-annotation",
+               "body:null@60.4294967295=unchecked-annotation",
                "call@5#0 [escape=1] escape=unchecked-annotation",
                "call@10#0 [escape=1] escape=unchecked-annotation",
                "call@20#0 [escape=1]", "call@40#0 [escape=1]",
-               "call@55#0 [escape=1]"}));
+               "call@55#0 [escape=1]", "call@60#0 [escape=1]"}));
   const ChargedEntity *Ext = R.getEntity(entity("ext"));
   ASSERT_TRUE(Ext);
   EXPECT_EQ(Ext->Name, "ext");

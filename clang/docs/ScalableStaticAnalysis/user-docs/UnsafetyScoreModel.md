@@ -471,7 +471,12 @@ calls.
   [Annotations](#annotations)).
   A `_Nonnull` or `returns_nonnull` result of such a callee (or of an indirect
   call whose function type declares it) is trusted, as any value declared
-  non-null is (see [Nullability](#nullability)).
+  non-null is (see [Nullability](#nullability)), and listed with the
+  declaration trusted (the declaration holding the pointer called, or, for
+  an indirect call through another expression such as `get_fn()()`, an
+  "(indirect callee)" entry at the call). A call reaching a definition still
+  lists it if the definition is not declared to return non-null where it is
+  defined (so that its returns are not charged).
 - A cast or union read inside an unknown callee belongs to the callee. It is
   not charged at the call.
 
@@ -522,7 +527,13 @@ the elements of braced lists). `known-non-null` or a trapping nullability or
 `nonnull` sanitizer can discharge it. Dereferencing a value whose type is
 `_Nonnull` (a parameter, variable or field, a call result, a cast, a pointer
 read through another pointer), a `nonnull` parameter, or the result of a
-`returns_nonnull` function has no Null obligation.
+`returns_nonnull` function has no Null obligation. A parameter is trusted
+only if every other declaration of its function in the translation unit
+writes `_Nonnull` or `nonnull` on it too (a declaration in a header
+annotates the definition; one added before the header does not), and every
+method it overrides does; one only declared `nonnull` (whose assignments are
+not conversions) is not trusted if the body uses it other than by reading
+its value (assigning it, taking its address, binding a reference to it).
 
 The rule is local, and an estimate: a declaration is trusted as the
 translation unit sees it. What gives a `_Nonnull` pointer null without a
@@ -592,7 +603,11 @@ Baselines compare roots by kind and path.
   - `_Nonnull` or `returns_nonnull` on the result: the result is trusted, as
     any declaration of a value non-null (see [Nullability](#nullability));
     each call relying on it is listed as one Null obligation it discharges
-    (kind `nonnull`), what dereferencing the result would cost otherwise.
+    (kind `nonnull`), what dereferencing the result would cost otherwise. A
+    call through an expression that names no holder (`get_fn()()`) is listed
+    as an "(indirect callee)" at the call. The listing is kept even where the
+    link unit defines the function, if a definition is not declared to
+    return non-null where it is defined (its returns are then not charged).
 
   The credit of an unresolved call applies only if the whole-program step
   finds no definition: once the link unit defines the function, its own

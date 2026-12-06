@@ -126,7 +126,10 @@
 // Null obligation of the caller at the call, decided by
 // Mechanism::UncheckedAnnotation (its ordinal counted down from the largest,
 // apart from those of the body). A call that reaches a definition is charged
-// what that function exports instead.
+// what that function exports instead, and lists the declaration trusted for
+// its non-null result all the same if a definition it may reach does not
+// charge its returns for it (FunctionDefinition::NonNullReturn: where it is
+// defined, the function is not declared to return non-null).
 //
 // An argument only computed from a parameter of the caller
 // (CallArgument::ForwardsOpaque: `s.p`, `*pp`) exports what the call does

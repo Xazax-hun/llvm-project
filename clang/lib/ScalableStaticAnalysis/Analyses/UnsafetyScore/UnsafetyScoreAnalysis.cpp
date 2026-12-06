@@ -1309,8 +1309,15 @@ void Charger::chargeCalls() {
       // What any callee may do with what each argument passes, and the
       // declaration trusted for its non-null result, listed with a Null
       // obligation of the caller at the call (numbered from the top, apart
-      // from the obligations of the body there).
-      if (T.Unknown && C.NonNullResult) {
+      // from the obligations of the body there), unless every definition
+      // the call may reach charges its returns for it.
+      bool TrustsResult =
+          T.Unknown || llvm::any_of(T.Functions, [&](unsigned Callee) {
+            const std::optional<FunctionDefinition> &D =
+                Graph.Functions[Callee].Definition;
+            return D && !D->NonNullReturn;
+          });
+      if (C.NonNullResult && TrustsResult) {
         ChargedObligation Charge;
         Charge.At = C.At;
         Charge.At.Ordinal = ~0u - C.At.Ordinal;

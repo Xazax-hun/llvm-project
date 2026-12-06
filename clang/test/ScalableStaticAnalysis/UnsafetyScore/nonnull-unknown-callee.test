@@ -1,0 +1,30 @@
+// The `_Nonnull` result of an indirect call through an expression that names
+// no declaration holding the pointer (`get_fn()()`) is trusted, and listed
+// as that of an "(indirect callee)" at each call.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only --ssaf-extract-summaries=UnsafetyScore \
+// RUN:   %t/use.c --ssaf-compilation-unit-id=use \
+// RUN:   --ssaf-tu-summary-file=%t/use.json
+// RUN: clang-ssaf-linker %t/use.json -o %t/use.lu.json
+// RUN: clang-ssaf-analyzer %t/use.lu.json -o %t/use.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/use.wpa.json --config %t/config.yaml \
+// RUN:   --text -o %t/use.txt
+// RUN: FileCheck %s --input-file=%t/use.txt
+
+// CHECK:      null {{.*}}0.000  (0 unsafe)
+// CHECK-NEXT:   discharged:unchecked-annotation{{ +}}2  credit 2.000
+// CHECK:      Trusted annotations
+// CHECK-NEXT:   nonnull (indirect callee) at {{.*}}use.c:3:25: unchecked (callee unknown), 1.000 points (1 obligation)
+// CHECK-NEXT:   nonnull (indirect callee) at {{.*}}use.c:4:25: unchecked (callee unknown), 1.000 points (1 obligation)
+
+//--- use.c
+typedef int *_Nonnull (*Fn)(void);
+Fn get_fn(void);
+int one(void) { return *get_fn()(); }
+int two(void) { return *get_fn()(); }
+
+//--- config.yaml
+version: 1
