@@ -122,14 +122,13 @@
 // declaration in the charge's Trusts, if a summary locates it). An argument
 // forwarding a parameter of the caller exports what it does not decide, as
 // for a known callee. The declaration such a call names, if it says the
-// result is non-null (CallSite::NonNullResult), is listed as trusted with a
-// Null obligation of the caller at the call, decided by
-// Mechanism::UncheckedAnnotation (its ordinal counted down from the largest,
-// apart from those of the body). A call that reaches a definition is charged
-// what that function exports instead, and lists the declaration trusted for
-// its non-null result all the same if a definition it may reach does not
-// charge its returns for it (FunctionDefinition::NonNullReturn: where it is
-// defined, the function is not declared to return non-null).
+// result is non-null, is listed as trusted with a Null obligation of the
+// caller at the call, decided by Mechanism::UncheckedAnnotation, which the
+// extractor records; the obligation is dropped if the function has a
+// definition that charges its returns for it (FunctionDefinition::
+// NonNullReturn: where it is defined, it is declared to return non-null). A
+// call that reaches a definition is charged what that function exports
+// instead.
 //
 // An argument only computed from a parameter of the caller
 // (CallArgument::ForwardsOpaque: `s.p`, `*pp`) exports what the call does

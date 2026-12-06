@@ -217,8 +217,7 @@ mechanisms, kinds) and rare keys keep their names:
 | `fi` | file (an index into `fs`) | `f` | callee | `u` | unknown |
 | `l` | line | `n` | ordinal | `lt` | lifetime |
 | `c` | column | `ne` | noescape | `es` | escape |
-| `e` | expansion | `nn` | nonnull_result | `in` | into |
-| `lv` | lifetime vouched (of a definition) | | | | |
+| `e` | expansion | `lv` | lifetime vouched (of a definition) | `in` | into |
 
 A summary does not name its entity: the id table of the summary file has
 its USR, from which reports decode the name. What a function exports to its

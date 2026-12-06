@@ -187,8 +187,6 @@ struct Call {
   /// With the `noescape` they trust unchecked (CallArgument::NoEscape) only
   /// where a summary locates the declaration.
   std::vector<CallArgument> Arguments;
-  /// CallSite::NonNullResult, where a summary locates the declaration.
-  std::optional<EntityId> NonNullResult = std::nullopt;
 };
 
 struct Function {
@@ -412,9 +410,15 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
   // The owner classes defined where a report can locate them: trusting any
   // other class (one no translation unit scores) decides nothing.
   llvm::DenseSet<EntityId> OwnerClasses;
-  for (const auto &[Id, S] : Summaries)
+  // The functions whose definition charges its returns for the non-null
+  // result it declares: trusting that result decides nothing to list.
+  llvm::DenseSet<EntityId> NonNullReturns;
+  for (const auto &[Id, S] : Summaries) {
     if (S->OwnerInvariant)
       OwnerClasses.insert(Id);
+    if (S->Definition && S->Definition->NonNullReturn)
+      NonNullReturns.insert(Id);
+  }
   for (const auto &[Id, S] : Summaries) {
     FileMap.clear();
     for (EntityId File : S->Files)
@@ -454,6 +458,10 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
                  : !R.Trusted.count(*O.Trusts);
     };
     for (Obligation O : S->Obligations) {
+      if (O.Category == ObligationCategory::Null &&
+          O.By == Mechanism::UncheckedAnnotation && O.Trusts &&
+          NonNullReturns.contains(*O.Trusts))
+        continue;
       chargeTrustedNoEscape(O, NoEscape);
       std::optional<ExportCounts::Slot> Slot =
           O.By == Mechanism::Exported
@@ -487,19 +495,16 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       F.Calls.push_back(
           Call{C.Kind, C.Callee,
                Locate(C.File, C.Line, C.Column, C.Expansion, C.Ordinal),
-               C.Arguments, C.NonNullResult});
+               C.Arguments});
     }
     llvm::append_range(R.AddressTaken, S->AddressTaken);
   }
   // Trusting a declaration no summary locates decides nothing.
   for (Function &F : R.Functions)
-    for (Call &C : F.Calls) {
+    for (Call &C : F.Calls)
       for (CallArgument &A : C.Arguments)
         if (A.NoEscape && !R.Trusted.count(*A.NoEscape))
           A.NoEscape.reset();
-      if (C.NonNullResult && !R.Trusted.count(*C.NonNullResult))
-        C.NonNullResult.reset();
-    }
   EntitySets Unions(&R.Owners);
   sortAndMerge(R.Body, Unions, mergeBody);
   for (std::vector<EntityId> &Set : Unions.takeAdded())
@@ -1213,27 +1218,7 @@ void Charger::chargeCalls() {
         Charge.Origin = ChargeOrigin::IndirectCall;
         Charges.push_back(std::move(Charge));
       }
-      // What any callee may do with what each argument passes, and the
-      // declaration trusted for its non-null result, listed with a Null
-      // obligation of the caller at the call (numbered from the top, apart
-      // from the obligations of the body there), unless every definition
-      // the call may reach charges its returns for it.
-      bool TrustsResult =
-          T.Unknown || llvm::any_of(T.Functions, [&](unsigned Callee) {
-            const std::optional<FunctionDefinition> &D =
-                Graph.Functions[Callee].Definition;
-            return D && !D->NonNullReturn;
-          });
-      if (C.NonNullResult && TrustsResult) {
-        ChargedObligation Charge;
-        Charge.At = C.At;
-        Charge.At.Ordinal = ~0u - C.At.Ordinal;
-        Charge.Category = ObligationCategory::Null;
-        Charge.By = Mechanism::UncheckedAnnotation;
-        Charge.Trusts = C.NonNullResult;
-        Charge.Owners = Fn;
-        Charges.push_back(std::move(Charge));
-      }
+      // What any callee may do with what each argument passes.
       if (T.Unknown) {
         for (const CallArgument &A : C.Arguments) {
           std::optional<unsigned> Node = unknownNode(T, A);

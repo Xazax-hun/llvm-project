@@ -1004,8 +1004,6 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
     /// may not define it (mayBeUnresolved), so that what the arguments pass
     /// is recorded (CallArgument::IfUnknown).
     bool Unknown = false;
-    /// CallSite::NonNullResult.
-    std::optional<EntityId> NonNullResult = std::nullopt;
     /// For a construction, the one whose object it constructs (itself, or
     /// the construction by an implicit constructor that makes it), whose
     /// storage decides its Into exports.
@@ -1065,13 +1063,10 @@ public:
         Trusted.insert(*O.Trusts);
     };
     llvm::for_each(Out.Obligations, Note);
-    for (const CallSite &C : Out.Calls) {
+    for (const CallSite &C : Out.Calls)
       for (const CallArgument &A : C.Arguments)
         if (A.NoEscape)
           Trusted.insert(*A.NoEscape);
-      if (C.NonNullResult)
-        Trusted.insert(*C.NonNullResult);
-    }
     llvm::copy_if(
         TrustedDeclarations, std::back_inserter(Out.TrustedDeclarations),
         [&](const TrustedDeclaration &D) { return Trusted.contains(D.Decl); });
@@ -3824,15 +3819,15 @@ private:
       addVariadicArguments(Call, *Signature, Pending.Args);
       noteNoEscape(*Signature, Pending.Args);
       // The non-null result its declaration declares is listed as trusted
-      // only if the link unit defines no callee, whose returns are otherwise
-      // charged for it (CallSite::NonNullResult).
+      // (the whole-program step drops it if the definition charges its
+      // returns for it, FunctionDefinition::NonNullReturn).
       if (declaresNonNullResult(Call))
-        Pending.NonNullResult = trustUncheckedCallee(*Signature);
+        addTrustedNonNullResult(Loc, trustUncheckedCallee(*Signature));
     }
     // A call of a function that exports nothing, and may do nothing with its
     // arguments that is charged, does not matter.
     if (Kind != CallKind::Indirect && Kind != CallKind::Virtual &&
-        !mayExport(Callee) && !Pending.NonNullResult && !passesUnknown(Pending))
+        !mayExport(Callee) && !passesUnknown(Pending))
       return;
     addCallSite(Kind, Callee, Loc, std::move(Pending));
   }
@@ -4014,7 +4009,6 @@ private:
     CallSite Site{Kind, Id, L->File, L->Line, L->Column};
     Site.Expansion = L->Expansion;
     Site.Ordinal = CallOrdinals[{L->File, L->Line, L->Column, L->Expansion}]++;
-    Site.NonNullResult = Pending.NonNullResult;
     Pending.Index = Out.Calls.size();
     Pending.EmittedElsewhere = EmittedElsewhere;
     Out.Calls.push_back(std::move(Site));
@@ -4574,9 +4568,9 @@ void dropCallsCarryingNothing(
   unsigned Empty = Summaries.size();
   auto CalleeOf = [&](const CallSite &C) -> std::optional<unsigned> {
     if (C.Kind == CallKind::Virtual || C.Kind == CallKind::Indirect ||
-        !C.Callee || C.NonNullResult ||
-        llvm::any_of(C.Arguments,
-                     [](const CallArgument &A) { return A.IfUnknown; }))
+        !C.Callee || llvm::any_of(C.Arguments, [](const CallArgument &A) {
+          return A.IfUnknown;
+        }))
       return std::nullopt;
     auto It = IndexOf.find(*C.Callee);
     if (It == IndexOf.end())

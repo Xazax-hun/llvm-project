@@ -613,7 +613,7 @@ Baselines compare roots by kind and path.
     (kind `nonnull`), what dereferencing the result would cost otherwise. A
     call through an expression that names no holder (`get_fn()()`) is listed
     as an "(indirect callee)" at the call. The listing is kept even where the
-    link unit defines the function, if a definition is not declared to
+    link unit defines the function, if the definition is not declared to
     return non-null where it is defined (its returns are then not charged).
 
   The credit of an unresolved call applies only if the whole-program step

@@ -20,8 +20,7 @@
 //   fi    file             f     callee           u     unknown
 //   l     line             n     ordinal          lt    lifetime
 //   c     column           ne    noescape         es    escape
-//   e     expansion        nn    nonnull_result   in    into
-//   lv    lifetime vouched
+//   e     expansion        lv    lifetime vouched in    into
 //
 // The whole-program result uses the same keys for what it shares with
 // summaries (locations, "f", "p", "k", "fw", "lt", "es", "in"), and words
@@ -110,9 +109,7 @@
 // (omitted when 0), line and column. A call is located as an obligation is.
 // (An array, [file, line, column], was measured to be larger as the
 // summaries are pretty-printed, one element per line.) Its "kind" is
-// omitted when "direct". Its nonnull_result names the declaration of a
-// callee the translation unit does not define trusted for its non-null
-// result (CallSite::NonNullResult).
+// omitted when "direct".
 //
 // What conditional mechanisms would decide, if they are in force, is listed
 // (when "by" is omitted and there is any) as
@@ -219,7 +216,6 @@ constexpr llvm::StringLiteral Lifetime = "lt";
 constexpr llvm::StringLiteral Escape = "es";
 constexpr llvm::StringLiteral Into = "in";
 constexpr llvm::StringLiteral NoEscape = "ne";
-constexpr llvm::StringLiteral NonNullResult = "nn";
 constexpr llvm::StringLiteral ExportCounts = "ec";
 constexpr llvm::StringLiteral LifetimeVouched = "lv";
 } // namespace keys
@@ -522,8 +518,6 @@ static Object serialize(const EntitySummary &S,
     }
     if (!Args.empty())
       Obj[keys::Args] = std::move(Args);
-    if (C.NonNullResult)
-      Obj[keys::NonNullResult] = ToJSON(*C.NonNullResult);
     Calls.push_back(std::move(Obj));
   }
   if (!Calls.empty())
@@ -1082,16 +1076,6 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
     if (!A)
       return A.takeError();
     C.Arguments.push_back(std::move(*A));
-  }
-  if (const llvm::json::Value *NonNull = Obj->get(keys::NonNullResult)) {
-    const Object *IdObj = NonNull->getAsObject();
-    if (!IdObj || !C.Callee)
-      return makeSawButExpectedError(
-          *NonNull, "an entity id at key 'nn', in a call with a callee");
-    llvm::Expected<EntityId> Id = FromJSON(*IdObj);
-    if (!Id)
-      return Id.takeError();
-    C.NonNullResult = *Id;
   }
 
   return C;

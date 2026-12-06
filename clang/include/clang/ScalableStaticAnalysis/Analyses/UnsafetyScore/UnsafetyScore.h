@@ -103,7 +103,8 @@
 // of such a call that its declaration says is non-null (`_Nonnull`,
 // `returns_nonnull`) is trusted, as any value declared non-null is, and
 // listed (see Annotations outside the link unit; for a function the call
-// names, CallSite::NonNullResult, only if no definition is found). A cast
+// names, only if its definition, if found, does not charge its returns for
+// it, FunctionDefinition::NonNullReturn). A cast
 // or a union read is the callee's own: charged in its body, if it is in the
 // link unit (once, at its BodyFallback, if its address is taken), and not at
 // all otherwise.
@@ -909,20 +910,13 @@ struct CallSite {
   std::vector<CallArgument> Arguments = {};
   /// As Obligation::Expansion.
   uint64_t Expansion = 0;
-  /// For a call of a function the translation unit does not define whose
-  /// declaration says its result is non-null: that declaration, trusted
-  /// unchecked, as the whole-program step lists it (a Null obligation of
-  /// the caller at the call, decided by Mechanism::UncheckedAnnotation)
-  /// unless every definition it finds charges its returns for it
-  /// (FunctionDefinition::NonNullReturn).
-  std::optional<EntityId> NonNullResult = std::nullopt;
 
   bool operator==(const CallSite &Other) const {
     return std::tie(Kind, Callee, File, Line, Column, Ordinal, Arguments,
-                    Expansion, NonNullResult) ==
-           std::tie(Other.Kind, Other.Callee, Other.File, Other.Line,
-                    Other.Column, Other.Ordinal, Other.Arguments,
-                    Other.Expansion, Other.NonNullResult);
+                    Expansion) == std::tie(Other.Kind, Other.Callee, Other.File,
+                                           Other.Line, Other.Column,
+                                           Other.Ordinal, Other.Arguments,
+                                           Other.Expansion);
   }
 };
 
@@ -1072,8 +1066,9 @@ struct FunctionDefinition {
   bool LifetimeVouched = false;
   /// Whether the function is declared, where it is defined, to return a
   /// non-null object pointer (requiresNonNullReturn), so that its returns
-  /// are charged for it. A caller trusting its non-null result
-  /// (CallSite::NonNullResult) is listed if it is not. The copies merge with
+  /// are charged for it. The whole-program step drops the Null obligations
+  /// trusting its non-null result (Mechanism::UncheckedAnnotation, the
+  /// function in Trusts) if it is. The copies merge with
   /// OR: the returns are charged in a copy that declares it.
   bool NonNullReturn = false;
   /// The annotations of the definition whose credit depends on a warning

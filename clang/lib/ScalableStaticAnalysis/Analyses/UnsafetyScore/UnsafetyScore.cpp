@@ -673,10 +673,6 @@ void mergeCall(CallSite &Into, const CallSite &From) {
       Merged.push_back(std::move(A));
   }
   Into.Arguments = std::move(Merged);
-  // Deterministically, whichever copy comes first.
-  if (From.NonNullResult &&
-      (!Into.NonNullResult || *From.NonNullResult < *Into.NonNullResult))
-    Into.NonNullResult = From.NonNullResult;
 }
 } // namespace
 
