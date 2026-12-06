@@ -373,6 +373,31 @@ TEST_F(UnsafetyScoreAnalysisTest, IntoIsOnlyRecordedWithIntoExports) {
                      "call@30#4294967295 [escape-into=1] into=own-storage"}));
 }
 
+TEST_F(UnsafetyScoreAnalysisTest, ForwardingArgumentsCreditedByLifetimeSafety) {
+  // f2(p) { int x; p = &x; return g(p); }: the argument may be the
+  // parameter (origins are flow-insensitive) and is credited by lifetime
+  // safety. Where g is vouched for, that decides g's export at the call;
+  // where it is not, the export is f2's callers', as for any forwarding
+  // argument: it is not lost.
+  for (bool Vouched : {false, true}) {
+    LU = std::make_unique<LUSummary>(
+        llvm::Triple("arm64-apple-macosx"),
+        NestedBuildNamespace(
+            {BuildNamespace(BuildNamespaceKind::LinkUnit, "TestLU")}));
+    Entities.clear();
+    NumSummaries = 0;
+    exported("g", Lifetime, 1, 0);
+    summary("g").Definition->LifetimeVouched = Vouched;
+    CallArgument A = forwards(0, 0);
+    A.Lifetime = Mechanism::LifetimeSafety;
+    call("f2", "g", 10, {A});
+    call("use", "f2", 20);
+    EXPECT_EQ(charges(), Vouched ? Charges{"call@10#0 [lifetime=1] "
+                                           "lifetime=lifetime-safety fwd=0"}
+                                 : Charges{"call@20#0 [lifetime=1]"});
+  }
+}
+
 TEST_F(UnsafetyScoreAnalysisTest, LifetimeSafetyDecidesForVouchedCallees) {
   // unvouched(p) { return *p; } in a translation unit without the analysis.
   exported("unvouched", Lifetime, 1, 0);
