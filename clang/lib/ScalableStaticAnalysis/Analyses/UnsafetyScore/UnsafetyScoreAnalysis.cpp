@@ -180,12 +180,6 @@ findSCCs(const std::vector<std::vector<unsigned>> &Successors,
 // The graph of the link unit
 //===----------------------------------------------------------------------===//
 
-/// The parameters an export depends on (Obligation::Params), sorted.
-using ParamSet = std::vector<unsigned>;
-/// Exports that depend on no single parameter, by the parameters they depend
-/// on.
-using NoParamExports = std::map<ParamSet, ExportCounts>;
-
 struct Call {
   CallKind Kind;
   std::optional<EntityId> Callee;
@@ -205,8 +199,6 @@ struct Function {
   std::optional<FunctionDefinition> Definition;
   /// The exported obligations that depend on each parameter.
   std::map<unsigned, ExportCounts> Own;
-  /// Those that depend on several parameters, or on none.
-  NoParamExports NoParam;
   std::vector<Call> Calls;
   bool Internal = false;
   /// For a function without a definition, the first by path of the files
@@ -468,8 +460,7 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
               ? ExportCounts::getSlot(O.Category, O.Export)
               : std::nullopt;
       if (Slot) {
-        ExportCounts &Counts = O.Param ? F.Own[*O.Param] : F.NoParam[O.Params];
-        ++Counts[*Slot];
+        ++F.Own[*O.Param][*Slot];
         continue;
       }
       ChargedObligation C;
@@ -492,8 +483,6 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
     // counted above).
     for (const auto &[Param, Row] : S->ExportedFor)
       F.Own[Param].add(Row);
-    for (const auto &[Params, Row] : S->ExportedForSeveral)
-      F.NoParam[Params].add(Row);
     for (const CallSite &C : S->Calls) {
       F.Calls.push_back(
           Call{C.Kind, C.Callee,
@@ -584,7 +573,6 @@ private:
   void computeExports();
   void buildParameterGraph();
   void propagate();
-  void propagateNoParam();
   void chargeCalls();
   void chargeFallbacks();
 
@@ -597,15 +585,6 @@ private:
            llvm::is_contained(
                getTrustedNoEscape(Graph.Functions[Fn].Definition), Param);
   }
-
-  /// Adds to \p Charged what of the exports \p Exports of a callee a call
-  /// with the arguments \p Args is charged: what depends on none of the
-  /// parameters an argument forwards; the rest, if \p Moved is set, to
-  /// \p Moved, by the parameters of the caller forwarded (whose `this` only
-  /// takes the exports that ExportCounts::isForObject).
-  static void splitNoParam(llvm::ArrayRef<CallArgument> Args,
-                           const NoParamExports &Exports, ExportCounts &Charged,
-                           NoParamExports *Moved);
 
   unsigned newNode() {
     Own.emplace_back();
@@ -693,14 +672,6 @@ private:
   std::vector<bool> Vouched;
   /// The counts of the charges: first those of the nodes, once propagated.
   std::vector<ExportCounts> Rows;
-  /// Indexed like Graph.Functions: what depends on no single parameter of
-  /// the function, its own and what the calls of the functions it forwards
-  /// some of those parameters to bring (as if they were inlined, where it
-  /// would depend on its parameters), transitively, by the parameters of the
-  /// function it depends on; the component of the graph of the calls
-  /// forwarding some parameter.
-  std::vector<NoParamExports> NoParamRows;
-  std::vector<unsigned> NoParamComponent;
   std::vector<ChargedObligation> Charges;
 };
 
@@ -891,82 +862,6 @@ void Charger::run(UnsafetyScoreResult &Out) {
   Out.Charges = std::move(Charges);
 }
 
-void Charger::splitNoParam(llvm::ArrayRef<CallArgument> Args,
-                           const NoParamExports &Exports, ExportCounts &Charged,
-                           NoParamExports *Moved) {
-  for (const auto &[Params, Row] : Exports) {
-    ParamSet All, NotObject;
-    for (const CallArgument &A : Args)
-      if (A.Forwards && llvm::binary_search(Params, A.Param)) {
-        All.push_back(*A.Forwards);
-        if (*A.Forwards != ImplicitObjectParam)
-          NotObject.push_back(*A.Forwards);
-      }
-    for (ParamSet *Set : {&All, &NotObject}) {
-      llvm::sort(*Set);
-      Set->erase(llvm::unique(*Set), Set->end());
-    }
-    for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
-      auto S = static_cast<ExportCounts::Slot>(I);
-      if (!Row[S])
-        continue;
-      const ParamSet &To = ExportCounts::isForObject(S) ? All : NotObject;
-      uint64_t *Into = nullptr;
-      if (To.empty())
-        Into = &Charged[S];
-      else if (Moved)
-        Into = &(*Moved)[To][S];
-      if (Into)
-        *Into = llvm::SaturatingAdd(*Into, Row[S]);
-    }
-  }
-}
-
-void Charger::propagateNoParam() {
-  size_t N = Graph.Functions.size();
-  // The calls forwarding some parameter of the caller.
-  std::vector<std::vector<unsigned>> Successors(N);
-  for (size_t Fn = 0; Fn < N; ++Fn) {
-    for (auto [C, T] : llvm::zip_equal(Graph.Functions[Fn].Calls, Targets[Fn]))
-      if (!T.Indirect && llvm::any_of(C.Arguments, [](const CallArgument &A) {
-            return A.Forwards;
-          }))
-        llvm::append_range(Successors[Fn], T.Functions);
-    llvm::sort(Successors[Fn]);
-    Successors[Fn].erase(llvm::unique(Successors[Fn]), Successors[Fn].end());
-  }
-  NoParamRows.assign(N, NoParamExports());
-  // Callees first. The calls within a component move nothing: what they
-  // would move would come back to them, and, but for a recursive call, they
-  // are charged everything instead (see chargeCalls).
-  for (const std::vector<unsigned> &Component :
-       findSCCs(Successors, NoParamComponent)) {
-    for (unsigned Fn : Component) {
-      NoParamExports &Row = NoParamRows[Fn];
-      Row = Graph.Functions[Fn].NoParam;
-      for (auto [C, T] :
-           llvm::zip_equal(Graph.Functions[Fn].Calls, Targets[Fn])) {
-        if (T.Indirect)
-          continue;
-        // A virtual call brings the per-slot maximum of what its methods
-        // would.
-        NoParamExports Brought;
-        for (unsigned To : T.Functions) {
-          if (NoParamComponent[To] == NoParamComponent[Fn])
-            continue;
-          ExportCounts Charged;
-          NoParamExports Moved;
-          splitNoParam(C.Arguments, NoParamRows[To], Charged, &Moved);
-          for (const auto &[Params, From] : Moved)
-            Brought[Params].max(From);
-        }
-        for (const auto &[Params, From] : Brought)
-          Row[Params].add(From);
-      }
-    }
-  }
-}
-
 void Charger::resolveCalls() {
   for (const auto &[Method, Family] : Families.MethodFamilies)
     if (auto It = FunctionIndex.find(Method); It != FunctionIndex.end())
@@ -1061,7 +956,6 @@ void Charger::computeExports() {
   FamilyNodes.clear();
   buildParameterGraph();
   propagate();
-  propagateNoParam();
 }
 
 void Charger::buildParameterGraph() {
@@ -1358,26 +1252,6 @@ void Charger::chargeCalls() {
       if (T.Functions.empty())
         continue;
 
-      // What depends on no single parameter of the callee is the caller's
-      // when the call forwards some parameter it depends on (see
-      // propagateNoParam). Within a component of that graph, nothing is,
-      // but what a recursive call forwards, which its caller has already. A
-      // virtual call is charged the per-slot maximum of its methods'.
-      ExportCounts NoParam;
-      for (unsigned Callee : T.Functions) {
-        llvm::ArrayRef<CallArgument> Args = C.Arguments;
-        if (Callee != Fn && NoParamComponent[Callee] == NoParamComponent[Fn])
-          Args = {};
-        ExportCounts Charged;
-        splitNoParam(Args, NoParamRows[Callee], Charged, nullptr);
-        NoParam.max(Charged);
-      }
-      if (!NoParam.empty()) {
-        ChargedObligation Charge = Call;
-        Charge.Counts = addRow(NoParam);
-        Charges.push_back(std::move(Charge));
-      }
-
       for (unsigned Param : calleeParams(T)) {
         std::optional<unsigned> Node = calleeNode(T, Param);
         if (!Node)
@@ -1439,13 +1313,6 @@ void Charger::chargeFallbacks() {
       Charge.At = {*F.FirstFile, 0, 0, 0, 0};
     else
       continue;
-    ExportCounts NoParamRow;
-    splitNoParam({}, NoParamRows[Fn], NoParamRow, nullptr);
-    if (!NoParamRow.empty()) {
-      ChargedObligation NoParamCharge = Charge;
-      NoParamCharge.Counts = addRow(NoParamRow);
-      Charges.push_back(std::move(NoParamCharge));
-    }
     for (auto It = ParamNodes.lower_bound({Fn, 0});
          It != ParamNodes.end() && It->first.first == Fn; ++It) {
       if (Rows[It->second].empty())

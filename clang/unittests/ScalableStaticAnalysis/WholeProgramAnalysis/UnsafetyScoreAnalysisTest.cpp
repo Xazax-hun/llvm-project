@@ -153,18 +153,13 @@ protected:
     return summary(Fn).Obligations.emplace_back(O);
   }
 
-  /// Adds to \p Fn an obligation at \p Line exported for \p Param, or, if it
-  /// is Opaque without one, for \p Params.
+  /// Adds to \p Fn an obligation at \p Line exported for \p Param.
   void exported(llvm::StringRef Fn, ObligationCategory Cat, unsigned Line,
-                std::optional<unsigned> Param,
-                ExportKind Kind = ExportKind::Argument,
-                std::vector<unsigned> Params = {0, 1}) {
+                unsigned Param, ExportKind Kind = ExportKind::Argument) {
     Obligation O{Cat, 0, Line, 1};
     O.By = Mechanism::Exported;
     O.Export = Kind;
     O.Param = Param;
-    if (Kind == ExportKind::Opaque && !Param)
-      O.Params = std::move(Params);
     summary(Fn).Obligations.push_back(O);
   }
 
@@ -434,12 +429,13 @@ TEST_F(UnsafetyScoreAnalysisTest, LifetimeSafetyDecidesForVouchedCallees) {
 
 TEST_F(UnsafetyScoreAnalysisTest, OpaqueExportsAreNotDecided) {
   exported("load", Lifetime, 1, 0, ExportKind::Opaque);
-  exported("lambda", Lifetime, 2, std::nullopt, ExportKind::Opaque);
+  // A lambda's captures are exported for `this`.
+  exported("lambda", Lifetime, 2, ImplicitObjectParam, ExportKind::Opaque);
   call("a", "load", 10, {known(0, Mechanism::LifetimeSafety)});
   call("a", "lambda", 11);
   EXPECT_EQ(charges(),
             (Charges{"call@10#0 [lifetime-opaque=1] lifetime=lifetime-safety",
-                     "call@11 [lifetime-opaque=1]"}));
+                     "call@11#4294967295 [lifetime-opaque=1]"}));
   EXPECT_EQ(unsafe(Lifetime, AtCall), 2u);
 }
 
@@ -605,7 +601,7 @@ TEST_F(UnsafetyScoreAnalysisTest, FallbackCopyHasEverythingAParameterReaches) {
   exported("deref", Cast, 1, 0);
   exported("deref", Lifetime, 1, 0);
   exported("mid", Bounds, 3, 0);
-  exported("mid", Cast, 5, std::nullopt, ExportKind::Opaque);
+  exported("mid", Cast, 5, 0, ExportKind::Opaque);
   // mid(p) { p[1]; *p; ...; deref(p) }, whose address is taken: the copy
   // for its unknown callers has its caller-only exports, not the Null
   // obligations it checks itself.
@@ -619,8 +615,7 @@ TEST_F(UnsafetyScoreAnalysisTest, FallbackCopyHasEverythingAParameterReaches) {
             (Charges{"body:null@6",
                      "call@2#0 [lifetime=1,cast=1] lifetime=lifetime-safety "
                      "fwd=0",
-                     "body-fallback@50 [cast=1]",
-                     "body-fallback@50#0 [bounds=1,cast=1]"}));
+                     "body-fallback@50#0 [bounds=1,cast=2]"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, CallsOfFallbackFunctionsAreCharged) {
@@ -848,15 +843,14 @@ TEST_F(UnsafetyScoreAnalysisTest, EachSlotOfTheWorstMethods) {
   EXPECT_EQ(unsafe(Bounds, AtCall), 1u);
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsTakeTheMaximumOfNoParamExports) {
-  // Opaque exports of B::f and D::f that depend on both parameters.
+TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsTakeTheMaximumOfOpaqueExports) {
   virtualMethod("B::f");
   virtualMethod("D::f", {"B::f"});
-  exported("B::f", Lifetime, 1, std::nullopt, ExportKind::Opaque);
-  exported("D::f", Lifetime, 2, std::nullopt, ExportKind::Opaque);
-  exported("D::f", Lifetime, 3, std::nullopt, ExportKind::Opaque);
+  exported("B::f", Lifetime, 1, 0, ExportKind::Opaque);
+  exported("D::f", Lifetime, 2, 0, ExportKind::Opaque);
+  exported("D::f", Lifetime, 3, 0, ExportKind::Opaque);
   call("use", "B::f", 10, {}, CallKind::Virtual);
-  EXPECT_EQ(charges(), (Charges{"call@10 [lifetime-opaque=2]"}));
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime-opaque=2]"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, ConditionalMechanismsDecideTheMaximum) {
@@ -1090,7 +1084,7 @@ TEST_F(UnsafetyScoreAnalysisTest, CheckedNoEscapeKeepsEscapesInTheBody) {
   // checked(noescape p, q), unchecked(noescape p) and fired(noescape p)
   // store p; checked also stores what it computes from p and q.
   exported("checked", Escape, 1, 0);
-  exported("checked", Escape, 2, std::nullopt, ExportKind::Opaque, {0, 1});
+  exported("checked", Escape, 2, 0, ExportKind::Opaque);
   exported("checked", Lifetime, 3, 0);
   Annotate("checked", 0, true);
   exported("unchecked", Escape, 4, 0);
@@ -1103,10 +1097,9 @@ TEST_F(UnsafetyScoreAnalysisTest, CheckedNoEscapeKeepsEscapesInTheBody) {
   // computed from p and q (an Opaque export) is not what the annotation
   // covers, and the dereference is exported as before. The others' callers
   // are charged.
-  EXPECT_EQ(charges(),
-            (Charges{"body:escape@1", "call@15#0 [escape=1]",
-                     "call@17 [escape-opaque=1]", "call@17#0 [lifetime=1]",
-                     "call@19#0 [escape=1]"}));
+  EXPECT_EQ(charges(), (Charges{"body:escape@1", "call@15#0 [escape=1]",
+                                "call@17#0 [lifetime=1,escape-opaque=1]",
+                                "call@19#0 [escape=1]"}));
   ASSERT_EQ(R.Annotations.size(), 3u);
   EXPECT_EQ(R.Annotations[0].Function, entity("checked"));
   EXPECT_FALSE(R.Annotations[1].Annotation.Trusted);
@@ -1246,71 +1239,18 @@ TEST_F(UnsafetyScoreAnalysisTest, CallsNameTheirCallee) {
   EXPECT_TRUE(R.getEntity(entity("use")));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, NoParamExportsAreTheForwardingCallers) {
-  // helper(a, b, c) { return *(c ? a : b); } depends on two parameters;
-  // wrap(a, b, c) { return helper(a, b, c); } is called twice. As if helper
-  // were inlined, it is charged at each call of wrap.
-  exported("helper", Lifetime, 1, std::nullopt, ExportKind::Opaque);
-  call("wrap", "helper", 2, {forwards(0, 0), forwards(1, 1)});
-  call("u1", "wrap", 10);
-  call("u2", "wrap", 11);
-  EXPECT_EQ(charges(), (Charges{"call@10 [lifetime-opaque=1]",
-                                "call@11 [lifetime-opaque=1]"}));
-}
-
-TEST_F(UnsafetyScoreAnalysisTest, NoParamExportsStayWhereNothingTheyNeedIs) {
-  // h(a, b, u) { return *(cond() ? a : b) + (u != 0); }
-  // w(p) { int z, y; return h(&z, &y, p); }, called by x1, x2 and x3.
-  // w forwards p, but not to what the dereference depends on: as if h were
-  // inlined, it is charged once, at the call in w.
-  exported("h", Lifetime, 1, std::nullopt, ExportKind::Opaque, {0, 1});
-  call("w", "h", 2, {forwards(2, 0)});
-  for (llvm::StringRef X : {"x1", "x2", "x3"}) {
-    call(X, "w", 10, {forwards(0, 0)});
-    define(X, 20, FunctionVisibility::External);
-  }
-  EXPECT_EQ(charges(), (Charges{"call@2 [lifetime-opaque=1]"}));
-}
-
-TEST_F(UnsafetyScoreAnalysisTest, NoParamExportsTakeTheForwardedParameters) {
-  // h(a, b, c) { return *(c ? a : b); }  w(p, q) { return h(p, 0, q); }
-  // v(r, s) { return w(s, r); }: what h depends on is p in w, s in v, which
-  // the calls of v decide: u(t) { v(t, 0); v(0, t); }, an external function,
-  // is charged it at the first call, and its callers at the second.
-  exported("h", Lifetime, 1, std::nullopt, ExportKind::Opaque, {0, 1});
-  call("w", "h", 2, {forwards(0, 0), forwards(2, 1)});
-  call("v", "w", 3, {forwards(0, 1), forwards(1, 0)});
-  call("u", "v", 10, {forwards(0, 0)});
-  call("u", "v", 11, {forwards(1, 0)});
-  define("u", 50, FunctionVisibility::External);
-  EXPECT_EQ(charges(), (Charges{"call@10 [lifetime-opaque=1]",
-                                "api-fallback@50 [lifetime-opaque=1]"}));
-}
-
-TEST_F(UnsafetyScoreAnalysisTest, NoParamExportsOfTheObject) {
-  // T::m() { h(this, ...); }: the caller's `this` only takes the exports
-  // that isExportedForObject.
-  exported("h", Lifetime, 1, std::nullopt, ExportKind::Opaque, {0, 1});
-  exported("h", Cast, 2, std::nullopt, ExportKind::Opaque, {0, 1});
-  call("m", "h", 3, {forwards(0, ImplicitObjectParam)});
-  call("use", "m", 10);
-  EXPECT_EQ(charges(),
-            (Charges{"call@3 [lifetime-opaque=1]", "call@10 [cast=1]"}));
-}
-
-TEST_F(UnsafetyScoreAnalysisTest, NoParamExportsOfRecursiveFunctions) {
-  // f(a, b) { *(c ? a : b); f(a, b); g(b, a); }  g(a, b) { f(a, b); }
-  // The recursive call forwards what f has already; the call of g, in the
-  // same cycle, is charged what g exports.
-  exported("f", Lifetime, 1, std::nullopt, ExportKind::Opaque, {0, 1});
-  call("f", "f", 2, {forwards(0, 0), forwards(1, 1)});
-  call("f", "g", 3, {forwards(0, 1), forwards(1, 0)});
-  exported("g", Cast, 4, std::nullopt, ExportKind::Opaque, {0, 1});
-  call("g", "f", 5, {forwards(0, 0), forwards(1, 1)});
-  call("use", "f", 10, {forwards(0, 0)});
-  call("use", "f", 11);
-  EXPECT_EQ(charges(), (Charges{"call@3 [cast=1]", "call@5 [lifetime-opaque=1]",
-                                "call@11 [lifetime-opaque=1]"}));
+TEST_F(UnsafetyScoreAnalysisTest, ExportsOfSeveralParametersFollowTheLowest) {
+  // h(a, b, c) { return *(c ? a : b); } depends on a and b: it is exported
+  // for a. w1(p) { return h(p, 0, 1); } forwards a, so its callers are
+  // charged; w2(p) { int z; return h(&z, p, 1); } does not, so it is charged
+  // at its call.
+  exported("h", Lifetime, 1, 0, ExportKind::Opaque);
+  call("w1", "h", 2, {forwards(0, 0)});
+  call("w2", "h", 3, {forwards(1, 0)});
+  call("u", "w1", 10);
+  call("u", "w2", 11);
+  EXPECT_EQ(charges(), (Charges{"call@3#0 [lifetime-opaque=1]",
+                                "call@10#0 [lifetime-opaque=1]"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, CopiesOfACallForwardingDifferently) {
@@ -1422,15 +1362,13 @@ TEST_F(UnsafetyScoreAnalysisTest, EveryChainOfForwardingCallsCounts) {
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, ExportCountsOfSummaryFiles) {
-  // What a summary file counts (ExportedFor, ExportedForSeveral) is
-  // charged as located exports are, and adds to them.
+  // What a summary file counts (ExportedFor) is charged as located exports
+  // are, and adds to them.
   exported("deref", Lifetime, 1, 0);
   summary("deref").ExportedFor[0][ExportCounts::LifetimeArgument] = 2;
   summary("deref").ExportedFor[0][ExportCounts::Cast] = 1;
-  summary("deref").ExportedForSeveral[{0, 1}][ExportCounts::LifetimeOpaque] = 1;
   call("use", "deref", 10);
-  EXPECT_EQ(charges(), (Charges{"call@10 [lifetime-opaque=1]",
-                                "call@10#0 [lifetime=3,cast=1]"}));
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=3,cast=1]"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, CopiesTakeTheLargerCountOfEachSlot) {

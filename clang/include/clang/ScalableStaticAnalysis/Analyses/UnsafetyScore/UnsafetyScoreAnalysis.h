@@ -89,8 +89,8 @@
 // charges, for each parameter, the per-slot maximum of what the methods of
 // its override family (VirtualMethodFamilyAnalysisResult::MethodFamilies)
 // with a summary export for it, each counted with its own calls (virtual
-// ones included), as if the worst of them for each slot were inlined; so
-// for what depends on no single parameter. It is computed with the other
+// ones included), as if the worst of them for each slot were inlined. It is
+// computed with the other
 // counts: the node of a parameter of the family joins those of the methods.
 // Where that makes a cycle (a method calling its own family, a decorator, a
 // composite), the component is one inlined body, as for a direct
@@ -251,8 +251,7 @@ struct ChargedObligation {
   /// Call: the callee the call names; the fallbacks: the function. Left out
   /// when copies of the charge disagree.
   std::optional<EntityId> Callee;
-  /// Call and the fallbacks: the parameter the counts are for; none for the
-  /// exports that depend on no single parameter.
+  /// Call and the fallbacks: the parameter the counts are for.
   std::optional<unsigned> Param;
   /// Call and the fallbacks: the index of their ExportCounts in
   /// UnsafetyScoreResult::Counts.

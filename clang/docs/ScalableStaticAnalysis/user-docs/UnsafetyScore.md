@@ -213,18 +213,17 @@ mechanisms, kinds) and rare keys keep their names:
 | `fs` | files | `k` | category | `a` | args |
 | `o` | obligations | `ks` | categories | `t` | this (the implicit object's argument) |
 | `x` | calls | `p` | param | `fw` | forwards |
-| `d` | definition | `ps` | params | `op` | opaque |
+| `d` | definition | `ec` | export counts | `op` | opaque |
 | `fi` | file (an index into `fs`) | `ex` | export | `u` | unknown |
 | `l` | line | `f` | callee | `lt` | lifetime |
 | `c` | column | `n` | ordinal | `es` | escape |
 | `e` | expansion | `cnt` | count | `in` | into |
-| `ne` | noescape | `nn` | nonnull_result | `ec` | export counts |
-| `lv` | lifetime vouched (of a definition) | | | | |
+| `ne` | noescape | `nn` | nonnull_result | `lv` | lifetime vouched (of a definition) |
 
 A summary does not name its entity: the id table of the summary file has
 its USR, from which reports decode the name. What a function exports to its
-callers is counted, not located: `ec` has a row for each parameter (`p`) or
-set of parameters (`ps`) with the count of each kind of export (`lifetime`,
+callers is counted, not located: `ec` has a row for each parameter (`p`)
+with the count of each kind of export (`lifetime`,
 `lifetime-opaque`, `bounds`, `cast`, `union`, `escape`, `escape-opaque`,
 `escape-into`), as the calls are where exports are charged (and where the
 heat map shows them). Only the escapes of a `noescape` parameter stay

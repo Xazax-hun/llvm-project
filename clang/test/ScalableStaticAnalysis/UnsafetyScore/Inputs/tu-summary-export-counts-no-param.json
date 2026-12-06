@@ -7,12 +7,7 @@
           "entity_summary": {
             "ec": [
               {
-                "cast": 1,
-                "p": 0,
-                "ps": [
-                  0,
-                  "this"
-                ]
+                "cast": 1
               }
             ],
             "fs": [
