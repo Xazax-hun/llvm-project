@@ -1,0 +1,43 @@
+// The copies of a function with internal linkage defined in a header, one
+// in each translation unit including it, are the same code: the fallback of
+// its address being taken is charged once, at its definition.
+
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %{extract} %t/a.cpp --ssaf-compilation-unit-id=a \
+// RUN:   --ssaf-tu-summary-file=%t/a.json
+// RUN: %{extract} %t/b.cpp --ssaf-compilation-unit-id=b \
+// RUN:   --ssaf-tu-summary-file=%t/b.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/one.lu.json
+// RUN: clang-ssaf-analyzer %t/one.lu.json -o %t/one.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/one.wpa.json --config %t/config.yaml \
+// RUN:   --text -o %t/one.txt
+// RUN: clang-ssaf-linker %t/a.json %t/b.json -o %t/two.lu.json
+// RUN: clang-ssaf-analyzer %t/two.lu.json -o %t/two.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/two.wpa.json --config %t/config.yaml \
+// RUN:   --text -o %t/two.txt
+// RUN: FileCheck %s --input-file=%t/one.txt
+// RUN: FileCheck %s --input-file=%t/two.txt
+
+// The dereference in `deref` is one Lifetime obligation of the fallback,
+// with one or two translation units.
+// CHECK:      body-fallback {{.*}}1.000  (1 obligations)
+
+//--- h.h
+static int deref(int *p) { return *p; }
+
+//--- a.cpp
+#include "h.h"
+int (*fa)(int *) = deref;
+
+//--- b.cpp
+#include "h.h"
+int (*fb)(int *) = deref;
+
+//--- config.yaml
+version: 1
