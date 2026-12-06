@@ -9,14 +9,13 @@
 // A forward must-analysis over the CFG of one function: which pointers (and
 // standard smart pointers) are non-null at each point. It tracks places:
 //
-//  - Automatic variables that are only read, or assigned by a full
-//    expression (smart pointers: only observed, or assigned by a full
-//    expression), so neither aliasing nor the order of evaluation within an
-//    expression has to be considered. Only assignments change them.
+//  - Automatic variables that are only read or assigned (smart pointers:
+//    only observed or assigned), so aliasing does not have to be
+//    considered. Only assignments change them.
 //
 //  - Values in memory: a variable whose address may be known elsewhere (a
 //    global, a static, an aliased local, what a reference designates), or a
-//    chain of fields of one (`v.a.b`, `p->a`, `this->a->b`). They are all
+//    field of a variable or of `this` (`v.a`, `p->a`, `this->a`). They are all
 //    forgotten at any call (but builtins that write nothing, and the
 //    observers of standard smart pointers), destructor, inline assembly
 //    statement, and any store but one to a local variable (which forgets
@@ -85,32 +84,15 @@ bool isSmartPointerComparison(const CXXOperatorCallExpr *Call) {
          });
 }
 
-/// \returns whether \p Op, as `p != nullptr` in C++20, is rewritten to a
-/// comparison of standard smart pointers by the library.
-bool isSmartPointerComparison(const CXXRewrittenBinaryOperator *Op) {
-  const Expr *E = Op->getSemanticForm()->IgnoreImplicit();
-  if (const auto *Not = dyn_cast<UnaryOperator>(E);
-      Not && Not->getOpcode() == UO_LNot)
-    E = Not->getSubExpr()->IgnoreImplicit();
-  const auto *Call = dyn_cast<CXXOperatorCallExpr>(E);
-  return Call && isSmartPointerComparison(Call);
-}
-
 /// Finds the automatic object pointers whose every reference reads them or is
-/// the left-hand side of an assignment that is a full expression, and the
-/// automatic standard smart pointers whose every reference observes them (or
-/// is the left-hand side of an assignment that is a full expression). Any
-/// other reference (taking the address, binding a reference, capturing,
-/// incrementing, assigning within a larger expression, calling `reset`)
-/// disqualifies the variable.
+/// the left-hand side of an assignment, and the automatic standard smart
+/// pointers whose every reference observes or assigns them. Any other
+/// reference (taking the address, binding a reference, capturing,
+/// incrementing, calling `reset`) disqualifies the variable.
 class TrackableVariableFinder : public ConstDynamicRecursiveASTVisitor {
 public:
   /// The candidate variables, mapped to whether they can be tracked.
   llvm::MapVector<const VarDecl *, bool> Variables;
-  /// The assignments (built-in or overloaded) and member calls that are
-  /// full expressions, whose order of evaluation with respect to other code
-  /// the CFG shows.
-  llvm::DenseSet<const Expr *> FullExpressions;
 
   bool VisitDeclRefExpr(const DeclRefExpr *DRE) override {
     const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
@@ -133,7 +115,7 @@ public:
   }
 
   bool VisitBinaryOperator(const BinaryOperator *BO) override {
-    if (BO->getOpcode() == BO_Assign && FullExpressions.contains(BO))
+    if (BO->getOpcode() == BO_Assign)
       allow(BO->getLHS());
     return true;
   }
@@ -148,9 +130,8 @@ public:
     const auto *MD = dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee());
     if (Call->getNumArgs() == 0)
       return true;
-    if (isSmartPointerObserver(MD) ||
-        (Call->getOperator() == OO_Equal && FullExpressions.contains(Call) &&
-         MD && isTrackedSmartPointer(MD->getParent())))
+    if (isSmartPointerObserver(MD) || (Call->getOperator() == OO_Equal && MD &&
+                                       isTrackedSmartPointer(MD->getParent())))
       allowObject(Call->getArg(0));
     else if (isSmartPointerComparison(Call))
       llvm::for_each(Call->arguments(),
@@ -159,65 +140,14 @@ public:
   }
 
   // Without visiting implicit code, only the operands of a rewritten
-  // comparison are visited, not the call of the operator it uses.
+  // comparison are visited, not the call of the operator it uses (visited
+  // first here, so its operands are allowed).
   bool VisitCXXRewrittenBinaryOperator(
       const CXXRewrittenBinaryOperator *Op) override {
-    if (isSmartPointerComparison(Op)) {
-      allowObject(Op->getDecomposedForm().LHS);
-      allowObject(Op->getDecomposedForm().RHS);
-    }
-    return true;
-  }
-
-  // Parents are visited before their children, so the full expressions are
-  // known when their assignments are reached.
-  bool VisitCompoundStmt(const CompoundStmt *CS) override {
-    for (const Stmt *S : CS->body())
-      markFullExpression(S);
-    return true;
-  }
-  bool VisitForStmt(const ForStmt *S) override {
-    markFullExpression(S->getInit());
-    markFullExpression(S->getInc());
-    return true;
-  }
-  bool VisitLabelStmt(const LabelStmt *S) override {
-    markFullExpression(S->getSubStmt());
-    return true;
-  }
-  bool VisitSwitchCase(const SwitchCase *S) override {
-    markFullExpression(S->getSubStmt());
-    return true;
+    return TraverseStmt(Op->getSemanticForm());
   }
 
 private:
-  void markFullExpression(const Stmt *S) {
-    const auto *E = dyn_cast_or_null<Expr>(S);
-    if (!E)
-      return;
-    E = E->IgnoreParens();
-    if (const auto *Cleanups = dyn_cast<ExprWithCleanups>(E))
-      E = Cleanups->getSubExpr()->IgnoreParens();
-    if (const auto *Call = dyn_cast<CXXOperatorCallExpr>(E);
-        Call && Call->getOperator() == OO_Equal) {
-      FullExpressions.insert(Call);
-      return;
-    }
-    if (isa<CXXMemberCallExpr>(E)) {
-      FullExpressions.insert(E);
-      return;
-    }
-    const auto *BO = dyn_cast<BinaryOperator>(E);
-    if (!BO)
-      return;
-    if (BO->getOpcode() == BO_Comma) {
-      markFullExpression(BO->getLHS());
-      markFullExpression(BO->getRHS());
-    } else if (BO->getOpcode() == BO_Assign) {
-      FullExpressions.insert(BO);
-    }
-  }
-
   void allow(const Expr *E) {
     if (const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParens()))
       Allowed.insert(DRE);
@@ -229,22 +159,17 @@ private:
 };
 
 /// A pointer or smart pointer the analysis tracks: a variable (Root, no
-/// Fields), or a chain of fields of the object a variable, or `this`,
-/// designates or points to.
+/// Field), or a field of the object a variable, or `this`, designates or
+/// points to.
 struct Place {
   /// The variable, or null for `this`.
   const VarDecl *Root = nullptr;
-  /// The fields, the last one first.
-  llvm::SmallVector<const FieldDecl *, 2> Fields;
+  const FieldDecl *Field = nullptr;
   /// Whether it is a variable the analysis sees every use of
   /// (TrackableVariableFinder), which only its assignments change.
   bool Private = false;
 
-  std::vector<const void *> key() const {
-    std::vector<const void *> Key{Root};
-    Key.insert(Key.end(), Fields.begin(), Fields.end());
-    return Key;
-  }
+  std::pair<const void *, const void *> key() const { return {Root, Field}; }
 };
 
 class NonNullAnalysis {
@@ -262,7 +187,6 @@ public:
       for (auto [VD, Trackable] : Finder.Variables)
         if (Trackable)
           PrivateVariables.insert(VD);
-      FullExpressions = std::move(Finder.FullExpressions);
       for (const VarDecl *VD : PrivateVariables) {
         Place P;
         P.Root = VD;
@@ -300,7 +224,8 @@ private:
   /// release of an object by automatic reference counting may run any code.
   void findPlacesInMemory() {
     const Stmt *Body = FD->getBody();
-    std::map<std::vector<const void *>, std::pair<Place, unsigned>> Named;
+    std::map<std::pair<const void *, const void *>, std::pair<Place, unsigned>>
+        Named;
     llvm::SmallVector<const Stmt *, 32> Worklist{Body};
     while (!Worklist.empty()) {
       const Stmt *S = Worklist.pop_back_val();
@@ -414,8 +339,8 @@ private:
   }
 
   /// \returns the place whose value \p E is, if it can be one: a variable, or
-  /// a chain of fields (through `.` and `->`) of a variable or `this`, of
-  /// object pointer or standard smart pointer type, none of them volatile;
+  /// a field (through `.` or `->`) of a variable or `this`, of object
+  /// pointer or standard smart pointer type, none of them volatile;
   /// `p.get()` and `p.operator bool()` are as null as the smart pointer `p`.
   std::optional<Place> describe(const Expr *E) const {
     E = E->IgnoreParenImpCasts();
@@ -428,12 +353,12 @@ private:
         T.isVolatileQualified())
       return std::nullopt;
     Place P;
-    while (const auto *ME = dyn_cast<MemberExpr>(E)) {
+    if (const auto *ME = dyn_cast<MemberExpr>(E)) {
       const auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl());
       if (!F || ME->getType().isVolatileQualified() ||
           F->getType()->isReferenceType() || F->getParent()->isUnion())
         return std::nullopt;
-      P.Fields.push_back(F);
+      P.Field = F;
       E = ME->getBase()->IgnoreParenImpCasts();
       // `(*p).m` is `p->m`.
       if (const auto *UO = dyn_cast<UnaryOperator>(E);
@@ -441,7 +366,7 @@ private:
         E = UO->getSubExpr()->IgnoreParenImpCasts();
     }
     if (isa<CXXThisExpr>(E)) {
-      if (P.Fields.empty())
+      if (!P.Field)
         return std::nullopt;
       return P;
     }
@@ -451,7 +376,7 @@ private:
         DRE->getType().isVolatileQualified())
       return std::nullopt;
     P.Root = VD;
-    P.Private = P.Fields.empty() && PrivateVariables.contains(VD);
+    P.Private = !P.Field && PrivateVariables.contains(VD);
     return P;
   }
 
@@ -536,24 +461,21 @@ private:
         }
     }
     // The places assigned or declared, with whether their value is non-null
-    // in the state before. A place in memory assigned by a full expression
-    // (where the order of evaluation is what the CFG shows) is non-null
-    // until something may write it again, as one in a variable is.
+    // in the state before. A place assigned is non-null until something may
+    // write it again.
     llvm::SmallVector<std::pair<unsigned, bool>, 1> Assigned;
-    bool Full = isa<Expr>(S) && FullExpressions.contains(cast<Expr>(S));
     if (const auto *BO = dyn_cast<BinaryOperator>(S);
         BO && BO->getOpcode() == BO_Assign)
-      if (std::optional<unsigned> P = placeOf(BO->getLHS());
-          P && (Places[*P].Private || Full))
+      if (std::optional<unsigned> P = placeOf(BO->getLHS()))
         Assigned.push_back({*P, isNonNull(BO->getRHS(), State)});
     // Assigning a smart pointer (`u = std::make_unique<T>()`), or resetting
     // it to a pointer (`u.reset(new T)`).
     if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(S);
-        Full && Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2)
+        Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2)
       if (std::optional<unsigned> P = placeOf(Op->getArg(0));
           P && isTrackedSmartPointer(Op->getArg(0)->getType()))
         Assigned.push_back({*P, isNonNullSmartPointer(Op->getArg(1), State)});
-    if (const auto *Call = dyn_cast<CXXMemberCallExpr>(S); Call && Full) {
+    if (const auto *Call = dyn_cast<CXXMemberCallExpr>(S)) {
       const CXXMethodDecl *MD = Call->getMethodDecl();
       if (MD && isTrackedSmartPointer(MD->getParent()) && MD->getIdentifier() &&
           MD->getName() == "reset" && Call->getNumArgs() >= 1 &&
@@ -565,7 +487,7 @@ private:
     if (const auto *DS = dyn_cast<DeclStmt>(S))
       for (const Decl *D : DS->decls())
         if (const auto *VD = dyn_cast<VarDecl>(D)) {
-          auto It = Index.find({VD});
+          auto It = Index.find({VD, nullptr});
           if (It != Index.end() && Places[It->second].Private)
             Assigned.push_back(
                 {It->second,
@@ -581,40 +503,27 @@ private:
 
   /// \returns whether the standard smart pointer \p E, initializing or
   /// assigned to another, is non-null in \p State: what `std::make_unique`
-  /// and the like return (they throw rather than return null), one
-  /// constructed from a non-null pointer or from a non-null smart pointer,
-  /// or a place known to be non-null.
+  /// and the like return (they throw rather than return null), or one
+  /// constructed from a non-null pointer (`std::unique_ptr<T>(new T)`).
   bool isNonNullSmartPointer(const Expr *E,
                              const llvm::BitVector &State) const {
     E = E->IgnoreImplicit();
     if (const auto *Cast = dyn_cast<CXXFunctionalCastExpr>(E))
-      return isNonNullSmartPointer(Cast->getSubExpr(), State);
-    if (const auto *Construct = dyn_cast<CXXConstructExpr>(E)) {
-      if (!isTrackedSmartPointer(Construct->getType()) ||
-          Construct->getNumArgs() == 0)
-        return false;
-      const Expr *Arg = Construct->getArg(0);
-      // `std::shared_ptr<T>(p, deleter)` holds `p`; the aliasing
-      // constructor (`std::shared_ptr<T>(r, p)`) is not followed.
-      if (Arg->getType()->isPointerType())
-        return isNonNull(Arg, State);
-      return Construct->getNumArgs() == 1 && isNonNullSmartPointer(Arg, State);
-    }
-    if (const auto *Call = dyn_cast<CallExpr>(E)) {
-      const FunctionDecl *Callee = Call->getDirectCallee();
-      if (!Callee || !Callee->isInStdNamespace() || !Callee->getIdentifier())
-        return false;
-      StringRef Name = Callee->getName();
-      if (Name == "move" && Call->getNumArgs() == 1)
-        return isNonNullSmartPointer(Call->getArg(0), State);
-      return isTrackedSmartPointer(Call->getType()) &&
-             llvm::is_contained({"make_unique", "make_shared",
-                                 "allocate_shared", "make_unique_for_overwrite",
-                                 "make_shared_for_overwrite"},
-                                Name);
-    }
-    std::optional<unsigned> P = placeOf(E);
-    return P && State.test(*P);
+      E = Cast->getSubExpr()->IgnoreImplicit();
+    // `std::shared_ptr<T>(p, deleter)` holds `p`.
+    if (const auto *Construct = dyn_cast<CXXConstructExpr>(E))
+      return isTrackedSmartPointer(Construct->getType()) &&
+             Construct->getNumArgs() > 0 &&
+             Construct->getArg(0)->getType()->isPointerType() &&
+             isNonNull(Construct->getArg(0), State);
+    const auto *Call = dyn_cast<CallExpr>(E);
+    const FunctionDecl *Callee = Call ? Call->getDirectCallee() : nullptr;
+    return Callee && Callee->isInStdNamespace() && Callee->getIdentifier() &&
+           isTrackedSmartPointer(Call->getType()) &&
+           llvm::is_contained({"make_unique", "make_shared", "allocate_shared",
+                               "make_unique_for_overwrite",
+                               "make_shared_for_overwrite"},
+                              Callee->getName());
   }
 
   /// Forgets what \p S may change: what a call, or a store, may write, or the
@@ -716,6 +625,11 @@ private:
         Cond = Call->getArg(0);
         continue;
       }
+      // `p != nullptr` in C++20, rewritten to `!(p == nullptr)`.
+      if (const auto *Rewritten = dyn_cast<CXXRewrittenBinaryOperator>(Cond)) {
+        Cond = Rewritten->getSemanticForm();
+        continue;
+      }
       break;
     }
     // A comparison, built-in or of smart pointers, with null.
@@ -730,14 +644,6 @@ private:
       Opcode = Op->getOperator() == OO_EqualEqual ? BO_EQ : BO_NE;
       LHS = Op->getArg(0);
       RHS = Op->getArg(1);
-    } else if (const auto *Rewritten =
-                   dyn_cast<CXXRewrittenBinaryOperator>(Cond);
-               Rewritten && isSmartPointerComparison(Rewritten)) {
-      CXXRewrittenBinaryOperator::DecomposedForm Form =
-          Rewritten->getDecomposedForm();
-      Opcode = Form.Opcode;
-      LHS = Form.LHS;
-      RHS = Form.RHS;
     }
     std::optional<unsigned> P;
     if (Opcode && BinaryOperator::isEqualityOp(*Opcode)) {
@@ -763,10 +669,8 @@ private:
   ASTContext &Ctx;
   llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull;
   llvm::DenseSet<const VarDecl *> PrivateVariables;
-  /// See TrackableVariableFinder::FullExpressions.
-  llvm::DenseSet<const Expr *> FullExpressions;
   std::vector<Place> Places;
-  std::map<std::vector<const void *>, unsigned> Index;
+  std::map<std::pair<const void *, const void *>, unsigned> Index;
   /// The places in memory, and those rooted at each variable.
   llvm::BitVector Memory;
   llvm::DenseMap<const VarDecl *, llvm::BitVector> OfRoot;

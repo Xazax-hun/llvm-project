@@ -182,14 +182,14 @@ give the conditions.
   `p != nullptr`, or, for a `std::unique_ptr` or `std::shared_ptr`, `if (p)`
   or `if (p.get())`. These pointers are followed:
   - Local variables and parameters (raw or standard smart pointers) whose
-    address is never taken and that are only assigned by whole statements.
-    Only those assignments change them; a call does not. A smart pointer
+    address is never taken. Only assignments change them; a call does not. A smart pointer
     must also only be observed (`*`, `->`, `[]`, `get`, `bool`, comparisons).
     Calling `reset`, moving it, or passing it by reference makes it follow
     the next rule instead.
   - Values in memory: fields (`m` and `this->m` in a member function,
-    `p->a`, `r.a` through a reference, `s.a` of a parameter passed by value,
-    `p->a->b`), global and static variables, and other local variables. The
+    `p->a`, `r.a` through a reference, `s.a` of a parameter passed by value;
+    one field, not `p->a->b`), global and static variables, and other local
+    variables. The
     check is forgotten at any call (except target-independent builtins that
     write no memory and return a value, and the observers of standard smart
     pointers listed above), destructor (but that of a temporary smart
