@@ -5,6 +5,14 @@
         {
           "entity_id": 1,
           "entity_summary": {
+            "ec": [
+              {
+                "escape": 1,
+                "lifetime": 1,
+                "lifetime-opaque": 1,
+                "p": 0
+              }
+            ],
             "fs": [
               {
                 "@": 3
@@ -16,12 +24,6 @@
             "o": [
               {
                 "c": 7,
-                "k": "escape",
-                "l": 5,
-                "n": 2
-              },
-              {
-                "c": 7,
                 "k": "lifetime",
                 "l": 5
               },
@@ -64,45 +66,28 @@
                 "k": "bounds",
                 "l": 5,
                 "n": 2
+              },
+              {
+                "c": 7,
+                "k": "escape",
+                "l": 5,
+                "n": 2
+              },
+              {
+                "c": 1,
+                "k": "escape",
+                "l": 7
+              },
+              {
+                "c": 1,
+                "k": "escape",
+                "l": 7
               },
               {
                 "c": 7,
                 "fi": 1,
                 "k": "null",
                 "l": 5
-              },
-              {
-                "by": "exported",
-                "c": 3,
-                "k": "lifetime",
-                "l": 6,
-                "p": 0
-              },
-              {
-                "by": "exported",
-                "c": 3,
-                "ex": "opaque",
-                "k": "lifetime",
-                "l": 6,
-                "n": 1,
-                "p": 0
-              },
-              {
-                "by": "exported",
-                "c": 3,
-                "k": "escape",
-                "l": 6,
-                "p": 0
-              },
-              {
-                "c": 1,
-                "k": "escape",
-                "l": 7
-              },
-              {
-                "c": 1,
-                "k": "escape",
-                "l": 7
               }
             ],
             "x": [

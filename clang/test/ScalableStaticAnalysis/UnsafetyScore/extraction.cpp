@@ -25,16 +25,20 @@
 
 // Entities are emitted in the order they are first seen, each file the
 // first time a summary refers to it: an entity whose summary has its path.
+// A function that refers to one file only has it as the file of its
+// definition.
 // CHECK:      "entity_id": 0,
+// CHECK:      "d": {
+// CHECK-NEXT:   "c": 12,
+// CHECK-NEXT:   "fi": {
+// CHECK-NEXT:     "@": 1
 // CHECK:      "ec": [
 // CHECK-NEXT:   {
 // CHECK-NEXT:     "lifetime": 1,
 // CHECK-NEXT:     "p": 0
 // CHECK-NEXT:   }
 // CHECK-NEXT: ],
-// CHECK-NEXT: "fs": [
-// CHECK-NEXT:   {
-// CHECK-NEXT:     "@": 1
+// CHECK-NOT:  "fs"
 // CHECK:      "c": 41,
 // CHECK-NEXT: "k": "null",
 // CHECK-NEXT: "l": 1
@@ -43,9 +47,8 @@
 // CHECK-NEXT:   "path": "{{.*}}header.h"
 // CHECK-NEXT: }
 // CHECK:      "entity_id": 2,
-// CHECK:      "fs": [
-// CHECK-NEXT:   {
-// CHECK-NEXT:     "@": 3
+// CHECK:      "fi": {
+// CHECK-NEXT:   "@": 3
 // CHECK:      "c": 29,
 // CHECK-NEXT: "k": "overflow",
 // CHECK-NEXT: "l": 2
@@ -54,9 +57,8 @@
 // CHECK-NEXT:   "path": "{{.*}}tu1.cpp"
 // CHECK-NEXT: }
 // CHECK:      "entity_id": 4,
-// CHECK:      "fs": [
-// CHECK-NEXT:   {
-// CHECK-NEXT:     "@": 3
+// CHECK:      "fi": {
+// CHECK-NEXT:   "@": 3
 // CHECK:      "by": "known-non-null",
 // CHECK-NEXT: "c": 34,
 // CHECK-NEXT: "k": "null",

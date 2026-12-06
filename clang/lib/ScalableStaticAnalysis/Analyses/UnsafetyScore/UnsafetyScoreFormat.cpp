@@ -105,7 +105,13 @@
 // code, keep the larger count of each slot.
 //
 // Everything is located by its file, the index of a file in the files
-// (omitted when 0), line and column. A call is located as an obligation is.
+// (omitted when 0), line and column. A summary of a function (with a
+// definition) that refers to one file only, as most do, has no files: the
+// file of its definition is the entity of that file,
+//
+//   "d": {"fi": <entity id>, "l": 1, "c": 5}
+//
+// and every other location is in it. A call is located as an obligation is.
 // (An array, [file, line, column], was measured to be larger as the
 // summaries are pretty-printed, one element per line.) Its "kind" is
 // omitted when "direct".
@@ -485,6 +491,8 @@ static Object serialize(const EntitySummary &S,
   const auto &Summary = static_cast<const UnsafetyScoreEntitySummary &>(S);
   if (Summary.FilePath)
     return Object{{"path", *Summary.FilePath}};
+  // The only file of a function, written as the file of its definition.
+  bool FilesInDefinition = Summary.Files.size() == 1 && Summary.Definition;
   Array Files;
   for (EntityId F : Summary.Files)
     Files.push_back(ToJSON(F));
@@ -496,14 +504,15 @@ static Object serialize(const EntitySummary &S,
       ExportCounts &Row = For[*O.Param];
       Row[*Slot] = llvm::SaturatingAdd(Row[*Slot], uint64_t(1));
     }
-  Object Result{{keys::Files, std::move(Files)},
-                {keys::Obligations,
+  Object Result{{keys::Obligations,
                  serializeObligations(
                      Summary.Obligations,
                      [&](const Obligation &O) {
                        return getCountedSlot(O, Summary.Definition).has_value();
                      },
                      ToJSON)}};
+  if (!FilesInDefinition)
+    Result[keys::Files] = std::move(Files);
   Array Counts;
   for (const auto &[Param, Row] : For) {
     Object Obj{{keys::Param, serializeParam(Param)}};
@@ -572,7 +581,10 @@ static Object serialize(const EntitySummary &S,
 
   if (const std::optional<FunctionDefinition> &D = Summary.Definition) {
     Object Def{{keys::Line, D->Line}, {keys::Column, D->Column}};
-    serializeFile(Def, D->File);
+    if (FilesInDefinition)
+      Def[keys::File] = ToJSON(Summary.Files[0]);
+    else
+      serializeFile(Def, D->File);
     if (D->Vis != FunctionVisibility::Discardable)
       Def["visibility"] = toString(D->Vis);
     serializeExpansion(Def, D->Expansion);
@@ -1125,10 +1137,25 @@ deserialize(const Object &Data, EntityIdTable &,
     return std::move(Summary);
   }
 
+  // The only file of a function may be written as the file of its
+  // definition, an entity id rather than an index.
+  const Object *DefObj = Data.getObject(keys::Definition);
+  const Object *DefFile = DefObj ? DefObj->getObject(keys::File) : nullptr;
   const Array *Files = Data.getArray(keys::Files);
-  if (!Files)
+  if (!Files && !DefFile)
     return makeSawButExpectedError(Data, "an array at key 'fs'");
-  for (const llvm::json::Value &F : *Files) {
+  if (Files && DefFile)
+    return makeSawButExpectedError(
+        *DefObj->get(keys::File),
+        "a file index at key 'fi' of the definition, with a key 'fs'");
+  const Array NoFiles;
+  if (DefFile) {
+    llvm::Expected<EntityId> Id = FromJSON(*DefFile);
+    if (!Id)
+      return Id.takeError();
+    Summary->Files.push_back(*Id);
+  }
+  for (const llvm::json::Value &F : Files ? *Files : NoFiles) {
     const Object *IdObj = F.getAsObject();
     if (!IdObj)
       return makeSawButExpectedError(F, "the entity id of a file");
@@ -1279,8 +1306,9 @@ deserialize(const Object &Data, EntityIdTable &,
         return Value.takeError();
       *Field = *Value;
     }
-    if (llvm::Error Err = readFile(*Def, Summary->Files.size(), D.File))
-      return std::move(Err);
+    if (!DefFile)
+      if (llvm::Error Err = readFile(*Def, Summary->Files.size(), D.File))
+        return std::move(Err);
     if (llvm::Error Err = readExpansion(*Def, D.Expansion))
       return std::move(Err);
     D.Vis = FunctionVisibility::Discardable;

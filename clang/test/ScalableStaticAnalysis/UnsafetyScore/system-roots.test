@@ -162,11 +162,11 @@
 // RUN: FileCheck %s --check-prefix=SEMA --input-file=%t/sema.summary.pretty.json
 // SEMAWARN: analyzed.h:1:{{[0-9]+}}: warning: unsafe buffer access
 // SEMAWARN-NOT: pragma2.h
-// SEMA:      "d": {{[{]([^}]|[[:space:]])*"c": 12,([^}]|[[:space:]])*"l": 1[,[:space:]]}}
+// SEMA:      "d": {{[{]([^}]|[[:space:]])*"c": 12,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 1[,[:space:]]}}
 // SEMA:      "by": "lifetime-safety"
-// SEMA:      "d": {{[{]([^}]|[[:space:]])*"c": 12,([^}]|[[:space:]])*"l": 2[,[:space:]]}}
+// SEMA:      "d": {{[{]([^}]|[[:space:]])*"c": 12,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 2[,[:space:]]}}
 // SEMA-NOT:  "by": "lifetime-safety"
-// SEMA:      "d": {{[{]([^}]|[[:space:]])*"c": 5,([^}]|[[:space:]])*"l": 4[,[:space:]]}}
+// SEMA:      "d": {{[{]([^}]|[[:space:]])*"c": 5,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 4[,[:space:]]}}
 // RUN: FileCheck %s --check-prefix=SEMATRUSTED --input-file=%t/sema.summary.pretty.json
 // SEMATRUSTED-NOT: "usr": "c:@F@analyzedRoot#
 

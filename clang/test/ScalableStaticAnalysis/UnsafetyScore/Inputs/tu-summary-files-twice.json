@@ -1,0 +1,116 @@
+{
+  "data": [
+    {
+      "summary_data": [
+        {
+          "entity_id": 0,
+          "entity_summary": {
+            "fs": [
+              {
+                "@": 2
+              }
+            ],
+            "o": [],
+            "owner_invariant": {
+              "c": 23,
+              "l": 1
+            }
+          }
+        },
+        {
+          "entity_id": 1,
+          "entity_summary": {
+            "d": {
+              "c": 7,
+              "fi": {
+                "@": 2
+              },
+              "l": 3
+            },
+            "fs": [
+              {
+                "@": 2
+              }
+            ],
+            "o": [
+              {
+                "by": "owner-invariant",
+                "c": 22,
+                "k": "null",
+                "l": 3,
+                "trusts": {
+                  "@": 0
+                }
+              },
+              {
+                "by": "owner-invariant",
+                "c": 22,
+                "k": "lifetime",
+                "l": 3,
+                "trusts": {
+                  "@": 0
+                }
+              }
+            ]
+          }
+        },
+        {
+          "entity_id": 2,
+          "entity_summary": {
+            "path": "/src/box.h"
+          }
+        }
+      ],
+      "summary_name": "UnsafetyScore"
+    }
+  ],
+  "id_table": [
+    {
+      "id": 2,
+      "name": {
+        "suffix": "",
+        "usr": "@ssaf@unsafety-score@file@1e9b3e93ed5c545f38d582d176d4050e"
+      }
+    },
+    {
+      "id": 0,
+      "name": {
+        "suffix": "",
+        "usr": "c:@S@Box"
+      }
+    },
+    {
+      "id": 1,
+      "name": {
+        "suffix": "",
+        "usr": "c:@S@Box@F@get#"
+      }
+    }
+  ],
+  "linkage_table": [
+    {
+      "id": 0,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 1,
+      "linkage": {
+        "type": "External"
+      }
+    },
+    {
+      "id": 2,
+      "linkage": {
+        "type": "External"
+      }
+    }
+  ],
+  "target_triple": "arm64-apple-macosx",
+  "tu_namespace": {
+    "kind": "CompilationUnit",
+    "name": "tu"
+  },
+  "type": "TUSummary"
+}

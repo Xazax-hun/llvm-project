@@ -18,6 +18,14 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-owner-invariant.json --pretty -o %t/tu-summary-owner-invariant.json
 // RUN: diff %S/Inputs/tu-summary-owner-invariant.json %t/tu-summary-owner-invariant.json
 
+// A function's only file may be listed in its files too; it is written as the
+// file of its definition, not in both.
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-files-listed.json --pretty -o %t/tu-summary-files-listed.json
+// RUN: diff %S/Inputs/tu-summary-owner-invariant.json %t/tu-summary-files-listed.json
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-files-twice.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-FILES-TWICE
+// CHECK-FILES-TWICE: but expected a file index at key 'fi' of the definition, with a key 'fs'
+
 // What a translation unit records once, in the summary of its marker: its
 // system roots and how it sees declarations.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit.json --pretty -o %t/tu-summary-translation-unit.json
