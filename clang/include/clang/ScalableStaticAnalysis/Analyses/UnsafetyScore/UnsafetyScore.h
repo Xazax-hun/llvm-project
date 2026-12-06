@@ -111,9 +111,12 @@ enum class ObligationCategory : uint8_t {
 bool isCallerOnly(ObligationCategory C);
 
 /// The parameter index (Obligation::Param, CallArgument) of the implicit
-/// object parameter of a method: the object it is called on, `this`. Only
-/// Cast and Union obligations about it are exported for it
-/// (isExportedForObject), and the stores into it (ExportKind::Into).
+/// object parameter of a method: the object it is called on, `this`. Cast
+/// and Union obligations about it are exported for it
+/// (isExportedForObject), and the stores into it (ExportKind::Into); so are
+/// the Lifetime obligations of the elements a const member function of a
+/// view accesses through it (model: Views), and the Opaque exports that
+/// depend on the captures of a lambda.
 constexpr unsigned ImplicitObjectParam = ~0u;
 
 /// \returns whether obligations of category \p C about `this` are exported
@@ -318,7 +321,9 @@ struct Obligation {
   /// obligation depends; for an Opaque export that depends on several (or on
   /// the captures of a lambda), the lowest of them, ImplicitObjectParam
   /// standing for `this` and the captures. ImplicitObjectParam for a Cast or
-  /// Union obligation about `this`, and for an Into export.
+  /// Union obligation about `this`, for an Into export, and for the Lifetime
+  /// obligation of accessing an element through `this` in a const member
+  /// function of a view.
   std::optional<unsigned> Param = std::nullopt;
   /// Identifies the chain of macro expansions the operation comes from (see
   /// getExpansionKey), 0 if it is not in a macro. With the location and the
@@ -576,8 +581,10 @@ enum class FunctionVisibility : uint8_t {
   /// Only its translation unit: internal linkage, or no linkage (a lambda).
   Internal,
   /// Code outside the link unit may call it, but has a copy of its own: an
-  /// inline function or an implicit template instantiation, which is emitted
-  /// where it is used (GVA_DiscardableODR, GVA_AvailableExternally).
+  /// implicit template instantiation, or an inline function of the main file,
+  /// hidden or local to a function, which is emitted where it is used
+  /// (GVA_DiscardableODR, GVA_AvailableExternally). An inline function of a
+  /// header is External: code outside the link unit may include the header.
   Discardable,
   /// Code outside the link unit may call this very definition: it is an API
   /// of the link unit.
@@ -837,7 +844,9 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   std::map<unsigned, ExportCounts> ExportedFor;
 
   /// The calls the contributor makes, in traversal order: only those whose
-  /// callee may export obligations, or that are virtual or indirect. A
+  /// callee may export obligations, that are virtual or indirect, or that
+  /// pass something to a callee that may not be known
+  /// (CallArgument::IfUnknown). A
   /// callee may export obligations if it has a parameter that may carry
   /// what a caller-only obligation depends on (a pointer of any kind, a
   /// reference, a class or union, or an integer or enumeration as wide as a

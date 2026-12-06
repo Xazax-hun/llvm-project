@@ -3102,8 +3102,9 @@ private:
       // Only the parameters that may carry what the obligation is about. A
       // parameter declared `noescape` promises the callers that it does not
       // escape, but only a checked promise is kept: the whole-program step
-      // charges its escapes in the body if every translation unit checked
-      // it (FunctionDefinition::Annotations).
+      // charges its escapes in the body if the annotation is trusted, which
+      // it is if any copy of the definition trusts it
+      // (FunctionDefinition::Annotations).
       ParameterOrigin From = Origin;
       for (unsigned I : Origin.Params.set_bits())
         if (!mayExportFor(FD, I, O.Category))

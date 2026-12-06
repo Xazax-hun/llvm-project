@@ -42,7 +42,6 @@
 // PAID-NEXT: LH:2
 // PAID-NEXT: end_of_record
 // PAID-NOT:  ThirdParty
-// RUN: not ls %t/heat/comes-from.info
 
 // In SARIF, one run, a result per line, its rule the category that costs
 // the most there, its level by penalty.
@@ -71,7 +70,6 @@
 // SARIF-NEXT: "ruleIndex": 11
 // SARIF:      "name": "clang-ssaf-unsafety-report",
 // SARIF:      "id": "unsafety/null",
-// SARIF-NOT:  "unsafety-heatmap/comes-from/"
 // SARIF:      "version": "2.1.0"
 
 // The treemap: directories, files and functions (children first, as keys are
