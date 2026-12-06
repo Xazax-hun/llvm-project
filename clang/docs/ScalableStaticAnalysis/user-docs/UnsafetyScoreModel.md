@@ -167,7 +167,7 @@ give the conditions.
 | `static-storage` | discharged | lifetime and escape (outer level) |
 | `own-storage` | discharged | `into` exports |
 | `owner-invariant` | discharged | null and lifetime |
-| `unchecked-annotation` | discharged | escape (outer level of an argument) |
+| `unchecked-annotation` | discharged | escape (of an argument), null (of a result declared non-null) |
 | `webkit-ref-counted` | discharged, conditional | lifetime |
 | `webkit-checked` | trapped, conditional | lifetime |
 | `sanitizer` | trapped | null, bounds, overflow, div-by-zero, shift, conversion, nullability conversions |
@@ -408,8 +408,10 @@ calls.
   into: what they call without being given it (a specialization of
   `std::hash`, a function found by argument-dependent lookup) is not seen,
   nor is what an implicit assignment or destructor calls.
-- A function is dead when it is internal or discardable (inline, implicit
-  instantiation), its address is not taken, and nothing reaches it from outside
+- A function is dead when it is internal or discardable (an implicit
+  instantiation, or an inline function of the main file, hidden or local to
+  a function: an inline function of a header is `External`, as code outside
+  the link unit may include the header), its address is not taken, and nothing reaches it from outside
   its call-graph SCC. No exported obligation is charged for it. Its body
   obligations still count.
 
@@ -833,7 +835,9 @@ the Lifetime obligation.
 A body obligation is keyed by (file, line, column, macro expansion chain,
 ordinal, category). If several translation units or instantiations have the
 same key, the obligation is counted once with its worst verdict. Calls and
-fallbacks are deduplicated in the same way. Linking merges summaries, so the
+fallbacks are deduplicated in the same way; the copies of a function with
+internal linkage defined in a header (one per translation unit) are one
+function, whose fallback is charged once. Linking merges summaries, so the
 result does not depend on link order.
 
 ## Invariances
@@ -908,7 +912,7 @@ exceptions for caller-only categories are:
 - A helper returning what it is given (`as<T>(p)`) without `lifetimebound`
   makes what it returns opaque: its dereferences in the caller are charged at
   the caller's calls even when the inline form is decided there. Annotating
-  the helper (checked) removes the difference.
+  the helper (`lifetimebound`, trusted unchecked) removes the difference.
 - A pointer field of a by-value parameter is an opaque export, charged at
   each call (`unbox(Box{&x})`), while a dereference of the field of a local
   struct written inline (`Box b{&x}; *b.p`) may be credited: the outlined
@@ -979,7 +983,7 @@ baseline, which lists the configuration sections that changed (see
 | Owner annotations added | "Owner invariants (trusted)", "Trusted annotations" |
 | `noescape` annotations | "Trusted annotations" or "Untrusted annotations (credit withdrawn)" |
 | `lifetimebound` annotations | "Trusted annotations" as `unchecked` |
-| `noescape` on declarations outside the link unit (undefined functions, function pointer types) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit; the `unchecked_annotation` credit in JSON |
+| `noescape` on declarations outside the link unit (undefined functions, function pointer types), and the non-null results they declare (`_Nonnull`, `returns_nonnull`) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit (kind `noescape` or `nonnull`); the `unchecked_annotation` credit in JSON |
 | System roots | The `system roots` line, warnings |
 | Analysis version | "the analysis changed (version N)", a warning |
 

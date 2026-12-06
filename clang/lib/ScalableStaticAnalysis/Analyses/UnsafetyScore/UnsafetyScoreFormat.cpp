@@ -112,9 +112,7 @@
 //   "d": {"fi": <entity id>, "l": 1, "c": 5}
 //
 // and every other location is in it. A call is located as an obligation is.
-// (An array, [file, line, column], was measured to be larger as the
-// summaries are pretty-printed, one element per line.) Its "kind" is
-// omitted when "direct".
+// Its "kind" is omitted when "direct".
 //
 // What conditional mechanisms would decide, if they are in force, is listed
 // (when "by" is omitted and there is any) as
@@ -145,13 +143,12 @@
 // file is that of its definition. "internal" is omitted when false.
 //
 // Linking merges the copies of an entity without knowing the paths of the
-// files (see mergeSummaries): where copies are defined, declare an
-// annotated parameter or define an owner class in different files, the
-// merged summary keeps the others as candidates, "elsewhere" in the
-// definition, in an annotation and in "owner_invariant" (locations, one
-// per file, sorted by file, none in the file of the location they are with;
-// omitted when none, which is all but always). The whole-program step takes
-// the first by path, line, column and expansion.
+// files (see mergeSummaries): where copies are defined or define an owner
+// class in different files, the merged summary keeps the others as
+// candidates, "elsewhere" in the definition and in "owner_invariant"
+// (locations, one per file, sorted by file, none in the file of the
+// location they are with; omitted when none, which is all but always). The
+// whole-program step takes the first by path, line, column and expansion.
 //
 // The calls and "address_taken" are omitted when empty; so are, in a call,
 // the callee for an indirect call, and the args, and in an argument every
@@ -1416,7 +1413,7 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // UnsafetyScoreResult:
 //
 //   {"files": ["/path/a.cpp"],
-//    "counts": [{"null": 2, "lifetime-opaque": 1}],
+//    "counts": [{"lifetime": 2, "lifetime-opaque": 1}],
 //    "owners": [[<entity id>], [<entity id>, <entity id>]],
 //    "entities": [{"id": <entity id>, "fi": 0, "internal": true},
 //                 {"id": <entity id>, "name": "ext"}],

@@ -136,8 +136,8 @@
 // function the link unit defines are listed as "unchecked": they are trusted
 // wherever the function is.
 //
-// Allowlist entries match the readable names the summaries record for
-// entities (getReadableNameFromUSR, decoded from their USRs): qualified names
+// Allowlist entries match the readable names of entities, decoded from their
+// USRs (getReadableNameFromUSR): qualified names
 // without template arguments or parameters, so an entry covers every
 // specialization and overload of what it names. A name matches an entity
 // whose name, or one of its enclosing scopes, matches it: `WTF::RefPtr`
