@@ -5,7 +5,7 @@
 // RUN: diff %S/Inputs/tu-summary.json %t/tu-summary.json
 
 // Exported obligations, counted for each parameter ("p", "this" for the
-// implicit object) or set of parameters ("ps"), calls and functions whose
+// implicit object), calls and functions whose
 // address is taken; the arguments of a call (the parameter of one at its
 // position omitted, the implicit object's at key "t") and the implicit
 // object parameter ("this"); the summary of the file entity they refer to.
@@ -263,19 +263,15 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-argument-without-param.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARGUMENT-WITHOUT-PARAM
-// CHECK-ARGUMENT-WITHOUT-PARAM: but expected an argument export with a parameter, or an escape into export with the implicit object parameter
+// CHECK-ARGUMENT-WITHOUT-PARAM: but expected an export with a parameter, or an escape into export with the implicit object parameter
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-into-not-this.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-INTO-NOT-THIS
-// CHECK-INTO-NOT-THIS: but expected an argument export with a parameter, or an escape into export with the implicit object parameter
+// CHECK-INTO-NOT-THIS: but expected an export with a parameter, or an escape into export with the implicit object parameter
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-opaque-without-params.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-OPAQUE-WITHOUT-PARAMS
-// CHECK-OPAQUE-WITHOUT-PARAMS: but expected an opaque export with a key 'p' or 'ps'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-params-unsorted.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-PARAMS-UNSORTED
-// CHECK-PARAMS-UNSORTED: saw 0 but expected a parameter index greater than the previous one
+// CHECK-OPAQUE-WITHOUT-PARAMS: but expected an export with a parameter, or an escape into export with the implicit object parameter
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-noescape-not-unknown.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NOESCAPE-NOT-UNKNOWN
@@ -333,11 +329,11 @@
 // RUN:   | FileCheck %s --check-prefix=CHECK-ELSEWHERE-SAME-FILE
 // CHECK-ELSEWHERE-SAME-FILE: but expected locations in other files than the first, one per file, sorted by file
 
-// A row of export counts is for one parameter or one set, once, and counts
-// what can be exported.
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-export-counts-both-params.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-EXPORT-COUNTS-BOTH
-// CHECK-EXPORT-COUNTS-BOTH: but expected a row of export counts with a key 'p' or 'ps'
+// A row of export counts is for one parameter, once, and counts what can be
+// exported.
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-export-counts-no-param.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-EXPORT-COUNTS-NO-PARAM
+// CHECK-EXPORT-COUNTS-NO-PARAM: but expected a row of export counts with a key 'p'
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-export-counts-duplicate.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-EXPORT-COUNTS-DUPLICATE
 // CHECK-EXPORT-COUNTS-DUPLICATE: but expected rows of export counts for different parameters

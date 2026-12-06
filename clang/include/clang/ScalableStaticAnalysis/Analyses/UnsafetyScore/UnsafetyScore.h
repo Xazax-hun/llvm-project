@@ -628,13 +628,13 @@ enum class ExportKind : uint8_t {
   /// Likewise, but what the call knows about the argument does not decide
   /// it: the operand is computed from the parameter in another way (loaded
   /// through it, converted from an integer, a union passed by value, say),
-  /// or from several parameters or the captures of the lambda
-  /// (Obligation::Params), or, for a Lifetime obligation, it is about a
+  /// or from several parameters or the captures of the lambda (exported
+  /// for the lowest, see Obligation::Param), or, for a Lifetime obligation, it
+  /// is about a
   /// pointer field of a by-value parameter or
   /// of the object a view's accessor is called on; an Escape
   /// obligation of a level below the outer one of what escapes is always
-  /// one. A call is charged it unless it forwards (one of) what it depends
-  /// on.
+  /// one. A call is charged it unless it forwards that parameter.
   Opaque,
   /// An Escape obligation of storing a value in the object a member function
   /// is called on, or a constructor constructs (in a field of `this`, or in
@@ -713,15 +713,11 @@ struct Obligation {
   /// How an exported obligation is charged at the calls.
   ExportKind Export = ExportKind::Argument;
   /// The index of the parameter of the function on which an exported
-  /// obligation depends: always one for Argument, and for Opaque, unless it
-  /// depends on several or on lambda captures. ImplicitObjectParam for a Cast
-  /// or Union obligation about `this`, and for an Into export.
+  /// obligation depends; for an Opaque export that depends on several (or on
+  /// the captures of a lambda), the lowest of them, ImplicitObjectParam
+  /// standing for `this` and the captures. ImplicitObjectParam for a Cast or
+  /// Union obligation about `this`, and for an Into export.
   std::optional<unsigned> Param = std::nullopt;
-  /// For an Opaque export without a Param, the parameters it depends on,
-  /// sorted, ImplicitObjectParam standing for `this` or the captures of a
-  /// lambda: a call that forwards none of them is charged it. Empty
-  /// otherwise.
-  std::vector<unsigned> Params = {};
   /// Identifies the chain of macro expansions the operation comes from (see
   /// getExpansionKey), 0 if it is not in a macro. With the location and the
   /// ordinal, it makes the key of an obligation: the same in every
@@ -750,10 +746,10 @@ struct Obligation {
 
   bool operator==(const Obligation &Other) const {
     return std::tie(Category, File, Line, Column, Ordinal, By, Conditional,
-                    Export, Param, Params, Expansion, Trusts) ==
+                    Export, Param, Expansion, Trusts) ==
            std::tie(Other.Category, Other.File, Other.Line, Other.Column,
                     Other.Ordinal, Other.By, Other.Conditional, Other.Export,
-                    Other.Param, Other.Params, Other.Expansion, Other.Trusts);
+                    Other.Param, Other.Expansion, Other.Trusts);
   }
 };
 
@@ -1229,22 +1225,19 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// entity merged by linking refer to the same entities for the same files.
   std::vector<EntityId> Files;
 
-  /// The obligations of the contributor, but those it exports for one
-  /// parameter or several (Mechanism::Exported) as read from a summary file:
-  /// the whole-program step only counts those (ExportedFor,
-  /// ExportedForSeveral). The extractor records every exported obligation
-  /// here, located; the writer counts them, but the Escape obligations
-  /// exported as the very value of a parameter declared `noescape`
+  /// The obligations of the contributor, but those it exports
+  /// (Mechanism::Exported) as read from a summary file: the whole-program
+  /// step only counts those (ExportedFor). The extractor records every exported
+  /// obligation here, located; the writer counts them, but the Escape
+  /// obligations exported as the very value of a parameter declared `noescape`
   /// (ExportKind::Argument), which the whole-program step charges in the
   /// body where the annotation is trusted, and keeps located.
   std::vector<Obligation> Obligations;
 
   /// The counts of the obligations exported for each parameter
-  /// (Obligation::Param, ImplicitObjectParam for `this`), and for each set
-  /// of parameters an Opaque export without one depends on
-  /// (Obligation::Params), as summary files record them. Rows are not empty.
+  /// (Obligation::Param, ImplicitObjectParam for `this`), as summary files
+  /// record them. Rows are not empty.
   std::map<unsigned, ExportCounts> ExportedFor;
-  std::map<std::vector<unsigned>, ExportCounts> ExportedForSeveral;
 
   /// The calls the contributor makes, in traversal order: only those whose
   /// callee may export obligations, or that are virtual or indirect. A
@@ -1316,8 +1309,7 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   std::optional<std::string> FilePath;
 
   bool empty() const {
-    return Obligations.empty() && ExportedFor.empty() &&
-           ExportedForSeveral.empty() && Calls.empty() &&
+    return Obligations.empty() && ExportedFor.empty() && Calls.empty() &&
            AddressTaken.empty() && !OwnerInvariant &&
            TrustedDeclarations.empty() &&
            !(Definition &&
@@ -1326,15 +1318,15 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   }
 
   bool operator==(const UnsafetyScoreEntitySummary &Other) const {
-    return std::tie(Files, Obligations, ExportedFor, ExportedForSeveral, Calls,
-                    AddressTaken, OwnerInvariant, OwnerInvariantElsewhere,
+    return std::tie(Files, Obligations, ExportedFor, Calls, AddressTaken,
+                    OwnerInvariant, OwnerInvariantElsewhere,
                     TrustedDeclarations, Definition, Internal, TranslationUnit,
                     FilePath) ==
            std::tie(Other.Files, Other.Obligations, Other.ExportedFor,
-                    Other.ExportedForSeveral, Other.Calls, Other.AddressTaken,
-                    Other.OwnerInvariant, Other.OwnerInvariantElsewhere,
-                    Other.TrustedDeclarations, Other.Definition, Other.Internal,
-                    Other.TranslationUnit, Other.FilePath);
+                    Other.Calls, Other.AddressTaken, Other.OwnerInvariant,
+                    Other.OwnerInvariantElsewhere, Other.TrustedDeclarations,
+                    Other.Definition, Other.Internal, Other.TranslationUnit,
+                    Other.FilePath);
   }
 };
 
@@ -1378,7 +1370,7 @@ std::optional<EntityId> mergeTrusts(Mechanism By, Mechanism IntoBy,
 /// and of the functions whose address they take, the declarations they
 /// trust unchecked (TrustedDeclarations, each where each copy sees it), and
 /// the annotations of their definitions, trusted if any copy trusts them.
-/// The counts of what they export (ExportedFor, ExportedForSeveral), the
+/// The counts of what they export (ExportedFor), the
 /// same for copies of the same code, keep the larger of each slot.
 /// The result is sorted, so it does not depend on the
 /// order of the merges. Files are ordered by their entities, whose ids depend

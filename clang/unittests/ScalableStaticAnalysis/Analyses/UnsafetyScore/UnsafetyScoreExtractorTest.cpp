@@ -1000,7 +1000,7 @@ int arrow(Ptr p, T *t) {
   // naming a static member through a pointer does not access the object.
   EXPECT_THAT(obligationsOf("arrow"),
               UnorderedElementsAre("overflow@5:15", "null@5:11",
-                                   "lifetime@5:11=opaque"));
+                                   "lifetime@5:11=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, GenericLambda) {
@@ -1117,9 +1117,9 @@ unsigned values(S *p, S *q, unsigned u) {
   // `new (std::nothrow)` may return null, and `p = q` forgets what was known.
   EXPECT_THAT(obligationsOf("values"),
               UnorderedElementsAre(
-                  "null@8:12=known-non-null", "lifetime@8:12=opaque",
+                  "null@8:12=known-non-null", "lifetime@8:12=opaque:0",
                   "null@10:12=known-non-null", "lifetime@10:12", "null@12:12",
-                  "lifetime@12:12", "null@14:15", "lifetime@14:15=opaque"));
+                  "lifetime@12:12", "null@14:15", "lifetime@14:15=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NullChecksOnlyTrackUnaliasedLocals) {
@@ -1986,7 +1986,7 @@ TEST_F(UnsafetyScoreLibraryTest, UncheckedLibrary) {
   EXPECT_THAT(library(),
               UnorderedElementsAre("bounds@7:23", "bounds@8:13", "bounds@8:19",
                                    "bounds@8:42", "bounds@8:49=constant-index",
-                                   "bounds@8:56", "lifetime@8:56=opaque",
+                                   "bounds@8:56", "lifetime@8:56=opaque:0",
                                    "precondition@8:61", "precondition@8:70",
                                    "null@9:11", "null@9:20=known-non-null"));
 }
@@ -1999,7 +1999,7 @@ TEST_F(UnsafetyScoreLibraryTest, CheckingLibraryTraps) {
                   "bounds@7:23", "bounds@8:13=hardening",
                   "bounds@8:19=hardening", "bounds@8:42=hardening",
                   "bounds@8:49=constant-index", "bounds@8:56=hardening",
-                  "lifetime@8:56=opaque", "precondition@8:61=hardening",
+                  "lifetime@8:56=opaque:0", "precondition@8:61=hardening",
                   "precondition@8:70=hardening", "null@9:11",
                   "null@9:20=known-non-null"));
 }
@@ -2539,7 +2539,7 @@ int pointed(int *p) { std::span<int> s(p, 2); return s[1]; }
   EXPECT_THAT(lifetimes(obligationsOf("copied")),
               ElementsAre("lifetime@38:64=exported:0"));
   EXPECT_THAT(lifetimes(obligationsOf("changed")),
-              ElementsAre("lifetime@39:68=opaque"));
+              ElementsAre("lifetime@39:68=opaque:0"));
   EXPECT_THAT(lifetimes(obligationsOf("pointed")),
               ElementsAre("lifetime@41:57=exported:0"));
   // An iterator is a view; what `begin()` returns borrows from the
@@ -2645,9 +2645,9 @@ int outer() {
   EXPECT_THAT(lifetimes(obligationsOf("outer")),
               ElementsAre("lifetime@9:16=lifetime-safety",
                           "lifetime@9:21=lifetime-safety"));
-  EXPECT_THAT(
-      lifetimes(obligationsOf("operator()")),
-      ElementsAre("lifetime@5:49=lifetime-safety", "lifetime@5:54=opaque"));
+  EXPECT_THAT(lifetimes(obligationsOf("operator()")),
+              ElementsAre("lifetime@5:49=lifetime-safety",
+                          "lifetime@5:54=opaque:this"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyCapturesByCopy) {
@@ -3058,7 +3058,8 @@ bool use(void *v) { return as<int>(v) == as<int>(v); }
   EXPECT_THAT(obligationsOf("narrow"), ElementsAre("cast@7:29"));
   EXPECT_THAT(callsOf("narrow"), IsEmpty());
   EXPECT_THAT(obligationsOf("local"), ElementsAre("cast@8:26"));
-  EXPECT_THAT(obligationsOf("operator()"), ElementsAre("cast@9:46=opaque"));
+  EXPECT_THAT(obligationsOf("operator()"),
+              ElementsAre("cast@9:46=opaque:this"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NullChecksAreChargedInTheBody) {
@@ -3209,7 +3210,8 @@ int down(Impl &i) { return i.get(); }
   EXPECT_THAT(obligationsOf("~V"), ElementsAre("union@8:16"));
   EXPECT_THAT(callsOf("~V"), ElementsAre("direct:V::asF@8:25"));
   // In a lambda, `this` is a capture.
-  EXPECT_THAT(obligationsOf("operator()"), ElementsAre("union@9:34=opaque"));
+  EXPECT_THAT(obligationsOf("operator()"),
+              ElementsAre("union@9:34=opaque:this"));
   // The lifetime of `this` is charged where the call names the object.
   EXPECT_THAT(obligationsOf("get"), ElementsAre("null@16:51", "lifetime@16:51",
                                                 "cast@16:26=exported:this"));
@@ -3329,7 +3331,7 @@ int member(int *p) { struct L { int *q; } l{p}; return *l.q; }
               ElementsAre("null@7:40", "lifetime@7:40=opaque:0"));
   // A capture is provided by whoever calls the lambda.
   EXPECT_THAT(obligationsOf("operator()"),
-              ElementsAre("null@8:44", "lifetime@8:44=opaque"));
+              ElementsAre("null@8:44", "lifetime@8:44=opaque:this"));
   // Copies are followed; an aggregate holding the pointer is not.
   EXPECT_THAT(obligationsOf("local"),
               ElementsAre("null@9:40", "lifetime@9:40=exported:0"));
@@ -3646,7 +3648,7 @@ int use(int *a, int *b, int *c) { return all(a) + one(b) + *make(c); }
   EXPECT_THAT(obligationsOf("all"), ElementsAre("lifetime@2:51=exported:0"));
   EXPECT_THAT(obligationsOf("one"), ElementsAre("lifetime@3:51=exported:0"));
   EXPECT_THAT(obligationsOf("reset"),
-              ElementsAre("null@4:68", "lifetime@4:68=opaque"));
+              ElementsAre("null@4:68", "lifetime@4:68=opaque:0"));
   EXPECT_THAT(obligationsOf("make"), ElementsAre("null@5:61"));
   EXPECT_THAT(obligationsOf("use"),
               UnorderedElementsAre("null@6:46", "null@6:55", "overflow@6:49",
@@ -4171,7 +4173,7 @@ int loaded(S *p) { return p->next->m; }
   // The capture is charged where the lambda is called; capturing `p` makes
   // what the caller knows about it not decide `*p` (the lambda may run later).
   EXPECT_THAT(obligationsOf("operator()"),
-              ElementsAre("null@8:46", "lifetime@8:46=opaque"));
+              ElementsAre("null@8:46", "lifetime@8:46=opaque:this"));
   EXPECT_THAT(
       obligationsOf("captured"),
       ElementsAre("overflow@8:64", "null@8:66", "lifetime@8:66=opaque:0"));
@@ -4179,7 +4181,7 @@ int loaded(S *p) { return p->next->m; }
               ElementsAre("null@9:62", "lifetime@9:62=opaque:0"));
   // Several parameters: charged at each call, whatever it knows.
   EXPECT_THAT(obligationsOf("either"),
-              ElementsAre("null@10:45", "lifetime@10:45=opaque"));
+              ElementsAre("null@10:45", "lifetime@10:45=opaque:0"));
   // Loaded through the parameter: provided by the caller, not decided by it.
   EXPECT_THAT(obligationsOf("loaded"),
               UnorderedElementsAre("null@11:28", "lifetime@11:28=exported:0",
@@ -4549,7 +4551,6 @@ TEST(UnsafetyScoreSummaryMergeTest, ExportCountsKeepTheLargerOfEachSlot) {
   A.ExportedFor[0][ExportCounts::Cast] = 1;
   B.ExportedFor[0][ExportCounts::Cast] = 3;
   B.ExportedFor[ImplicitObjectParam][ExportCounts::EscapeInto] = 1;
-  B.ExportedForSeveral[{0, 1}][ExportCounts::LifetimeOpaque] = 1;
   UnsafetyScoreEntitySummary AB = A, BA = B;
   mergeSummaries(AB, B);
   mergeSummaries(BA, A);
@@ -4557,7 +4558,6 @@ TEST(UnsafetyScoreSummaryMergeTest, ExportCountsKeepTheLargerOfEachSlot) {
   EXPECT_EQ(AB.ExportedFor[0][ExportCounts::LifetimeArgument], 2u);
   EXPECT_EQ(AB.ExportedFor[0][ExportCounts::Cast], 3u);
   EXPECT_EQ(AB.ExportedFor[ImplicitObjectParam][ExportCounts::EscapeInto], 1u);
-  EXPECT_EQ((AB.ExportedForSeveral[{0, 1}][ExportCounts::LifetimeOpaque]), 1u);
   // Merging a copy again changes nothing.
   UnsafetyScoreEntitySummary Again = AB;
   mergeSummaries(Again, B);
@@ -4789,7 +4789,7 @@ TEST(UnsafetyScoreSummaryMergeTest, LifetimeSafetyKeepsWhatWebKitDecides) {
             Mechanism::WebKitChecked);
 }
 
-TEST(UnsafetyScoreSummaryMergeTest, OpaqueCopiesDependOnEitherParameters) {
+TEST(UnsafetyScoreSummaryMergeTest, OpaqueCopiesTakeTheLowerParameter) {
   constexpr auto Lifetime = ObligationCategory::Lifetime;
   UnsafetyScoreEntitySummary A, B;
   A.Files = B.Files = {fileEntity("a.cpp")};
@@ -4798,8 +4798,7 @@ TEST(UnsafetyScoreSummaryMergeTest, OpaqueCopiesDependOnEitherParameters) {
   O.Param = 2;
   A.Obligations.push_back(O);
   O.Export = ExportKind::Opaque;
-  O.Param = std::nullopt;
-  O.Params = {0, 1};
+  O.Param = 1;
   B.Obligations.push_back(O);
   UnsafetyScoreEntitySummary AB = A, BA = B;
   mergeSummaries(AB, B);
@@ -4807,8 +4806,7 @@ TEST(UnsafetyScoreSummaryMergeTest, OpaqueCopiesDependOnEitherParameters) {
   EXPECT_EQ(AB, BA);
   ASSERT_EQ(AB.Obligations.size(), 1u);
   EXPECT_EQ(AB.Obligations[0].Export, ExportKind::Opaque);
-  EXPECT_EQ(AB.Obligations[0].Param, std::nullopt);
-  EXPECT_EQ(AB.Obligations[0].Params, (std::vector<unsigned>{0, 1, 2}));
+  EXPECT_EQ(AB.Obligations[0].Param, 1u);
 }
 
 /// \returns how many of \p Obligations are of the category \p Category.

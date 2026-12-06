@@ -3350,6 +3350,16 @@ private:
         return;
       O.By = Mechanism::Exported;
       O.Param = getParam(From, FD);
+      // An obligation that depends on several parameters (or on the
+      // captures of a lambda) is an Opaque export of the lowest of them,
+      // `this` (ImplicitObjectParam) standing for the captures: a call
+      // forwarding that one moves it to its caller.
+      bool Several = !O.Param;
+      if (Several)
+        O.Param = From.Params.any() &&
+                          From.Params.find_first() < int(FD.getNumParams())
+                      ? unsigned(From.Params.find_first())
+                      : ImplicitObjectParam;
       // What a call knows about its argument is about an address, or what a
       // view refers to: a value passed by value (an integer, a union, a
       // struct of pointers) is Opaque. So is what an accessor of a view
@@ -3360,23 +3370,15 @@ private:
       // function (FunctionDefinition::LifetimeVouched), which trusts it to
       // see that.
       bool Decidable = false;
-      if (O.Param && *O.Param == ImplicitObjectParam) {
+      if (!Several && *O.Param == ImplicitObjectParam) {
         Decidable = O.Category != ObligationCategory::Lifetime;
-      } else if (O.Param) {
+      } else if (!Several) {
         QualType T = FD.getParamDecl(*O.Param)->getType();
         Decidable = passesAddress(T) || isViewType(T);
       }
       O.Export = From.K == ParameterOrigin::Exact && Decidable
                      ? ExportKind::Argument
                      : ExportKind::Opaque;
-      // A call forwarding none of the parameters (or captures) it depends on
-      // decides it: its caller provides none of them.
-      if (!O.Param) {
-        for (unsigned I : From.Params.set_bits())
-          O.Params.push_back(I == FD.getNumParams() ? ImplicitObjectParam : I);
-        if (From.Closure && !llvm::is_contained(O.Params, ImplicitObjectParam))
-          O.Params.push_back(ImplicitObjectParam);
-      }
     };
     for (auto [Site, Pointer, Index] : LifetimeObligations)
       Export(Index, Origins.trace(Pointer));

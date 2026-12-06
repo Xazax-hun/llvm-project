@@ -14,13 +14,6 @@
               {
                 "escape-into": 1,
                 "p": "this"
-              },
-              {
-                "lifetime-opaque": 1,
-                "ps": [
-                  0,
-                  "this"
-                ]
               }
             ],
             "fs": [

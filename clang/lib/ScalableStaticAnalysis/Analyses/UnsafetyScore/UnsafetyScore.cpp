@@ -603,32 +603,19 @@ void mergeObligation(Obligation &Into, const Obligation &From) {
   if (Into.By != Mechanism::Exported) {
     Into.Export = ExportKind::Argument;
     Into.Param = std::nullopt;
-    Into.Params.clear();
     return;
   }
   // The exported copy is the worse: it is how the obligation is exported.
   if (!IntoExported) {
     Into.Export = From.Export;
     Into.Param = From.Param;
-    Into.Params = From.Params;
     return;
   }
   if (!FromExported ||
       (Into.Param == From.Param && From.Export != ExportKind::Opaque))
     return;
-  // Opaque, depending on what either copy depends on.
-  if (Into.Param != From.Param || !Into.Param) {
-    std::vector<unsigned> Params;
-    for (const Obligation *O : {&std::as_const(Into), &From}) {
-      if (O->Param)
-        Params.push_back(*O->Param);
-      llvm::append_range(Params, O->Params);
-    }
-    llvm::sort(Params);
-    Params.erase(llvm::unique(Params), Params.end());
-    Into.Param = std::nullopt;
-    Into.Params = std::move(Params);
-  }
+  // Opaque, of the lower of the parameters the copies depend on.
+  Into.Param = std::min(*Into.Param, *From.Param);
   Into.Export = ExportKind::Opaque;
 }
 
@@ -782,15 +769,11 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
   // The copies of a definition are the same code, which exports the same
   // obligations: of copies that differ, the larger count of each slot, so
   // that the result does not depend on the order of the merges.
-  auto MergeCounts = [](auto &IntoRows, const auto &FromRows) {
-    for (const auto &[Key, Row] : FromRows) {
-      ExportCounts &Merged = IntoRows[Key];
-      for (unsigned S = 0; S < ExportCounts::NumSlots; ++S)
-        Merged.Counts[S] = std::max(Merged.Counts[S], Row.Counts[S]);
-    }
-  };
-  MergeCounts(Into.ExportedFor, From.ExportedFor);
-  MergeCounts(Into.ExportedForSeveral, From.ExportedForSeveral);
+  for (const auto &[Param, Row] : From.ExportedFor) {
+    ExportCounts &Merged = Into.ExportedFor[Param];
+    for (unsigned S = 0; S < ExportCounts::NumSlots; ++S)
+      Merged.Counts[S] = std::max(Merged.Counts[S], Row.Counts[S]);
+  }
   Into.Internal |= From.Internal;
   // TranslationUnit is that of a marker entity, which has internal linkage:
   // each translation unit's is its own, never merged. FilePath is the same

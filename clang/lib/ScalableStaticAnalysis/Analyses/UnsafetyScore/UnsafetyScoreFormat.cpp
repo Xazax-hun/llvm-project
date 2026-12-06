@@ -16,13 +16,12 @@
 //   fs    files            k     category         a     args
 //   o     obligations      ks    categories       t     this
 //   x     calls            p     param            fw    forwards
-//   d     definition       ps    params           op    opaque
+//   d     definition       ec    export counts    op    opaque
 //   fi    file             ex    export           u     unknown
 //   l     line             f     callee           lt    lifetime
 //   c     column           n     ordinal          es    escape
 //   e     expansion        cnt   count            in    into
-//   ne    noescape         nn    nonnull_result   ec    export counts
-//   lv    lifetime vouched
+//   ne    noescape         nn    nonnull_result   lv    lifetime vouched
 //
 // The whole-program result uses the same keys for what it shares with
 // summaries (locations, "f", "p", "k", "fw", "lt", "es", "in"), and words
@@ -35,8 +34,7 @@
 //          {"k": "null", "fi": 1, "l": 4, "c": 9, "by": "sanitizer"},
 //          {"k": "escape", "l": 6, "c": 7, "p": 0}],
 //    "ec": [{"p": 0, "lifetime": 2, "bounds": 1},
-//           {"p": "this", "escape-into": 1},
-//           {"ps": [0, 1], "lifetime-opaque": 1}],
+//           {"p": "this", "escape-into": 1}],
 //    "x": [{"f": <entity id>, "l": 4, "c": 3, "n": 1,
 //           "a": [{"lt": "lifetime-safety", "es": "static-storage",
 //                  "in": "own-storage", "fw": 1},
@@ -77,7 +75,7 @@
 // summaries of an entity that several translation units have are merged
 // by the linker without the marker of their translation units.
 //
-// A parameter (param, params, forwards) is its
+// A parameter (param, forwards) is its
 // index, or "this" for the implicit object (ImplicitObjectParam). (The
 // whole-program result below still writes ImplicitObjectParam as
 // 4294967295, and an annotation's param is always an index.)
@@ -98,9 +96,8 @@
 // "by" is omitted when nothing decided the
 // verdict, i.e. the obligation is unsafe. An exported obligation has how it
 // is exported as its export unless it is "argument", and the parameter it
-// depends on, if any, as its param, or else, for an opaque export, the
-// parameters it depends on as its params (sorted); its "by": "exported" is
-// omitted, as only an exported obligation has either key. A Null or
+// depends on as its param; its "by": "exported" is omitted, as only an
+// exported obligation has either key. A Null or
 // Lifetime obligation decided by "owner-invariant" names the owner class it
 // trusts as "trusts" (Obligation::Trusts), and a Null obligation decided by
 // "unchecked-annotation" the declaration it trusts; nothing else has it.
@@ -108,16 +105,14 @@
 // Exported obligations are counted rather than located, as the
 // whole-program step only counts them (the calls are where they are
 // charged): "ec" (omitted when empty) has a row for each parameter, "p",
-// and for each set of parameters an Opaque export without one depends on,
-// "ps" (sorted), with the count of each slot of ExportCounts by its name
-// ("lifetime", "lifetime-opaque", "bounds", "cast", "union", "escape",
-// "escape-opaque", "escape-into"; omitted when 0), the rows sorted by
-// parameter, then by set, and unique. An Escape obligation exported as the
-// very value of a parameter declared `noescape` (with an annotation in the
-// definition) stays located, an obligation with its param: the
-// whole-program step charges it in the body if the annotation is trusted.
-// Merged copies of an entity, which are the same code, keep the larger
-// count of each slot.
+// with the count of each slot of ExportCounts by its name ("lifetime",
+// "lifetime-opaque", "bounds", "cast", "union", "escape", "escape-opaque",
+// "escape-into"; omitted when 0), the rows sorted by parameter, and unique. An
+// Escape obligation exported as the very value of a parameter declared
+// `noescape` (with an annotation in the definition) stays located, an
+// obligation with its param: the whole-program step charges it in the body if
+// the annotation is trusted. Merged copies of an entity, which are the same
+// code, keep the larger count of each slot.
 //
 // Everything is located by its file, the index of a file in the files
 // (omitted when 0), line and column. A call is located as an obligation is.
@@ -223,7 +218,6 @@ constexpr llvm::StringLiteral Count = "cnt";
 constexpr llvm::StringLiteral Category = "k";
 constexpr llvm::StringLiteral Categories = "ks";
 constexpr llvm::StringLiteral Param = "p";
-constexpr llvm::StringLiteral Params = "ps";
 constexpr llvm::StringLiteral Export = "ex";
 constexpr llvm::StringLiteral Callee = "f";
 constexpr llvm::StringLiteral Args = "a";
@@ -274,13 +268,6 @@ static llvm::json::Value serializeParam(unsigned P) {
   if (P == ImplicitObjectParam)
     return "this";
   return P;
-}
-
-static Array serializeParams(llvm::ArrayRef<unsigned> Params) {
-  Array Result;
-  for (unsigned P : Params)
-    Result.push_back(serializeParam(P));
-  return Result;
 }
 
 static Object serializeAnnotation(const CheckedAnnotation &A) {
@@ -357,9 +344,9 @@ static bool sameLocation(const Obligation &A, const Obligation &B) {
 /// category and ordinal.
 static bool sameButKey(const Obligation &A, const Obligation &B) {
   return std::tie(A.File, A.Line, A.Column, A.Expansion, A.By, A.Conditional,
-                  A.Export, A.Param, A.Params, A.Trusts) ==
+                  A.Export, A.Param, A.Trusts) ==
          std::tie(B.File, B.Line, B.Column, B.Expansion, B.By, B.Conditional,
-                  B.Export, B.Param, B.Params, B.Trusts);
+                  B.Export, B.Param, B.Trusts);
 }
 
 /// Writes the run of obligations of \p Categories that are \p First but for
@@ -391,8 +378,6 @@ static Object serializeRun(const Obligation &First,
     Obj[keys::Export] = toString(First.Export);
   if (First.Param)
     Obj[keys::Param] = serializeParam(*First.Param);
-  if (!First.Params.empty())
-    Obj[keys::Params] = serializeParams(First.Params);
   serializeConditional(Obj, First.Conditional);
   serializeExpansion(Obj, First.Expansion);
   if (First.Trusts)
@@ -583,12 +568,10 @@ static Object serialize(const EntitySummary &S,
     Files.push_back(ToJSON(F));
   // The exported obligations, counted.
   std::map<unsigned, ExportCounts> For = Summary.ExportedFor;
-  std::map<std::vector<unsigned>, ExportCounts> Several =
-      Summary.ExportedForSeveral;
   for (const Obligation &O : Summary.Obligations)
     if (std::optional<ExportCounts::Slot> Slot =
             getCountedSlot(O, Summary.Definition)) {
-      ExportCounts &Row = O.Param ? For[*O.Param] : Several[O.Params];
+      ExportCounts &Row = For[*O.Param];
       Row[*Slot] = llvm::SaturatingAdd(Row[*Slot], uint64_t(1));
     }
   Object Result{{keys::Files, std::move(Files)},
@@ -602,11 +585,6 @@ static Object serialize(const EntitySummary &S,
   Array Counts;
   for (const auto &[Param, Row] : For) {
     Object Obj{{keys::Param, serializeParam(Param)}};
-    serializeCounts(Obj, Row);
-    Counts.push_back(std::move(Obj));
-  }
-  for (const auto &[Params, Row] : Several) {
-    Object Obj{{keys::Params, serializeParams(Params)}};
     serializeCounts(Obj, Row);
     Counts.push_back(std::move(Obj));
   }
@@ -912,27 +890,6 @@ static llvm::Error readOptionalParam(const Object &Obj, llvm::StringRef Key,
   return llvm::Error::success();
 }
 
-/// Reads the array of increasing parameters at \p Key of \p Obj, if there is
-/// one, into \p Out ("this" being the last).
-static llvm::Error readParams(const Object &Obj, llvm::StringRef Key,
-                              std::vector<unsigned> &Out) {
-  const llvm::json::Value *V = Obj.get(Key);
-  if (!V)
-    return llvm::Error::success();
-  const Array *List = V->getAsArray();
-  if (!List || List->empty())
-    return makeSawButExpectedError(*V, "a non-empty array at key '%s'",
-                                   Key.str().c_str());
-  for (const llvm::json::Value &P : *List) {
-    std::optional<unsigned> Param = readParam(P);
-    if (!Param || (!Out.empty() && Out.back() >= *Param))
-      return makeSawButExpectedError(
-          P, "a parameter index greater than the previous one, or \"this\"");
-    Out.push_back(*Param);
-  }
-  return llvm::Error::success();
-}
-
 /// Reads what an obligation (or body charge) of \p Category decided by \p By
 /// trusts, at key "trusts" of \p Obj, into
 /// \p Out: what trusting an annotation decides (trustsAnnotation) names what
@@ -995,7 +952,7 @@ readObligation(const Object *Obj, ObligationCategory Category, size_t NumFiles,
     if (!M || isConditional(*M))
       return makeSawButExpectedError(*By, "a mechanism");
     O.By = *M;
-  } else if (Obj->get(keys::Param) || Obj->get(keys::Params)) {
+  } else if (Obj->get(keys::Param)) {
     O.By = Mechanism::Exported;
   }
   if (llvm::Error Err = readOptionalParam(*Obj, keys::Param, O.Param))
@@ -1014,30 +971,14 @@ readObligation(const Object *Obj, ObligationCategory Category, size_t NumFiles,
           toString(Mechanism::Exported).str().c_str());
     O.Export = *K;
   }
-  // An argument export is about a parameter; an into export is about the
-  // object.
+  // An export is about a parameter; an into export is about the object.
   if (O.By == Mechanism::Exported &&
-      ((O.Export == ExportKind::Argument && !O.Param) ||
-       (O.Export == ExportKind::Into &&
-        (O.Param != ImplicitObjectParam ||
-         O.Category != ObligationCategory::Escape))))
+      (!O.Param || (O.Export == ExportKind::Into &&
+                    (O.Param != ImplicitObjectParam ||
+                     O.Category != ObligationCategory::Escape))))
     return makeSawButExpectedError(
-        *Obj, "an argument export with a parameter, or an escape into export "
-              "with the implicit object parameter");
-  // An opaque export without a parameter lists the ones it depends on.
-  bool HasParams =
-      O.By == Mechanism::Exported && O.Export == ExportKind::Opaque && !O.Param;
-  if (const llvm::json::Value *Params = Obj->get(keys::Params)) {
-    if (!HasParams)
-      return makeSawButExpectedError(
-          *Params, "a non-empty array at key 'ps', with an opaque export "
-                   "without a key 'p'");
-    if (llvm::Error Err = readParams(*Obj, keys::Params, O.Params))
-      return std::move(Err);
-  } else if (HasParams) {
-    return makeSawButExpectedError(*Obj,
-                                   "an opaque export with a key 'p' or 'ps'");
-  }
+        *Obj, "an export with a parameter, or an escape into export with "
+              "the implicit object parameter");
   // What the function can check itself is charged in its body.
   if (O.By == Mechanism::Exported && !isCallerOnly(O.Category))
     return makeSawButExpectedError(
@@ -1336,30 +1277,19 @@ deserialize(const Object &Data, EntityIdTable &,
       return makeSawButExpectedError(*CountsValue, "an array at key 'ec'");
     for (const llvm::json::Value &V : *Rows) {
       const Object *Obj = V.getAsObject();
-      if (!Obj || (Obj->get(keys::Param) != nullptr) ==
-                      (Obj->get(keys::Params) != nullptr))
-        return makeSawButExpectedError(
-            V, "a row of export counts with a key 'p' or 'ps'");
-      llvm::Expected<ExportCounts> Row =
-          readCounts(V, {keys::Param, keys::Params});
+      if (!Obj || !Obj->get(keys::Param))
+        return makeSawButExpectedError(V,
+                                       "a row of export counts with a key 'p'");
+      llvm::Expected<ExportCounts> Row = readCounts(V, {keys::Param});
       if (!Row)
         return Row.takeError();
       if (Row->empty())
         return makeSawButExpectedError(V,
                                        "a row of export counts with a count");
-      bool Inserted;
-      if (Obj->get(keys::Param)) {
-        std::optional<unsigned> Param;
-        if (llvm::Error Err = readOptionalParam(*Obj, keys::Param, Param))
-          return std::move(Err);
-        Inserted = Summary->ExportedFor.try_emplace(*Param, *Row).second;
-      } else {
-        std::vector<unsigned> Params;
-        if (llvm::Error Err = readParams(*Obj, keys::Params, Params))
-          return std::move(Err);
-        Inserted = Summary->ExportedForSeveral.try_emplace(Params, *Row).second;
-      }
-      if (!Inserted)
+      std::optional<unsigned> Param;
+      if (llvm::Error Err = readOptionalParam(*Obj, keys::Param, Param))
+        return std::move(Err);
+      if (!Summary->ExportedFor.try_emplace(*Param, *Row).second)
         return makeSawButExpectedError(
             V, "rows of export counts for different parameters");
     }

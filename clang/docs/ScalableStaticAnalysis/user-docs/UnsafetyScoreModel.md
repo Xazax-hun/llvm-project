@@ -366,9 +366,10 @@ What a call can decide about each kind:
   are trusted to see that. An Escape obligation is decided if the argument
   points to static storage or is null. Nothing decides Bounds, Cast or Union
   at a call.
-- `opaque`: nothing. The call is charged unless it forwards a parameter that
+- `opaque`: nothing. The call is charged unless it forwards the parameter
   the obligation depends on. Values loaded through a parameter, values that
-  depend on several parameters, and lambda captures are opaque. So are an
+  depend on several parameters (exported for the lowest of them), and lambda
+  captures (exported for `this`, so always charged at the call) are opaque. So are an
   escape of a value holding pointers
   (a struct, or several values stored at once),
   what an unannotated call returns, and fields of parameters (see
