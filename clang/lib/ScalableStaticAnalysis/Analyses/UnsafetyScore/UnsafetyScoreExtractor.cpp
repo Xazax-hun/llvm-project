@@ -97,109 +97,6 @@ const FieldDecl *getFieldOfThis(const Expr *E, const CXXRecordDecl &Owner) {
              : nullptr;
 }
 
-/// \returns whether \p E, as the new value of a pointer or smart pointer, is
-/// null: a null pointer constant, or an empty initialization (`{}`,
-/// `std::unique_ptr<T>()`).
-bool isNullValue(const Expr *E, ASTContext &Ctx) {
-  E = E->IgnoreImplicit();
-  // `u.reset()` passes `pointer()` by default.
-  if (const auto *Default = dyn_cast<CXXDefaultArgExpr>(E))
-    return isNullValue(Default->getExpr(), Ctx);
-  if (isa<CXXScalarValueInitExpr, ImplicitValueInitExpr>(E) ||
-      E->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull))
-    return true;
-  if (const auto *Init = dyn_cast<InitListExpr>(E))
-    return Init->getNumInits() == 0 ||
-           (Init->getNumInits() == 1 && isNullValue(Init->getInit(0), Ctx));
-  if (const auto *Construct = dyn_cast<CXXConstructExpr>(E))
-    return Construct->getNumArgs() == 0 ||
-           (Construct->getNumArgs() == 1 &&
-            !Construct->getConstructor()->isCopyOrMoveConstructor() &&
-            isNullValue(Construct->getArg(0), Ctx));
-  return false;
-}
-
-/// \returns the fields of the object a member function of the owner class
-/// \p Owner is called on that its body \p Body may make null or release
-/// what they point to (see Mechanism::OwnerInvariant), wherever it does:
-/// assigning null (`p = nullptr`, `u = {}`), deleting or freeing `p`,
-/// `u.reset()` (or `u.reset(nullptr)`), `u.release()`, swapping, moving or
-/// exchanging `u` (`std::move(u)`, `std::exchange(u, ...)`), or destroying
-/// it explicitly. Code of the lambdas and blocks it defines counts too.
-llvm::DenseSet<const FieldDecl *> findNulledFields(const Stmt *Body,
-                                                   const CXXRecordDecl &Owner,
-                                                   ASTContext &Ctx) {
-  llvm::DenseSet<const FieldDecl *> Nulled;
-  auto Note = [&](const Expr *Obj) {
-    // `delete u.get()`.
-    if (const auto *Get =
-            dyn_cast<CXXMemberCallExpr>(Obj->IgnoreParenImpCasts());
-        Get && Get->getMethodDecl() && Get->getMethodDecl()->getIdentifier() &&
-        Get->getMethodDecl()->getName() == "get")
-      Obj = Get->getImplicitObjectArgument();
-    if (const FieldDecl *F = getFieldOfThis(Obj, Owner))
-      Nulled.insert(F);
-  };
-  auto Named = [](const FunctionDecl *FD, llvm::StringRef Name) {
-    return FD && FD->getIdentifier() && FD->getName() == Name;
-  };
-  llvm::SmallVector<const Stmt *, 32> Worklist{Body};
-  while (!Worklist.empty()) {
-    const Stmt *S = Worklist.pop_back_val();
-    if (!S)
-      continue;
-    if (const auto *Block = dyn_cast<BlockExpr>(S))
-      Worklist.push_back(Block->getBody());
-    llvm::append_range(Worklist, S->children());
-    if (const auto *BO = dyn_cast<BinaryOperator>(S)) {
-      if (BO->getOpcode() == BO_Assign && isNullValue(BO->getRHS(), Ctx))
-        Note(BO->getLHS());
-      continue;
-    }
-    if (const auto *Delete = dyn_cast<CXXDeleteExpr>(S)) {
-      Note(Delete->getArgument());
-      continue;
-    }
-    // Casting to an rvalue reference, as `std::move` does, lets the
-    // object be moved from.
-    if (const auto *Cast = dyn_cast<ExplicitCastExpr>(S)) {
-      if (Cast->getTypeAsWritten()->isRValueReferenceType())
-        Note(Cast->getSubExpr());
-      continue;
-    }
-    const auto *Call = dyn_cast<CallExpr>(S);
-    if (!Call)
-      continue;
-    const FunctionDecl *Callee = Call->getDirectCallee();
-    if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(Call)) {
-      const CXXMethodDecl *MD = MCE->getMethodDecl();
-      bool Nulls = isa_and_nonnull<CXXDestructorDecl>(MD) ||
-                   Named(MD, "release") || Named(MD, "swap") ||
-                   (Named(MD, "reset") && (MCE->getNumArgs() == 0 ||
-                                           isNullValue(MCE->getArg(0), Ctx)));
-      if (Nulls)
-        Note(MCE->getImplicitObjectArgument());
-      if (Named(MD, "swap"))
-        llvm::for_each(MCE->arguments(), Note);
-      continue;
-    }
-    if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(Call)) {
-      if (Op->getOperator() == OO_Equal && Op->getNumArgs() == 2 &&
-          isNullValue(Op->getArg(1), Ctx))
-        Note(Op->getArg(0));
-      continue;
-    }
-    // `std::move(u)`, `std::forward<T>(u)`, `std::exchange(u, v)`, any
-    // `swap(u, v)` (found by argument-dependent lookup, say), and `free(p)`.
-    if (Callee && ((Callee->isInStdNamespace() &&
-                    (Named(Callee, "move") || Named(Callee, "forward") ||
-                     Named(Callee, "exchange"))) ||
-                   Named(Callee, "swap") || Named(Callee, "free")))
-      llvm::for_each(Call->arguments(), Note);
-  }
-  return Nulled;
-}
-
 /// \returns whether \p RD says it owns what its pointer fields point to:
 /// `[[gsl::Owner]]` or Swift's `SWIFT_SELF_CONTAINED`, which is
 /// `swift_attr("import_owned")`. Only \p RD itself is asked (as an
@@ -1121,18 +1018,13 @@ public:
     // defines for it (nor could a report locate it).
     Owner = nullptr;
     OwnerId.reset();
-    NulledFields.clear();
     if (const auto *MD = dyn_cast_or_null<CXXMethodDecl>(FD);
         MD && MD->isInstance() &&
         !isa<CXXConstructorDecl, CXXDestructorDecl>(MD) &&
         !isa_and_nonnull<CoroutineBodyStmt>(MD->getBody()) &&
         isOwnerClass(MD->getParent()) && !System.isSystem(MD->getParent()))
-      if ((OwnerId = AddEntity(MD->getParent()))) {
+      if ((OwnerId = AddEntity(MD->getParent())))
         Owner = MD->getParent();
-        // Wherever the function makes a field null, it is not trusted for
-        // it: what it does is seen without following its order.
-        NulledFields = findNulledFields(MD->getBody(), *Owner, Ctx);
-      }
     if (const auto *Ctor = dyn_cast_or_null<CXXConstructorDecl>(FD))
       for (const CXXCtorInitializer *Init : Ctor->inits())
         if (const auto *Construct =
@@ -4286,14 +4178,12 @@ private:
 
   /// \returns the field \p E designates if it is `this->m` (or `m`,
   /// `(*this).m`) for a field m the owner class whose member function is
-  /// collected declares itself (see Mechanism::OwnerInvariant), unless the
-  /// function may make it null (NulledFields). Code emitted elsewhere
-  /// (blocks) may run once the object is gone.
+  /// collected declares itself (see Mechanism::OwnerInvariant). Code
+  /// emitted elsewhere (blocks) may run once the object is gone.
   const FieldDecl *getOwnField(const Expr *E) const {
     if (!Owner || EmittedElsewhere)
       return nullptr;
-    const FieldDecl *Field = getFieldOfThis(E, *Owner);
-    return Field && !NulledFields.contains(Field) ? Field : nullptr;
+    return getFieldOfThis(E, *Owner);
   }
 
   /// Adds the Overflow obligation of signed addition, subtraction,
@@ -4476,9 +4366,6 @@ private:
   /// (Mechanism::OwnerInvariant), and its entity.
   const CXXRecordDecl *Owner = nullptr;
   std::optional<EntityId> OwnerId;
-  /// The fields of the owner class the current contributor may make null
-  /// (findNulledFields), which it is not trusted for.
-  llvm::DenseSet<const FieldDecl *> NulledFields;
   /// The aggregate initializations (semantic forms) charged already.
   llvm::DenseSet<const Expr *> AggregateInits;
   /// The Null obligations of the current contributor: the dereference, the

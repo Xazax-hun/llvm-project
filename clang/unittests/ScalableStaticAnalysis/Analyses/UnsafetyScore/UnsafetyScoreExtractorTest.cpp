@@ -6806,7 +6806,7 @@ void touch();
 struct S { int v; };
 )cpp";
 
-TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantNotForFieldsMadeNull) {
+TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantForFieldsMadeNull) {
   extract((NullingSmartPointers + R"cpp(
 struct [[gsl::Owner]] Box {
   std::unique_ptr<S> u;
@@ -6832,24 +6832,18 @@ struct [[gsl::Owner]] Box {
 };
 )cpp")
               .str());
-  // Wherever the function makes a field null, the class is not trusted for
-  // it there, whether it is a raw pointer (neither for Null nor Lifetime)
-  // or a smart pointer.
+  // What a member function does to a field is part of what the class is
+  // trusted for: the dereference after it is still discharged, whether the
+  // field is a raw pointer or a smart pointer.
   for (StringRef F :
        {"Box::reset", "Box::resetNull", "Box::release", "Box::assignNull",
         "Box::assignEmpty", "Box::moved", "Box::exchanged", "Box::swapped",
         "Box::swappedInto", "Box::before", "Box::inLambda", "Box::deleted",
         "Box::deletedGet", "Box::assignedNull", "Box::assignedZero",
-        "Box::freed", "Box::destroyed"}) {
-    std::vector<std::string> Obligations = obligationsOf(F);
-    EXPECT_THAT(Obligations, testing::Contains(testing::StartsWith("null")))
+        "Box::freed", "Box::destroyed", "Box::other"})
+    EXPECT_THAT(obligationsOf(F),
+                testing::Contains(testing::EndsWith("=owner-invariant")))
         << F;
-    for (const std::string &O : Obligations)
-      EXPECT_THAT(O, testing::Not(testing::HasSubstr("owner-invariant"))) << F;
-  }
-  // Other fields are still trusted.
-  EXPECT_THAT(obligationsOf("Box::other"),
-              testing::Contains(testing::EndsWith("=owner-invariant")));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NullChecksFollowNonNullAssignments) {

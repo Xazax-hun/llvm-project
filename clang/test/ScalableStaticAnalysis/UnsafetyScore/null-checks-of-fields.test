@@ -51,11 +51,12 @@
 // SUMMARY-NEXT:     "k": "null",
 // SUMMARY-NEXT:     "l": 9
 
-// An owner class is not trusted for a field its member function may make
-// null, wherever it does (here, after the check).
+// Resetting forgets the check; the owner class is trusted for what its
+// member function does to the field.
 // SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 10[,[:space:]]}}
 // SUMMARY:      "o": [
 // SUMMARY-NEXT:   {
+// SUMMARY-NEXT:     "by": "owner-invariant",
 // SUMMARY-NEXT:     "c": 59,
 // SUMMARY-NEXT:     "k": "null",
 // SUMMARY-NEXT:     "l": 10
@@ -108,10 +109,10 @@
 // SUMMARY-NEXT:     "k": "null",
 // SUMMARY-NEXT:     "l": 20
 
-// TEXT:      null 5.000 (5 unsafe)
+// TEXT:      null 4.000 (4 unsafe)
 // TEXT-NEXT:   discharged:known-non-null 8 credit 8.000
-// TEXT-NEXT:   discharged:owner-invariant 1 credit 1.000
-// TEXT-NEXT:   unsafe 5
+// TEXT-NEXT:   discharged:owner-invariant 2 credit 2.000
+// TEXT-NEXT:   unsafe 4
 
 //--- sys/memory.h
 namespace std {
