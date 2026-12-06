@@ -114,8 +114,8 @@ public:
   /// run the analysis on \p FD or -Wlifetime-safety-noescape is ignored at
   /// \p FD (where Sema decides to check) or at \p P (where it warns);
   /// "fired" if the analysis reports \p P; "not analyzed" if it does not run
-  /// (no CFG, or too large), and then \p P is trusted all the same, with
-  /// this reason to show. The analysis runs at most once per
+  /// (no CFG, or too large): nothing checked \p P then. The analysis runs at
+  /// most once per
   /// function, for this and findProven, if findProven runs it first. The
   /// warning only sees a parameter escape through a return, into a field, a
   /// global or the object (`this`).

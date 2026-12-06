@@ -250,7 +250,7 @@ private:
       if (CA.Kind == AnnotationKind::LifetimeBound)
         A.Check = "unchecked";
       else if (CA.Trusted)
-        A.Check = CA.Reason.empty() ? "checked" : "trusted (" + CA.Reason + ")";
+        A.Check = "checked";
       else
         A.Check = CA.Reason.empty() ? "untrusted" : CA.Reason;
       List(std::move(A));

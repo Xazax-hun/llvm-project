@@ -544,9 +544,9 @@ struct UnsafetyScoreReport {
     unsigned Column = 0;
     /// Whether its credit is given.
     bool Trusted = false;
-    /// "checked" for a trusted `noescape`, "trusted (not analyzed)" for one
-    /// the analysis does not run on, why an untrusted one is not trusted
-    /// ("disabled", "fired"), "unchecked" for a `lifetimebound` or
+    /// "checked" for a trusted `noescape`, why an untrusted one is not
+    /// trusted ("disabled", "fired", "not analyzed" where the analysis does
+    /// not run), "unchecked" for a `lifetimebound` or
     /// an owner class, or, for an annotation of code outside the link unit,
     /// "outside-link-unit" (a function the link unit does not define) or
     /// "callee-unknown" (the type of a pointer to a function or block).

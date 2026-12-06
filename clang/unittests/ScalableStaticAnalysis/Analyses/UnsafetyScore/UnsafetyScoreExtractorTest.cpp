@@ -5507,7 +5507,7 @@ int use() { return *declared() + *attributed() + *nullable() + *fp(); }
       UnorderedElementsAre("null@6:50", "null@6:65=unchecked-annotation"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, NoEscapeOfLargeFunctionsIsTrusted) {
+TEST_F(UnsafetyScoreExtractorTest, NoEscapeOfLargeFunctionsIsNotTrusted) {
   extract(R"cpp(
 int *g;
 int *ext(int *);
@@ -5520,8 +5520,8 @@ void big(__attribute__((noescape)) int *p, int n) {
           {"-std=c++20", "-Wlifetime-safety-noescape", "-Xclang",
            "-lifetime-safety-max-cfg-blocks=2"});
   // The analysis skips a function whose CFG is larger than its budget: the
-  // warning is silent.
-  EXPECT_THAT(annotationsOf("big"), ElementsAre("noescape:0=trusted"));
+  // warning is silent, but nothing checked the annotation.
+  EXPECT_THAT(annotationsOf("big"), ElementsAre("noescape:0=not analyzed"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ArgumentsOutlivingAnyStorage) {

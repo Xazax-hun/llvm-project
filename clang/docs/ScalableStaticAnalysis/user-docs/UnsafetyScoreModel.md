@@ -585,8 +585,8 @@ Baselines compare roots by kind and path.
   with why (`fired`: the warning reported it; `disabled`: the warning was
   off), and their escapes stay exported. When the analysis does not run on
   the function (no CFG, or a CFG larger than
-  `-lifetime-safety-max-cfg-blocks`), the warning is silent and the
-  annotation is trusted, but listed as `trusted (not analyzed)`. Annotations
+  `-lifetime-safety-max-cfg-blocks`), nothing checked the annotation: it is
+  listed as untrusted, `not analyzed`. Annotations
   are listed where their function is defined, with the parameter's index
   (from 0) and name.
 - **Outside the link unit.** An annotation of code that the link unit does not

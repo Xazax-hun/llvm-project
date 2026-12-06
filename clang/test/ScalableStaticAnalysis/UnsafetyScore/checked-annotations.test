@@ -59,8 +59,9 @@
 // RUN: %{report} %t/unchecked.wpa.json -o %t/unchecked.txt
 // RUN: FileCheck %s --check-prefix=UNCHECKED --input-file=%t/unchecked.txt
 
-// Where the analysis does not run (a CFG too large), the warning is silent:
-// the annotations are trusted, but listed as not analyzed.
+// Where the analysis does not run (a CFG too large), the warning is silent,
+// but nothing checked the annotations: they are not trusted ("not
+// analyzed").
 // RUN: %{extract} -Wlifetime-safety-noescape -lifetime-safety-max-cfg-blocks=2 \
 // RUN:   %t/one.cpp --ssaf-compilation-unit-id=one \
 // RUN:   --ssaf-tu-summary-file=%t/one-not-analyzed.json
@@ -124,13 +125,12 @@
 // UNCHECKED-NEXT:   noescape ignored param 0 (p) at {{.*}}one.cpp:8:6: disabled
 // UNCHECKED-NEXT:   noescape sysLike param 0 (p) at {{.*}}sys_like.h:2:13: disabled
 
-// NOT-ANALYZED:      Trusted annotations
-// NOT-ANALYZED-NEXT:   noescape keepInline param 0 (p) at {{.*}}noescape.h:3:13: trusted (not analyzed)
-// NOT-ANALYZED-NEXT:   noescape passes param 0 (p) at {{.*}}one.cpp:3:6: trusted (not analyzed)
-// NOT-ANALYZED-NEXT:   noescape stores param 0 (p) at {{.*}}one.cpp:4:6: trusted (not analyzed)
-// NOT-ANALYZED-NEXT:   noescape out param 0 (p) at {{.*}}one.cpp:5:6: trusted (not analyzed)
-// NOT-ANALYZED-EMPTY:
-// NOT-ANALYZED-NEXT: Untrusted annotations (credit withdrawn)
+// NOT-ANALYZED-NOT:  Trusted annotations
+// NOT-ANALYZED:      Untrusted annotations (credit withdrawn)
+// NOT-ANALYZED-NEXT:   noescape keepInline param 0 (p) at {{.*}}noescape.h:3:13: not analyzed
+// NOT-ANALYZED-NEXT:   noescape passes param 0 (p) at {{.*}}one.cpp:3:6: not analyzed
+// NOT-ANALYZED-NEXT:   noescape stores param 0 (p) at {{.*}}one.cpp:4:6: not analyzed
+// NOT-ANALYZED-NEXT:   noescape out param 0 (p) at {{.*}}one.cpp:5:6: not analyzed
 // NOT-ANALYZED-NEXT:   noescape ignored param 0 (p) at {{.*}}one.cpp:8:6: disabled
 // NOT-ANALYZED-NEXT:   noescape sysLike param 0 (p) at {{.*}}sys_like.h:2:13: disabled
 

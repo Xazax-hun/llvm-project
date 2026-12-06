@@ -3592,7 +3592,7 @@ private:
       A.ParamName = P->getName().str();
       if (std::optional<llvm::StringRef> Why =
               Lifetimes.whyNoEscapeUntrusted(FD, *P)) {
-        A.Trusted = *Why == "not analyzed";
+        A.Trusted = false;
         A.Reason = Why->str();
       }
       insertAnnotation(Annotations, A);
