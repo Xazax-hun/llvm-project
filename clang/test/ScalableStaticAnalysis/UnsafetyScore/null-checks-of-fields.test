@@ -40,10 +40,7 @@
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "by": "owner-invariant",
 // SUMMARY-NEXT:     "c": 53,
-// SUMMARY-NEXT:     "ks": [
-// SUMMARY-NEXT:       "null",
-// SUMMARY-NEXT:       "lifetime"
-// SUMMARY-NEXT:     ],
+// SUMMARY-NEXT:     "k": "null",
 // SUMMARY-NEXT:     "l": 8
 
 // SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 9[,[:space:]]}}

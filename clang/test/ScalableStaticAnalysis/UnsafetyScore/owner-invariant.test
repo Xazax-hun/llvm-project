@@ -49,10 +49,11 @@
 // SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 5[,[:space:]]}}
 // SUMMARY:      "by": "owner-invariant",
 // SUMMARY-NEXT: "c": {{[0-9]+}},
-// SUMMARY-NEXT: "ks": [
-// SUMMARY-NEXT:   "null",
-// SUMMARY-NEXT:   "lifetime"
-// SUMMARY-NEXT: ],
+// SUMMARY-NEXT: "k": "null",
+// SUMMARY:      "trusts": {
+// SUMMARY:      "by": "owner-invariant",
+// SUMMARY-NEXT: "c": {{[0-9]+}},
+// SUMMARY-NEXT: "k": "lifetime",
 // SUMMARY:      "trusts": {
 // SUMMARY:      "owner_invariant": {
 // SUMMARY-NEXT:   "c": 45,

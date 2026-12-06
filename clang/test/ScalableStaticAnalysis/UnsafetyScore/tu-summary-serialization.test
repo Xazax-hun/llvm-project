@@ -37,55 +37,93 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-lifetimebound.json --pretty -o %t/tu-summary-lifetimebound.json
 // RUN: diff %S/Inputs/tu-summary-lifetimebound.json %t/tu-summary-lifetimebound.json
 
-// Obligations are written as runs, whatever their order: those of each
-// category at one location with consecutive ordinals and the same verdict
-// (the escapes of a coroutine's parameters, say), joined across categories
-// with the same ordinals. Duplicates stay apart; exported obligations are
-// counted. Writing what is read gives the same.
-// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-runs.json --pretty -o %t/tu-summary-runs.json
-// RUN: FileCheck %s --check-prefix=RUNS --input-file=%t/tu-summary-runs.json
-// RUN: clang-ssaf-format --type tu %t/tu-summary-runs.json --pretty -o %t/tu-summary-runs.2.json
-// RUN: diff %t/tu-summary-runs.json %t/tu-summary-runs.2.json
-// RUNS:      "ec": [
-// RUNS-NEXT:   {
-// RUNS-NEXT:     "escape": 1,
-// RUNS-NEXT:     "lifetime": 1,
-// RUNS-NEXT:     "lifetime-opaque": 1,
-// RUNS-NEXT:     "p": 0
-// RUNS-NEXT:   }
-// RUNS-NEXT: ],
-// RUNS:      "o": [
-// RUNS-NEXT:   {
-// RUNS-NEXT:     "c": 7,
-// RUNS-NEXT:     "cnt": 3,
-// RUNS-NEXT:     "ks": [
-// RUNS-NEXT:       "lifetime",
-// RUNS-NEXT:       "bounds",
-// RUNS-NEXT:       "escape"
-// RUNS-NEXT:     ],
-// RUNS-NEXT:     "l": 5
-// RUNS-NEXT:   },
-// RUNS-NEXT:   {
-// RUNS-NEXT:     "c": 1,
-// RUNS-NEXT:     "k": "escape",
-// RUNS-NEXT:     "l": 7
-// RUNS-NEXT:   },
-// RUNS-NEXT:   {
-// RUNS-NEXT:     "c": 1,
-// RUNS-NEXT:     "k": "escape",
-// RUNS-NEXT:     "l": 7
-// RUNS-NEXT:   },
-// RUNS-NEXT:   {
-// RUNS-NEXT:     "c": 7,
-// RUNS-NEXT:     "fi": 1,
-// RUNS-NEXT:     "k": "null",
-// RUNS-NEXT:     "l": 5
-// RUNS-NEXT:   }
-// RUNS-NEXT: ]
-// RUNS:      "translation_unit": {
-// RUNS-NEXT:   "system_roots": []
-// RUNS-NEXT: }
-// Negative tests:
+// Obligations are written one per entry, sorted by key whatever their
+// order. Duplicates stay apart; exported obligations are counted. Writing
+// what is read gives the same.
+// RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-order.json --pretty -o %t/tu-summary-order.json
+// RUN: FileCheck %s --check-prefix=ORDER --input-file=%t/tu-summary-order.json
+// RUN: clang-ssaf-format --type tu %t/tu-summary-order.json --pretty -o %t/tu-summary-order.2.json
+// RUN: diff %t/tu-summary-order.json %t/tu-summary-order.2.json
+// ORDER:      "ec": [
+// ORDER-NEXT:   {
+// ORDER-NEXT:     "escape": 1,
+// ORDER-NEXT:     "lifetime": 1,
+// ORDER-NEXT:     "lifetime-opaque": 1,
+// ORDER-NEXT:     "p": 0
+// ORDER-NEXT:   }
+// ORDER-NEXT: ],
+// ORDER:      "o": [
+// ORDER-NEXT:   {
+// ORDER-NEXT:     "c": 7,
+// ORDER-NEXT:     "k": "lifetime",
+// ORDER-NEXT:     "l": 5
+// ORDER-NEXT:   },
+// ORDER-NEXT:   {
+// ORDER-NEXT:     "c": 7,
+// ORDER-NEXT:     "k": "bounds",
+// ORDER-NEXT:     "l": 5
+// ORDER-NEXT:   },
+// ORDER-NEXT:   {
+// ORDER-NEXT:     "c": 7,
+// ORDER-NEXT:     "k": "escape",
+// ORDER-NEXT:     "l": 5
+// ORDER-NEXT:   },
+// ORDER-NEXT:   {
+// ORDER-NEXT:     "c": 7,
+// ORDER-NEXT:     "k": "lifetime",
+// ORDER-NEXT:     "l": 5,
+// ORDER-NEXT:     "n": 1
+// ORDER-NEXT:   },
+// ORDER-NEXT:   {
+// ORDER-NEXT:     "c": 7,
+// ORDER-NEXT:     "k": "bounds",
+// ORDER-NEXT:     "l": 5,
+// ORDER-NEXT:     "n": 1
+// ORDER-NEXT:   },
+// ORDER-NEXT:   {
+// ORDER-NEXT:     "c": 7,
+// ORDER-NEXT:     "k": "escape",
+// ORDER-NEXT:     "l": 5,
+// ORDER-NEXT:     "n": 1
+// ORDER-NEXT:   },
+// ORDER-NEXT:   {
+// ORDER-NEXT:     "c": 7,
+// ORDER-NEXT:     "k": "lifetime",
+// ORDER-NEXT:     "l": 5,
+// ORDER-NEXT:     "n": 2
+// ORDER-NEXT:   },
+// ORDER-NEXT:   {
+// ORDER-NEXT:     "c": 7,
+// ORDER-NEXT:     "k": "bounds",
+// ORDER-NEXT:     "l": 5,
+// ORDER-NEXT:     "n": 2
+// ORDER-NEXT:   },
+// ORDER-NEXT:   {
+// ORDER-NEXT:     "c": 7,
+// ORDER-NEXT:     "k": "escape",
+// ORDER-NEXT:     "l": 5,
+// ORDER-NEXT:     "n": 2
+// ORDER-NEXT:   },
+// ORDER-NEXT:   {
+// ORDER-NEXT:     "c": 1,
+// ORDER-NEXT:     "k": "escape",
+// ORDER-NEXT:     "l": 7
+// ORDER-NEXT:   },
+// ORDER-NEXT:   {
+// ORDER-NEXT:     "c": 1,
+// ORDER-NEXT:     "k": "escape",
+// ORDER-NEXT:     "l": 7
+// ORDER-NEXT:   },
+// ORDER-NEXT:   {
+// ORDER-NEXT:     "c": 7,
+// ORDER-NEXT:     "fi": 1,
+// ORDER-NEXT:     "k": "null",
+// ORDER-NEXT:     "l": 5
+// ORDER-NEXT:   }
+// ORDER-NEXT: ]
+// ORDER:      "translation_unit": {
+// ORDER-NEXT:   "system_roots": []
+// ORDER-NEXT: }
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-annotations-unsorted.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ANNOTATIONS-UNSORTED
@@ -137,8 +175,7 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-category.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NO-CATEGORY
-// Several categories are listed in order.
-// CHECK-NO-CATEGORY: but expected an array of at least two obligation categories, in increasing order, at key 'ks'
+// CHECK-NO-CATEGORY: but expected an object with a key 'k'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-category.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-BAD-CATEGORY
@@ -212,30 +249,6 @@
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-call-bad-file.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-CALL-BAD-FILE
 // CHECK-CALL-BAD-FILE: saw 3 but expected a file index less than 1
-
-// Runs: a count is positive, and the ordinals stay below 2^30 (which bounds
-// what a count makes the reader allocate); one category is "category",
-// several are "categories", and a run has one or the other.
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-zero-count.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-RUN-ZERO-COUNT
-// CHECK-RUN-ZERO-COUNT: saw 0 but expected a positive count at key 'cnt'
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-ordinal-overflow.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-RUN-RANGE
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-reaches-limit.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-RUN-RANGE
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-huge-count.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-RUN-RANGE
-// CHECK-RUN-RANGE: but expected an ordinal and a count of obligations whose ordinals are less than 1073741824
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-both-categories.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-RUN-BOTH-CATEGORIES
-// CHECK-RUN-BOTH-CATEGORIES: but expected an object with a key 'k' or 'ks'
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-one-category.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-RUN-ONE-CATEGORY
-// CHECK-RUN-ONE-CATEGORY: but expected an array of at least two obligation categories, in increasing order, at key 'ks'
-
-// A run names its categories.
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-run-no-category.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-RUN-BOTH-CATEGORIES
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-bad-into.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARG-BAD-INTO

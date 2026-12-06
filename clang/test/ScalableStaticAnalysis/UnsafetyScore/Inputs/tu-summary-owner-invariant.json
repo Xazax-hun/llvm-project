@@ -33,10 +33,16 @@
               {
                 "by": "owner-invariant",
                 "c": 22,
-                "ks": [
-                  "null",
-                  "lifetime"
-                ],
+                "k": "null",
+                "l": 3,
+                "trusts": {
+                  "@": 0
+                }
+              },
+              {
+                "by": "owner-invariant",
+                "c": 22,
+                "k": "lifetime",
                 "l": 3,
                 "trusts": {
                   "@": 0

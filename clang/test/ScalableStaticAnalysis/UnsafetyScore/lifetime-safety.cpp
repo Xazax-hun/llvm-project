@@ -80,15 +80,15 @@ int staticLoan() { static int s = 0; int *p = &s; return *p; }
 
 // `p` in `live` only ever holds the address of `x` or `s`.
 // WARNED-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 10,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 34{{$}}
-// PLAIN-DAG:  {{[{][[:space:]]+}}"c": 10,{{[[:space:]]+}}{{("k": "lifetime"|"ks": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"l": 34{{$}}
+// PLAIN-DAG:  {{[{][[:space:]]+}}"c": 10,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 34{{$}}
 // WARNED-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 56,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 74{{$}}
-// PLAIN-DAG:  {{[{][[:space:]]+}}"c": 56,{{[[:space:]]+}}{{("k": "lifetime"|"ks": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"l": 74{{$}}
+// PLAIN-DAG:  {{[{][[:space:]]+}}"c": 56,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 74{{$}}
 // WARNED-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 58,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 76{{$}}
-// PLAIN-DAG:  {{[{][[:space:]]+}}"c": 58,{{[[:space:]]+}}{{("k": "lifetime"|"ks": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"l": 76{{$}}
+// PLAIN-DAG:  {{[{][[:space:]]+}}"c": 58,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 76{{$}}
 
-// CHECK-DAG:  {{[{][[:space:]]+}}"c": 10,{{[[:space:]]+}}{{("k": "lifetime"|"ks": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"l": 48{{$}}
-// CHECK-DAG:  {{[{][[:space:]]+}}"c": 15,{{[[:space:]]+}}{{("k": "lifetime"|"ks": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"l": 48{{$}}
-// CHECK-DAG:  {{[{][[:space:]]+}}"c": 10,{{[[:space:]]+}}{{("k": "lifetime"|"ks": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"l": 55{{$}}
-// CHECK-DAG:  {{[{][[:space:]]+}}"c": 15,{{[[:space:]]+}}{{("k": "lifetime"|"ks": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"l": 55{{$}}
-// CHECK-DAG:  {{[{][[:space:]]+}}"c": 21,{{[[:space:]]+}}{{("k": "lifetime"|"ks": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"l": 55{{$}}
-// CHECK-DAG:  {{[{][[:space:]]+}}"c": 10,{{[[:space:]]+}}{{("k": "lifetime"|"ks": \[([[:space:]]*"[a-z-]+",)*[[:space:]]*"lifetime"(,[[:space:]]*"[a-z-]+")*[[:space:]]*\]),}}{{[[:space:]]+}}"l": 71{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+}}"c": 10,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 48{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+}}"c": 15,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 48{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+}}"c": 10,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 55{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+}}"c": 15,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 55{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+}}"c": 21,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 55{{$}}
+// CHECK-DAG:  {{[{][[:space:]]+}}"c": 10,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 71{{$}}
