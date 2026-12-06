@@ -147,17 +147,17 @@ int main(int argc, const char **argv) {
   // Summaries do not name their entities: the names are decoded from their
   // USRs.
   UnsafetyScoreResult Named = *Result;
-  std::map<EntityId, std::string> USRs;
+  std::map<EntityId, const EntityName *> Names;
   for (const ChargedEntity &E : Named.Entities)
     if (E.Name.empty())
-      USRs.try_emplace(E.Id);
+      Names.try_emplace(E.Id, nullptr);
   Suite->getIdTable().forEach([&](const EntityName &Name, EntityId Id) {
-    if (auto It = USRs.find(Id); It != USRs.end())
-      It->second = Name.getUSR().str();
+    if (auto It = Names.find(Id); It != Names.end())
+      It->second = &Name;
   });
-  nameEntitiesFromUSRs(Named, [&](EntityId Id) -> StringRef {
-    auto It = USRs.find(Id);
-    return It != USRs.end() ? StringRef(It->second) : StringRef();
+  nameEntitiesFromUSRs(Named, [&](EntityId Id) -> const EntityName * {
+    auto It = Names.find(Id);
+    return It != Names.end() ? It->second : nullptr;
   });
 
   UnsafetyScoreHeatMap HeatMap;

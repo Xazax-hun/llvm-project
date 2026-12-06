@@ -706,9 +706,9 @@ struct FunctionDefinition {
 /// locate what they credit it.
 struct TrustedDeclaration {
   EntityId Decl;
-  /// Its readable name, as reports name entities (getReadableNameFromUSR in
-  /// UnsafetyScoreReport.h; a declaration whose entity is not a USR alone,
-  /// such as a parameter, has no USR of its own).
+  /// Its readable name if its entity is no declaration's ("(indirect
+  /// callee)", getUnknownCalleeUSR); otherwise empty, and reports name it
+  /// from its entity (nameEntitiesFromUSRs in UnsafetyScoreReport.h).
   std::string Name;
   /// As UnsafetyScoreEntitySummary::Internal.
   bool Internal = false;

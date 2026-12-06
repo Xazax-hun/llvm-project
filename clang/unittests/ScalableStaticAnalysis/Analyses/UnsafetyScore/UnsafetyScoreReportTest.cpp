@@ -91,20 +91,6 @@ protected:
   std::map<std::string, std::string> Files;
 };
 
-TEST_F(UnsafetyScoreConfigTest, AcceptsTheDeprecatedPerLevelWeight) {
-  // Indirect calls no longer weigh the levels of their arguments, which are
-  // charged as obligations; a configuration that still does parses, with a
-  // warning.
-  llvm::Expected<UnsafetyScoreConfig> C =
-      parse("version: 1\nweights: { indirect_call: { base: 10, per_level: 500 "
-            "} }\n");
-  ASSERT_THAT_EXPECTED(C, llvm::Succeeded());
-  EXPECT_EQ(C->Weight.IndirectBase, 10u);
-  ASSERT_EQ(C->Warnings.size(), 1u);
-  EXPECT_NE(C->Warnings[0].find("per_level' is deprecated and ignored"),
-            std::string::npos);
-}
-
 TEST_F(UnsafetyScoreConfigTest, ParsesEverySection) {
   Files["/project/Source/WebCore/Expectations"] =
       "# Files with known violations\n"
@@ -242,6 +228,10 @@ TEST_F(UnsafetyScoreConfigTest, RejectsInvalidConfigurations) {
   EXPECT_THAT(error("version: 2\n"), HasSubstr("unsupported version 2"));
   EXPECT_THAT(error("weights: {}\n"), HasSubstr("missing required key"));
   EXPECT_THAT(error("version: 1\nfoo: 1\n"), HasSubstr("unknown key 'foo'"));
+  // The weight of the levels of an indirect call's arguments is gone.
+  EXPECT_THAT(
+      error("version: 1\nweights: { indirect_call: { per_level: 500 } }\n"),
+      HasSubstr("unknown key 'per_level'"));
   EXPECT_THAT(error("version: 1\nexclude: []\nexclude: []\n"),
               HasSubstr("duplicated mapping key 'exclude'"));
   EXPECT_THAT(error("version: 1\nweights: { categories: { nul: 1 } }\n"),
@@ -843,23 +833,24 @@ TEST_F(UnsafetyScoreReportFixture, ComparesWithABaselineOfAnOlderAnalysis) {
   llvm::StringRef Config = "version: 1\n";
   UnsafetyScoreReport BaseReport = report(Config);
   llvm::json::Value Baseline = toJSON(BaseReport);
-  // A report of the first version of the analysis, which did not record its
-  // version.
   llvm::json::Object &Root = *Baseline.getAsObject();
-  Root.erase("analysis_version");
+  Root["analysis_version"] = 17;
 
   body("/p/a.cpp", Null, {Use});
   UnsafetyScoreReport Rep = report(Config);
   ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Succeeded());
-  EXPECT_EQ(Rep.Compared->BaselineAnalysisVersion, 1u);
-  EXPECT_TRUE(warns(Rep, "the baseline is a report of version 1 of the "
+  EXPECT_EQ(Rep.Compared->BaselineAnalysisVersion, 17u);
+  EXPECT_TRUE(warns(Rep, "the baseline is a report of version 17 of the "
                          "analysis"));
   std::string Text;
   llvm::raw_string_ostream OS(Text);
   printText(OS, Rep);
-  EXPECT_NE(Text.find("the analysis changed (version 1 -> " +
+  EXPECT_NE(Text.find("the analysis changed (version 17 -> " +
                       std::to_string(UnsafetyScoreAnalysisVersion) + ")"),
             std::string::npos);
+  // A baseline must say which version of the analysis made it.
+  Root.erase("analysis_version");
+  EXPECT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Failed());
 }
 
 TEST_F(UnsafetyScoreReportFixture, ShowsTheSystemRoots) {
@@ -1500,9 +1491,15 @@ TEST(UnsafetyScoreNamesTest, NamesEntitiesWithoutNames) {
   EntityId T = Ids.getId(EntityName("c:@N@ns@F@g#", "", {}));
   R.Entities = {ChargedEntity{F, "", std::nullopt, false},
                 ChargedEntity{T, "trusted", std::nullopt, false}};
-  nameEntitiesFromUSRs(R, [&](EntityId Id) -> llvm::StringRef {
-    return Id == F ? "c:@N@ns@F@f#" : "c:@N@ns@F@g#";
+  EntityName FName("c:@N@ns@F@f#", "", {}), GName("c:@N@ns@F@g#", "", {});
+  EntityName PName("c:@N@ns@F@f#", "2", {});
+  EntityId P = Ids.getId(PName);
+  R.Entities.push_back(ChargedEntity{P, "", std::nullopt, false});
+  nameEntitiesFromUSRs(R, [&](EntityId Id) -> const EntityName * {
+    return Id == F ? &FName : Id == P ? &PName : &GName;
   });
   EXPECT_EQ(R.Entities[0].Name, "ns::f");
   EXPECT_EQ(R.Entities[1].Name, "trusted");
+  // A parameter is named after its function, by its index from 0.
+  EXPECT_EQ(R.Entities[2].Name, "ns::f::(parameter 1)");
 }

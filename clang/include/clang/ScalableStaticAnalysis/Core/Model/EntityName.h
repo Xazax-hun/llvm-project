@@ -54,6 +54,10 @@ public:
   /// name.
   llvm::StringRef getUSR() const { return USR; }
 
+  /// The suffix that distinguishes it from the entity of its USR (for a
+  /// parameter, its index from 1), for the same tools.
+  llvm::StringRef getSuffix() const { return Suffix; }
+
   /// Creates a new EntityName with additional build namespace qualification.
   ///
   /// \param Namespace The namespace steps to append to this entity's namespace.

@@ -70,11 +70,6 @@ const Expr *getAccessedView(const CallExpr *Call);
 /// the lifetime safety analysis gives it the borrows of what it views.
 bool isViewType(QualType T);
 
-/// \returns whether a view of type \p T (a class annotated `[[gsl::Pointer]]`)
-/// only views elements it cannot change: a `std::basic_string_view`, or a
-/// `std::span` of const elements. Like a pointer to const, it cannot end
-/// what it views.
-bool viewsConstElements(QualType T);
 
 /// \returns the name of the standard library class \p RD, or an empty string
 /// if it is not one.

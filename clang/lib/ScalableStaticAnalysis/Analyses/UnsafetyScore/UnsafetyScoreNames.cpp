@@ -562,15 +562,21 @@ private:
 
 } // namespace
 
-std::string ssaf::getReadableNameFromUSR(llvm::StringRef USR) {
+std::string ssaf::getReadableNameFromUSR(llvm::StringRef USR,
+                                         llvm::StringRef Suffix) {
   USR.consume_front("c:");
-  return USRDecoder(USR).decode();
+  std::string Name = USRDecoder(USR).decode();
+  unsigned Index;
+  if (!Suffix.getAsInteger(10, Index) && Index > 0)
+    Name += "::(parameter " + std::to_string(Index - 1) + ")";
+  return Name;
 }
 
 void ssaf::nameEntitiesFromUSRs(
     UnsafetyScoreResult &Result,
-    llvm::function_ref<llvm::StringRef(EntityId)> USROf) {
+    llvm::function_ref<const EntityName *(EntityId)> NameOf) {
   for (ChargedEntity &E : Result.Entities)
     if (E.Name.empty())
-      E.Name = getReadableNameFromUSR(USROf(E.Id));
+      if (const EntityName *Name = NameOf(E.Id))
+        E.Name = getReadableNameFromUSR(Name->getUSR(), Name->getSuffix());
 }

@@ -151,7 +151,7 @@ struct UnsafetyScoreExtractorTest : TestFixture {
   std::string readableNameOf(EntityId Id) {
     for (const auto &[Name, EntityIdOfName] : getEntities(getIdTable(Summary)))
       if (EntityIdOfName == Id)
-        return getReadableNameFromUSR(Name.getUSR());
+        return getReadableNameFromUSR(Name.getUSR(), Name.getSuffix());
     ADD_FAILURE() << "no entity name";
     return "";
   }
@@ -287,7 +287,9 @@ struct UnsafetyScoreExtractorTest : TestFixture {
       std::string Decl = "?";
       for (const TrustedDeclaration &D : S->TrustedDeclarations)
         if (Id && D.Decl == *Id)
-          Decl = llvm::formatv("{0}@{1}:{2}", D.Name, D.At.Line, D.At.Column);
+          Decl = llvm::formatv("{0}@{1}:{2}",
+                               D.Name.empty() ? readableNameOf(D.Decl) : D.Name,
+                               D.At.Line, D.At.Column);
       return Decl;
     };
     for (const Obligation &O : S->Obligations)
@@ -5249,7 +5251,9 @@ void calls(void (*fp)(__attribute__((noescape)) int *, int *), int *p) {
               ElementsAre("indirect@3:3 0:forwards=1 1:forwards=1"));
   EXPECT_THAT(unresolvedOf("calls"),
               ElementsAre("indirect:0=pointer,noescape", "indirect:1=pointer"));
-  EXPECT_THAT(trustsOf("calls"), ElementsAre("escape@3:3 calls::fp@2:19"));
+  // A parameter is named, from its entity, by its function and index.
+  EXPECT_THAT(trustsOf("calls"),
+              ElementsAre("escape@3:3 calls::(parameter 0)@2:19"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, AnnotationsOutsideTheLinkUnit) {

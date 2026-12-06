@@ -236,17 +236,6 @@ bool ssaf::isViewType(QualType T) {
          lifetimes::isGslPointerType(T);
 }
 
-bool ssaf::viewsConstElements(QualType T) {
-  const auto *Spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
-      T->getAsCXXRecordDecl());
-  StringRef Class = getStdClassName(Spec);
-  if (Class == "basic_string_view")
-    return true;
-  return Class == "span" && Spec->getTemplateArgs().size() != 0 &&
-         Spec->getTemplateArgs()[0].getKind() == TemplateArgument::Type &&
-         Spec->getTemplateArgs()[0].getAsType().isConstQualified();
-}
-
 /// \returns whether \p S calls `std::is_constant_evaluated` or the like.
 static bool mentionsConstantEvaluation(const Stmt *S) {
   if (!S)

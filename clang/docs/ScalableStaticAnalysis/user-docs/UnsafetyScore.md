@@ -167,8 +167,8 @@ the report fails: the `prefix` is probably wrong.
   Annotations of code outside the link unit, trusted unchecked, are listed
   among the trusted ones with what they discharge.
 - **Excluded**: what `exclude` removed.
-- **Warnings**: configuration patterns that match nothing, differing system
-  root sets, and deprecated configuration keys.
+- **Warnings**: configuration patterns that match nothing, and differing
+  system root sets.
 - **Change from the baseline**: the totals before and after, the changed
   configuration sections, and the change of each category, component,
   allowlist entry, and ranked file and function.
