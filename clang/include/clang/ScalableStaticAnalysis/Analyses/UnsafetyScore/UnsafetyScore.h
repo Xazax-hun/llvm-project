@@ -1035,8 +1035,8 @@ struct CheckedAnnotation {
   /// Whether the score trusts it. The copies of a definition merge with OR:
   /// they are the same code.
   bool Trusted = true;
-  /// If not trusted, why (a short word, such as "disabled" or "fired"), if
-  /// known; if trusted without a check, why ("not analyzed").
+  /// If not trusted, why (a short word, such as "disabled", "fired" or "not
+  /// analyzed"), if known.
   std::string Reason = {};
   /// The name of the parameter, if it has one, for reports.
   std::string ParamName = {};
