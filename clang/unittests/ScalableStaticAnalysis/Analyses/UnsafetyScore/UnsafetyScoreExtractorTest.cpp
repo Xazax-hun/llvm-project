@@ -5840,6 +5840,22 @@ void caller(int *q) {
   EXPECT_THAT(callsOf("cycleA"), IsEmpty());
 }
 
+TEST_F(UnsafetyScoreExtractorTest, SummariesDroppedCallsLeaveEmptyAreDropped) {
+  extract(R"cpp(
+static void nothing(int *p) {}
+static void forwardsNothing(int *p) { nothing(p); }
+void kept(int *p) { forwardsNothing(p); }
+)cpp");
+  // A summary left empty by the calls dropped is dropped, unless other
+  // translation units may call the function; and the entities only those
+  // calls refer to are not added.
+  EXPECT_EQ(summaryOf(declNamed("forwardsNothing")), nullptr);
+  EXPECT_NE(summaryOf(declNamed("kept")), nullptr);
+  auto &Entities = getEntities(getIdTable(Summary));
+  for (StringRef Name : {"nothing", "forwardsNothing"})
+    EXPECT_FALSE(Entities.count(*getEntityName(declNamed(Name)))) << Name.str();
+}
+
 TEST_F(UnsafetyScoreExtractorTest, OneEscapePerStore) {
   extract(R"cpp(
 # 1 "system.h" 3
