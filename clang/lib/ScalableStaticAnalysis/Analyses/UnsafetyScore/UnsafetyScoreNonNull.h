@@ -51,9 +51,8 @@ struct NonNullResults {
 ///    dereferenced at an earlier site (where it being null would already
 ///    have been undefined), and nothing since may have changed it. The
 ///    pointer is a local variable or parameter, a global or static
-///    variable, or a chain of fields of one or of `this` (`this->m`,
-///    `p->a->b`, `r.a`); see UnsafetyScoreNonNull.cpp for what may change
-///    each;
+///    variable, or a field of one or of `this` (`this->m`, `p->a`, `r.a`);
+///    see UnsafetyScoreNonNull.cpp for what may change each;
 ///  - the expressions among \p Values that are non-null wherever they are
 ///    evaluated: such a pointer, or a value that is never null, as `&x`,
 ///    `this`, an array or a function, or a non-placement `new`, or one
