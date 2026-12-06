@@ -46,7 +46,7 @@
 // SUMMARY:      "owner_invariant": {
 // SUMMARY-NEXT:   "c": 29,
 // SUMMARY-NEXT:   "l": 3
-// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 5[,[:space:]]}}
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 5[,[:space:]]}}
 // SUMMARY:      "by": "owner-invariant",
 // SUMMARY-NEXT: "c": {{[0-9]+}},
 // SUMMARY-NEXT: "k": "null",
@@ -58,13 +58,13 @@
 // SUMMARY:      "owner_invariant": {
 // SUMMARY-NEXT:   "c": 45,
 // SUMMARY-NEXT:   "l": 1
-// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 6,([^}]|[[:space:]])*"l": 3[,[:space:]]}}
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 6,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 3[,[:space:]]}}
 // SUMMARY:      "by": "owner-invariant",
-// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 6,([^}]|[[:space:]])*"l": 4[,[:space:]]}}
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 6,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 4[,[:space:]]}}
 // SUMMARY-NOT:  "by"
-// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 5[,[:space:]]}}
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 5[,[:space:]]}}
 // SUMMARY-NOT:  "by"
-// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 6,([^}]|[[:space:]])*"l": 7[,[:space:]]}}
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 6,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 7[,[:space:]]}}
 
 // WPA:      "by": "owner-invariant"
 // WPA:      "trusts": {

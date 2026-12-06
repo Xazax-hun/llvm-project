@@ -231,7 +231,9 @@ located obligations.
 An argument of a call (in `a`, or `t`) that only forwards a parameter of
 the caller is written as that parameter, `0` for `{"fw": 0}` and `"this"`
 for `{"fw": "this"}`, and one that is only storage of the caller's own as
-`"own"` for `{"in": "own-storage"}`.
+`"own"` for `{"in": "own-storage"}`. A function's summary that refers to
+one file only has no `fs`: the `fi` of its definition (`d`) is the entity
+of the file instead of an index.
 
 The whole-program result (`wpa.json`) uses the same short keys for
 locations, `f`, `p`, `k`, `fw`, `lt`, `es` and `in`. The format is

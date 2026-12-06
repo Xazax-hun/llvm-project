@@ -22,13 +22,11 @@
           "entity_summary": {
             "d": {
               "c": 7,
+              "fi": {
+                "@": 2
+              },
               "l": 3
             },
-            "fs": [
-              {
-                "@": 2
-              }
-            ],
             "o": [
               {
                 "by": "owner-invariant",

@@ -21,7 +21,7 @@
 // RUN: clang-ssaf-unsafety-report %t/a.wpa.json --text -o %t/a.txt
 // RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/a.txt
 
-// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 7[,[:space:]]}}
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 7[,[:space:]]}}
 // SUMMARY:      "o": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "by": "known-non-null",
@@ -35,7 +35,7 @@
 // SUMMARY-NEXT:     "k": "lifetime",
 
 // The call may change `m`.
-// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 8[,[:space:]]}}
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 8[,[:space:]]}}
 // SUMMARY:      "o": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "by": "owner-invariant",
@@ -43,7 +43,7 @@
 // SUMMARY-NEXT:     "k": "null",
 // SUMMARY-NEXT:     "l": 8
 
-// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 9[,[:space:]]}}
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 9[,[:space:]]}}
 // SUMMARY:      "o": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "by": "known-non-null",
@@ -53,7 +53,7 @@
 
 // Resetting forgets the check; the owner class is trusted for what its
 // member function does to the field.
-// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 10[,[:space:]]}}
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 10[,[:space:]]}}
 // SUMMARY:      "o": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "by": "owner-invariant",
@@ -62,14 +62,14 @@
 // SUMMARY-NEXT:     "l": 10
 
 // Resetting the smart pointer forgets the check.
-// PLAIN:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]])*"l": 23[,[:space:]]}}
+// PLAIN:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 23[,[:space:]]}}
 // PLAIN:      "o": [
 // PLAIN-NEXT:   {
 // PLAIN-NEXT:     "c": 54,
 // PLAIN-NEXT:     "k": "null",
 // PLAIN-NEXT:     "l": 23
 
-// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 5,([^}]|[[:space:]])*"l": 13[,[:space:]]}}
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 5,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 13[,[:space:]]}}
 // SUMMARY:      "o": [
 // `p->` in the condition, then `p->`, `p->next->` and `r.next->` after it.
 // SUMMARY-NEXT:   {
@@ -101,7 +101,7 @@
 // SUMMARY-NEXT:     "k": "null",
 // SUMMARY-NEXT:     "l": 17
 
-// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 5,([^}]|[[:space:]])*"l": 20[,[:space:]]}}
+// SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 5,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 20[,[:space:]]}}
 // SUMMARY:      "o": [
 // SUMMARY-NEXT:   {
 // SUMMARY-NEXT:     "by": "known-non-null",

@@ -69,6 +69,9 @@ int use(int *q) {
 // LU-NEXT: "entity_summary": {
 // LU-NEXT:   "d": {
 // LU-NEXT:     "c": 5,
+// LU-NEXT:     "fi": {
+// LU-NEXT:       "@": [[TU1:[0-9]+]]
+// LU-NEXT:     },
 // LU-NEXT:     "l": 2,
 // LU-NEXT:     "visibility": "external"
 // LU-NEXT:   },
@@ -76,11 +79,6 @@ int use(int *q) {
 // LU-NEXT:     {
 // LU-NEXT:       "lifetime": 1,
 // LU-NEXT:       "p": 0
-// LU-NEXT:     }
-// LU-NEXT:   ],
-// LU-NEXT:   "fs": [
-// LU-NEXT:     {
-// LU-NEXT:       "@": [[TU1:[0-9]+]]
 // LU-NEXT:     }
 // LU-NEXT:   ],
 // LU-NEXT:   "o": [
@@ -98,7 +96,7 @@ int use(int *q) {
 // not define `deref`: it also records what its argument passes, a pointer,
 // for the whole-program step to charge if the link unit did not define it
 // either (it does: tu1).
-// LU:      "d": {{[{]([^}]|[[:space:]])*"c": 5,([^}]|[[:space:]])*"l": 5[,[:space:]]}}
+// LU:      "d": {{[{]([^}]|[[:space:]])*"c": 5,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 5[,[:space:]]}}
 // LU:      "x": [
 // LU-NEXT:   {
 // LU-NEXT:     "a": [
