@@ -383,7 +383,7 @@ const Expr *getByteCopyCastSource(const Expr *Dest, const Expr *Source,
 /// \returns the operand whose value the call \p Call of \p FD converts (a
 /// pointer, or what a `shared_ptr` holds), if \p FD is a library function
 /// that converts as a cast isUncheckedCastKind charges would, and does so
-/// with the types of \p Call (see "Casts in the library" in UnsafetyScore.h).
+/// with the types of \p Call (UnsafetyScoreModel.md, Casts in the library).
 /// \p System is whether \p FD is system code: the standard functions are
 /// only recognized there (elsewhere, their bodies are scored).
 const Expr *getLibraryCastOperand(const CallExpr &Call, const FunctionDecl &FD,
@@ -734,7 +734,7 @@ void forEachTypeArgument(const ClassTemplateSpecializationDecl *Spec,
 
 /// Tells whether a value of a type holds pointers, so that storing it where
 /// it outlives the function is an escape, and passing it to a callee that is
-/// not known is charged (see UnsafetyScore.h): it is a
+/// not known is charged (UnsafetyScoreModel.md, Escapes): it is a
 /// pointer to an object (`void *` among them), a reference or a block
 /// pointer, or an array, class or union one of whose elements, fields or
 /// bases does; a view (a gsl::Pointer type) and a type-erased callable
@@ -1757,7 +1757,7 @@ private:
   /// address of a local does (the use of a capture in the closure's body is
   /// no dereference). Only what is returned is looked at, and the
   /// initializer of a local variable returned, not what is assigned to it.
-  /// Returning is not an escape otherwise (see UnsafetyScore.h).
+  /// Returning is not an escape otherwise (UnsafetyScoreModel.md, Escapes).
   void addReturnedClosureEscape(const Expr *Value) {
     const Expr *E = Value;
     bool Followed = false;
@@ -2279,8 +2279,9 @@ private:
 
   /// \returns what the argument \p Arg, for a parameter of type
   /// \p ParamType, passes a callee that may not be known, if it may do
-  /// anything with it that only the caller can make safe (see Calls of
-  /// unknown callees in UnsafetyScore.h): the object a reference designates,
+  /// anything with it that only the caller can make safe
+  /// (UnsafetyScoreModel.md, Virtual, indirect and unresolved calls): the
+  /// object a reference designates,
   /// or a pointer (through a conversion to `void *` or to an integer, also
   /// one an integer local is initialized with), as
   /// which a value holding pointers counts; nothing for a null pointer
@@ -3051,8 +3052,8 @@ private:
   }
 
   /// Adds the Escape obligations of the call \p Call that stores what it is
-  /// given where no code of the link unit is charged for it (see
-  /// UnsafetyScore.h):
+  /// given where no code of the link unit is charged for it
+  /// (UnsafetyScoreModel.md, Escapes):
   ///  - a byte copy (addByteCopyEscapes);
   ///  - an assignment operator that is trivial, defaulted or of a system
   ///    header, of what it assigns, if the object it assigns is not storage
@@ -3206,8 +3207,8 @@ private:
       Export(Index, traceCastOperand(Operand, Object, Origins));
     for (auto [Member, Index] : UnionObligations)
       Export(Index, traceUnionObject(Member, FD, Origins));
-    // The parameters some escape depends on (see Checked annotations in
-    // UnsafetyScore.h).
+    // The parameters some escape depends on (UnsafetyScoreModel.md,
+    // Annotations).
     EscapingParams = llvm::SmallBitVector(FD.getNumParams());
     auto NoteEscape = [&](size_t Index, const ParameterOrigin &Origin) {
       const Obligation &O = Out.Obligations[Index];
@@ -3389,8 +3390,8 @@ private:
     Out.Definition = Def;
   }
 
-  /// Records the annotations of the definition \p FD reports list (see
-  /// Checked annotations in UnsafetyScore.h): `noescape` written on the
+  /// Records the annotations of the definition \p FD reports list
+  /// (UnsafetyScoreModel.md, Annotations): `noescape` written on the
   /// definition (which the analysis checks) of a parameter some escape
   /// depends on, or that a call forwards, trusted if its warning is enabled
   /// and silent; and every `lifetimebound` of the definition (on a
@@ -3659,9 +3660,9 @@ private:
 
   /// Adds the obligation, at \p Loc, that lists the declaration \p Trusted
   /// of code the link unit does not have as trusted for saying the result
-  /// of a call is non-null (see Annotations outside the link unit in
-  /// UnsafetyScore.h). The result is trusted as any value declared
-  /// non-null; the obligation, discharged, only makes the trust visible.
+  /// of a call is non-null (UnsafetyScoreModel.md, Annotations). The result is
+  /// trusted as any value declared non-null; the obligation, discharged, only
+  /// makes the trust visible.
   void addTrustedNonNullResult(SourceLocation Loc,
                                std::optional<EntityId> Trusted) {
     if (Trusted &&
