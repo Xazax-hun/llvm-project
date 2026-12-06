@@ -317,7 +317,7 @@ void sortAndMerge(std::vector<ChargedObligation> &Charges, EntitySets &Owners,
 }
 
 /// \returns the parameters of the definition \p D declared `noescape`
-/// whose annotation is trusted (see Checked annotations in UnsafetyScore.h).
+/// whose annotation is trusted (UnsafetyScoreModel.md, Annotations).
 llvm::SmallVector<unsigned, 2>
 getTrustedNoEscape(const std::optional<FunctionDefinition> &D) {
   llvm::SmallVector<unsigned, 2> Params;

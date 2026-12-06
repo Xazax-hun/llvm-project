@@ -229,7 +229,7 @@ constexpr unsigned NumObligationCategories =
 /// another type, and byte sets to a nonzero value, into an object that may
 /// have a trap representation (now also a dynamic class; an enumeration only
 /// in C++ and without a fixed type); see Casts in the library in
-/// UnsafetyScore.h.
+/// UnsafetyScoreModel.md.
 /// Version 9: the score is the same as in version 8; only the summaries
 /// changed: obligations are written as runs (the levels of indirection of an
 /// argument of an unresolved or indirect call as one entry), the ordinals of
@@ -519,8 +519,7 @@ struct UnsafetyScoreReport {
   };
   /// An annotation of a definition of the link unit, an
   /// owner class, trusted unchecked, or an annotation of code outside the
-  /// link unit, trusted unchecked (see Checked annotations and Annotations
-  /// outside the link unit in UnsafetyScore.h).
+  /// link unit, trusted unchecked (UnsafetyScoreModel.md, Annotations).
   struct Annotation {
     /// "noescape", "nonnull" (`_Nonnull` or `returns_nonnull` on the result
     /// of a function outside the link unit, or of the type of a pointer to a

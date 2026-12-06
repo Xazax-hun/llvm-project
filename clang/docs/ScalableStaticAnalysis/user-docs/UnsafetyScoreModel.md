@@ -337,7 +337,9 @@ moving code into a helper does not hide it.
   obligation depends on a parameter (or a lambda capture) and nothing in the
   function decides it, it is *exported*. It is not charged in the body; each
   call of the function is charged instead, unless the call decides it for its
-  argument. When the analysis is unsure, it exports rather than charging once.
+  argument. When the analysis is unsure, it exports rather than charging once:
+  charging every call costs at least as much as the body, which is charged
+  instead (a fallback) when no call is known.
 
 A function exports an obligation only for a parameter that can carry it: a
 pointer of any kind (to an object, a function or a member, or a block), a
@@ -490,7 +492,24 @@ exception, a coroutine frame, or a system function that keeps it. Each store
 is one Escape obligation, however many pointers it stores (a struct holding
 two, a braced list, a pointer to pointers). It is decided if all it stores
 points only to static storage or is null. Escapes that depend on a parameter
-are exported. A temporary built by a user-provided constructor is the
+are exported. A null pointer constant and a value-initialization store
+nothing; a braced list stores its elements; what a constant initializer
+stores points only to static storage; what `new` allocates escapes with its
+pointer only (what it holds escapes where it is initialized). An integer a
+pointer is converted to (`(uintptr_t)p`) is stored as the pointer, while a
+store computed from what is stored already (`g += n`, `g = g + n`) is not an
+escape.
+
+A store into the object a member function is called on (a field of `this`,
+or what it holds by value, as a member initializer or a setter stores) is an
+escape only if that object outlives the caller, which only the caller knows:
+it is an `into` export, whatever is stored, decided at each call whose object
+(or the object a constructor constructs) is a local or a temporary of the
+caller (`own-storage`). So `RefPtr<T> q = p;` into a local costs nothing, while
+initializing a global, or what `new` allocates, is charged what the
+constructor stores. A free function storing through a reference to a local
+(`set(local, p)`) is charged as an escape: only member functions have `into`
+exports. A temporary built by a user-provided constructor is the
 caller's own (what the constructor stores into it is decided at the
 construction); storing it, if its class holds pointers, stores what the
 constructor was given, as for a braced list: `G = Holder(&local)`, `*out = Holder(&local)` and
@@ -511,15 +530,31 @@ The system function models are deliberately coarse:
 - `memcpy` and `memmove` into a destination that is not the function's own;
 - smart pointer adoption and aliasing `std::shared_ptr`;
 - `std::thread`, `std::async`, `dispatch_async` blocks, `pthread_create`, and
-  `dispatch_async_f`-like contexts.
+  `dispatch_async_f`-like contexts; a block given to a parameter not declared
+  `noescape`.
 
-The algorithms (`std::copy` into a global array), `std::swap` and other C
-functions that keep pointers are not modeled.
+An argument of class type passed by value to such a member function (an
+iterator, an allocator) stores nothing but an initializer list. Each modeled
+store is an escape where its target is not storage of the caller's own (an
+`into` export where it is the object of a member function). A view and an
+object holding references (`std::tuple<int *&>`, which stores through them
+when assigned) are never storage of the caller's own, though rebinding a local
+view stores nothing. The algorithms (`std::copy` into a global array),
+`std::swap`, `std::exchange` and other C functions that keep pointers are not
+modeled; a C++ callable given to a system function is assumed to be called
+during the call.
+
+Escapes are recognized syntactically: the escape facts of the lifetime safety
+analysis exist only where Sema runs it, are about the loans of local storage
+held at function exit rather than about what is stored where, and drop what
+the analysis does not model.
 
 Returning a pointer is not an escape. Returning a lambda (possibly converted
-to `std::function`) that captures a local by reference is one escape. Only the
-returned expression itself is looked at, and the initializer of a local
-variable it names (`auto l = [&x] {...}; return l;`).
+to `std::function`) that captures a local by reference (or binds an
+init-capture by reference to one) is one escape. Only the returned expression
+itself is looked at, and the initializer of a local variable it names
+(`auto l = [&x] {...}; return l;`), not what is assigned to the variable nor
+what a returned struct holds.
 
 ### Nullability
 
@@ -566,8 +601,9 @@ under a *system root*:
 
 `#pragma clang system_header`, `-isystem`, and line markers do **not** make
 code system code. Files without a real path (made up by a VFS overlay or
-`-remap-file`) are scored. A function that a system header declares and the
-translation unit defines is project code. One that the translation unit does
+`-remap-file`) are scored. A function or class is system code if its
+definition is, when the translation unit has it: a function that a system
+header declares and the translation unit defines is project code. One that the translation unit does
 not define gets the library model, even if the link unit defines it.
 Baselines compare roots by kind and path.
 
@@ -580,7 +616,10 @@ Baselines compare roots by kind and path.
   it as it is. Across copies, being trusted in any translation unit is
   enough (the copies are the same code). When trusted, the escapes of the
   parameter's own value are charged in the body (and at calls that forward
-  it) instead of at its callers. Other annotations are listed as untrusted,
+  it) instead of at its callers; what it points to, and what is computed
+  from it (`opaque` exports), stays exported. An annotation is only recorded
+  for a parameter some Escape obligation depends on, or that some call
+  forwards. Other annotations are listed as untrusted,
   with why (`fired`: the warning reported it; `disabled`: the warning was
   off), and their escapes stay exported. When the analysis does not run on
   the function (no CFG, or a CFG larger than
@@ -753,8 +792,9 @@ call knows about a struct is not looked into: the Lifetime obligation is an
 ### Owner invariants
 
 A class annotated `[[gsl::Owner]]` or `SWIFT_SELF_CONTAINED` (on the class
-itself, or on the template it instantiates) is trusted to keep its own pointer
-fields valid. In its non-static member functions, the Null and Lifetime
+itself, or on the template it instantiates; an explicit or partial
+specialization only if annotated itself; API notes may add the attribute) is
+trusted to keep its own pointer fields valid. In its non-static member functions, the Null and Lifetime
 obligations of `this->p` (`*p`, `p->m`, `p->*m`, `p->f()`) are discharged.
 The Null obligation of dereferencing the class's own `std::unique_ptr` or
 `std::shared_ptr` field `m` (`*m`, `m->f()`, `m.operator*()`, and `m[i]` of a
@@ -769,8 +809,11 @@ The following are excluded:
 - derived classes (also through a using-declaration), and fields of other
   objects;
 - `p[i]` and `*(p + 1)` of raw pointer fields, elements of arrays of smart
-  pointers (`a[0]->f()`), and fields of anonymous struct or union members;
-- classes in system code.
+  pointers (`a[0]->f()`), fields of anonymous struct or union members, and
+  fields reached through a copy of `this`;
+- classes in system code, and classes no summary locates (each class
+  credited is listed by name and place);
+- Cast and Union obligations.
 
 What a member function does to the fields (`p = nullptr`, `m.reset()`,
 `std::move(m)`) is part of what the class is trusted for, as is what it does

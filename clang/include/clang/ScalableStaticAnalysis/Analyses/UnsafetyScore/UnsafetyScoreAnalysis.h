@@ -71,13 +71,13 @@
 //    and whose address is not taken is dead: nothing is charged for what it
 //    exports.
 //
-// Checked annotations (see UnsafetyScore.h): for a parameter declared
-// `noescape` whose annotation is trusted (FunctionDefinition::Annotations,
-// CheckedAnnotation::Trusted), the Escape obligations the function
-// exports as the parameter's very value (Argument exports for it) are
-// charged in its body instead, before anything propagates, and what a call
-// forwarding the parameter brings in Escape Argument exports does not
-// propagate to it either: it is charged at that call (with what the
+// Checked annotations (UnsafetyScoreModel.md, Annotations): for a parameter
+// declared `noescape` whose annotation is trusted
+// (FunctionDefinition::Annotations, CheckedAnnotation::Trusted), the Escape
+// obligations the function exports as the parameter's very value (Argument
+// exports for it) are charged in its body instead, before anything propagates,
+// and what a call forwarding the parameter brings in Escape Argument exports
+// does not propagate to it either: it is charged at that call (with what the
 // argument decides), as an escape in the body would be. So a callee the link
 // unit defines costs the same as one it does not define (whose escapes are
 // charged at the call, see below). What the parameter
@@ -109,7 +109,8 @@
 // Indirect calls charge an IndirectCall record, which the report weighs as
 // one call whose callee is not known.
 //
-// Calls of unknown callees (see UnsafetyScore.h): a call that may reach no
+// Calls of unknown callees (UnsafetyScoreModel.md, Virtual, indirect and
+// unresolved calls): a call that may reach no
 // function the link unit defines (an indirect call, a virtual call charged
 // as one, a direct call whose callee has no summary with a definition) is
 // charged, for each argument recording what it passes

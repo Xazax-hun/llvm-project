@@ -7,436 +7,45 @@
 //===----------------------------------------------------------------------===//
 //
 // The UnsafetyScore summary records, for every contributor (function, global
-// variable or record), the operations whose behavior may be undefined. Each
-// such operation creates one obligation per way it may go wrong: `*p` may
-// dereference a null pointer and may dereference a dangling one, so it creates
-// a Null and a Lifetime obligation. The score of a project is the number of
-// obligations that nothing proves to hold.
+// variable or record), the operations whose behavior may be undefined: one
+// obligation per way each may go wrong (`*p` is a Null and a Lifetime
+// obligation), with what decides its verdict. The score of a project is the
+// number of obligations nothing proves to hold. The model (what is charged,
+// where, and what decides it) is described in
+// clang/docs/ScalableStaticAnalysis/user-docs/UnsafetyScoreModel.md; the
+// sections named "(model: X)" below refer to it. The invariants the code
+// keeps:
 //
-// Obligations are keyed by the file location of the operation and the macro
-// expansions it comes from (Obligation::Expansion), so the same operation seen
-// in several translation units (e.g. an inline function in a header) can be
-// counted once after linking, while each expansion of a macro counts.
-//
-// The score must not drop when code is moved into a helper function: wrapping
-// `*p` in `T &deref(T *p) { return *p; }` must not hide the dereference. Each
-// obligation is charged where it can be fixed:
-//  - Callee-checkable obligations (Null, Overflow, DivByZero, Shift,
-//    Conversion, Precondition) are about values the function can check
-//    itself, whatever its callers pass: one check in `deref` fixes every
-//    call. They are charged once in the body, never exported, so
-//    `deref(p) + deref(q)` costs one Null obligation. A parameter declared
-//    non-null (`T *_Nonnull p`, `__attribute__((nonnull))`) moves the Null
-//    obligation of dereferencing it to the callers: each conversion of a
-//    value to a pointer declared non-null (an argument, an initialization,
-//    an assignment, a return, a cast) is a Null obligation of the code that
-//    converts it, and dereferencing a pointer declared non-null is none (see
-//    UnsafetyScoreNullability.h). The rule is local: a declaration is
-//    trusted as this translation unit sees it, whatever others see.
-//  - Caller-only obligations (isCallerOnly: Lifetime, Bounds, Cast, Union,
-//    Escape) are about what only the caller knows: whether the object a
-//    parameter points to is alive, how large its buffer is, what type the
-//    object it passes really has, which member of a union it passes is
-//    active, whether what it points to outlives where it is stored. One
-//    whose operand depends on what the callers provide (a parameter, or a
-//    capture of a lambda), and that nothing in the function decides, is
-//    exported: it is not counted in the body, but charged at each call of
-//    the function, unless the call decides it for the argument it passes.
-//    When in doubt, it is exported rather than charged once in the body:
-//    charging every call costs at least as much as the body (which is
-//    charged instead when there is no known call). A Cast or Union
-//    obligation about the object a method is called on (`this`) is exported
-//    too (ImplicitObjectParam), and charged where the call names the object;
-//    `this` is otherwise assumed valid in the body, its Lifetime being
-//    charged where the call names the object, as the dereference in
-//    `p->f()`. A const member function of a view (a class annotated
-//    `[[gsl::Pointer]]`) exports for the object the Lifetime obligations of
-//    dereferencing the pointer fields of the view, as Opaque exports: they
-//    are about what the view views, which each call pays.
-//
-// Views: accessing an element through a view of the library (`s[i]` and
-// `s.front()` of a `std::span`, the same of a `std::string_view`, `*it` of an
-// iterator of a container) has the Lifetime obligation dereferencing the
-// pointer the view holds has, about the view: proven by the lifetime safety
-// analysis as for a pointer, exported for a view parameter (passed by value),
-// and decided at calls by what they know about a view argument, as for a
-// pointer argument (UnsafetyScoreLifetime.h). It has no Null obligation (the
-// Bounds obligation of accessing an empty view covers it). A range-based for
-// over a view is one such access (over an owner, none). A view of the scored
-// code is scored in its member functions instead (above).
-//
-// The summary records what each call knows about its arguments for that
-// (CallSite), and the functions that may be called where no call shows it
-// (AddressTaken). Whether code outside the link unit may call a function is
-// recorded in its FunctionDefinition, and virtual calls are resolved with the
-// VirtualMethod summaries.
-//
-// Calls of unknown callees: the callee of a call through a pointer to a
-// function or to a member function, a block or a type-erased callable
-// (`std::function`) is not known (an indirect call), nor is that of a call
-// of a function the link unit does not define and that is not declared in
-// a system header (whose functions are modeled where they are called), nor
-// that of a virtual call none of whose overriders the link unit defines. What
-// any callee may do with a pointer it is given, and what only the caller can
-// make safe, is charged at the call by one generic rule, an estimate: each
-// argument that is a pointer, or a value of a class holding pointers (a
-// struct with pointer fields, a view, a closure, a block: one argument
-// however many it holds), costs one Lifetime obligation (the callee may
-// dereference it), one Bounds obligation (it may index it) and one Escape
-// obligation (it may store it); one that is a reference (and the object of a
-// member function, or the one a constructor constructs, or the object of a
-// call through a member pointer) only the Escape obligation, as a body is
-// charged neither a dereference nor indexing of a reference parameter (the
-// call is charged the dereference, `p->f()`). A null pointer constant passes
-// nothing; a conversion to `void *` or to an integer hides no pointer. They
-// are decided by what the call knows about its argument (CallArgument) as
-// the exports of a known callee are: an argument only pointing to static
-// storage is alive and outlives anything (Mechanism::StaticStorage), the
-// lifetime analysis or WebKit's rules may decide the Lifetime obligation,
-// and `noescape` on the parameter, trusted unchecked (see Annotations
-// outside the link unit), the Escape obligation (of the declaration the
-// call names; for an indirect call, of the type of the callee where the
-// call names what holds the pointer). An argument forwarding a parameter of
-// the caller exports what it does not decide, as for a known callee, so
-// that such a call in a helper costs as much as written in its callers (one
-// computed from a parameter otherwise, `s.p`, exports it as Opaque). The result
-// of such a call that its declaration says is non-null (`_Nonnull`,
-// `returns_nonnull`) is trusted, as any value declared non-null is, and
-// listed (see Annotations outside the link unit; for a function the call
-// names, only if its definition, if found, does not charge its returns for
-// it, FunctionDefinition::NonNullReturn). A cast
-// or a union read is the callee's own: charged in its body, if it is in the
-// link unit (once, at its BodyFallback, if its address is taken), and not at
-// all otherwise.
-//
-// Only the whole-program step knows what the link unit defines, so a
-// translation unit records with each call whose callee it does not define
-// (and each indirect call) what each argument passes (CallArgument::
-// IfUnknown: a pointer or a reference) next to what it knows
-// about it, and the whole-program step charges the rule above only if no
-// function the call may reach has a definition in the link unit; one that
-// does is charged what it exports (and, if code outside the link unit may
-// call it, its API fallback), never both. A virtual call so charged is also
-// an indirect call (charged its base weight); a direct one is not.
-//
-// Escapes: a pointer (or an object holding pointers: a view, a struct, a
-// closure or a block capturing them) escapes the function when it is stored
-// where it outlives the call: in a variable of static or thread storage
-// duration, through a pointer or a reference (any object the function does
-// not own), on the heap (the initializer of a `new`), in an exception, in
-// the frame of a coroutine (its parameters), or given to a system function
-// that stores it (see below). Whoever uses it later cannot know whether what
-// it points to is still alive, so each such store is one Escape obligation,
-// however many pointers it stores (a struct of two, a braced list of
-// several, a pointer to pointers: the score is an estimate, and one per
-// level of indirection counted dozens for one store of an object rich in
-// pointers): exported if what is stored depends on a parameter (unless the
-// parameter is declared `noescape`, which promises the callers it does not
-// escape: if the annotation is checked, the function is charged its escapes,
-// see Checked annotations), as an Argument export if it stores exactly one
-// pointer that is a parameter, and decided if all it stores only points to
-// objects of static storage duration, or is null (Mechanism::StaticStorage),
-// at the store or, for an exported one, at the call by what the argument
-// is. A null pointer constant, and a value-initialization, store nothing; a
-// braced list stores its elements; what a constant initializer stores only
-// points to static storage; what a `new` allocates escapes with its pointer
-// only (what it holds escapes where it is initialized).
-//
-// A store in the object a member function is called on (a field of `this`,
-// or what it holds by value, as a member initializer or a setter stores) is
-// an escape only if that object outlives the caller, which only the caller
-// knows: it is exported as an Into export (ExportKind::Into), whatever is
-// stored, and decided at each call whose object (or the object a
-// constructor constructs) is storage of the caller's own, a local variable
-// or a temporary (Mechanism::OwnStorage). So `RefPtr<T> q = p;` into a local
-// costs nothing, as `T *raw = p.get();` does, while initializing a variable
-// of static storage duration, or what `new` allocates, is charged what the
-// constructor stores.
-//
-// A system function has no summary saying what it stores, so the extractor
-// models it where it is called (addSystemStoreEscapes), deliberately
-// coarsely:
-//  - a parameter declared `lifetime_capture_by` stores its argument in the
-//    target (as Sema declares for the standard containers storing views);
-//  - a member function that is not `const` and not a lookup (`find`,
-//    `count`, `erase`, ...) of a holder of the standard library that may
-//    keep pointers (a smart pointer, `std::function`, `std::any`, or a
-//    container, `std::optional` and the like one of whose type arguments
-//    holds pointers: `std::vector<int *>`, not `std::string`) stores in its
-//    object the arguments holding pointers (`push_back(p)`,
-//    `push_back(Rec{&x, &y})`, `emplace_back(p, q)`, `reset(p)`), one
-//    escape for the call, and an lvalue given to a non-const lvalue
-//    reference, which it may keep by reference (`emplace_back(x)` into a
-//    container of `std::reference_wrapper`); an argument of class type
-//    passed by value (an iterator, an allocator) stores nothing but an
-//    initializer list;
-//  - an assignment operator of a system header (or a trivial or defaulted
-//    one) stores what it assigns, as a built-in assignment does;
-//  - `memcpy` and `memmove` (which may be builtins) store what their source
-//    points to in their destination, if that holds pointers;
-//  - a smart pointer adopts the raw pointer it is constructed from (its type
-//    does not show it); an aliasing `std::shared_ptr` (`shared_ptr(owner,
-//    p)`) does not keep what it points to alive, wherever it is: an escape;
-//  - a block given to a parameter not declared `noescape` may be called once
-//    the function returns (`dispatch_async`), and so do the threads that
-//    `std::thread` and `std::jthread` start with what they are given, those
-//    a few C functions start with it (the argument of `pthread_create`, the
-//    context of `dispatch_async_f` and the like), and what `std::async` is
-//    given.
-// What the free functions of the library store (the algorithms,
-// `std::swap`, `std::exchange`) is not looked for, nor what other C
-// functions keep (a stream's buffer); a C++ callable given to a system
-// function is assumed to be called during the call. Each is an escape where
-// its target is not storage of the caller's own (an Into export where it is
-// the object a member function is called on). A view (a `gsl::Pointer` type,
-// `std::span`, `std::string_view`, `std::reference_wrapper`) has its
-// elements elsewhere, and an object holding references
-// (`std::tuple<int *&>`) stores through them when assigned: neither is
-// storage of the caller's own, though rebinding a local view stores nothing.
-// A free function setting what a reference to a local object designates
-// (`set(local, p)`) is charged as if the object escaped (only member
-// functions have Into exports).
-//
-// They are recognized syntactically: the escape facts of the lifetime safety
-// analysis (OriginEscapesFact) are only computed where Sema runs it (a
-// warning flag), are about the loans of local storage an origin holds when
-// the function exits rather than about what is stored where, and drop the
-// values the analysis does not model, so they cannot be relied on to charge
-// every escape. What escapes through a call of a function in the link unit
-// is that function's own escape, exported to the call; through a call of a
-// function the link unit does not define, an escape of what it is given
-// (see Calls of unknown callees). Returning a pointer is not an escape: the
-// caller receives it and is charged where it uses (a call result is only proven
-// alive through `lifetimebound`, see Lifetimebound) or stores it; but a
-// lambda returned (possibly converted, to a `std::function` say) that
-// captures a local by reference (or binds an init-capture by reference to
-// one) is charged one Escape obligation, as it dangles whoever calls it (the
-// use of a capture in its body is no dereference). Only what the return
-// statement itself names is looked at, and the initializer of a local
-// variable it names, not what is assigned to the variable or what a struct
-// returned holds. A store of a
-// pointer computed from what is stored already
-// (`g += n`, `g = g + n`) is not seen as one either; an integer a pointer is
-// converted to (`(uintptr_t)p`) is stored as the pointer (converting it back
-// is a Cast obligation).
-//
-// Deduplication: an obligation seen in several translation units (an inline
-// function, a template instantiated with the same arguments) is deduplicated
-// by (file, line, column, expansion, ordinal, category), keeping the worst
-// verdict (mergeVerdict). An exported obligation must not be merged that way
-// with one charged in a body: its charges are the calls. The same call seen
-// in several translation units is likewise charged once. The summaries that
-// translation units give for one entity with external linkage are merged
-// when linking (mergeSummaries), so the result does not depend on the link
-// order.
-//
-// Objective-C message sends are not recorded as calls; methods are not
-// contributors whose obligations are exported.
-//
-// System code: the standard library, the SDK and the compiler's headers are
-// not scored, but trusted as a library and modeled where they are used (the
-// "system functions" and "system headers" above). What is system code is
-// decided by where the file is, not by what clang calls a system header,
-// which the code being scored can claim to be (`#pragma clang
-// system_header`, `-isystem` on its own directories, line markers): a file
-// is system code if its real path is under one of the system roots of the
-// translation unit, derived from the compilation (the sysroot, the
-// compiler's builtin headers, its toolchain's libc++, the C system include
-// directories of the driver) or given with
-// `--ssaf-unsafety-system-root=<dir>`, whether or not clang calls it a
-// system header (see UnsafetyScoreSystem.h in the implementation, which
-// also lists where clang's own analyses, which keep clang's notion, could
-// differ). A function or class is system code if its definition is, when
-// the translation unit has it, so that a function a system header declares
-// and the project defines is the project's. A function a system header
-// declares and the translation unit does not define gets the model of the
-// library, even if the link unit defines it. Each translation
-// unit records its roots once, in the summary of an entity of its own
-// (TranslationUnitMarkerUSR), even if it has nothing else to record.
-//
-// Casts in the library: a system function whose body converts as an
-// unchecked cast does, out of sight of the score, is charged that Cast
-// obligation at its call, by the rules of the cast it hides, and exported
-// if what it converts depends on a parameter (so `std::bit_cast` costs what
-// `__builtin_bit_cast` does, inline or in a helper):
-//  - `std::bit_cast<T>(x)` is `__builtin_bit_cast(T, x)`: charged if T may
-//    have a trap representation: a pointer (to an object, a function or a
-//    member, or a block), a `bool`, in C++ an enumeration without a fixed
-//    underlying type, an object of a dynamic class (its virtual table
-//    pointer), or an aggregate holding one;
-//  - `std::start_lifetime_as<T>(p)` and `std::start_lifetime_as_array<T>(p,
-//    n)` are `reinterpret_cast<T *>(p)`, of p before it converts to `void *`;
-//  - `std::static_pointer_cast<T>(sp)` is `static_cast<T *>(sp.get())`:
-//    charged for a downcast or a conversion from `shared_ptr<void>`;
-//    `std::reinterpret_pointer_cast` and `std::const_pointer_cast` are their
-//    casts of the pointer; `std::dynamic_pointer_cast` is checked;
-//  - byte copies: `memcpy`, `memmove`, `mempcpy`, `memccpy`, `bcopy` (source
-//    first), their builtins (`_chk` too) and `__builtin_memcpy_inline` (not
-//    the standard algorithms, such as `std::copy`): copying the bytes of
-//    an object into one of another type with values its bytes may not be, as
-//    `__builtin_bit_cast` would: charged if the type the destination points
-//    to (before it converts to `void *`, `char *`, `unsigned char *` or
-//    `std::byte *`; of an array, its elements) may have a trap representation
-//    and the source points to another type (bytes of no known type, `void *`
-//    or `char *`, are another type). A destination of no known type
-//    is not charged: what reads it as a typed object is;
-//  - byte sets (`memset`, its builtins, `__builtin_memset_inline`): charged
-//    as a copy is if the byte is not a constant zero (zero bytes are a null
-//    pointer, `false` and a value of every enumeration on the targets the
-//    score knows; `bzero` is free).
-// The list is deliberately closed: other standard functions convert only
-// where the type system checks them (`std::launder`, `std::as_bytes`,
-// `std::any_cast`, `std::get`).
-//
-// Owner invariants: a class annotated `[[gsl::Owner]]` or
-// `SWIFT_SELF_CONTAINED` (`__attribute__((swift_attr("import_owned")))`,
-// which API notes may add too) says that it owns what its pointer fields
-// point to. Only the class itself is asked, as the instantiations of a
-// template so annotated are: an explicit or partial specialization says
-// nothing unless annotated itself. Its member functions are trusted to keep
-// them valid between calls: the Null and Lifetime obligations of
-// dereferencing `this->p` (or `p`, `(*this).p`), for a pointer field p the
-// class itself declares (`*p`, `p->m`, `p->*m`, `p->f()`), are discharged
-// (Mechanism::OwnerInvariant) in its non-static member functions, and the
-// obligation names the class (Obligation::Trusts) so that reports list what
-// each class is credited. Deliberately narrow, as anyone may annotate a
-// class:
-//  - not in constructors and destructors, where the fields may not be
-//    initialized yet or already released, nor in coroutines, lambdas or
-//    blocks, which may run after the object is gone, nor in the member
-//    functions of derived classes, nor for fields of other objects
-//    (`other.p`), parameters, locals or globals;
-//  - not for a class of a system header (whose member functions the scored
-//    code may define out of line), nor for one no summary locates (the
-//    whole-program analysis then decides nothing), so that each class
-//    credited is listed by name and place;
-//  - nor for what indexing (`p[i]`) or arithmetic (`*(p + 1)`) computes
-//    from the field, which may leave what the class owns: neither their
-//    Bounds obligations nor the Null and Lifetime obligations of
-//    dereferencing the result are discharged; Cast and Union obligations
-//    never are.
-// Likewise, the Null obligation of dereferencing a standard smart pointer
-// field the class itself declares (a `std::unique_ptr` or `std::shared_ptr`
-// holding a raw pointer, as the known-non-null analysis tracks them): `*m`,
-// `m->f()`, `m.operator*()`, and, for a smart pointer to an array, `m[i]`,
-// whose Bounds obligation stays; and the Null and Lifetime obligations of
-// dereferencing the pointer it holds (`m.get()->f()`, `*m.get()`). A smart
-// pointer's dereference has no Lifetime obligation of its own, and the
-// library's hardening, where it checks, is preferred. Not credited: an
-// element of an array of smart pointers (`a[0]->f()`), a field of an
-// anonymous struct or union member, one of a base class even if named by a
-// using-declaration, and one reached through a copy of `this`.
-// What a class does with its pointers, between calls (a moved-from object
-// holding null) or in its member functions (`p = nullptr`, `m.reset()`), is
-// part of what it is trusted for; reports list each class trusted. What
-// proves an obligation otherwise (a null check, the lifetime analysis) is
-// preferred.
-//
-// Checked annotations: `noescape` on a parameter of a function definition
-// in the link unit is trusted if and only if the warning validating it,
-// -Wlifetime-safety-noescape, is enabled at the declaration
-// (DiagnosticsEngine::isIgnored, so `-Wno-...`, `#pragma clang diagnostic
-// ignored` and clang's suppression of warnings in what it calls system
-// headers all disable it) and silent for it. The warning only sees the
-// parameter escape through a return, into a field, a global or the object
-// (`this`); the score accepts that, being an estimate that rewards enabling
-// the warning. Each translation unit defining the function records whether
-// it trusts the annotation (FunctionDefinition::Annotations, with a short
-// reason if not), and the copies merge: trusted in any is trusted (the
-// definitions are the same code, and a translation unit may not run the
-// analysis at all, as an Objective-C++ one does not). Otherwise its credit
-// is withdrawn by the whole-program step, and reports list it as untrusted,
-// with why. If trusted, the escapes of the parameter itself (Argument
-// exports for it: its outer level, exactly) are charged in the body instead
-// of being exported to the calls, and so are those a callee exports for an
-// argument that forwards the parameter (charged at that call, as in the
-// body), so that a callee the link unit defines costs what one it does not
-// define does. What the parameter points to, and what is computed from it
-// (Opaque exports), is not what the annotation covers: it stays exported.
-// The extractor exports the escapes as for any parameter; the whole-program
-// step moves them. An annotation is only recorded for a parameter on which
-// some Escape obligation depends, or that some call forwards.
-// `lifetimebound` is trusted unchecked (see Lifetimebound).
-// Annotations outside the link unit: an annotation of code the link unit
-// does not have cannot be checked, and is trusted, the score being an
-// estimate; what each is credited is listed by reports, for review
-// (Mechanism::UncheckedAnnotation, naming the declaration trusted,
-// Obligation::Trusts or CallArgument::NoEscape, located by
-// UnsafetyScoreEntitySummary::TrustedDeclarations). Code the link unit does
-// not have is that of a function it does not define (the declaration a call
-// names, recorded with the call, and only charged, so only credited, if
-// the whole-program step finds no definition: one it finds is charged what
-// it exports, its own `noescape` gated as above), of a virtual call none of
-// whose overriders it defines, and of what a pointer to a function, a member
-// function or a block may point to. The annotation of the type of such a
-// pointer is credited where the call names what holds it (a variable, a
-// parameter or a field, through `*` and `.*`), which is the declaration
-// trusted; a call through any other expression (a call result, an array
-// element) is credited nothing. Reports say "callee unknown" for those, and
-// "outside the link unit" for functions. Trusting the type of such a pointer
-// still leaves every target charged: a function converts to a pointer whose
-// type declares a parameter `noescape` only if its own type does too (the
-// types must match; a cast forcing it is a Cast obligation), and a function
-// whose address is taken is charged its own escapes (its body fallback, or
-// its body if its checked `noescape` keeps them there). Credited:
-//  - `noescape` on a parameter: the Escape obligation of the outer level of
-//    the argument (the pointer itself, or the object a reference
-//    designates, not what it points to), unless what it is decides it
-//    (static storage).
-//  - `_Nonnull` or `returns_nonnull` on the result: the result is trusted,
-//    as any value declared non-null is (see UnsafetyScoreNullability.h);
-//    each call relying on it is one Null obligation it discharges, so that
-//    reports list it.
-// `_Nonnull` parameters of such callees still make the callers charged the
-// conversions of their arguments (what the annotation asks of them), and
-// `lifetime_capture_by` asks nothing more of the caller than the Escape
-// obligations an unresolved call charges anyway; `lifetimebound` of such a
-// callee (or of a system function, libc++'s `_LIBCPP_LIFETIMEBOUND`, or
-// what clang infers for the standard library) is credited as described in
-// Lifetimebound.
-// Other annotations need no warning:
-//  - `_Nonnull`, `nonnull` and `returns_nonnull` are paid for where values
-//    are converted to what they declare (see UnsafetyScoreNullability.h):
-//    the conversions are charged whether or not a warning checks them. What
-//    no conversion in the link unit pays for (the result of a callee it
-//    does not define, a variable it does not define, what code outside it
-//    passes) is trusted (the results of callees outside the link unit
-//    listed, see above);
-//  - `lifetime_capture_by` decides nothing: it is only read on system
-//    functions (as their model), where it adds escapes (the WebKit rules the
-//    score uses do not follow `lifetimebound` either);
-//  - `[[clang::unsafe_buffer_usage]]` is no contract the score credits nor
-//    charges: a function of the scored code so annotated is scored as any
-//    other, and its calls are charged what it exports, not the Bounds
-//    obligation the Safe Buffers model would charge each (annotating it
-//    costs nothing more); one of system code, whose body is not scored, is
-//    charged that obligation at each call;
-//  - owner classes (see Owner invariants) are trusted unchecked, as no
-//    warning validates them, and listed by reports for review.
-//
-// Lifetimebound: the score is an estimate, and `lifetimebound` is credited
-// as the lifetime safety analysis uses it. The analysis propagates the
-// borrows of the arguments of a call for `lifetimebound` parameters (or of
-// its object, for a method so declared) into its result, so what the call
-// returns holds their loans, and is credited as they would be (see
-// UnsafetyScoreLifetime.h). So:
-//  - a dereference of the result (`*pickp(&x)`, `*v.data()`), or of a
-//    variable holding it, is plain LifetimeSafety: the callee's annotations
-//    are trusted as the analysis trusts them, relying on nothing the score
-//    records;
-//  - a call returning such an argument that is exactly a parameter of the
-//    caller (`as<Foo>(a)->x`, `as` annotated) is that parameter, so its
-//    obligations are Argument exports a call decides as it would the
-//    parameter itself: a cast helper annotated `lifetimebound` costs what the
-//    inline cast does.
-// The annotations are trusted wherever the callee is, unchecked: no warning
-// checks that a result borrows only from the annotated parameters. Reports
-// list the `lifetimebound` annotations of the definitions of the link unit
-// (AnnotationKind::LifetimeBound) as unchecked.
-//
-// Fields of by-value parameters: a pointer field of a parameter passed by
-// value (`*b.p` for `Box b`) is what the caller passed, but what a call
-// knows about a struct is not looked into: it is an Opaque export.
+//  - Outlining invariance: moving code into a helper must not lower the
+//    score. Callee-checkable obligations (Null, Overflow, DivByZero, Shift,
+//    Conversion, Precondition) are charged once in the body. Caller-only
+//    ones (isCallerOnly: Lifetime, Bounds, Cast, Union, Escape) whose operand
+//    depends on what the callers provide, and that nothing in the function
+//    decides, are exported (Mechanism::Exported, ExportKind) and charged at
+//    each call unless what the call knows about its argument (CallArgument)
+//    decides them; an argument forwarding a parameter of the caller exports
+//    them in turn. When in doubt, export (model: Where obligations are
+//    charged).
+//  - Keys: an obligation is keyed by (file, line, column, macro expansion,
+//    ordinal, category), the same in every translation unit seeing the same
+//    code, so that copies are counted once with the worst verdict
+//    (mergeVerdict). An exported obligation is never merged with one charged
+//    in a body: its charges are the calls. Summaries of one entity merge when
+//    linking (mergeSummaries) independently of the link order (model:
+//    Deduplication).
+//  - Only the whole-program step knows what the link unit defines: a call
+//    records what each argument passes if its callee may be unknown
+//    (CallArgument::IfUnknown), and is charged either that or what a
+//    definition it reaches exports, never both (model: Virtual, indirect and
+//    unresolved calls).
+//  - Everything trusted without a check (owner classes, annotations of code
+//    outside the link unit, `lifetimebound`) names what it trusts
+//    (Obligation::Trusts, CallArgument::NoEscape, TrustedDeclarations) so
+//    that reports list it (model: Annotations, Owner invariants).
+//  - System code is decided by the real path of a file under the system
+//    roots of the translation unit, recorded once in the summary of its
+//    marker entity (TranslationUnitMarkerUSR); it is not scored but modeled
+//    where it is used (model: System code, Escapes, Casts in the library).
 //
 //===----------------------------------------------------------------------===//
 
@@ -488,8 +97,8 @@ enum class ObligationCategory : uint8_t {
   /// trap representation, e.g. a pointer).
   Union,
   /// Storing a pointer where it outlives the function, or passing it to a
-  /// callee that may: what it points to must outlive where it is stored (see
-  /// the file comment). One per store.
+  /// callee that may: what it points to must outlive where it is stored
+  /// (model: Escapes). One per store.
   Escape,
 };
 
@@ -570,7 +179,7 @@ enum class Mechanism : uint8_t {
   /// dereferencing `this->p` itself, for a field p the class itself
   /// declares, in its own non-static member functions other than its
   /// constructors and destructor, are so decided, and the Null obligation
-  /// of dereferencing a standard smart pointer field (see the file comment).
+  /// of dereferencing a standard smart pointer field (model: Owner invariants).
   OwnerInvariant,
   /// The pointer only holds addresses of objects of static storage duration
   /// (string literals, variables that are not thread-local, functions), or
@@ -588,7 +197,7 @@ enum class Mechanism : uint8_t {
   /// storage.) Only decides Into exports at calls (ExportKind::Into).
   OwnStorage,
   /// An annotation of code outside the link unit, which nothing can check,
-  /// is trusted (see Annotations outside the link unit in the file comment):
+  /// is trusted (model: Annotations, Outside the link unit):
   /// the Escape obligation of an argument of a parameter declared
   /// `noescape`, at a call of a function the link unit does not define or
   /// through a pointer to a function or a block (CallArgument::NoEscape).
@@ -773,9 +382,9 @@ enum class CallKind : uint8_t {
 llvm::StringRef toString(CallKind K);
 std::optional<CallKind> callKindFromString(llvm::StringRef Name);
 
-/// What an argument of a call whose callee may not be known passes (see
-/// Calls of unknown callees in the file comment), each charged as one
-/// argument, whatever it holds.
+/// What an argument of a call whose callee may not be known passes (model:
+/// Virtual, indirect and unresolved calls), each charged as one argument,
+/// whatever it holds.
 enum class UnknownArgument : uint8_t {
   /// A pointer to an object (`void *` among them, or an integer a pointer is
   /// converted to), or a value of a class (or a block) holding pointers (a
@@ -812,8 +421,8 @@ std::optional<UnknownArgument> unknownArgumentFromString(llvm::StringRef Name);
 /// The arguments of a call whose callee may not be known (an indirect call,
 /// or one of a function the translation unit does not define) also record
 /// what they pass (IfUnknown), so that the whole-program step can charge
-/// what any callee may do with them if no definition is found (see Calls of
-/// unknown callees in the file comment), decided by the same facts.
+/// what any callee may do with them if no definition is found (model:
+/// Virtual, indirect and unresolved calls), decided by the same facts.
 ///
 /// A cast the callee exports is not decided at calls: that the argument's
 /// static type is already the target type, or that it is the address of an
@@ -993,15 +602,14 @@ struct DeclarationLocation {
   }
 };
 
-/// An annotation of a definition reports list (see Checked annotations in
-/// the file comment).
+/// An annotation of a definition reports list (model: Annotations).
 enum class AnnotationKind : uint8_t {
   /// `noescape` (`[[clang::noescape]]`, `__attribute__((noescape))`) on a
   /// parameter, checked by -Wlifetime-safety-noescape.
   NoEscape,
   /// `lifetimebound` on a parameter, or on the implicit object parameter
   /// (CheckedAnnotation::Param is ImplicitObjectParam then), trusted
-  /// unchecked (see Lifetimebound in the file comment).
+  /// unchecked (model: Lifetimebound).
   LifetimeBound,
 };
 
@@ -1064,9 +672,9 @@ struct FunctionDefinition {
   /// OR: the returns are charged in a copy that declares it.
   bool NonNullReturn = false;
   /// The annotations of the definition whose credit depends on a warning
-  /// checking them, sorted by key and unique (see Checked annotations in the
-  /// file comment). A summary with any is kept even if it has nothing else,
-  /// so that how every copy of the definition fared is merged.
+  /// checking them, sorted by key and unique (model: Annotations). A summary
+  /// with any is kept even if it has nothing else, so that how every copy of
+  /// the definition fared is merged.
   std::vector<CheckedAnnotation> Annotations = {};
   /// Where copies of the definition in other files are (see
   /// mergeSummaries): at most one per file, sorted by file, none in File.
@@ -1120,8 +728,8 @@ struct TrustedDeclaration {
   }
 };
 
-/// Where a system root of a translation unit comes from (see System code in
-/// the file comment).
+/// Where a system root of a translation unit comes from (model: System
+/// code).
 enum class SystemRootKind : uint8_t {
   /// The sysroot of the compilation (`-isysroot`, `--sysroot`).
   Sysroot,
