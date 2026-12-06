@@ -14,14 +14,14 @@
 //
 //   key   for              key   for              key   for
 //   fs    files            k     category         a     args
-//   o     obligations      ks    categories       t     this
-//   x     calls            p     param            fw    forwards
-//   d     definition       ec    export counts    op    opaque
-//   fi    file             ex    export           u     unknown
-//   l     line             f     callee           lt    lifetime
-//   c     column           n     ordinal          es    escape
-//   e     expansion        cnt   count            in    into
-//   ne    noescape         nn    nonnull_result   lv    lifetime vouched
+//   o     obligations      p     param            t     this
+//   x     calls            ec    export counts    fw    forwards
+//   d     definition       ex    export           op    opaque
+//   fi    file             f     callee           u     unknown
+//   l     line             n     ordinal          lt    lifetime
+//   c     column           ne    noescape         es    escape
+//   e     expansion        nn    nonnull_result   in    into
+//   lv    lifetime vouched
 //
 // The whole-program result uses the same keys for what it shares with
 // summaries (locations, "f", "p", "k", "fw", "lt", "es", "in"), and words
@@ -80,18 +80,10 @@
 // whole-program result below still writes ImplicitObjectParam as
 // 4294967295, and an annotation's param is always an index.)
 //
-// An entry of the obligations is a run of obligations: those of each of its
-// categories at its location whose ordinals are the ordinal (omitted when
-// zero) up to the ordinal + count - 1 (count omitted when 1, and the
-// ordinals less than 2^30, which bounds the count), and that are otherwise
-// the same. Its categories are its category, or categories (at least two,
-// in the order of ObligationCategory).
-// The writer joins what it can (in any order of the obligations), and the
-// reader expands the runs into obligations sorted by key, so a summary does
-// not depend on the order in which its obligations were found. Runs may
-// overlap: the obligations they give are kept as given, even with the same
-// key (the writer keeps duplicate obligations, which the extractor never
-// makes, as separate runs, as the summary has them).
+// An entry of the obligations is one obligation: its category, location
+// and ordinal (omitted when zero). Both the writer and the reader sort them
+// by key, so a summary does not depend on the order in which its
+// obligations were found.
 //
 // "by" is omitted when nothing decided the
 // verdict, i.e. the obligation is unsafe. An exported obligation has how it
@@ -214,9 +206,7 @@ constexpr llvm::StringLiteral Line = "l";
 constexpr llvm::StringLiteral Column = "c";
 constexpr llvm::StringLiteral Expansion = "e";
 constexpr llvm::StringLiteral Ordinal = "n";
-constexpr llvm::StringLiteral Count = "cnt";
 constexpr llvm::StringLiteral Category = "k";
-constexpr llvm::StringLiteral Categories = "ks";
 constexpr llvm::StringLiteral Param = "p";
 constexpr llvm::StringLiteral Export = "ex";
 constexpr llvm::StringLiteral Callee = "f";
@@ -331,64 +321,29 @@ static llvm::Error readRoots(const llvm::json::Value &V,
   return llvm::Error::success();
 }
 
-/// The ordinals of a run are less than this, which bounds how many
-/// obligations a run stands for.
-static constexpr unsigned MaxRunOrdinal = 1u << 30;
-
-static bool sameLocation(const Obligation &A, const Obligation &B) {
-  return std::tie(A.File, A.Line, A.Column, A.Expansion) ==
-         std::tie(B.File, B.Line, B.Column, B.Expansion);
-}
-
-/// \returns whether the obligations \p A and \p B are the same but for their
-/// category and ordinal.
-static bool sameButKey(const Obligation &A, const Obligation &B) {
-  return std::tie(A.File, A.Line, A.Column, A.Expansion, A.By, A.Conditional,
-                  A.Export, A.Param, A.Trusts) ==
-         std::tie(B.File, B.Line, B.Column, B.Expansion, B.By, B.Conditional,
-                  B.Export, B.Param, B.Trusts);
-}
-
-/// Writes the run of obligations of \p Categories that are \p First but for
-/// their category and ordinal, \p Count of each from the ordinal of
-/// \p First.
-static Object serializeRun(const Obligation &First,
-                           llvm::ArrayRef<ObligationCategory> Categories,
-                           unsigned Count,
-                           JSONFormat::EntityIdToJSONFn ToJSON) {
-  Object Obj;
-  if (Categories.size() == 1) {
-    Obj[keys::Category] = toString(Categories.front());
-  } else {
-    Array Names;
-    for (ObligationCategory C : Categories)
-      Names.push_back(toString(C));
-    Obj[keys::Categories] = std::move(Names);
-  }
-  serializeFile(Obj, First.File);
-  Obj[keys::Line] = First.Line;
-  Obj[keys::Column] = First.Column;
-  if (First.Ordinal)
-    Obj[keys::Ordinal] = First.Ordinal;
-  if (Count != 1)
-    Obj[keys::Count] = Count;
-  if (First.By != Mechanism::None && First.By != Mechanism::Exported)
-    Obj["by"] = toString(First.By);
-  if (First.By == Mechanism::Exported && First.Export != ExportKind::Argument)
-    Obj[keys::Export] = toString(First.Export);
-  if (First.Param)
-    Obj[keys::Param] = serializeParam(*First.Param);
-  serializeConditional(Obj, First.Conditional);
-  serializeExpansion(Obj, First.Expansion);
-  if (First.Trusts)
-    Obj["trusts"] = ToJSON(*First.Trusts);
+/// Writes the obligation \p O.
+static Object serializeObligation(const Obligation &O,
+                                  JSONFormat::EntityIdToJSONFn ToJSON) {
+  Object Obj{{keys::Category, toString(O.Category)}};
+  serializeFile(Obj, O.File);
+  Obj[keys::Line] = O.Line;
+  Obj[keys::Column] = O.Column;
+  if (O.Ordinal)
+    Obj[keys::Ordinal] = O.Ordinal;
+  if (O.By != Mechanism::None && O.By != Mechanism::Exported)
+    Obj["by"] = toString(O.By);
+  if (O.By == Mechanism::Exported && O.Export != ExportKind::Argument)
+    Obj[keys::Export] = toString(O.Export);
+  if (O.Param)
+    Obj[keys::Param] = serializeParam(*O.Param);
+  serializeConditional(Obj, O.Conditional);
+  serializeExpansion(Obj, O.Expansion);
+  if (O.Trusts)
+    Obj["trusts"] = ToJSON(*O.Trusts);
   return Obj;
 }
 
-/// Writes \p Obligations as runs: the obligations of one category at one
-/// location with consecutive ordinals and the same verdict are one run, and
-/// the runs of several categories at one location with the same ordinals
-/// and verdict are one. Sorted by location, ordinal and categories; the
+/// Writes \p Obligations but those \p Counted, sorted by key, so that the
 /// order of \p Obligations does not matter.
 static Array
 serializeObligations(const std::vector<Obligation> &Obligations,
@@ -399,62 +354,14 @@ serializeObligations(const std::vector<Obligation> &Obligations,
     if (!Counted(O))
       Sorted.push_back(&O);
   llvm::stable_sort(Sorted, [](const Obligation *L, const Obligation *R) {
-    return std::tie(L->File, L->Line, L->Column, L->Expansion, L->Category,
-                    L->Ordinal) < std::tie(R->File, R->Line, R->Column,
-                                           R->Expansion, R->Category,
-                                           R->Ordinal);
-  });
-  struct Run {
-    const Obligation *First;
-    unsigned Count;
-    llvm::SmallVector<ObligationCategory, 3> Categories;
-  };
-  // The runs of one category, sorted as the obligations.
-  std::vector<Run> Single;
-  for (const Obligation *O : Sorted) {
-    if (!Single.empty()) {
-      Run &Last = Single.back();
-      if (Last.First->Category == O->Category &&
-          uint64_t(Last.First->Ordinal) + Last.Count == O->Ordinal &&
-          sameButKey(*Last.First, *O)) {
-        ++Last.Count;
-        continue;
-      }
-    }
-    Single.push_back({O, 1, {O->Category}});
-  }
-  // Those of several categories at one location joined, in the order of
-  // their first category.
-  std::vector<Run> Runs;
-  std::map<std::pair<unsigned, unsigned>, llvm::SmallVector<size_t, 1>>
-      AtOrdinal;
-  for (size_t I = 0; I < Single.size(); ++I) {
-    const Obligation &O = *Single[I].First;
-    if (I && !sameLocation(O, *Single[I - 1].First))
-      AtOrdinal.clear();
-    llvm::SmallVector<size_t, 1> &Same =
-        AtOrdinal[{O.Ordinal, Single[I].Count}];
-    // The categories of a run are increasing (and duplicate obligations
-    // stay apart).
-    auto It = llvm::find_if(Same, [&](size_t R) {
-      return Runs[R].Categories.back() < O.Category &&
-             sameButKey(*Runs[R].First, O);
-    });
-    if (It != Same.end()) {
-      Runs[*It].Categories.push_back(O.Category);
-      continue;
-    }
-    Same.push_back(Runs.size());
-    Runs.push_back(std::move(Single[I]));
-  }
-  llvm::stable_sort(Runs, [](const Run &L, const Run &R) {
-    const Obligation &A = *L.First, &B = *R.First;
-    return std::tie(A.File, A.Line, A.Column, A.Expansion, A.Ordinal) <
-           std::tie(B.File, B.Line, B.Column, B.Expansion, B.Ordinal);
+    return std::tie(L->File, L->Line, L->Column, L->Expansion, L->Ordinal,
+                    L->Category) < std::tie(R->File, R->Line, R->Column,
+                                            R->Expansion, R->Ordinal,
+                                            R->Category);
   });
   Array Result;
-  for (const Run &R : Runs)
-    Result.push_back(serializeRun(*R.First, R.Categories, R.Count, ToJSON));
+  for (const Obligation *O : Sorted)
+    Result.push_back(serializeObligation(*O, ToJSON));
   return Result;
 }
 
@@ -924,12 +831,24 @@ static llvm::Error readTrusts(const Object &Obj, ObligationCategory Category,
   return llvm::Error::success();
 }
 
-/// Reads the obligation of category \p Category of the run \p Obj (see
-/// readObligations), with the ordinal as written.
+/// \returns the obligation category named by the string \p V, if it is one.
+static std::optional<ObligationCategory>
+readCategory(const llvm::json::Value &V) {
+  std::optional<llvm::StringRef> Name = V.getAsString();
+  return Name ? categoryFromString(*Name) : std::nullopt;
+}
+
+/// Reads the obligation \p Obj.
 static llvm::Expected<Obligation>
-readObligation(const Object *Obj, ObligationCategory Category, size_t NumFiles,
+readObligation(const Object *Obj, size_t NumFiles,
                JSONFormat::EntityIdFromJSONFn FromJSON) {
-  Obligation O{Category, 0, 0, 0};
+  const llvm::json::Value *CategoryValue = Obj->get(keys::Category);
+  if (!CategoryValue)
+    return makeSawButExpectedError(*Obj, "an object with a key 'k'");
+  std::optional<ObligationCategory> Category = readCategory(*CategoryValue);
+  if (!Category)
+    return makeSawButExpectedError(*CategoryValue, "an obligation category");
+  Obligation O{*Category, 0, 0, 0};
   for (auto [Field, Key] :
        {std::pair{&O.Line, keys::Line}, std::pair{&O.Column, keys::Column}}) {
     llvm::Expected<unsigned> Value = readUnsigned(*Obj, Key);
@@ -995,75 +914,22 @@ readObligation(const Object *Obj, ObligationCategory Category, size_t NumFiles,
   return O;
 }
 
-/// \returns the obligation category named by the string \p V, if it is one.
-static std::optional<ObligationCategory>
-readCategory(const llvm::json::Value &V) {
-  std::optional<llvm::StringRef> Name = V.getAsString();
-  return Name ? categoryFromString(*Name) : std::nullopt;
-}
-
-/// Reads the runs of obligations of the array \p V (see serializeObligations)
-/// into \p Out, sorted by key. The ordinals of a run must be less than
-/// MaxRunOrdinal.
+/// Reads the obligations of the array \p V (see serializeObligations) into
+/// \p Out, sorted by key.
 static llvm::Error readObligations(const llvm::json::Value &V, size_t NumFiles,
                                    JSONFormat::EntityIdFromJSONFn FromJSON,
                                    std::vector<Obligation> &Out) {
-  const Array *Runs = V.getAsArray();
-  if (!Runs)
+  const Array *List = V.getAsArray();
+  if (!List)
     return makeSawButExpectedError(V, "an array of obligations");
-  for (const llvm::json::Value &RunValue : *Runs) {
-    const Object *Obj = RunValue.getAsObject();
+  for (const llvm::json::Value &Value : *List) {
+    const Object *Obj = Value.getAsObject();
     if (!Obj)
-      return makeSawButExpectedError(RunValue, "an object");
-    llvm::SmallVector<ObligationCategory, 3> Categories;
-    const llvm::json::Value *One = Obj->get(keys::Category);
-    const llvm::json::Value *Several = Obj->get(keys::Categories);
-    if (One && Several)
-      return makeSawButExpectedError(*Obj, "an object with a key 'k' or 'ks'");
-    if (One) {
-      std::optional<ObligationCategory> C = readCategory(*One);
-      if (!C)
-        return makeSawButExpectedError(*One, "an obligation category");
-      Categories.push_back(*C);
-    } else if (Several) {
-      const Array *Names = Several->getAsArray();
-      if (Names)
-        for (const llvm::json::Value &Name : *Names) {
-          std::optional<ObligationCategory> C = readCategory(Name);
-          if (!C || (!Categories.empty() && Categories.back() >= *C)) {
-            Names = nullptr;
-            break;
-          }
-          Categories.push_back(*C);
-        }
-      if (!Names || Categories.size() < 2)
-        return makeSawButExpectedError(
-            *Several, "an array of at least two obligation categories, in "
-                      "increasing order, at key 'ks'");
-    } else {
-      return makeSawButExpectedError(*Obj, "an object with a key 'k' or 'ks'");
-    }
-    std::optional<unsigned> Count;
-    if (llvm::Error Err = readOptionalUnsigned(*Obj, keys::Count, Count))
-      return Err;
-    if (Count == 0u)
-      return makeSawButExpectedError(*Obj->get(keys::Count),
-                                     "a positive count at key 'cnt'");
-    for (ObligationCategory C : Categories) {
-      llvm::Expected<Obligation> O = readObligation(Obj, C, NumFiles, FromJSON);
-      if (!O)
-        return O.takeError();
-      if (uint64_t(O->Ordinal) + Count.value_or(1) > MaxRunOrdinal)
-        return makeSawButExpectedError(
-            *Obj,
-            "an ordinal and a count of obligations whose ordinals are less "
-            "than %u",
-            MaxRunOrdinal);
-      for (unsigned I = 0; I < Count.value_or(1); ++I) {
-        Out.push_back(*O);
-        Out.back().Ordinal = O->Ordinal + I;
-      }
-    }
+      return makeSawButExpectedError(Value, "an object");
+    llvm::Expected<Obligation> O = readObligation(Obj, NumFiles, FromJSON);
+    if (!O)
+      return O.takeError();
+    Out.push_back(std::move(*O));
   }
   llvm::stable_sort(Out, [](const Obligation &L, const Obligation &R) {
     return std::tie(L.File, L.Line, L.Column, L.Expansion, L.Ordinal,
