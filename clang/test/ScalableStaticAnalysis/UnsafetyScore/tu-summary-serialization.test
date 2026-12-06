@@ -7,8 +7,10 @@
 // Exported obligations, counted for each parameter ("p", "this" for the
 // implicit object), calls and functions whose
 // address is taken; the arguments of a call (the parameter of one at its
-// position omitted, the implicit object's at key "t") and the implicit
-// object parameter ("this"); the summary of the file entity they refer to.
+// position omitted, the implicit object's at key "t"; one that only forwards
+// a parameter written as the parameter, one that only is storage of the
+// caller's own as "own") and the implicit object parameter ("this"); the
+// summary of the file entity they refer to.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-calls.json --pretty -o %t/tu-summary-calls.json
 // RUN: diff %S/Inputs/tu-summary-calls.json %t/tu-summary-calls.json
 
@@ -253,6 +255,10 @@
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-bad-into.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARG-BAD-INTO
 // CHECK-ARG-BAD-INTO: saw "lifetime-safety" but expected a mechanism at key 'in'
+
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-bad-code.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-BAD-CODE
+// CHECK-ARG-BAD-CODE: saw "mine" but expected an object, a parameter index, "this" or "own"
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-unsorted.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-ARG-UNSORTED

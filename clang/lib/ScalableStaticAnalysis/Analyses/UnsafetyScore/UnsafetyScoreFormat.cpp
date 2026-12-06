@@ -37,8 +37,8 @@
 //    "x": [{"f": <entity id>, "l": 4, "c": 3, "n": 1,
 //           "a": [{"lt": "lifetime-safety", "es": "static-storage",
 //                  "in": "own-storage", "fw": 1},
-//                 {"p": 3, "fw": "this"}],
-//           "t": {"lt": "static-storage"}},
+//                 0, {"p": 3, "fw": "this"}],
+//           "t": "own"},
 //          {"kind": "virtual", "f": <entity id>, "l": 9, "c": 5,
 //           "a": [{"u": "pointer", "ne": <entity id>}],
 //           "t": {"u": "reference"}}],
@@ -158,7 +158,10 @@
 // trusted, CallArgument::NoEscape). The arguments of a call are sorted by
 // parameter: the args are those of explicit parameters, each with its param
 // unless it is its position in the args (and the reader rejects a param
-// that is), and this that of the implicit object, without param.
+// that is), and this that of the implicit object, without param. An
+// argument without param that only forwards a parameter is written as that
+// parameter (`0` for {"fw": 0}, "this" for {"fw": "this"}), and one that
+// only has into "own-storage" as "own".
 // "owner_invariant", omitted for a contributor that is not an owner class
 // (UnsafetyScoreEntitySummary:: OwnerInvariant), is where the class is defined.
 // "trusted_declarations" (TrustedDeclarations, omitted when empty, in any
@@ -219,6 +222,9 @@ constexpr llvm::StringLiteral NoEscape = "ne";
 constexpr llvm::StringLiteral ExportCounts = "ec";
 constexpr llvm::StringLiteral LifetimeVouched = "lv";
 } // namespace keys
+
+/// The code of an argument that only has its into, "own-storage".
+constexpr llvm::StringLiteral OwnStorageCode = "own";
 
 static void serializeConditional(Object &Obj,
                                  const std::vector<ConditionalVerdict> &C) {
@@ -432,6 +438,19 @@ static Object serializeArgument(const CallArgument &A,
   return Arg;
 }
 
+/// \returns the argument \p Arg, its parameter written if need be, as its
+/// code if it has one: the parameter it forwards if it only forwards it, or
+/// "own" if it only has its into ("own-storage").
+static llvm::json::Value compactArgument(Object Arg) {
+  if (Arg.size() == 1) {
+    if (llvm::json::Value *Forwards = Arg.get(keys::Forwards))
+      return std::move(*Forwards);
+    if (Arg.get(keys::Into))
+      return OwnStorageCode;
+  }
+  return Arg;
+}
+
 /// \returns the slot of ExportCounts that counts the obligation \p O
 /// exported by the function \p D, unless it is not exported or stays
 /// located: an Escape obligation exported as the very value of a parameter
@@ -509,12 +528,12 @@ static Object serialize(const EntitySummary &S,
     for (const CallArgument &A : C.Arguments) {
       Object Arg = serializeArgument(A, ToJSON);
       if (A.Param == ImplicitObjectParam) {
-        Obj[keys::This] = std::move(Arg);
+        Obj[keys::This] = compactArgument(std::move(Arg));
         continue;
       }
       if (A.Param != Args.size())
         Arg[keys::Param] = A.Param;
-      Args.push_back(std::move(Arg));
+      Args.push_back(compactArgument(std::move(Arg)));
     }
     if (!Args.empty())
       Obj[keys::Args] = std::move(Args);
@@ -941,10 +960,18 @@ static llvm::Error readObligations(const llvm::json::Value &V, size_t NumFiles,
 static llvm::Expected<CallArgument>
 readArgument(const llvm::json::Value &V, unsigned Position,
              JSONFormat::EntityIdFromJSONFn FromJSON) {
-  const Object *Obj = V.getAsObject();
-  if (!Obj)
-    return makeSawButExpectedError(V, "an object");
   CallArgument A{Position};
+  // The code of an argument (compactArgument).
+  if (!V.getAsObject()) {
+    if (V.getAsString() == OwnStorageCode)
+      A.Into = Mechanism::OwnStorage;
+    else if (!(A.Forwards = readParam(V)))
+      return makeSawButExpectedError(
+          V, "an object, a parameter index, \"this\" or \"%s\"",
+          OwnStorageCode.data());
+    return A;
+  }
+  const Object *Obj = V.getAsObject();
   if (const llvm::json::Value *Param = Obj->get(keys::Param)) {
     std::optional<int64_t> Int = Param->getAsInteger();
     if (Position == ImplicitObjectParam || !Int || *Int < 0 ||

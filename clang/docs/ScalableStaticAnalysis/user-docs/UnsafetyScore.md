@@ -228,6 +228,11 @@ with the count of each kind of export (`lifetime`,
 heat map shows them). Only the escapes of a `noescape` parameter stay
 located obligations.
 
+An argument of a call (in `a`, or `t`) that only forwards a parameter of
+the caller is written as that parameter, `0` for `{"fw": 0}` and `"this"`
+for `{"fw": "this"}`, and one that is only storage of the caller's own as
+`"own"` for `{"in": "own-storage"}`.
+
 The whole-program result (`wpa.json`) uses the same short keys for
 locations, `f`, `p`, `k`, `fw`, `lt`, `es` and `in`. The format is
 described in full in `UnsafetyScoreFormat.cpp`.
