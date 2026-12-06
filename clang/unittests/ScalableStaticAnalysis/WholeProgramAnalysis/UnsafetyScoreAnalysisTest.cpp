@@ -355,6 +355,24 @@ TEST_F(UnsafetyScoreAnalysisTest, WhatTheArgumentKnowsDecides) {
   EXPECT_EQ(unsafe(Union, AtCall), 3u);
 }
 
+TEST_F(UnsafetyScoreAnalysisTest, IntoIsOnlyRecordedWithIntoExports) {
+  // What decides Into exports is left out of a charge that has none: what a
+  // callee that is not known may do, and a callee exporting only a cast.
+  CallArgument Own{0};
+  Own.IfUnknown = UnknownArgument::Reference;
+  Own.Into = Mechanism::OwnStorage;
+  call("a", "ext", 10, {Own});
+  exported("cast", Cast, 1, 0);
+  call("a", "cast", 20, {Own});
+  exported("store", Escape, 2, ImplicitObjectParam, ExportKind::Into);
+  CallArgument OwnObject{ImplicitObjectParam};
+  OwnObject.Into = Mechanism::OwnStorage;
+  call("a", "store", 30, {OwnObject});
+  EXPECT_EQ(charges(),
+            (Charges{"call@10#0 [escape=1]", "call@20#0 [cast=1]",
+                     "call@30#4294967295 [escape-into=1] into=own-storage"}));
+}
+
 TEST_F(UnsafetyScoreAnalysisTest, LifetimeSafetyDecidesForVouchedCallees) {
   // unvouched(p) { return *p; } in a translation unit without the analysis.
   exported("unvouched", Lifetime, 1, 0);

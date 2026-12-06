@@ -1251,6 +1251,10 @@ void Charger::chargeCalls() {
       Charge.LifetimeBy = Mechanism::None;
     if (Charge.LifetimeBy != Mechanism::None)
       Charge.Conditional.clear();
+    // Nor does what decides Into exports where there are none (what a
+    // callee that is not known may do has none).
+    if (!Rows[Node][ExportCounts::EscapeInto])
+      Charge.IntoBy = Mechanism::None;
     if (Charge.Forwards == ImplicitObjectParam) {
       // The caller's `this` only takes the exports that
       // ExportCounts::isForObject (see propagate): the others are charged
