@@ -3,8 +3,9 @@
 // as it is for its raw pointer fields: the Null obligations of `*u`, `u->`
 // and `a[i]` are discharged by the owner invariant and listed with the
 // class. The Bounds obligation of `a[i]` stays, a null check wins, and the
-// fields of other objects are not credited. Nor is a field the member
-// function resets; one it assigns `std::make_unique` is known to be non-null.
+// fields of other objects are not credited. A field the member function
+// resets is trusted all the same; one it assigns `std::make_unique` is known
+// to be non-null.
 
 // REQUIRES: system-darwin
 
@@ -19,15 +20,15 @@
 // RUN:   --format=text -o %t/report.txt
 // RUN: FileCheck %s --input-file=%t/report.txt
 
-// `*u`, `u->`, `s->` and `a[i]`; `b.u->` and `u->` after `u.reset()` cost.
+// `*u`, `u->`, `s->`, `a[i]` and `u->` after `u.reset()`; `b.u->` costs.
 // CHECK:      bounds                                          1.000  (1 unsafe)
 // CHECK-NEXT:   unsafe{{ +}}1
-// CHECK:      null                                            2.000  (2 unsafe)
+// CHECK:      null                                            1.000  (1 unsafe)
 // CHECK-NEXT:   discharged:known-non-null{{ +}}2  credit 2.000
-// CHECK-NEXT:   discharged:owner-invariant{{ +}}4  credit 4.000
-// CHECK-NEXT:   unsafe{{ +}}2
+// CHECK-NEXT:   discharged:owner-invariant{{ +}}5  credit 5.000
+// CHECK-NEXT:   unsafe{{ +}}1
 // CHECK:      Owner invariants (trusted)
-// CHECK-NEXT:   Box                                             4.000  (4 discharged)
+// CHECK-NEXT:   Box                                             5.000  (5 discharged)
 // CHECK-NEXT:     defined at {{.*}}owner-invariant-libcxx.cpp:[[@LINE+9]]:23
 
 #include <memory>

@@ -772,12 +772,11 @@ The following are excluded:
   objects;
 - `p[i]` and `*(p + 1)` of raw pointer fields, elements of arrays of smart
   pointers (`a[0]->f()`), and fields of anonymous struct or union members;
-- classes in system code;
-- a field that the member function may make null or release, anywhere in its
-  body (including its lambdas and blocks, in any order): `p = nullptr`,
-  `m = {}`, `delete p`, `free(p)`, an explicit destructor call, `m.reset()`,
-  `m.release()`, `swap`, `std::move(m)`, or `std::exchange(m, ...)`. What other
-  functions do to the field is not seen.
+- classes in system code.
+
+What a member function does to the fields (`p = nullptr`, `m.reset()`,
+`std::move(m)`) is part of what the class is trusted for, as is what it does
+between calls; the report lists the trusted class.
 
 A non-null value assigned in the same function, such as
 `m = std::make_unique<T>()`, `m.reset(new T)` or `p = new T`, is proven by

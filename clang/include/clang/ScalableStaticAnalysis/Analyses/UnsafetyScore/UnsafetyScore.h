@@ -328,16 +328,10 @@
 // element of an array of smart pointers (`a[0]->f()`), a field of an
 // anonymous struct or union member, one of a base class even if named by a
 // using-declaration, and one reached through a copy of `this`.
-// What a class does with its pointers between calls (a moved-from object
-// holding null, a pointer assigned from anything) is part of what it is
-// trusted for; what a member function does to them is not: it is not
-// trusted, anywhere in it (its lambdas and blocks included, regardless of
-// order), for a field it may make null or release: assigning null
-// (`p = nullptr`, `m = {}`), `delete p`, `free(p)`, destroying it,
-// `m.reset()`, `m.release()`, swapping, moving from (`std::move(m)`, a cast
-// to an rvalue reference) or exchanging it (`std::exchange(m, ...)`). What
-// other functions it calls do is not seen. What proves an obligation
-// otherwise (a null check, the lifetime analysis) is
+// What a class does with its pointers, between calls (a moved-from object
+// holding null) or in its member functions (`p = nullptr`, `m.reset()`), is
+// part of what it is trusted for; reports list each class trusted. What
+// proves an obligation otherwise (a null check, the lifetime analysis) is
 // preferred.
 //
 // Checked annotations: `noescape` on a parameter of a function definition
