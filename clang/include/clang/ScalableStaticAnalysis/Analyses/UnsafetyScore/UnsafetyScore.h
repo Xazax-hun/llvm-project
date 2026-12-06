@@ -411,7 +411,9 @@ std::optional<UnknownArgument> unknownArgumentFromString(llvm::StringRef Name);
 ///  - otherwise, exported by the caller for its own parameter, if the
 ///    argument forwards it (Forwards), as an Opaque export if it was one;
 ///  - otherwise, charged at the call.
-/// An argument about which nothing is known is not recorded. What is known
+/// An argument about which nothing is known is not recorded, nor one for a
+/// parameter for which a callee the translation unit defines (not virtual)
+/// carries nothing (see UnsafetyScoreEntitySummary::Calls). What is known
 /// is known where the call is made: once the callee runs, it is the callee's
 /// obligations that say what it does with the argument.
 ///
@@ -844,7 +846,9 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// is the call operator of a lambda. Not those of a function the
   /// translation unit defines (not virtual) that carries nothing: that
   /// exports no obligation and forwards no parameter to a call that does,
-  /// transitively.
+  /// transitively; nor, for such a function, the arguments for parameters
+  /// it carries nothing for, nor what an argument forwarding nothing knows
+  /// about exports it does not carry.
   std::vector<CallSite> Calls;
 
   /// The functions that may export obligations and that may be called where

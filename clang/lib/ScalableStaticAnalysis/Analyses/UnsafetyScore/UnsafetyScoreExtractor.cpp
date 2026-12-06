@@ -57,6 +57,7 @@
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/xxhash.h"
 #include <algorithm>
+#include <bitset>
 #include <map>
 #include <memory>
 #include <set>
@@ -4308,18 +4309,30 @@ private:
       CallOrdinals;
 };
 
-/// Drops the calls of the functions the translation unit defines (not
-/// virtual ones) that carry nothing: that export no obligation and forward
-/// no parameter to a call that carries something, transitively. Such a call
-/// is charged nothing and forwards nothing, and the definition is the same
-/// in every translation unit. (A function that only such calls reach is
-/// found dead rather than called, which charges it nothing either.)
+/// Drops what the calls of the functions the translation unit defines (not
+/// virtual ones) carry for nothing. A function carries an exported slot
+/// (ExportCounts::Slot) for a parameter if it exports an obligation of that
+/// slot for it, or forwards it to a call that carries something for the
+/// parameter it initializes, transitively (all slots for a call of a
+/// function not defined here, a virtual or an indirect one). A call of a
+/// function that carries nothing is dropped; an argument for a parameter it
+/// carries nothing for too; what an argument knows about the Into exports
+/// is dropped when the callee carries none, and, for an argument forwarding
+/// nothing, about the Lifetime Argument and Escape Argument exports, and the
+/// argument too if it is left knowing nothing. Such
+/// a call or argument decides and forwards nothing that the whole-program
+/// step charges, and the definition is the same in every translation unit.
+/// (A function that only such calls reach is found dead rather than called,
+/// which charges it nothing either.)
 /// \p Summaries are those of the translation unit, by entity;
 /// \p IsEmptyDefinition tells the functions it defines whose summary is
 /// empty, and so not kept.
 void dropCallsCarryingNothing(
     llvm::ArrayRef<std::pair<EntityId, UnsafetyScoreEntitySummary *>> Summaries,
     llvm::function_ref<bool(EntityId)> IsEmptyDefinition) {
+  using Slots = std::bitset<ExportCounts::NumSlots>;
+  const Slots All = Slots().set();
+  auto Bit = [](ExportCounts::Slot S) { return Slots().set(S); };
   llvm::DenseMap<EntityId, unsigned> IndexOf;
   for (auto [I, Entry] : llvm::enumerate(Summaries))
     IndexOf.try_emplace(Entry.first, I);
@@ -4341,39 +4354,120 @@ void dropCallsCarryingNothing(
     return D && !D->Virtual ? std::optional<unsigned>(It->second)
                             : std::nullopt;
   };
-  std::vector<bool> Carries(Summaries.size() + 1);
-  std::vector<llvm::SmallVector<unsigned, 2>> ForwardingCallers(
+  // What each function carries for each parameter (ImplicitObjectParam for
+  // `this`).
+  std::vector<std::map<unsigned, Slots>> Carried(Summaries.size() + 1);
+  auto CarriedFor = [&](unsigned Fn, unsigned Param) {
+    auto It = Carried[Fn].find(Param);
+    return It == Carried[Fn].end() ? Slots() : It->second;
+  };
+  // A forwarding argument: the caller, its parameter forwarded, and whether
+  // it is only computed from it (CallArgument::ForwardsOpaque), by the
+  // callee and its parameter.
+  struct Forwarding {
+    unsigned Caller;
+    unsigned From;
+    unsigned To;
+    bool Opaque;
+  };
+  std::vector<llvm::SmallVector<Forwarding, 2>> ForwardingCallers(
       Summaries.size() + 1);
+  // The functions with an exported obligation depending on no parameter,
+  // which carry everything for every parameter.
+  std::vector<bool> CarriesAll(Summaries.size() + 1);
   llvm::SmallVector<unsigned, 16> Worklist;
+  auto Carry = [&](unsigned Fn, unsigned Param, Slots S) {
+    Slots &Mine = Carried[Fn][Param];
+    if ((Mine | S) == Mine)
+      return;
+    Mine |= S;
+    Worklist.push_back(Fn);
+  };
   for (auto [I, Entry] : llvm::enumerate(Summaries)) {
     const UnsafetyScoreEntitySummary &S = *Entry.second;
-    bool Carry = llvm::any_of(S.Obligations, [](const Obligation &O) {
-      return O.By == Mechanism::Exported;
-    });
-    for (const CallSite &C : S.Calls) {
-      if (llvm::none_of(C.Arguments,
-                        [](const CallArgument &A) { return A.Forwards; }))
+    for (const Obligation &O : S.Obligations) {
+      if (O.By != Mechanism::Exported)
         continue;
-      if (std::optional<unsigned> Callee = CalleeOf(C))
-        ForwardingCallers[*Callee].push_back(I);
-      else
-        Carry = true;
+      std::optional<ExportCounts::Slot> Slot =
+          ExportCounts::getSlot(O.Category, O.Export);
+      if (!O.Param && !CarriesAll[I]) {
+        CarriesAll[I] = true;
+        Worklist.push_back(I);
+      } else if (O.Param) {
+        Carry(I, *O.Param, Slot ? Bit(*Slot) : All);
+      }
     }
-    if (Carry) {
-      Carries[I] = true;
-      Worklist.push_back(I);
+    for (const auto &[Param, Counts] : S.ExportedFor)
+      for (unsigned Slot = 0; Slot < ExportCounts::NumSlots; ++Slot)
+        if (Counts[ExportCounts::Slot(Slot)])
+          Carry(I, Param, Bit(ExportCounts::Slot(Slot)));
+    for (const CallSite &C : S.Calls) {
+      std::optional<unsigned> Callee = CalleeOf(C);
+      for (const CallArgument &A : C.Arguments) {
+        if (!A.Forwards)
+          continue;
+        if (Callee)
+          ForwardingCallers[*Callee].push_back({static_cast<unsigned>(I),
+                                                *A.Forwards, A.Param,
+                                                A.ForwardsOpaque});
+        else
+          Carry(I, *A.Forwards, All);
+      }
     }
   }
-  while (!Worklist.empty())
-    for (unsigned Caller : ForwardingCallers[Worklist.pop_back_val()])
-      if (!Carries[Caller]) {
-        Carries[Caller] = true;
-        Worklist.push_back(Caller);
-      }
+  // What a forwarding argument brings its caller of what the callee carries:
+  // as Charger::propagate does, less precisely (a decided
+  // argument, or `this` taking only some, still brings all).
+  auto Brings = [&](Slots S, bool Opaque) {
+    if (!Opaque)
+      return S;
+    Slots R = S;
+    if (S[ExportCounts::LifetimeArgument])
+      R.reset(ExportCounts::LifetimeArgument).set(ExportCounts::LifetimeOpaque);
+    if (S[ExportCounts::EscapeArgument] || S[ExportCounts::EscapeInto])
+      R.reset(ExportCounts::EscapeArgument)
+          .reset(ExportCounts::EscapeInto)
+          .set(ExportCounts::EscapeOpaque);
+    return R;
+  };
+  auto CalleeCarries = [&](unsigned Fn, unsigned Param) {
+    return CarriesAll[Fn] ? All : CarriedFor(Fn, Param);
+  };
+  while (!Worklist.empty()) {
+    unsigned Callee = Worklist.pop_back_val();
+    for (const Forwarding &F : ForwardingCallers[Callee])
+      if (Slots S = CalleeCarries(Callee, F.To); S.any())
+        Carry(F.Caller, F.From, Brings(S, F.Opaque));
+  }
   for (auto [Id, S] : Summaries)
-    llvm::erase_if(S->Calls, [&](const CallSite &C) {
+    llvm::erase_if(S->Calls, [&](CallSite &C) {
       std::optional<unsigned> Callee = CalleeOf(C);
-      return Callee && !Carries[*Callee];
+      if (!Callee)
+        return false;
+      if (!CarriesAll[*Callee] &&
+          llvm::none_of(Carried[*Callee],
+                        [](const auto &Entry) { return Entry.second.any(); }))
+        return true;
+      llvm::erase_if(C.Arguments, [&](CallArgument &A) {
+        Slots S = CalleeCarries(*Callee, A.Param);
+        if (S.none())
+          return true;
+        if (!S[ExportCounts::EscapeInto])
+          A.Into = Mechanism::None;
+        // What a forwarding argument decides decides whether the call is
+        // charged what the caller's parameter takes (chargeCalls).
+        if (A.Forwards)
+          return false;
+        if (!S[ExportCounts::LifetimeArgument]) {
+          A.Lifetime = Mechanism::None;
+          A.Conditional.clear();
+        }
+        if (!S[ExportCounts::EscapeArgument])
+          A.Escape = Mechanism::None;
+        return A.Lifetime == Mechanism::None && A.Conditional.empty() &&
+               A.Escape == Mechanism::None && A.Into == Mechanism::None;
+      });
+      return false;
     });
 }
 
