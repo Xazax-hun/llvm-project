@@ -569,6 +569,10 @@ private:
     /// (CallArgument::ForwardsOpaque): what it does not decide is exported
     /// as Opaque exports, the Argument ones among them.
     bool Opaque = false;
+    /// Lifetime safety credits the argument (Mechanism::LifetimeSafety): it
+    /// decides the Lifetime Argument exports only if the analysis vouches
+    /// for the callee, which propagate computes before it needs it.
+    bool LifetimeSafety = false;
   };
 
   enum class Fallback { None, Dead, Body, Api };
@@ -1123,11 +1127,11 @@ void Charger::buildParameterGraph() {
         // A trusted `noescape` parameter keeps what escapes through the
         // callee: it is charged at the call (chargeCalls).
         Edges[From].push_back(
-            {*To, A.Lifetime != Mechanism::None,
+            {*To, A.Lifetime == Mechanism::StaticStorage,
              EscapeBy != Mechanism::None ||
                  (!A.ForwardsOpaque && keepsEscapes(Fn, *A.Forwards)),
              A.Into != Mechanism::None, *A.Forwards == ImplicitObjectParam,
-             A.ForwardsOpaque});
+             A.ForwardsOpaque, A.Lifetime == Mechanism::LifetimeSafety});
       }
     }
   }
@@ -1174,6 +1178,11 @@ void Charger::propagate() {
         llvm::is_contained(K.Slots, ExportCounts::LifetimeOpaque);
     bool LifetimeClass =
         llvm::is_contained(K.Slots, ExportCounts::LifetimeArgument);
+    // Whether the argument of the edge \p E decides the Lifetime Argument
+    // exports of the node it reaches, once that is done.
+    auto LifetimeDecidedBy = [&](const Edge &E) {
+      return E.LifetimeDecided || (E.LifetimeSafety && Vouched[E.To]);
+    };
     // Gives each node of Component, one inlined body, what all of them
     // export and what all the edges leaving it bring: the sum of what the
     // calls bring, and, for the node of a parameter of an override family,
@@ -1191,7 +1200,7 @@ void Charger::propagate() {
         AllVouched &= OwnVouched[N];
         ExportCounts Max;
         for (const Edge *E : Taken[N]) {
-          if (Of[E->To] == C)
+          if (Of[E->To] == C || (LifetimeClass && LifetimeDecidedBy(*E)))
             continue;
           const ExportCounts &To = Rows[E->To];
           // A callee that brings no Lifetime Argument export needs nothing.
@@ -1205,7 +1214,7 @@ void Charger::propagate() {
             Add(S, To[S]);
           if (!OpaqueClass || !E->Opaque)
             continue;
-          if (!E->LifetimeDecided)
+          if (!LifetimeDecidedBy(*E))
             Add(ExportCounts::LifetimeOpaque,
                 To[ExportCounts::LifetimeArgument]);
           if (!E->EscapeDecided)
