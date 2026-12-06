@@ -3541,6 +3541,98 @@ int calls(int *q, int *r) { return viaTypedef(q) + assumed(r); }
               UnorderedElementsAre("null@7:47", "null@7:60", "overflow@7:50"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, NonNullParametersAsTheCallersSeeThem) {
+  extract(R"cpp(
+int added(int *p);
+int added(int *_Nonnull p) { return *p; }
+int attr(int *p);
+int attr(int *p __attribute__((nonnull))) { return *p; }
+int first(int *_Nonnull p);
+int first(int *_Nonnull p) { return *p; }
+int taken(int *p __attribute__((nonnull))) { int **pp = &p; return **pp; }
+)cpp");
+  // The callers see the other declarations: a definition adding `_Nonnull`
+  // or `nonnull` is not trusted. A `nonnull` parameter whose address is
+  // taken may change.
+  EXPECT_THAT(obligationsOf("added"),
+              ElementsAre("null@3:37", "lifetime@3:37=exported:0"));
+  EXPECT_THAT(obligationsOf("attr"),
+              ElementsAre("null@5:52", "lifetime@5:52=exported:0"));
+  EXPECT_THAT(obligationsOf("first"), ElementsAre("lifetime@7:37=exported:0"));
+  EXPECT_THAT(obligationsOf("taken"), testing::Contains("null@8:68"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NonNullParametersOfEveryDeclaration) {
+  extract(R"cpp(
+int header(int *_Nonnull p);
+int header(int *p) { return *p; }
+int before(int *_Nonnull p);
+int before(int *p);
+int before(int *p) { return *p; }
+__attribute__((nonnull)) int abefore(int *p);
+int abefore(int *p);
+int abefore(int *p) { return *p; }
+struct B { virtual int f(int *p); };
+struct D : B { int f(int *_Nonnull p) override { return *p; } };
+struct E : B { __attribute__((nonnull)) int f(int *p) override { return *p; } };
+)cpp");
+  // A declaration in a header annotates the definition. But one before the
+  // header, which other translation units do not see, does not, nor does
+  // an override of a method callers may call without the annotation.
+  EXPECT_THAT(obligationsOf("header"), ElementsAre("lifetime@3:29=exported:0"));
+  EXPECT_THAT(obligationsOf("before"),
+              ElementsAre("null@6:29", "lifetime@6:29=exported:0"));
+  EXPECT_THAT(obligationsOf("abefore"),
+              ElementsAre("null@9:30", "lifetime@9:30=exported:0"));
+  EXPECT_THAT(obligationsOf("D::f"), testing::Contains("null@11:57"));
+  EXPECT_THAT(obligationsOf("E::f"), testing::Contains("null@12:73"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NonNullParametersChangedThroughAliases) {
+  extract(R"cpp(
+void g(int *&);
+int *h();
+__attribute__((nonnull)) int f1(int *p) { int *&r = p; r = h(); return *p; }
+__attribute__((nonnull)) int f2(int *p) { g(p); return *p; }
+__attribute__((nonnull)) int f3(int *p) { [&] { p = h(); }(); return *p; }
+__attribute__((nonnull)) int f4(int *p) { int *q = p; return *p + *q; }
+)cpp");
+  // A use of a `nonnull` parameter other than reading it may change it.
+  EXPECT_THAT(obligationsOf("f1"), testing::Contains("null@4:72"));
+  EXPECT_THAT(obligationsOf("f2"), testing::Contains("null@5:56"));
+  EXPECT_THAT(obligationsOf("f3"), testing::Contains("null@6:70"));
+  EXPECT_THAT(obligationsOf("f4"),
+              testing::Contains("null@7:67=known-non-null"));
+  EXPECT_THAT(obligationsOf("f4"),
+              testing::Not(testing::Contains("null@7:62")));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, DefinitionsRecordNonNullReturns) {
+  extract(R"cpp(
+int *_Nonnull nonnull();
+int *_Nonnull nonnull() { static int x; return &x; }
+int *plain() { static int x; return &x; }
+)cpp");
+  EXPECT_TRUE(summaryOf(declNamed("nonnull"))->Definition->NonNullReturn);
+  EXPECT_FALSE(summaryOf(declNamed("plain"))->Definition->NonNullReturn);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NonNullResultsOfUnknownCallees) {
+  extract(R"cpp(
+typedef int *_Nonnull (*Fn)(void);
+Fn get_fn(void);
+int use() { return *get_fn()(); }
+)cpp");
+  // The callee names no declaration holding the pointer: the trust is
+  // listed as that of an unknown callee.
+  EXPECT_THAT(obligationsOf("use"),
+              testing::Contains("null@4:21=unchecked-annotation"));
+  const UnsafetyScoreEntitySummary *S = summaryOf(declNamed("use"));
+  ASSERT_EQ(S->TrustedDeclarations.size(), 1u);
+  EXPECT_EQ(S->TrustedDeclarations[0].Name, "(indirect callee)");
+  EXPECT_TRUE(S->TrustedDeclarations[0].Holder);
+}
+
 TEST_F(UnsafetyScoreExtractorTest, NonNullAttributes) {
   extract(R"cpp(
 __attribute__((nonnull)) int all(int *p) { return *p; }
@@ -3549,11 +3641,12 @@ int reset(int *p __attribute__((nonnull)), int *q) { p = q; return *p; }
 __attribute__((returns_nonnull)) int *make(int *p) { return p; }
 int use(int *a, int *b, int *c) { return all(a) + one(b) + *make(c); }
 )cpp");
-  // The attribute declares the parameter non-null, even where the body
+  // The attribute declares the parameter non-null, but not where the body
   // assigns it (which is not a conversion: its type is not non-null).
   EXPECT_THAT(obligationsOf("all"), ElementsAre("lifetime@2:51=exported:0"));
   EXPECT_THAT(obligationsOf("one"), ElementsAre("lifetime@3:51=exported:0"));
-  EXPECT_THAT(obligationsOf("reset"), ElementsAre("lifetime@4:68=opaque"));
+  EXPECT_THAT(obligationsOf("reset"),
+              ElementsAre("null@4:68", "lifetime@4:68=opaque"));
   EXPECT_THAT(obligationsOf("make"), ElementsAre("null@5:61"));
   EXPECT_THAT(obligationsOf("use"),
               UnorderedElementsAre("null@6:46", "null@6:55", "overflow@6:49",

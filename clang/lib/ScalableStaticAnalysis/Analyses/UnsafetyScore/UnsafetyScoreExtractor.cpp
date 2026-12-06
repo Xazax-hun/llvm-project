@@ -1042,10 +1042,12 @@ public:
       SaferCppModel &SaferCpp, const SystemRoots &System,
       PointerHolders &Holders,
       llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity,
+      llvm::function_ref<EntityId(llvm::StringRef)> AddUnknownCallee,
       UnsafetyScoreEntitySummary &Out)
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
         SafeBuffers(SafeBuffers), Lifetimes(Lifetimes), SaferCpp(SaferCpp),
-        System(System), Holders(Holders), AddEntity(AddEntity), Out(Out) {
+        System(System), Holders(Holders), AddEntity(AddEntity),
+        AddUnknownCallee(AddUnknownCallee), Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
   }
@@ -2572,6 +2574,23 @@ private:
     return Id;
   }
 
+  /// \returns the entity standing for the callee of the indirect call at
+  /// \p Loc that names no declaration holding the pointer
+  /// (getUnknownCalleeUSR), whose type's annotations are trusted unchecked,
+  /// located at the call, if it has a location.
+  std::optional<EntityId> trustUnknownCallee(SourceLocation Loc) {
+    std::optional<FileLocation> L = locate(Loc);
+    if (!L)
+      return std::nullopt;
+    EntityId Id = AddUnknownCallee(
+        getUnknownCalleeUSR(Files[L->File], L->Line, L->Column, L->Expansion));
+    TrustedDeclarations.insert(
+        {Id, "(indirect callee)", /*Internal=*/false,
+         DeclarationLocation{L->File, L->Line, L->Column, L->Expansion},
+         /*Holder=*/true});
+    return Id;
+  }
+
   /// \returns the entity of the callee \p FD the link unit may not define,
   /// whose annotations are trusted unchecked (trustUnchecked).
   std::optional<EntityId> trustUncheckedCallee(const FunctionDecl &FD) {
@@ -3508,6 +3527,7 @@ private:
       break;
     }
     Def.Virtual = MD && MD->isVirtual();
+    Def.NonNullReturn = requiresNonNullReturn(*FD);
     Out.Definition = Def;
   }
 
@@ -3743,12 +3763,16 @@ private:
         noteNoEscape(Call, Pending.Args, getCalleePrototype(Call));
         // The non-null result the type of the callee declares is trusted,
         // as that of the declaration holding the pointer, if the call names
-        // one. (A type-erased callable's result is only `_Nonnull` by
-        // instantiating a system template.)
-        if (declaresNonNullResult(Call))
+        // one, or else as that of an unknown callee (`get_fn()()`). (A
+        // type-erased callable's result is only `_Nonnull` by instantiating
+        // a system template.)
+        if (declaresNonNullResult(Call)) {
           if (const DeclaratorDecl *Holder = getCalleeHolder(Call))
             addTrustedNonNullResult(Loc, trustUnchecked(Holder,
                                                         /*Holder=*/true));
+          else
+            addTrustedNonNullResult(Loc, trustUnknownCallee(Loc));
+        }
       }
       // The object of a call through a member pointer (`o` in `(o.*f)(x)`);
       // not the type-erased callable called.
@@ -4407,6 +4431,7 @@ private:
   const SystemRoots &System;
   PointerHolders &Holders;
   llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity;
+  llvm::function_ref<EntityId(llvm::StringRef)> AddUnknownCallee;
   UnsafetyScoreEntitySummary &Out;
   const NamedDecl *Root = nullptr;
   /// See UnsafetyScoreEntitySummary::TrustedDeclarations: those trusted,
@@ -4610,6 +4635,10 @@ private:
         EntityDecls.try_emplace(*Id, D->getCanonicalDecl());
       return Id;
     };
+    auto AddUnknownCallee = [&](llvm::StringRef USR) {
+      return SummaryBuilder.addEntity(EntityName(USR.str(), "", {}),
+                                      EntityLinkageType::External);
+    };
     for (const auto &[Canonical, Decls] : Contributors) {
       // Templates are skipped, but their instantiations are handled.
       if (Decls[0]->isTemplated())
@@ -4617,7 +4646,7 @@ private:
       auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
       ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers, Lifetimes,
                                     SaferCpp, System, Holders, AddEntity,
-                                    *Summary);
+                                    AddUnknownCallee, *Summary);
       for (const NamedDecl *D : Decls)
         Collector.collect(D);
       Collector.finish();

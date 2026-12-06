@@ -33,6 +33,85 @@ bool ssaf::hasNonNullAttribute(const FunctionDecl &FD, unsigned Index) {
       [&](const NonNullAttr *A) { return A->isNonNull(Index); });
 }
 
+/// \returns whether the body \p Body may change the parameter \p P: it uses
+/// it other than by reading its value (assigning it, `p += n`, `++p`,
+/// taking its address, binding a reference to it, passing it by reference,
+/// capturing it by reference).
+static bool mayChange(const ParmVarDecl &P, const Stmt *Body) {
+  llvm::SmallVector<std::pair<const Stmt *, const Stmt *>, 16> Worklist{
+      {Body, nullptr}};
+  while (!Worklist.empty()) {
+    auto [S, Parent] = Worklist.pop_back_val();
+    if (!S)
+      continue;
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(S);
+        DRE && DRE->getDecl() == &P) {
+      const auto *Read = dyn_cast_or_null<ImplicitCastExpr>(Parent);
+      if (!Read || Read->getCastKind() != CK_LValueToRValue)
+        return true;
+      continue;
+    }
+    // A parenthesized use is the use.
+    const Stmt *ChildParent = isa<ParenExpr>(S) ? Parent : S;
+    for (const Stmt *Child : S->children())
+      Worklist.push_back({Child, ChildParent});
+  }
+  return false;
+}
+
+/// \returns whether \p D itself declares its parameter \p I non-null:
+/// `_Nonnull` as written, or `nonnull` not inherited (Sema gives a
+/// redeclaration what the previous one declares, which callers that only see
+/// this one do not see).
+static bool declaresNonNull(const FunctionDecl &D, unsigned I) {
+  if (I >= D.getNumParams())
+    return false;
+  const ParmVarDecl *P = D.getParamDecl(I);
+  const TypeSourceInfo *Written = P->getTypeSourceInfo();
+  if (isNonNullPointer(Written ? Written->getType() : P->getType()))
+    return true;
+  if (const auto *A = P->getAttr<NonNullAttr>(); A && !A->isInherited())
+    return true;
+  return llvm::any_of(D.specific_attrs<NonNullAttr>(),
+                      [&](const NonNullAttr *A) {
+                        return !A->isInherited() && A->isNonNull(I);
+                      });
+}
+
+/// \returns whether what the parameter \p P of \p FD, the definition, holds
+/// is declared non-null wherever callers may see it, so that they are
+/// charged for it: by every other declaration of \p FD in the translation
+/// unit itself (the definition may have it from them) and, for a method, by
+/// every method it overrides (a call through which passes what that
+/// declares). A parameter only declared `nonnull` (its type is not
+/// `_Nonnull`, so what is assigned to it is not charged) is not trusted if
+/// the body may change it.
+static bool isNonNullParameter(const ParmVarDecl &P, const FunctionDecl &FD) {
+  unsigned I = P.getFunctionScopeIndex();
+  if (!isNonNullPointer(P.getType()) && !hasNonNullAttribute(FD, I))
+    return false;
+  if (!llvm::all_of(FD.redecls(), [&](const FunctionDecl *R) {
+        return R == &FD || declaresNonNull(*R, I);
+      }))
+    return false;
+  if (const auto *MD = dyn_cast<CXXMethodDecl>(&FD)) {
+    llvm::SmallVector<const CXXMethodDecl *, 4> Worklist(
+        MD->overridden_methods());
+    llvm::SmallPtrSet<const CXXMethodDecl *, 4> Visited;
+    while (!Worklist.empty()) {
+      const CXXMethodDecl *O = Worklist.pop_back_val();
+      if (!Visited.insert(O).second)
+        continue;
+      if (!llvm::all_of(O->redecls(), [&](const FunctionDecl *R) {
+            return declaresNonNull(*R, I);
+          }))
+        return false;
+      llvm::append_range(Worklist, O->overridden_methods());
+    }
+  }
+  return isNonNullPointer(P.getType()) || !mayChange(P, FD.getBody());
+}
+
 bool ssaf::isDeclaredNonNull(const Expr *E) {
   while (true) {
     E = ignoreParensAndFullExprs(E);
@@ -89,11 +168,8 @@ bool ssaf::isDeclaredNonNull(const Expr *E) {
       if (isa<ObjCMethodDecl>(P->getDeclContext()))
         return false;
       if (const auto *FD = dyn_cast<FunctionDecl>(P->getDeclContext());
-          FD && P->getType()->isObjectPointerType() &&
-          llvm::any_of(FD->redecls(), [&](const FunctionDecl *R) {
-            return hasNonNullAttribute(*R, P->getFunctionScopeIndex());
-          }))
-        return true;
+          FD && P->getType()->isObjectPointerType())
+        return isNonNullParameter(*P, *FD);
     }
   if (isNonNullPointer(E->getType()))
     return true;

@@ -916,8 +916,9 @@ struct CallSite {
   /// For a call of a function the translation unit does not define whose
   /// declaration says its result is non-null: that declaration, trusted
   /// unchecked, as the whole-program step lists it (a Null obligation of
-  /// the caller at the call, decided by Mechanism::UncheckedAnnotation) only
-  /// if it finds no definition, whose returns are otherwise charged for it.
+  /// the caller at the call, decided by Mechanism::UncheckedAnnotation)
+  /// unless every definition it finds charges its returns for it
+  /// (FunctionDefinition::NonNullReturn).
   std::optional<EntityId> NonNullResult = std::nullopt;
 
   bool operator==(const CallSite &Other) const {
@@ -1073,6 +1074,12 @@ struct FunctionDefinition {
   /// that a function in a header vouches only if every translation unit
   /// analyzes it.
   bool LifetimeVouched = false;
+  /// Whether the function is declared, where it is defined, to return a
+  /// non-null object pointer (requiresNonNullReturn), so that its returns
+  /// are charged for it. A caller trusting its non-null result
+  /// (CallSite::NonNullResult) is listed if it is not. The copies merge with
+  /// OR: the returns are charged in a copy that declares it.
+  bool NonNullReturn = false;
   /// The annotations of the definition whose credit depends on a warning
   /// checking them, sorted by key and unique (see Checked annotations in the
   /// file comment). A summary with any is kept even if it has nothing else,
@@ -1095,10 +1102,10 @@ struct FunctionDefinition {
 
   bool operator==(const FunctionDefinition &Other) const {
     return std::tie(File, Line, Column, Expansion, Vis, Virtual,
-                    LifetimeVouched, Annotations, Elsewhere) ==
+                    LifetimeVouched, NonNullReturn, Annotations, Elsewhere) ==
            std::tie(Other.File, Other.Line, Other.Column, Other.Expansion,
                     Other.Vis, Other.Virtual, Other.LifetimeVouched,
-                    Other.Annotations, Other.Elsewhere);
+                    Other.NonNullReturn, Other.Annotations, Other.Elsewhere);
   }
 };
 
@@ -1179,6 +1186,23 @@ struct TranslationUnitFacts {
 /// linkage, so that linking keeps one for each translation unit.
 constexpr llvm::StringLiteral TranslationUnitMarkerUSR =
     "@ssaf@unsafety-score@tu";
+
+/// The prefix of the USRs of the entities that stand for the callee of an
+/// indirect call naming no declaration that holds the pointer called
+/// (`get_fn()()`), whose non-null result the type of the callee declares:
+/// the obligation trusting it names it (Obligation::Trusts), so that reports
+/// list the trust as that of an unknown callee, located at the call. One for
+/// each call (getUnknownCalleeUSR); it has no summary, and has external
+/// linkage, so that linking keeps one for the copies of the call.
+constexpr llvm::StringLiteral UnknownCalleeUSRPrefix =
+    "@ssaf@unsafety-score@unknown-callee@";
+
+/// \returns the USR of the entity standing for the callee of the indirect
+/// call at line \p Line, column \p Column and expansion \p Expansion of the
+/// file \p Path: UnknownCalleeUSRPrefix followed by the first 128 bits of
+/// the SHA-256 of them, in lowercase hexadecimal.
+std::string getUnknownCalleeUSR(llvm::StringRef Path, unsigned Line,
+                                unsigned Column, uint64_t Expansion);
 
 /// The prefix of the USRs of file entities: the entity of a file is named by
 /// its real path's hash (getFileEntityUSR), and its summary has nothing but

@@ -24,13 +24,16 @@
 // RUN:   --config %t/closed.yaml --text -o %t/mismatch.txt
 // RUN: FileCheck %s --input-file=%t/mismatch.txt
 
-// The one Null obligation is def.cpp's conversion initializing `gp`, known
-// non-null. use.cpp defines `r` (its summary is kept for its pointer result),
-// so def.cpp's trust in its result is not listed as outside the link unit.
+// The one Null obligation charged is def.cpp's conversion initializing `gp`,
+// known non-null. use.cpp defines `r` without declaring its result non-null,
+// so its returns are not charged for it: def.cpp's trust in its result is
+// listed (decided unchecked) as if nothing defined it.
 // CHECK:      null                                            0.000  (0 unsafe)
 // CHECK-NEXT:   discharged:known-non-null               1  credit 1.000
+// CHECK-NEXT:   discharged:unchecked-annotation         1  credit 1.000
 // CHECK-NEXT: by origin:
-// CHECK-NOT:  Trusted annotations
+// CHECK:      Trusted annotations
+// CHECK-NEXT:   nonnull r at {{.*}}def.cpp:7:15: unchecked (outside the link unit), 1.000 points (1 obligation)
 
 //--- def.cpp
 int f(int *_Nonnull p) { return *p; }

@@ -44,9 +44,13 @@ bool isNonNullPointer(QualType T);
 /// parameter declared `nonnull`, or the result of a function declared
 /// `returns_nonnull`, possibly offset by pointer arithmetic (offsetting a
 /// non-null pointer to null would leave its object, which the Bounds
-/// obligation of the arithmetic charges). What an Objective-C method's
-/// parameter holds is not trusted: message sends do not convert their
-/// arguments.
+/// obligation of the arithmetic charges). A parameter is trusted only if
+/// every other declaration of its function in the translation unit declares
+/// it `_Nonnull` (as written) or `nonnull` itself, as does every method it
+/// overrides, and, if only `nonnull` (assigning it is not charged), only if
+/// the body uses it only by reading its value. What
+/// an Objective-C method's parameter holds is not trusted: message sends do
+/// not convert their arguments.
 bool isDeclaredNonNull(const Expr *E);
 
 /// \returns whether a declaration of \p FD declares its parameter \p Index,

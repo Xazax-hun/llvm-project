@@ -21,12 +21,26 @@
 using namespace clang;
 using namespace ssaf;
 
-std::string ssaf::getFileEntityUSR(llvm::StringRef Path) {
+/// \returns \p Prefix followed by the first 128 bits of the SHA-256 of
+/// \p Text, in lowercase hexadecimal.
+static std::string hashedUSR(llvm::StringRef Prefix, llvm::StringRef Text) {
   std::array<uint8_t, 32> Hash =
-      llvm::SHA256::hash(llvm::arrayRefFromStringRef(Path));
-  return (FileEntityUSRPrefix +
+      llvm::SHA256::hash(llvm::arrayRefFromStringRef(Text));
+  return (Prefix +
           llvm::toHex(llvm::ArrayRef(Hash).take_front(16), /*LowerCase=*/true))
       .str();
+}
+
+std::string ssaf::getFileEntityUSR(llvm::StringRef Path) {
+  return hashedUSR(FileEntityUSRPrefix, Path);
+}
+
+std::string ssaf::getUnknownCalleeUSR(llvm::StringRef Path, unsigned Line,
+                                      unsigned Column, uint64_t Expansion) {
+  return hashedUSR(UnknownCalleeUSRPrefix,
+                   (Path + ":" + llvm::Twine(Line) + ":" + llvm::Twine(Column) +
+                    ":" + llvm::Twine(Expansion))
+                       .str());
 }
 
 llvm::StringRef ssaf::toString(ObligationCategory C) {
@@ -739,6 +753,7 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
     I.setLocation(L);
     I.Vis = std::max(I.Vis, D.Vis);
     I.Virtual |= D.Virtual;
+    I.NonNullReturn |= D.NonNullReturn;
     // But the analysis vouches for it only where every copy is analyzed, so
     // that enabling it in one translation unit only credits nothing more.
     I.LifetimeVouched &= D.LifetimeVouched;

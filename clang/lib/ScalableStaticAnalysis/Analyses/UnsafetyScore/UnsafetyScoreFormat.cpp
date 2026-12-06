@@ -141,8 +141,9 @@
 // (Obligation::Expansion) as its expansion, 16 hexadecimal digits (a
 // string: JSON numbers above 2^53 are not exact everywhere). "visibility"
 // is omitted when "discardable" (the most frequent: inline functions and
-// template instantiations), "virtual" and lifetime vouched
-// (FunctionDefinition::LifetimeVouched) when false, the definition for a
+// template instantiations), "virtual", lifetime vouched
+// (FunctionDefinition::LifetimeVouched) and "nonnull_return"
+// (FunctionDefinition::NonNullReturn) when false, the definition for a
 // contributor that is not a function with a body. "annotations"
 // (FunctionDefinition::Annotations), omitted when empty, are sorted by kind
 // and parameter, each with "trusted": false and why as "reason" (omitted
@@ -679,6 +680,8 @@ static Object serialize(const EntitySummary &S,
       Def["virtual"] = true;
     if (D->LifetimeVouched)
       Def[keys::LifetimeVouched] = true;
+    if (D->NonNullReturn)
+      Def["nonnull_return"] = true;
     Array Annotations;
     for (const CheckedAnnotation &A : D->Annotations)
       Annotations.push_back(serializeAnnotation(A));
@@ -1488,6 +1491,13 @@ deserialize(const Object &Data, EntityIdTable &,
       if (!B)
         return makeSawButExpectedError(*Vouched, "a boolean at key 'lv'");
       D.LifetimeVouched = *B;
+    }
+    if (const llvm::json::Value *NonNull = Def->get("nonnull_return")) {
+      std::optional<bool> B = NonNull->getAsBoolean();
+      if (!B)
+        return makeSawButExpectedError(*NonNull,
+                                       "a boolean at key 'nonnull_return'");
+      D.NonNullReturn = *B;
     }
     if (const llvm::json::Value *AnnotationsValue = Def->get("annotations")) {
       const Array *Annotations = AnnotationsValue->getAsArray();
