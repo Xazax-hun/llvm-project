@@ -271,16 +271,14 @@
 //    `std::reinterpret_pointer_cast` and `std::const_pointer_cast` are their
 //    casts of the pointer; `std::dynamic_pointer_cast` is checked;
 //  - byte copies: `memcpy`, `memmove`, `mempcpy`, `memccpy`, `bcopy` (source
-//    first), their builtins (`_chk` too) and `__builtin_memcpy_inline`; and
-//    the standard algorithms copying into a byte pointer (`std::copy`,
-//    `copy_n`, `copy_backward`, `move`, `move_backward`, their `std::ranges`
-//    objects, `std::char_traits<C>::copy` and `move`): copying the bytes of
+//    first), their builtins (`_chk` too) and `__builtin_memcpy_inline` (not
+//    the standard algorithms, such as `std::copy`): copying the bytes of
 //    an object into one of another type with values its bytes may not be, as
 //    `__builtin_bit_cast` would: charged if the type the destination points
 //    to (before it converts to `void *`, `char *`, `unsigned char *` or
 //    `std::byte *`; of an array, its elements) may have a trap representation
-//    and the source points to another type (bytes of no known type, `void *`,
-//    `char *` or a range, are another type). A destination of no known type
+//    and the source points to another type (bytes of no known type, `void *`
+//    or `char *`, are another type). A destination of no known type
 //    is not charged: what reads it as a typed object is;
 //  - byte sets (`memset`, its builtins, `__builtin_memset_inline`): charged
 //    as a copy is if the byte is not a constant zero (zero bytes are a null
