@@ -277,9 +277,7 @@ struct UnsafetyScoreExtractorTest : TestFixture {
   /// the declaration they trust, as the summary records it
   /// (TrustedDeclarations): "name@line:column"; and likewise the arguments
   /// of its calls whose `noescape` is trusted unchecked
-  /// (CallArgument::NoEscape), as "escape@line:column" of the call, and the
-  /// declarations trusted for the non-null results of its calls
-  /// (CallSite::NonNullResult), as "null@line:column" of the call.
+  /// (CallArgument::NoEscape), as "escape@line:column" of the call.
   std::vector<std::string> trustsOf(StringRef Name) {
     std::vector<std::string> Result;
     const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name));
@@ -297,15 +295,11 @@ struct UnsafetyScoreExtractorTest : TestFixture {
           (O.By == Mechanism::Exported && O.Trusts))
         Result.push_back(llvm::formatv("{0}@{1}:{2} {3}", toString(O.Category),
                                        O.Line, O.Column, DeclOf(O.Trusts)));
-    for (const CallSite &C : S->Calls) {
+    for (const CallSite &C : S->Calls)
       for (const CallArgument &A : C.Arguments)
         if (A.NoEscape)
           Result.push_back(llvm::formatv("escape@{0}:{1} {2}", C.Line, C.Column,
                                          DeclOf(A.NoEscape)));
-      if (C.NonNullResult)
-        Result.push_back(llvm::formatv("null@{0}:{1} {2}", C.Line, C.Column,
-                                       DeclOf(C.NonNullResult)));
-    }
     return Result;
   }
 
@@ -3742,9 +3736,12 @@ int deduced() {
 )cpp");
   // Deduction keeps the nullability of `auto p`, whose initializer needs no
   // conversion (if every translation unit sees `nn` returning non-null),
-  // but `deref<int *>` drops it, so its body is charged.
+  // but `deref<int *>` drops it, so its body is charged. Each call of `nn`
+  // lists it as trusted.
   EXPECT_THAT(obligationsOf("deduced"),
-              UnorderedElementsAre("overflow@6:13", "lifetime@6:10"));
+              UnorderedElementsAre("null@5:12=unchecked-annotation",
+                                   "overflow@6:13", "lifetime@6:10",
+                                   "null@6:21=unchecked-annotation"));
   EXPECT_THAT(obligationsOf(declNamed("deref")),
               UnorderedElementsAre("null@3:44", "lifetime@3:44=exported:0"));
 }
@@ -3819,7 +3816,8 @@ int noParams() { return 0; }
               UnorderedElementsAre("lifetime@6:44=opaque:0", "overflow@6:49",
                                    "lifetime@6:51=opaque:1", "null@6:52",
                                    "lifetime@6:52=exported:1", "overflow@6:56",
-                                   "lifetime@6:58"));
+                                   "lifetime@6:58",
+                                   "null@6:59=unchecked-annotation"));
   EXPECT_THAT(obligationsOf("left"), IsEmpty());
   // A definition other translation units may call says the link unit
   // defines it: one with a parameter that may carry something, or variadic
@@ -5513,16 +5511,18 @@ int use() { return *declared() + *attributed() + *nullable() + *fp(); }
   // What a callee declares it returns is trusted, whether or not the link
   // unit defines it (whose returns are converted then), and through a
   // pointer as well. Each call relying on it is one Null obligation the
-  // declaration discharges, so that reports list it: recorded with the call
-  // (CallSite::NonNullResult), listed only if the link unit does not define
-  // the callee, or, through a pointer, naming what holds it.
+  // declaration discharges, so that reports list it (unless the link unit
+  // defines the callee where it declares it, FunctionDefinition::
+  // NonNullReturn), or, through a pointer, naming what holds it.
   EXPECT_THAT(trustsOf("use"),
               UnorderedElementsAre("null@6:65 fp@5:17",
                                    "null@6:21 declared@2:15",
                                    "null@6:35 attributed@3:6"));
-  EXPECT_THAT(
-      ofCategory(obligationsOf("use"), "null"),
-      UnorderedElementsAre("null@6:50", "null@6:65=unchecked-annotation"));
+  EXPECT_THAT(ofCategory(obligationsOf("use"), "null"),
+              UnorderedElementsAre("null@6:21=unchecked-annotation",
+                                   "null@6:35=unchecked-annotation",
+                                   "null@6:50",
+                                   "null@6:65=unchecked-annotation"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NoEscapeOfLargeFunctionsIsNotTrusted) {
