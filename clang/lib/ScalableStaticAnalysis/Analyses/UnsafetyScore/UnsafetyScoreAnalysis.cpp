@@ -1387,6 +1387,18 @@ void Charger::chargeCalls() {
 }
 
 void Charger::chargeFallbacks() {
+  // The copies of a function with internal linkage (or none) defined in a
+  // header, one per translation unit including it, are the same code: their
+  // fallbacks are charged once, as that of the first copy by entity (whose
+  // name is that of every copy), so that they merge.
+  std::map<DeclarationLocation, EntityId> InternalCopies;
+  for (const Function &F : Graph.Functions)
+    if (F.Definition && F.Definition->Vis == FunctionVisibility::Internal) {
+      auto [It, Inserted] =
+          InternalCopies.try_emplace(F.Definition->getLocation(), F.Id);
+      if (!Inserted)
+        It->second = std::min(It->second, F.Id);
+    }
   for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
     ChargeOrigin Origin;
     switch (Fallbacks[Fn]) {
@@ -1403,6 +1415,8 @@ void Charger::chargeFallbacks() {
     ChargedObligation Charge;
     Charge.Origin = Origin;
     Charge.Callee = F.Id;
+    if (F.Definition && F.Definition->Vis == FunctionVisibility::Internal)
+      Charge.Callee = InternalCopies.at(F.Definition->getLocation());
     // A function without a definition (that has no location) is charged in
     // the first file its summary refers to.
     if (F.Definition)
