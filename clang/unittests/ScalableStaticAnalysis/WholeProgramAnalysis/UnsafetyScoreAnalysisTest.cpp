@@ -433,9 +433,8 @@ TEST_F(UnsafetyScoreAnalysisTest, OpaqueExportsAreNotDecided) {
   exported("lambda", Lifetime, 2, ImplicitObjectParam, ExportKind::Opaque);
   call("a", "load", 10, {known(0, Mechanism::LifetimeSafety)});
   call("a", "lambda", 11);
-  EXPECT_EQ(charges(),
-            (Charges{"call@10#0 [lifetime-opaque=1] lifetime=lifetime-safety",
-                     "call@11#4294967295 [lifetime-opaque=1]"}));
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime-opaque=1]",
+                                "call@11#4294967295 [lifetime-opaque=1]"}));
   EXPECT_EQ(unsafe(Lifetime, AtCall), 2u);
 }
 

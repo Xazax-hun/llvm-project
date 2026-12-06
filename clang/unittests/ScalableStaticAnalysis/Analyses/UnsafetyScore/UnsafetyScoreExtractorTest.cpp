@@ -3022,11 +3022,10 @@ int use(int *q, int *r) {
               ElementsAre("null@2:29", "lifetime@2:29=exported:0"));
   EXPECT_THAT(obligationsOf("use"),
               UnorderedElementsAre("overflow@6:22", "overflow@6:33"));
-  EXPECT_THAT(callsOf("use"),
-              ElementsAre("direct:deref@6:12 0:live",
-                          "direct:deref@6:24 0:forwards=0",
-                          "direct:deref@6:35 0:forwards=1",
-                          "direct:deref@7:10 0:live:static,static"));
+  EXPECT_THAT(callsOf("use"), ElementsAre("direct:deref@6:12 0:live",
+                                          "direct:deref@6:24 0:forwards=0",
+                                          "direct:deref@6:35 0:forwards=1",
+                                          "direct:deref@7:10 0:live:static"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, CastsOfParametersAreExported) {
@@ -3213,7 +3212,7 @@ int down(Impl &i) { return i.get(); }
   EXPECT_THAT(obligationsOf("get"), ElementsAre("null@16:51", "lifetime@16:51",
                                                 "cast@16:26=exported:this"));
   EXPECT_THAT(callsOf("call"),
-              ElementsAre("direct:V::V@17:28 this:own",
+              ElementsAre("direct:V::V@17:28",
                           "direct:V::asF@17:44 this:forwards=0",
                           "direct:V::asF@17:55 this:forwards=1",
                           "direct:V::asF@17:69"));
@@ -3380,8 +3379,7 @@ void make(int *p) { C c(p, 1); }
   EXPECT_THAT(obligationsOf("use"), IsEmpty());
   EXPECT_THAT(obligationsOf("make"), IsEmpty());
   EXPECT_THAT(callsOf("use"), ElementsAre("direct:get@6:26 0:forwards=0"));
-  EXPECT_THAT(callsOf("make"),
-              ElementsAre("direct:C::C@10:23 0:forwards=0 this:own"));
+  EXPECT_THAT(callsOf("make"), ElementsAre("direct:C::C@10:23 0:forwards=0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, CallSiteArguments) {
@@ -5662,14 +5660,14 @@ void stored(R &r) { static R s = r; global = r; R *h = new R(r); }
               testing::Contains("escape@6:32=into:this"));
   EXPECT_THAT(obligationsOf("R::reset"), IsEmpty());
   // An object of the caller's own decides it; one of static storage
-  // duration, or on the heap, does not.
+  // duration, or on the heap, does not. The argument for `o`, for which the
+  // callees carry nothing, is not recorded.
   EXPECT_THAT(callsOf("local"),
-              ElementsAre("direct:R::R@10:26 0:forwards=0 this:own",
-                          "direct:R::operator=@10:31 0:forwards=0 this:own"));
+              ElementsAre("direct:R::R@10:26 this:own",
+                          "direct:R::operator=@10:31 this:own"));
   EXPECT_THAT(callsOf("stored"),
-              ElementsAre("direct:R::R@11:34 0:forwards=0",
-                          "direct:R::operator=@11:44 0:forwards=0",
-                          "direct:R::R@11:60 0:forwards=0"));
+              ElementsAre("direct:R::R@11:34", "direct:R::operator=@11:44",
+                          "direct:R::R@11:60"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, CoroutineFramesKeepTheirParameters) {
@@ -5838,6 +5836,29 @@ void caller(int *q) {
                           "direct:forwardsDeclared@17:3 0:forwards=0"));
   EXPECT_THAT(callsOf("forwardsNothing"), IsEmpty());
   EXPECT_THAT(callsOf("cycleA"), IsEmpty());
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ArgumentsCarryingNothingAreDropped) {
+  extract(R"cpp(
+int g;
+int second(int *p, int *q) { return *q; }
+int forwardsSecond(int *a, int *b) { return second(a, b); }
+void caller(int *x, int *y) {
+  second(x, y);
+  forwardsSecond(x, y);
+  second(&g, &g);
+}
+)cpp");
+  // An argument for a parameter the callee (defined here) carries nothing
+  // for is dropped, transitively; and what an argument forwarding nothing
+  // knows about what the callee carries nothing of (`second` stores
+  // nothing).
+  EXPECT_THAT(callsOf("forwardsSecond"),
+              ElementsAre("direct:second@4:45 1:forwards=1"));
+  EXPECT_THAT(callsOf("caller"),
+              ElementsAre("direct:second@6:3 1:forwards=1",
+                          "direct:forwardsSecond@7:3 1:forwards=1",
+                          "direct:second@8:3 1:live:static"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, SummariesDroppedCallsLeaveEmptyAreDropped) {
