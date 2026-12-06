@@ -42,6 +42,7 @@
 #include "clang/Lex/Preprocessor.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
 #include "clang/ScalableStaticAnalysis/Core/ASTEntityMapping.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityIdTable.h"
 #include "clang/ScalableStaticAnalysis/Core/Model/EntityName.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/ExtractorRegistry.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/TUSummaryExtractor.h"
@@ -4315,7 +4316,7 @@ private:
 /// found dead rather than called, which charges it nothing either.)
 /// \p Summaries are those of the translation unit, by entity;
 /// \p IsEmptyDefinition tells the functions it defines whose summary is
-/// empty, and so not added.
+/// empty, and so not kept.
 void dropCallsCarryingNothing(
     llvm::ArrayRef<std::pair<EntityId, UnsafetyScoreEntitySummary *>> Summaries,
     llvm::function_ref<bool(EntityId)> IsEmptyDefinition) {
@@ -4415,20 +4416,28 @@ private:
                      /*ExtractFromSystemHeaders=*/false,
                      [&](const Decl *D) { return Roots.isSystem(D); });
     std::set<EntityName> Claimed;
-    std::vector<std::pair<EntityId, UnsafetyScoreEntitySummary *>> Extracted;
+    // The summaries refer to provisional entities until it is known which
+    // summaries and calls are kept (see addEntities).
+    std::vector<
+        std::pair<EntityId, std::unique_ptr<UnsafetyScoreEntitySummary>>>
+        Extracted;
+    // Those of the summaries kept even if calls dropped leave them empty.
+    llvm::DenseSet<const UnsafetyScoreEntitySummary *> KeptIfEmpty;
     // The canonical declaration of each entity the summaries refer to, and
     // the functions defined here whose summary is empty.
     llvm::DenseMap<EntityId, const Decl *> EntityDecls;
     llvm::DenseSet<const Decl *> EmptyDefinitions;
-    auto AddEntity = [&](const NamedDecl *D) {
-      std::optional<EntityId> Id = addEntity(D);
-      if (Id)
-        EntityDecls.try_emplace(*Id, D->getCanonicalDecl());
+    auto AddEntity = [&](const NamedDecl *D) -> std::optional<EntityId> {
+      std::optional<EntityName> Name = getEntityName(D);
+      if (!Name)
+        return std::nullopt;
+      EntityId Id = addProvisional(*Name, getLinkageForDecl(D));
+      EntityDecls.try_emplace(Id, D->getCanonicalDecl());
       return Id;
     };
     auto AddUnknownCallee = [&](llvm::StringRef USR) {
-      return SummaryBuilder.addEntity(EntityName(USR.str(), "", {}),
-                                      EntityLinkageType::External);
+      return addProvisional(EntityName(USR.str(), "", {}),
+                            EntityLinkageType::External);
     };
     for (const auto &[Canonical, Decls] : Contributors) {
       // Templates are skipped, but their instantiations are handled.
@@ -4449,11 +4458,12 @@ private:
       // the function. Those that have a copy of their own (inline functions,
       // implicit instantiations) define it where they call it.
       const auto *FD = dyn_cast<FunctionDecl>(Decls[0]);
-      if (Summary->empty() &&
-          !(Summary->Definition &&
-            Summary->Definition->Vis == FunctionVisibility::External && FD &&
-            (mayExport(FD) || FD->isVariadic() ||
-             FD->getReturnType()->isObjectPointerType()))) {
+      bool KeepIfEmpty =
+          Summary->Definition &&
+          Summary->Definition->Vis == FunctionVisibility::External && FD &&
+          (mayExport(FD) || FD->isVariadic() ||
+           FD->getReturnType()->isObjectPointerType());
+      if (Summary->empty() && !KeepIfEmpty) {
         if (Summary->Definition)
           EmptyDefinitions.insert(Canonical);
         continue;
@@ -4470,19 +4480,28 @@ private:
             Decls[0]->getNameAsString().c_str()));
         continue;
       }
-      if (std::optional<EntityId> Id = addEntity(Decls[0])) {
-        for (const std::string &Path : Collector.getFiles())
-          Summary->Files.push_back(addFileEntity(Path));
-        auto *Stored = static_cast<UnsafetyScoreEntitySummary *>(
-            SummaryBuilder.addSummary(*Id, std::move(Summary)).first);
-        Extracted.emplace_back(*Id, Stored);
-      }
+      EntityId Id = addProvisional(*Name, getLinkageForDecl(Decls[0]));
+      for (const std::string &Path : Collector.getFiles())
+        Summary->Files.push_back(addFileEntity(Path));
+      if (KeepIfEmpty)
+        KeptIfEmpty.insert(Summary.get());
+      Extracted.emplace_back(Id, std::move(Summary));
     }
-    // A summary this leaves empty is still kept, naming its entity.
-    dropCallsCarryingNothing(Extracted, [&](EntityId Id) {
+    std::vector<std::pair<EntityId, UnsafetyScoreEntitySummary *>> Summaries;
+    for (auto &[Id, S] : Extracted)
+      Summaries.emplace_back(Id, S.get());
+    dropCallsCarryingNothing(Summaries, [&](EntityId Id) {
       auto It = EntityDecls.find(Id);
       return It != EntityDecls.end() && EmptyDefinitions.contains(It->second);
     });
+    // A summary this leaves empty is dropped as one found empty above (a
+    // call of its function carries nothing, so none is left).
+    llvm::erase_if(Extracted, [&](const auto &Entry) {
+      return Entry.second->empty() && !KeptIfEmpty.contains(Entry.second.get());
+    });
+    addEntities(Extracted);
+    for (auto &[Id, S] : Extracted)
+      SummaryBuilder.addSummary(Id, std::move(S));
     // What the translation unit records once, even if it has no contributor
     // (all its code may be system code).
     auto Marker = std::make_unique<UnsafetyScoreEntitySummary>();
@@ -4494,25 +4513,96 @@ private:
         std::move(Marker));
   }
 
-  /// \returns the entity of the file \p Path (FileEntityUSRPrefix), adding
-  /// it with its summary the first time.
+  /// \returns the provisional entity named \p Name, adding it the first time.
+  EntityId addProvisional(const EntityName &Name, EntityLinkageType Linkage) {
+    EntityId Id = Provisional.getId(Name);
+    if (ProvisionalIndices.try_emplace(Id, ProvisionalEntities.size()).second)
+      ProvisionalEntities.push_back({Id, Name, Linkage});
+    return Id;
+  }
+
+  /// \returns the provisional entity of the file \p Path
+  /// (FileEntityUSRPrefix), whose summary addEntities adds if a summary kept
+  /// refers to it.
   EntityId addFileEntity(const std::string &Path) {
     if (auto It = FileEntities.find(Path); It != FileEntities.end())
       return It->second;
-    EntityId Id =
-        SummaryBuilder.addEntity(EntityName(getFileEntityUSR(Path), "", {}),
+    EntityId Id = addProvisional(EntityName(getFileEntityUSR(Path), "", {}),
                                  EntityLinkageType::External);
     FileEntities.emplace(Path, Id);
-    auto File = std::make_unique<UnsafetyScoreEntitySummary>();
-    File->FilePath = Path;
     // Another path with the same hash already has the entity.
-    if (!SummaryBuilder.addSummary(Id, std::move(File)).second)
+    if (!FilePaths.try_emplace(Id, Path).second)
       llvm::reportFatalUsageError(llvm::Twine("UnsafetyScore: the files '") +
                                   Path + "' and another have the same hash");
     return Id;
   }
 
+  /// Adds the provisional entities \p Summaries (their own and those they
+  /// refer to) to the summary builder, in the order they were first referred
+  /// to, and makes the summaries refer to those, adding the summaries of the
+  /// files. Only those the summaries kept refer to are added, rather than the
+  /// callees of the calls dropped and the functions whose summaries are.
+  void
+  addEntities(std::vector<
+              std::pair<EntityId, std::unique_ptr<UnsafetyScoreEntitySummary>>>
+                  &Summaries) {
+    auto ForEachId = [](UnsafetyScoreEntitySummary &S,
+                        llvm::function_ref<void(EntityId &)> F) {
+      llvm::for_each(S.Files, F);
+      llvm::for_each(S.AddressTaken, F);
+      for (Obligation &O : S.Obligations)
+        if (O.Trusts)
+          F(*O.Trusts);
+      for (CallSite &C : S.Calls) {
+        if (C.Callee)
+          F(*C.Callee);
+        for (CallArgument &A : C.Arguments)
+          if (A.NoEscape)
+            F(*A.NoEscape);
+      }
+      for (TrustedDeclaration &T : S.TrustedDeclarations)
+        F(T.Decl);
+    };
+    std::vector<bool> Used(ProvisionalEntities.size());
+    auto Use = [&](EntityId &Id) { Used[ProvisionalIndices.at(Id)] = true; };
+    for (auto &[Id, S] : Summaries) {
+      Use(Id);
+      ForEachId(*S, Use);
+    }
+    llvm::DenseMap<EntityId, EntityId> Ids;
+    for (auto [I, P] : llvm::enumerate(ProvisionalEntities)) {
+      if (!Used[I])
+        continue;
+      EntityId Id = SummaryBuilder.addEntity(P.Name, P.Linkage);
+      Ids.try_emplace(P.Id, Id);
+      if (auto It = FilePaths.find(P.Id); It != FilePaths.end()) {
+        auto File = std::make_unique<UnsafetyScoreEntitySummary>();
+        File->FilePath = It->second;
+        SummaryBuilder.addSummary(Id, std::move(File));
+      }
+    }
+    auto Rename = [&](EntityId &Id) { Id = Ids.at(Id); };
+    for (auto &[Id, S] : Summaries) {
+      Rename(Id);
+      ForEachId(*S, Rename);
+      // An entity may have had its id already (another extractor).
+      llvm::sort(S->AddressTaken);
+      llvm::sort(S->TrustedDeclarations);
+    }
+  }
+
+  /// The entities the summaries refer to before addEntities, in the order
+  /// they were added.
+  struct ProvisionalEntity {
+    EntityId Id;
+    EntityName Name;
+    EntityLinkageType Linkage;
+  };
+  EntityIdTable Provisional;
+  std::vector<ProvisionalEntity> ProvisionalEntities;
+  llvm::DenseMap<EntityId, unsigned> ProvisionalIndices;
   std::map<std::string, EntityId> FileEntities;
+  llvm::DenseMap<EntityId, std::string> FilePaths;
 };
 
 } // namespace
