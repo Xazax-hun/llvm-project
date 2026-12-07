@@ -597,6 +597,53 @@ private:
   llvm::DenseSet<const Expr *> Callees;
 };
 
+/// Finds whether a declaration has an expression (a default argument, an
+/// argument of an attribute or of a template in a type) or names a
+/// declaration as a template argument: all a collector may record about a
+/// declaration of a function that has no body. Traverses at least what the
+/// collector does.
+class DeclarationContentFinder : public ConstDynamicRecursiveASTVisitor {
+public:
+  DeclarationContentFinder() { ShouldVisitTemplateInstantiations = true; }
+
+  bool TraverseStmt(const Stmt *S) override {
+    Found = Found || S;
+    return !Found;
+  }
+  bool TraverseTemplateArgumentLoc(const TemplateArgumentLoc &TAL) override {
+    Found =
+        Found || TAL.getArgument().getKind() == TemplateArgument::Declaration;
+    return !Found &&
+           ConstDynamicRecursiveASTVisitor::TraverseTemplateArgumentLoc(TAL);
+  }
+
+  bool Found = false;
+};
+
+/// \returns whether collecting the declarations \p Decls of a contributor
+/// provably records nothing and adds no entity, so that the summary is empty
+/// and need not be collected: they are declarations of a function that has
+/// no body here (most contributors of a translation unit), nothing in them
+/// is recorded, and the function is not a member function of an owner class
+/// (whose entity collect adds).
+bool collectsNothing(llvm::ArrayRef<const NamedDecl *> Decls) {
+  for (const NamedDecl *D : Decls) {
+    const auto *FD = dyn_cast<FunctionDecl>(D);
+    if (!FD || FD->doesThisDeclarationHaveABody())
+      return false;
+  }
+  if (const auto *MD = dyn_cast<CXXMethodDecl>(Decls[0]);
+      MD && MD->isInstance() && isOwnerClass(MD->getParent()))
+    return false;
+  for (const NamedDecl *D : Decls) {
+    DeclarationContentFinder Finder;
+    Finder.TraverseDecl(D);
+    if (Finder.Found)
+      return false;
+  }
+  return true;
+}
+
 /// \returns whether \p FD is the call operator of a type-erased callable,
 /// as `std::function`, whose callee is not known.
 bool isTypeErasedCall(const FunctionDecl *FD) {
@@ -773,6 +820,81 @@ private:
   llvm::SmallPtrSet<const RecordDecl *, 8> Visiting;
 };
 
+/// The paths of the files of a translation unit and the keys of its macro
+/// expansions, which the summaries refer to. Shared by the contributors of a
+/// translation unit: finding a real path takes system calls.
+class SourcePaths {
+public:
+  explicit SourcePaths(const ASTContext &Ctx)
+      : SM(Ctx.getSourceManager()), LangOpts(Ctx.getLangOpts()) {}
+
+  /// \returns the path of the file \p FID, by real path when it is known:
+  /// that the file system resolves its name to (the file a virtual file
+  /// system overlay maps a made-up name to, say), or that the file manager
+  /// knows.
+  llvm::StringRef getPath(FileID FID) {
+    auto [It, Inserted] = Paths.try_emplace(FID);
+    if (!Inserted)
+      return It->second;
+    SmallString<256> Path;
+    if (OptionalFileEntryRef FE = SM.getFileEntryRefForID(FID)) {
+      if (SM.getFileManager().getVirtualFileSystem().getRealPath(FE->getName(),
+                                                                 Path))
+        Path = FE->getFileEntry().tryGetRealPathName();
+      if (Path.empty()) {
+        Path = FE->getName();
+        llvm::sys::fs::make_absolute(Path);
+        llvm::sys::path::remove_dots(Path, /*remove_dot_dot=*/true);
+      }
+    } else {
+      Path = SM.getBufferName(SM.getLocForStartOfFile(FID));
+    }
+    return It->second = Path.str().str();
+  }
+
+  /// \returns what identifies the chain of macro expansions \p Loc comes
+  /// from (Obligation::Expansion): a hash of where its token is written and
+  /// of where each enclosing expansion is written, as paths, lines and
+  /// columns, so it is the same in every translation unit. A token written
+  /// in the scratch space (pasted with `##`) or on the command line (`-D`)
+  /// is hashed by its spelling instead: where it is there depends on the
+  /// translation unit. 0 if \p Loc is not in a macro.
+  uint64_t getExpansionKey(SourceLocation Loc) {
+    if (!Loc.isMacroID())
+      return 0;
+    auto [It, Inserted] = ExpansionKeys.try_emplace(Loc.getRawEncoding(), 0);
+    if (!Inserted)
+      return It->second;
+    SmallString<256> Chain;
+    llvm::raw_svector_ostream OS(Chain);
+    auto Add = [&](SourceLocation L) {
+      L = SM.getSpellingLoc(L);
+      if (L.isInvalid())
+        return;
+      if (SM.isWrittenInScratchSpace(L) || SM.isWrittenInCommandLineFile(L)) {
+        SmallString<32> Buffer;
+        OS << Lexer::getSpelling(L, Buffer, SM, LangOpts) << ';';
+        return;
+      }
+      auto [FID, Offset] = SM.getDecomposedLoc(L);
+      OS << getPath(FID) << ':' << SM.getLineNumber(FID, Offset) << ':'
+         << SM.getColumnNumber(FID, Offset) << ';';
+    };
+    SourceLocation L = Loc;
+    for (; L.isMacroID(); L = SM.getImmediateExpansionRange(L).getBegin())
+      Add(L);
+    Add(L);
+    uint64_t Key = llvm::xxh3_64bits(Chain);
+    return It->second = Key ? Key : 1;
+  }
+
+private:
+  const SourceManager &SM;
+  const LangOptions &LangOpts;
+  llvm::DenseMap<FileID, std::string> Paths;
+  llvm::DenseMap<SourceLocation::UIntTy, uint64_t> ExpansionKeys;
+};
+
 /// Collects the obligations of one contributor.
 class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
   /// An argument of a call, as it is known while traversing.
@@ -843,13 +965,13 @@ public:
       ASTContext &Ctx, TrapOracle &Traps, LibraryChecks &Library,
       SafeBuffersModel &SafeBuffers, LifetimeSafetyModel &Lifetimes,
       SaferCppModel &SaferCpp, const SystemRoots &System,
-      PointerHolders &Holders,
+      PointerHolders &Holders, SourcePaths &Paths,
       llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity,
       llvm::function_ref<EntityId(llvm::StringRef)> AddUnknownCallee,
       UnsafetyScoreEntitySummary &Out)
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
         SafeBuffers(SafeBuffers), Lifetimes(Lifetimes), SaferCpp(SaferCpp),
-        System(System), Holders(Holders), AddEntity(AddEntity),
+        System(System), Holders(Holders), Paths(Paths), AddEntity(AddEntity),
         AddUnknownCallee(AddUnknownCallee), Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
@@ -4306,49 +4428,13 @@ private:
   /// argument is written, and code in a macro body to where the macro is
   /// expanded, so every expansion counts.
   std::optional<FileLocation> locate(SourceLocation Loc) {
-    uint64_t Expansion = getExpansionKey(Loc);
+    uint64_t Expansion = Paths.getExpansionKey(Loc);
     Loc = SM.getFileLoc(Loc);
     if (Loc.isInvalid())
       return std::nullopt;
     auto [FID, Offset] = SM.getDecomposedLoc(Loc);
     return FileLocation{fileIndex(FID), SM.getLineNumber(FID, Offset),
                         SM.getColumnNumber(FID, Offset), Expansion};
-  }
-
-  /// \returns what identifies the chain of macro expansions \p Loc comes
-  /// from (Obligation::Expansion): a hash of where its token is written and
-  /// of where each enclosing expansion is written, as paths, lines and
-  /// columns, so it is the same in every translation unit. A token written
-  /// in the scratch space (pasted with `##`) or on the command line (`-D`)
-  /// is hashed by its spelling instead: where it is there depends on the
-  /// translation unit. 0 if \p Loc is not in a macro.
-  uint64_t getExpansionKey(SourceLocation Loc) {
-    if (!Loc.isMacroID())
-      return 0;
-    auto [It, Inserted] = ExpansionKeys.try_emplace(Loc.getRawEncoding(), 0);
-    if (!Inserted)
-      return It->second;
-    SmallString<256> Chain;
-    llvm::raw_svector_ostream OS(Chain);
-    auto Add = [&](SourceLocation L) {
-      L = SM.getSpellingLoc(L);
-      if (L.isInvalid())
-        return;
-      if (SM.isWrittenInScratchSpace(L) || SM.isWrittenInCommandLineFile(L)) {
-        SmallString<32> Buffer;
-        OS << Lexer::getSpelling(L, Buffer, SM, Ctx.getLangOpts()) << ';';
-        return;
-      }
-      auto [FID, Offset] = SM.getDecomposedLoc(L);
-      OS << getPath(FID) << ':' << SM.getLineNumber(FID, Offset) << ':'
-         << SM.getColumnNumber(FID, Offset) << ';';
-    };
-    SourceLocation L = Loc;
-    for (; L.isMacroID(); L = SM.getImmediateExpansionRange(L).getBegin())
-      Add(L);
-    Add(L);
-    uint64_t Key = llvm::xxh3_64bits(Chain);
-    return It->second = Key ? Key : 1;
   }
 
   /// \returns whether the obligation was added, i.e. it has a location.
@@ -4372,35 +4458,11 @@ private:
     auto [It, Inserted] = FileIndices.try_emplace(FID, 0);
     if (!Inserted)
       return It->second;
-    llvm::StringRef Path = getPath(FID);
+    llvm::StringRef Path = Paths.getPath(FID);
     auto [PathIt, NewPath] = PathIndices.try_emplace(Path, Files.size());
     if (NewPath)
       Files.push_back(Path.str());
     return It->second = PathIt->second;
-  }
-
-  /// \returns the path of the file \p FID, by real path when it is known:
-  /// that the file system resolves its name to (the file a virtual file
-  /// system overlay maps a made-up name to, say), or that the file manager
-  /// knows.
-  llvm::StringRef getPath(FileID FID) {
-    auto [It, Inserted] = Paths.try_emplace(FID);
-    if (!Inserted)
-      return It->second;
-    SmallString<256> Path;
-    if (OptionalFileEntryRef FE = SM.getFileEntryRefForID(FID)) {
-      if (SM.getFileManager().getVirtualFileSystem().getRealPath(FE->getName(),
-                                                                 Path))
-        Path = FE->getFileEntry().tryGetRealPathName();
-      if (Path.empty()) {
-        Path = FE->getName();
-        llvm::sys::fs::make_absolute(Path);
-        llvm::sys::path::remove_dots(Path, /*remove_dot_dot=*/true);
-      }
-    } else {
-      Path = SM.getBufferName(SM.getLocForStartOfFile(FID));
-    }
-    return It->second = Path.str().str();
   }
 
   ASTContext &Ctx;
@@ -4415,6 +4477,7 @@ private:
   /// this.
   const SystemRoots &System;
   PointerHolders &Holders;
+  SourcePaths &Paths;
   llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity;
   llvm::function_ref<EntityId(llvm::StringRef)> AddUnknownCallee;
   UnsafetyScoreEntitySummary &Out;
@@ -4493,8 +4556,6 @@ private:
   /// The paths of the files the file indices of Out refer to (the entities
   /// of Out.Files once it is added).
   std::vector<std::string> Files;
-  llvm::DenseMap<FileID, std::string> Paths;
-  llvm::DenseMap<SourceLocation::UIntTy, uint64_t> ExpansionKeys;
   llvm::StringMap<unsigned> PathIndices;
   llvm::DenseMap<
       std::tuple<ObligationCategory, unsigned, unsigned, unsigned, uint64_t>,
@@ -4684,6 +4745,7 @@ private:
     SaferCppModel SaferCpp(Ctx);
     const SystemRoots &System = Roots;
     PointerHolders Holders;
+    SourcePaths Paths(Ctx);
     // As extractAndAddSummaries (SSAFAnalysesCommon.h; keep the two in sync),
     // but for the files each summary refers to.
     llvm::MapVector<const NamedDecl *, std::vector<const NamedDecl *>>
@@ -4720,9 +4782,13 @@ private:
       // Templates are skipped, but their instantiations are handled.
       if (Decls[0]->isTemplated())
         continue;
+      // Nor are the declarations of a function without a body here that
+      // would record nothing (most contributors).
+      if (collectsNothing(Decls))
+        continue;
       auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
       ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers, Lifetimes,
-                                    SaferCpp, System, Holders, AddEntity,
+                                    SaferCpp, System, Holders, Paths, AddEntity,
                                     AddUnknownCallee, *Summary);
       for (const NamedDecl *D : Decls)
         Collector.collect(D);
