@@ -4542,25 +4542,52 @@ TEST(UnsafetyScoreSummaryMergeDeathTest, FileEntitiesWithDifferentPaths) {
   EXPECT_EQ(C, A);
 }
 
-TEST(UnsafetyScoreSummaryMergeTest, ExportCountsKeepTheLargerOfEachSlot) {
+TEST(UnsafetyScoreSummaryMergeTest, ExportCountsKeepOneOfEachCategory) {
   // The copies of a definition count the same exports; of copies that
-  // differ, the larger count of each slot, whatever the order.
+  // differ, the larger count of each slot, whatever the order, then at most
+  // one of each category, in an Argument slot if either has one.
   UnsafetyScoreEntitySummary A, B;
-  A.ExportedFor[0][ExportCounts::LifetimeArgument] = 2;
+  A.ExportedFor[0][ExportCounts::LifetimeOpaque] = 1;
   A.ExportedFor[0][ExportCounts::Cast] = 1;
-  B.ExportedFor[0][ExportCounts::Cast] = 3;
+  B.ExportedFor[0][ExportCounts::LifetimeArgument] = 1;
+  B.ExportedFor[0][ExportCounts::Cast] = 1;
+  B.ExportedFor[0][ExportCounts::Bounds] = 1;
   B.ExportedFor[ImplicitObjectParam][ExportCounts::EscapeInto] = 1;
   UnsafetyScoreEntitySummary AB = A, BA = B;
   mergeSummaries(AB, B);
   mergeSummaries(BA, A);
   EXPECT_EQ(AB, BA);
-  EXPECT_EQ(AB.ExportedFor[0][ExportCounts::LifetimeArgument], 2u);
-  EXPECT_EQ(AB.ExportedFor[0][ExportCounts::Cast], 3u);
+  ExportCounts Expected;
+  Expected[ExportCounts::LifetimeArgument] = 1;
+  Expected[ExportCounts::Cast] = 1;
+  Expected[ExportCounts::Bounds] = 1;
+  EXPECT_EQ(AB.ExportedFor[0], Expected);
   EXPECT_EQ(AB.ExportedFor[ImplicitObjectParam][ExportCounts::EscapeInto], 1u);
   // Merging a copy again changes nothing.
   UnsafetyScoreEntitySummary Again = AB;
   mergeSummaries(Again, B);
   EXPECT_EQ(Again, AB);
+}
+
+TEST(UnsafetyScoreSummaryMergeTest, CapKeepsOneOfEachCategory) {
+  ExportCounts Row;
+  Row[ExportCounts::LifetimeArgument] = 3;
+  Row[ExportCounts::LifetimeOpaque] = 2;
+  Row[ExportCounts::Cast] = 5;
+  Row[ExportCounts::EscapeOpaque] = 2;
+  Row[ExportCounts::EscapeInto] = 4;
+  Row.capPerCategory();
+  ExportCounts Expected;
+  Expected[ExportCounts::LifetimeArgument] = 1;
+  Expected[ExportCounts::Cast] = 1;
+  Expected[ExportCounts::EscapeInto] = 1;
+  EXPECT_EQ(Row, Expected);
+  // An Argument escape is preferred to an escape into the object.
+  Row[ExportCounts::EscapeArgument] = 1;
+  Row.capPerCategory();
+  Expected[ExportCounts::EscapeInto] = 0;
+  Expected[ExportCounts::EscapeArgument] = 1;
+  EXPECT_EQ(Row, Expected);
 }
 
 TEST(UnsafetyScoreSummaryMergeTest, CopiesInSeveralFilesKeepEveryCandidate) {

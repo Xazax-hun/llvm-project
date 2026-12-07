@@ -23,18 +23,25 @@
 // obligations of the function that can check them. They are counted per
 // parameter (ExportCounts): the exported obligations of F that depend on its
 // parameter k, plus, for every call of G in F whose argument for j forwards k,
-// those of (G, j) that the argument does not decide. Each chain of forwarding
-// calls counts, so that `int g(int *p) { return deref(p) + deref(p); }` costs
-// its callers two lifetime obligations, as `*p + *p` would: moving code into a
-// helper must not lower the score. The counts are computed over the
+// those of (G, j) that the argument does not decide, keeping at most one
+// obligation of each category (ExportCounts::capPerCategory: the Argument slot
+// if there is one, so that the callers may still decide it). Were every chain
+// of forwarding calls counted, as if every call were inlined, the counts would
+// multiply along the paths of the call graph; capped, a parameter costs each
+// call at most one obligation of each category, as a parameter whose
+// callee-checkable obligations the function checks once does:
+// `int g(int *p) { return deref(p) + deref(p); }` costs each call one lifetime
+// obligation, as `*p + *p` does. A call still pays what the callee exports for
+// each of its arguments, so two calls of g with locals cost two. The counts are
+// computed over the
 // parameter-level graph once per class of obligations that a forwarding
 // argument may decide (Lifetime Argument exports, Escape Argument exports,
 // Into exports, the rest), callees first, one strongly connected component at a
 // time: a component is treated as one inlined body, so each of its parameters
 // gets what every parameter of the component exports plus what the edges
-// leaving the component bring. This is linear and needs no fixpoint. What a
-// forwarding argument conditionally knows (WebKit's rules) is not used: the
-// callers of F decide what they pass.
+// leaving the component bring, capped. This is linear and needs no fixpoint.
+// What a forwarding argument conditionally knows (WebKit's rules) is not used:
+// the callers of F decide what they pass.
 //
 // Each call is charged, once per parameter of the callee, the counts of that
 // parameter (one shared row of UnsafetyScoreResult::Counts) with what its

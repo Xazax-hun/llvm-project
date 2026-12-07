@@ -24,8 +24,10 @@
 //    decides, are exported (Mechanism::Exported, ExportKind) and charged at
 //    each call unless what the call knows about its argument (CallArgument)
 //    decides them; an argument forwarding a parameter of the caller exports
-//    them in turn. When in doubt, export (model: Where obligations are
-//    charged).
+//    them in turn. A function exports at most one obligation of each
+//    category for a parameter (ExportCounts::capPerCategory), so `*p + *p`
+//    outlined costs one per call, as a callee-checkable obligation does.
+//    When in doubt, export (model: Where obligations are charged).
 //  - Keys: an obligation is keyed by (file, line, column, macro expansion,
 //    ordinal, category), the same in every translation unit seeing the same
 //    code, so that copies are counted once with the worst verdict
@@ -571,6 +573,16 @@ struct ExportCounts {
   void add(const ExportCounts &Other);
   /// Keeps the larger count of each slot of this and \p Other.
   void max(const ExportCounts &Other);
+  /// Keeps at most one obligation of each category, in the first slot of
+  /// the category that counts any by preference (getPreferred): what a
+  /// function exports for a parameter, its calls' included, so that counts
+  /// do not multiply along chains of calls (model: Where obligations are
+  /// charged).
+  void capPerCategory();
+  /// \returns the slots of the category of \p S that capPerCategory prefers
+  /// to \p S: an Argument slot to the others, as a call may decide it, and
+  /// escapes into the object to Opaque escapes.
+  static llvm::ArrayRef<Slot> getPreferred(Slot S);
 
   bool operator==(const ExportCounts &O) const { return Counts == O.Counts; }
   bool operator<(const ExportCounts &O) const { return Counts < O.Counts; }
