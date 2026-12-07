@@ -74,6 +74,11 @@ private:
 
   /// The summary object, as compact JSON text.
   std::string Text;
+
+  /// Whether a duplicate is merged into this summary.
+  bool Merged = false;
+  /// The text this summary started from, once a merge changed it.
+  std::string Original;
 };
 
 } // namespace clang::ssaf

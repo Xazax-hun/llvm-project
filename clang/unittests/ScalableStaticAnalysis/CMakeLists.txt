@@ -30,6 +30,7 @@ add_distinct_clang_unittest(ClangScalableAnalysisTests
   Registries/SummaryExtractorRegistryTest.cpp
   Serialization/JSONFormatTest/JSONFormatTest.cpp
   Serialization/JSONFormatTest/JSONScannerTest.cpp
+  Serialization/JSONFormatTest/LinkMergeTest.cpp
   Serialization/JSONFormatTest/LUSummaryTest.cpp
   Serialization/JSONFormatTest/OutputLayoutTest.cpp
   Serialization/JSONFormatTest/SharedLexicalRepresentationFormatTest.cpp

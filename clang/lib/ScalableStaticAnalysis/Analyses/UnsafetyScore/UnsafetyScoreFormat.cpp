@@ -1423,6 +1423,11 @@ struct UnsafetyScoreMerger final : EntitySummaryMerger {
     mergeSummaries(static_cast<UnsafetyScoreEntitySummary &>(Into),
                    static_cast<const UnsafetyScoreEntitySummary &>(From));
   }
+
+  // Each part of a summary is merged as a union, a maximum or a minimum,
+  // and a merge first rewrites both summaries into the same form (files
+  // sorted by entity, obligations and calls by key).
+  bool isIdempotent() const override { return true; }
 };
 } // namespace
 
