@@ -1,7 +1,7 @@
 // A virtual call is charged, for each slot of what it is charged (each
-// category, and how it is exported), the largest count among the methods of
-// the override family, each with what its own calls bring, whatever the
-// link order: at most one obligation of each category.
+// category, and how it is exported), one obligation if any method of the
+// override family has one, with what its own calls bring, whatever the link
+// order.
 
 // DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t/src \
 // DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
@@ -38,11 +38,11 @@
 // RUN:   --input-file=%t/forward.heat/paid.info
 
 // The call of area is charged Circle::area's Lifetime and Bounds
-// obligations (one of each category, though it has two of each), not those
+// obligations (one in each slot, though it has two of each), not those
 // of every method (one more Lifetime obligation, of Square::area); the call
 // of same one Lifetime obligation, not three (all the methods of same export
-// one).
-// TEXT:      Unsafety score: 9.000 points
+// one). Circle::area's second Bounds obligation is charged in its body.
+// TEXT:      Unsafety score: 10.000 points
 // TEXT:      by origin:
 // TEXT:        call 3.000 (3 obligations)
 // PAID:      SF:use.cpp
@@ -72,14 +72,14 @@
 
 // A method that discharges what it exports most of (Decoy::f's
 // dereferences, of what the caller proves alive) does not hide the cast of
-// another method (B::f).
+// another method (B::f). Decoy::f's second index is charged in its body.
 // RUN: %{extract} -Wlifetime-safety %t/src/decoy.cpp \
 // RUN:   --ssaf-compilation-unit-id=decoy --ssaf-tu-summary-file=%t/decoy.json
 // REDEFINE: %{lu} = decoy
 // REDEFINE: %{inputs} = %t/decoy.json
 // RUN: %{link}
 // RUN: FileCheck %s --check-prefix=DECOY --input-file=%t/decoy.txt
-// DECOY:      bounds {{.*}}1.000  (1 unsafe)
+// DECOY:      bounds {{.*}}2.000  (2 unsafe)
 // DECOY:      cast {{.*}}1.000  (1 unsafe)
 // DECOY:      lifetime {{.*}}0.000  (0 unsafe)
 // DECOY:      by origin:

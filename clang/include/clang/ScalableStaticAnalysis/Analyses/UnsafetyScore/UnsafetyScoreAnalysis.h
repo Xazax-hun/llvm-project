@@ -24,16 +24,18 @@
 // parameter (ExportCounts): the exported obligations of F that depend on its
 // parameter k, plus, for every call of G in F whose argument for j forwards k,
 // those of (G, j) that the argument does not decide, keeping at most one
-// obligation of each category (ExportCounts::capPerCategory: the Argument slot
-// if there is one, so that the callers may still decide it). Were every chain
-// of forwarding calls counted, as if every call were inlined, the counts would
-// multiply along the paths of the call graph; capped, a parameter costs each
-// call at most one obligation of each category, as a parameter whose
-// callee-checkable obligations the function checks once does:
-// `int g(int *p) { return deref(p) + deref(p); }` costs each call one lifetime
-// obligation, as `*p + *p` does. A call still pays what the callee exports for
-// each of its arguments, so two calls of g with locals cost two. The counts are
-// computed over the
+// obligation in each slot (ExportCounts::capPerSlot: an Argument and an Opaque
+// export of a category are kept apart, the callers deciding the one and not
+// the other). Were every chain of forwarding calls counted, as if every call
+// were inlined, the counts would multiply along the paths of the call graph;
+// capped, a parameter costs each call at most one obligation of each slot, as
+// a parameter whose callee-checkable obligations the function checks once
+// does: `int g(int *p) { return deref(p) + deref(p); }` costs each call one
+// lifetime obligation, as `*p + *p` does. (Of its own Bounds, Cast and Union
+// obligations, which no call decides, the extractor exports the first for each
+// parameter and leaves the others in the body.) A call still pays what the
+// callee exports for each of its arguments, so two calls of g with locals cost
+// two. The counts are computed over the
 // parameter-level graph once per class of obligations that a forwarding
 // argument may decide (Lifetime Argument exports, Escape Argument exports,
 // Into exports, the rest), callees first, one strongly connected component at a

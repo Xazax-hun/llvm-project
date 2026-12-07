@@ -497,7 +497,7 @@ TEST_F(UnsafetyScoreAnalysisTest, ForwardingBetweenParameters) {
   EXPECT_EQ(charges(), (Charges{"call@3#1 [cast=1]"}));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, ExportsAreOnePerCategory) {
+TEST_F(UnsafetyScoreAnalysisTest, ExportsAreOnePerSlot) {
   exported("deref", Cast, 1, 0);
   exported("deref", Cast, 2, 0);
   // twice(p) { return deref(p) + deref(p); }
@@ -510,11 +510,37 @@ TEST_F(UnsafetyScoreAnalysisTest, ExportsAreOnePerCategory) {
   call("locals", "twice", 6);
   call("locals", "twice", 7);
   call("use", "four", 8);
-  // A function exports at most one obligation of each category for a
+  // A function exports at most one obligation in each slot for a
   // parameter, its calls' included: the counts do not multiply along the
   // chains of calls.
   EXPECT_EQ(charges(), (Charges{"call@6#0 [cast=1]", "call@7#0 [cast=1]",
                                 "call@8#0 [cast=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, ArgumentAndOpaqueSlotsAreKeptApart) {
+  // f(S *s) { return deref(s->p); }: f dereferences s (an Argument export)
+  // and passes s->p, computed from s, to deref (an Opaque one).
+  exported("deref", Lifetime, 1, 0);
+  exported("f", Lifetime, 2, 0);
+  CallArgument Field = forwards(0, 0);
+  Field.ForwardsOpaque = true;
+  call("f", "deref", 2, {Field});
+  // g(p) { return *ident(p); } with ident not known: what ident may do with
+  // p (an Argument export) and the dereference of its result (Opaque).
+  exported("g", Lifetime, 4, 0, ExportKind::Opaque);
+  CallArgument Unknown = forwards(0, 0);
+  Unknown.IfUnknown = UnknownArgument::Pointer;
+  call("g", "ident", 4, {Unknown});
+  // u() { f(&gs); g(&gx); }: static storage decides the Argument exports,
+  // not the Opaque ones.
+  call("u", "f", 10, {known(0, Mechanism::StaticStorage)});
+  call("u", "g", 11, {known(0, Mechanism::StaticStorage)});
+  EXPECT_EQ(charges(),
+            (Charges{"call@10#0 [lifetime=1,lifetime-opaque=1] "
+                     "lifetime=static-storage",
+                     "call@11#0 [lifetime=1,lifetime-opaque=1,bounds=1,"
+                     "escape=1] lifetime=static-storage"}));
+  EXPECT_EQ(unsafe(Lifetime, AtCall), 2u);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, Recursion) {
@@ -788,8 +814,8 @@ TEST_F(UnsafetyScoreAnalysisTest, DelegatingOverrideIsNotZero) {
 TEST_F(UnsafetyScoreAnalysisTest, RecursionThroughAFamilyIsOneInlinedBody) {
   // Composite::draw(p) { (T *)p; for (c : children) c->draw(p); } may reach
   // either leaf, or itself: as a direct recursion, the cycle is one inlined
-  // body, charged the composite's cast and the worst leaf's, one of each
-  // category.
+  // body, charged the composite's cast and the worst leaf's, one in each
+  // slot.
   virtualMethod("Shape::draw");
   virtualMethod("Composite::draw", {"Shape::draw"});
   virtualMethod("Leaf1::draw", {"Shape::draw"});
@@ -860,14 +886,14 @@ TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsTakeTheMaximumOfOpaqueExports) {
   exported("D::f", Lifetime, 3, 0, ExportKind::Opaque);
   call("use", "B::f", 10, {}, CallKind::Virtual);
   // A method exporting an Argument obligation of the category: the family
-  // exports that one, which a call may decide.
+  // exports it and the Opaque one, which a call may not decide.
   virtualMethod("G::f");
   virtualMethod("H::f", {"G::f"});
   exported("G::f", Lifetime, 4, 0, ExportKind::Opaque);
   exported("H::f", Lifetime, 5, 0);
   call("use", "G::f", 20, {}, CallKind::Virtual);
   EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime-opaque=1]",
-                                "call@20#0 [lifetime=1]"}));
+                                "call@20#0 [lifetime=1,lifetime-opaque=1]"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, ConditionalMechanismsDecideTheMaximum) {
@@ -1373,7 +1399,7 @@ TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsOfDeclaredFamiliesAreIndirect) {
             (Charges{"api-fallback@0:0#0 [cast=1]", "indirect-call@10"}));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, ForwardedExportsAreOnePerCategory) {
+TEST_F(UnsafetyScoreAnalysisTest, ForwardedExportsAreOnePerSlot) {
   // deref(p) { *p; *p; }  twice(p) { (T *)p; deref(p) + deref(p); }
   exported("deref", Lifetime, 1, 0);
   exported("deref", Lifetime, 2, 0);
@@ -1384,12 +1410,12 @@ TEST_F(UnsafetyScoreAnalysisTest, ForwardedExportsAreOnePerCategory) {
   EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=1,cast=1]"}));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, ArgumentExportsArePreferred) {
+TEST_F(UnsafetyScoreAnalysisTest, EachSlotOfACategoryIsKept) {
   // S::f(p) { *p; *load(p); global = load(p); keep(p); global = load(this);
   // this->q = ...; } where keep(q) stores q and load's result is opaque: for
-  // p, one Lifetime obligation, the Argument one, which the callers may
-  // decide, and one Escape obligation, keep's Argument one; for `this`, the
-  // escape into the object rather than the opaque one.
+  // p, the Argument Lifetime obligation, which the callers may decide, and
+  // the Opaque one, which they may not, and keep's Argument escape and the
+  // Opaque one; for `this`, the escape into the object and the opaque one.
   exported("f", Lifetime, 1, 0, ExportKind::Opaque);
   exported("f", Lifetime, 2, 0);
   exported("f", Escape, 3, 0, ExportKind::Opaque);
@@ -1399,15 +1425,16 @@ TEST_F(UnsafetyScoreAnalysisTest, ArgumentExportsArePreferred) {
   call("f", "g", 7, {forwards(0, 0)});
   call("use", "f", 10, {known(0, Mechanism::LifetimeSafety)});
   EXPECT_EQ(charges(),
-            (Charges{"call@10#0 [lifetime=1,escape=1] lifetime=lifetime-safety",
-                     "call@10#4294967295 [escape-into=1]"}));
-  EXPECT_EQ(unsafe(Lifetime, AtCall), 0u);
-  EXPECT_EQ(unsafe(Escape, AtCall), 2u);
+            (Charges{"call@10#0 [lifetime=1,lifetime-opaque=1,escape=1,"
+                     "escape-opaque=1] lifetime=lifetime-safety",
+                     "call@10#4294967295 [escape-opaque=1,escape-into=1]"}));
+  EXPECT_EQ(unsafe(Lifetime, AtCall), 1u);
+  EXPECT_EQ(unsafe(Escape, AtCall), 4u);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, ExportCountsOfSummaryFiles) {
   // What a summary file counts (ExportedFor) is charged as located exports
-  // are, and adds to them, one of each category.
+  // are, and adds to them, one in each slot.
   exported("deref", Lifetime, 1, 0);
   summary("deref").ExportedFor[0][ExportCounts::LifetimeArgument] = 2;
   summary("deref").ExportedFor[0][ExportCounts::Cast] = 1;

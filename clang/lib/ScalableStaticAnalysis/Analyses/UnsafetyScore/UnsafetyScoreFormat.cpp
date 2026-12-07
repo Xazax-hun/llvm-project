@@ -99,8 +99,8 @@
 // with the count of each slot of ExportCounts by its name ("lifetime",
 // "lifetime-opaque", "bounds", "cast", "union", "escape", "escape-opaque",
 // "escape-into"; omitted when 0), the rows sorted by parameter, and unique.
-// The writer keeps at most one per category (ExportCounts::capPerCategory),
-// as the whole-program step does. An
+// The writer keeps at most one per slot (ExportCounts::capPerSlot), as the
+// whole-program step does. An
 // Escape obligation exported as the very value of a parameter declared
 // `noescape` (with an annotation in the definition) stays located, an
 // obligation with its param: the whole-program step charges it in the body if
@@ -498,15 +498,15 @@ static Object serialize(const EntitySummary &S,
   Array Files;
   for (EntityId F : Summary.Files)
     Files.push_back(ToJSON(F));
-  // The exported obligations, counted: at most one per category, as the
-  // whole-program step counts them (ExportCounts::capPerCategory).
+  // The exported obligations, counted: at most one per slot, as the
+  // whole-program step counts them (ExportCounts::capPerSlot).
   std::map<unsigned, ExportCounts> For = Summary.ExportedFor;
   for (const Obligation &O : Summary.Obligations)
     if (std::optional<ExportCounts::Slot> Slot =
             getCountedSlot(O, Summary.Definition))
       For[*O.Param][*Slot] = 1;
   for (auto &[Param, Row] : For)
-    Row.capPerCategory();
+    Row.capPerSlot();
   Object Result;
   Array Obligations = serializeObligations(
       Summary.Obligations,

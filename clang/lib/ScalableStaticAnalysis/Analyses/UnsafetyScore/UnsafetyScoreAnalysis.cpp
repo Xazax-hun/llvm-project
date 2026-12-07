@@ -1088,7 +1088,7 @@ void Charger::propagate() {
     // export and what all the edges leaving it bring: the sum of what the
     // calls bring, and, for the node of a parameter of an override family,
     // the per-slot maximum of what the methods outside the component bring;
-    // then at most one of each category.
+    // then at most one in each slot.
     auto Sum = [&](llvm::ArrayRef<unsigned> Component) {
       ExportCounts Total;
       bool AllVouched = true;
@@ -1128,14 +1128,9 @@ void Charger::propagate() {
           Add(S, Max[S]);
       }
       for (unsigned N : Component) {
-        // At most one obligation of each category, in the slot
-        // ExportCounts::capPerCategory prefers: those it prefers belong to
-        // the classes before this one, which are done.
+        // At most one obligation in each slot (ExportCounts::capPerSlot).
         for (ExportCounts::Slot S : K.Slots)
-          Rows[N][S] = Total[S] && llvm::none_of(ExportCounts::getPreferred(S),
-                                                 [&](ExportCounts::Slot P) {
-                                                   return Rows[N][P] != 0;
-                                                 });
+          Rows[N][S] = Total[S] != 0;
         if (LifetimeClass)
           Vouched[N] = AllVouched || !Total[ExportCounts::LifetimeArgument];
       }

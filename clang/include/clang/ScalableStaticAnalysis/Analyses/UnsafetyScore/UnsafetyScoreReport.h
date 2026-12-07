@@ -301,7 +301,11 @@ constexpr unsigned NumObligationCategories =
 /// annotations are trusted or not; null checks of values in memory are
 /// forgotten at any call or store; every access to a union member that is
 /// not a store is a read; the heat map has only the paid view. Summaries use
-/// short keys, names come from USRs, and exports are counts. A divisor
+/// short keys, names come from USRs, and exports are counts. A function
+/// exports at most one obligation in each slot of ExportCounts for a
+/// parameter, its calls' included (ExportCounts::capPerSlot); of its own
+/// Bounds, Cast and Union obligations for a parameter, the first is exported
+/// and the others are charged in its body. A divisor
 /// checked against zero is credited (Mechanism::KnownNonZero). Each use of
 /// an invalidated borrow the lifetime safety analysis reports is a Lifetime
 /// obligation (trusted if a `NODELETE` call invalidates it), and what a
