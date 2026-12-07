@@ -1001,7 +1001,7 @@ public:
 
     if (Out.Definition)
       Out.Definition->LifetimeVouched = Proven.Vouches;
-    exportObligations(*FD, Origins);
+    exportObligations(*FD, Origins, FirstObligation);
     // What WebKit's checkers would decide matters only for what nothing
     // else decides, and is not the callers' (exported): the checkers accept
     // a parameter because they check its callers' arguments.
@@ -3104,12 +3104,14 @@ private:
     return O;
   }
 
-  /// Exports the caller-only obligations (see isCallerOnly) of \p FD that
-  /// nothing decides and whose operand depends on what the callers provide,
-  /// per \p Origins. Null obligations, and the other obligations the
-  /// function can check itself, stay in the body.
+  /// Exports the caller-only obligations (see isCallerOnly) of \p FD, those
+  /// of Out.Obligations from \p FirstObligation on, that nothing decides and
+  /// whose operand depends on what the callers provide, per \p Origins. Null
+  /// obligations, and the other obligations the function can check itself,
+  /// stay in the body.
   void exportObligations(const FunctionDecl &FD,
-                         const ParameterOrigins &Origins) {
+                         const ParameterOrigins &Origins,
+                         size_t FirstObligation) {
     auto Export = [&](size_t Index, const ParameterOrigin &Origin) {
       Obligation &O = Out.Obligations[Index];
       assert(isCallerOnly(O.Category) && "exporting what the callee checks");
@@ -3205,6 +3207,43 @@ private:
     for (auto [Buffer, Index] : BoundsObligations)
       if (!isArray(Buffer))
         Export(Index, Origins.trace(Buffer));
+    keepExcessInBody(FirstObligation);
+  }
+
+  /// Of the exported obligations from \p FirstObligation on of a category
+  /// no call decides (Bounds, Cast, Union), keeps the first in source order
+  /// for each parameter exported and charges the others in the body: each
+  /// call pays one (a function exports at most one of each slot,
+  /// ExportCounts::capPerSlot), and the excess is the function's, so that
+  /// casting a parameter a hundred times costs 99 and one per call.
+  void keepExcessInBody(size_t FirstObligation) {
+    auto Key = [](const Obligation &O) {
+      return std::tie(O.File, O.Line, O.Column, O.Expansion, O.Ordinal);
+    };
+    std::map<std::pair<unsigned, ObligationCategory>, size_t> First;
+    auto IsCandidate = [](const Obligation &O) {
+      return O.By == Mechanism::Exported &&
+             llvm::is_contained({ObligationCategory::Bounds,
+                                 ObligationCategory::Cast,
+                                 ObligationCategory::Union},
+                                O.Category);
+    };
+    for (size_t I = FirstObligation; I < Out.Obligations.size(); ++I) {
+      const Obligation &O = Out.Obligations[I];
+      if (!IsCandidate(O))
+        continue;
+      auto [It, Inserted] = First.try_emplace({*O.Param, O.Category}, I);
+      if (!Inserted && Key(O) < Key(Out.Obligations[It->second]))
+        It->second = I;
+    }
+    for (size_t I = FirstObligation; I < Out.Obligations.size(); ++I) {
+      Obligation &O = Out.Obligations[I];
+      if (IsCandidate(O) && First.at({*O.Param, O.Category}) != I) {
+        O.By = Mechanism::None;
+        O.Export = ExportKind::Argument;
+        O.Param.reset();
+      }
+    }
   }
 
   /// \returns whether obligations of category \p C (any category, if none)

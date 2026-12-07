@@ -93,14 +93,14 @@
 // The accesses in `local` (2) and `string` (the view borrows from the
 // string through its `lifetimebound` conversion) and the call in
 // `callForward` are credited, the two calls in `statics` pass static
-// storage. The two accesses `unknown` exports, one obligation for its
-// parameter, are unsafe at the call in `callUnknown`.
+// storage. The two accesses `unknown` exports, one through the view (an
+// opaque export) and one of `p`, are unsafe at the call in `callUnknown`.
 // CREDITS:      by category (penalty, and obligations by outcome):
-// CREDITS:        lifetime{{ +}}1.000  (1 unsafe)
+// CREDITS:        lifetime{{ +}}2.000  (2 unsafe)
 // CREDITS-NEXT:     discharged:lifetime-safety{{ +}}4  credit 4.000
 // CREDITS-NEXT:     discharged:static-storage{{ +}}2  credit 2.000
-// CREDITS-NEXT:     not-counted{{ +}}4  credit 4.000
-// CREDITS-NEXT:     unsafe{{ +}}1
+// CREDITS-NEXT:     not-counted{{ +}}5  credit 5.000
+// CREDITS-NEXT:     unsafe{{ +}}2
 
 // What `operator[]` dereferences through the view's pointer is exported for
 // the object as an opaque export: each of the two calls in `twice` is

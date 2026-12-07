@@ -481,10 +481,11 @@ long arith(int *p, int *q) {
   return p - q;
 }
 )cpp");
+  // The first Bounds obligation of p is exported, the others are charged in
+  // the body.
   EXPECT_THAT(obligationsOf("arith"),
-              UnorderedElementsAre("bounds@3:9=exported:0",
-                                   "bounds@4:3=exported:0",
-                                   "bounds@5:5=exported:0", "bounds@6:12"));
+              UnorderedElementsAre("bounds@3:9=exported:0", "bounds@4:3",
+                                   "bounds@5:5", "bounds@6:12"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, SignedOverflow) {
@@ -645,6 +646,64 @@ int minimum(int a, int b) {
                                    "overflow@48:19"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, DivisorsConvertedOrJumpedOver) {
+  extract(R"cpp(
+int narrowed(int a, int b) {
+  if (b) {
+    char c = b;
+    return a / c;
+  }
+  return 0;
+}
+int widened(int a, short s) {
+  if (s) {
+    long l = s;
+    return a / l;
+  }
+  return 0;
+}
+int lambda(int a, int b) {
+  auto reset = [&] { b = 0; };
+  if (b) {
+    reset();
+    return a / b;
+  }
+  return 0;
+}
+int jumped(int a, int b) {
+  if (!b) goto out;
+  return a / b;
+out:
+  return 0;
+}
+enum E { Zero, One };
+int enumerated(int a, E e) {
+  if (e) return a / e;
+  return 0;
+}
+)cpp");
+  auto DivByZero = [&](StringRef Fn) {
+    std::vector<std::string> Out;
+    for (const std::string &O : obligationsOf(Fn))
+      if (StringRef(O).starts_with("div-by-zero"))
+        Out.push_back(O);
+    return Out;
+  };
+  // Converting a nonzero integer to a narrower type may give 0; to a wider
+  // one, it does not.
+  EXPECT_THAT(DivByZero("narrowed"), ElementsAre("div-by-zero@5:14"));
+  EXPECT_THAT(DivByZero("widened"),
+              ElementsAre("div-by-zero@12:14=known-nonzero"));
+  // A lambda capturing the divisor by reference may change it.
+  EXPECT_THAT(DivByZero("lambda"), ElementsAre("div-by-zero@20:14"));
+  // The checks are followed over the control flow, a goto included.
+  EXPECT_THAT(DivByZero("jumped"),
+              ElementsAre("div-by-zero@26:12=known-nonzero"));
+  // An unscoped enumeration is an integer like any other.
+  EXPECT_THAT(DivByZero("enumerated"),
+              ElementsAre("div-by-zero@32:19=known-nonzero"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, SignedLeftShiftBeforeCXX20) {
   extract(R"cpp(
 int shl(int i) { return i << 3; }
@@ -673,12 +732,34 @@ void casts(int *p, const int *cp, B *b, long l) {
 }
 )cpp");
   // What the callers pass decides what the casts of the parameters
-  // convert: they are exported (see CastsOfParametersAreExported).
+  // convert: they are exported (see CastsOfParametersAreExported), the first
+  // of each parameter; the others are charged in the body.
   EXPECT_THAT(obligationsOf("casts"),
               UnorderedElementsAre("cast@5:9=exported:0", "cast@6:9=exported:2",
-                                   "cast@7:9=exported:1", "cast@8:9=exported:1",
-                                   "cast@9:9=opaque:3", "cast@16:9=exported:2",
+                                   "cast@7:9=exported:1", "cast@8:9",
+                                   "cast@9:9=opaque:3", "cast@16:9",
                                    "null@16:26", "lifetime@16:26=exported:2"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ExcessCastsOfAParameterStayInTheBody) {
+  extract(R"cpp(
+struct A { int x; };
+long many(A *a, A *b) {
+  long r = reinterpret_cast<long *>(a)[0];
+  r += reinterpret_cast<long *>(a)[1] + reinterpret_cast<long *>(b)[0];
+  r += reinterpret_cast<int *>(a)[0] + reinterpret_cast<short *>(a)[0];
+  return r;
+}
+)cpp");
+  // No call decides a cast: each call pays one per parameter, the first in
+  // source order, and the body the others.
+  std::vector<std::string> Casts;
+  for (const std::string &O : obligationsOf("many"))
+    if (StringRef(O).starts_with("cast"))
+      Casts.push_back(O);
+  EXPECT_THAT(Casts, UnorderedElementsAre("cast@4:12=exported:0", "cast@5:8",
+                                          "cast@5:41=exported:1", "cast@6:8",
+                                          "cast@6:40"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, CastsAwayQualifiersAtAnyLevel) {
@@ -1864,12 +1945,11 @@ int raw(int *p, int i) {
 }
 )cpp");
   // The Safe Buffers model reports the same three operations.
-  EXPECT_THAT(
-      obligationsOf("raw"),
-      UnorderedElementsAre("bounds@3:4=exported:0", "bounds@4:13=exported:0",
-                           "null@4:13", "lifetime@4:13=exported:0",
-                           "bounds@4:21=exported:0", "null@4:17",
-                           "lifetime@4:17=exported:0", "overflow@4:15"));
+  EXPECT_THAT(obligationsOf("raw"),
+              UnorderedElementsAre(
+                  "bounds@3:4=exported:0", "bounds@4:13", "null@4:13",
+                  "lifetime@4:13=exported:0", "bounds@4:21", "null@4:17",
+                  "lifetime@4:17=exported:0", "overflow@4:15"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, SafeBuffersInLambdas) {
@@ -3590,15 +3670,15 @@ long bounds(int *p, int *q, int i) {
 }
 )cpp");
   // The extent of the buffer is up to the caller. A difference of pointers
-  // is about two of them, and is charged in the body.
+  // is about two of them, and is charged in the body; so are the Bounds
+  // obligations of p after the first.
   std::vector<std::string> Bounds;
   for (const std::string &O : obligationsOf("bounds"))
     if (StringRef(O).starts_with("bounds"))
       Bounds.push_back(O);
-  EXPECT_THAT(Bounds,
-              ElementsAre("bounds@3:14=exported:0", "bounds@4:14=exported:0",
-                          "bounds@5:14=exported:0", "bounds@6:13=exported:0",
-                          "bounds@6:20", "bounds@6:30"));
+  EXPECT_THAT(Bounds, ElementsAre("bounds@3:14=exported:0", "bounds@4:14",
+                                  "bounds@5:14", "bounds@6:13", "bounds@6:20",
+                                  "bounds@6:30"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, UnsafeBufferUsageIsNoContract) {
@@ -4094,9 +4174,8 @@ static void arith(int *_Nonnull p, int *_Nonnull *pp) {
   // escape, as `+=` does not.
   EXPECT_THAT(obligationsOf("arith"),
               UnorderedElementsAre(
-                  "bounds@3:9=exported:0", "bounds@4:4=exported:0",
-                  "bounds@5:5=exported:0", "null@6:9",
-                  "lifetime@6:9=exported:1", "bounds@6:13=opaque:1",
+                  "bounds@3:9=exported:0", "bounds@4:4", "bounds@5:5",
+                  "null@6:9", "lifetime@6:9=exported:1", "bounds@6:13=opaque:1",
                   "null@6:3=known-non-null", "lifetime@6:3=exported:1"));
 }
 
@@ -4788,15 +4867,15 @@ TEST(UnsafetyScoreSummaryMergeDeathTest, FileEntitiesWithDifferentPaths) {
   EXPECT_EQ(C, A);
 }
 
-TEST(UnsafetyScoreSummaryMergeTest, ExportCountsKeepOneOfEachCategory) {
+TEST(UnsafetyScoreSummaryMergeTest, ExportCountsKeepOneInEachSlot) {
   // The copies of a definition count the same exports; of copies that
   // differ, the larger count of each slot, whatever the order, then at most
-  // one of each category, in an Argument slot if either has one.
+  // one in each slot.
   UnsafetyScoreEntitySummary A, B;
   A.ExportedFor[0][ExportCounts::LifetimeOpaque] = 1;
   A.ExportedFor[0][ExportCounts::Cast] = 1;
   B.ExportedFor[0][ExportCounts::LifetimeArgument] = 1;
-  B.ExportedFor[0][ExportCounts::Cast] = 1;
+  B.ExportedFor[0][ExportCounts::Cast] = 2;
   B.ExportedFor[0][ExportCounts::Bounds] = 1;
   B.ExportedFor[ImplicitObjectParam][ExportCounts::EscapeInto] = 1;
   UnsafetyScoreEntitySummary AB = A, BA = B;
@@ -4805,6 +4884,7 @@ TEST(UnsafetyScoreSummaryMergeTest, ExportCountsKeepOneOfEachCategory) {
   EXPECT_EQ(AB, BA);
   ExportCounts Expected;
   Expected[ExportCounts::LifetimeArgument] = 1;
+  Expected[ExportCounts::LifetimeOpaque] = 1;
   Expected[ExportCounts::Cast] = 1;
   Expected[ExportCounts::Bounds] = 1;
   EXPECT_EQ(AB.ExportedFor[0], Expected);
@@ -4815,24 +4895,22 @@ TEST(UnsafetyScoreSummaryMergeTest, ExportCountsKeepOneOfEachCategory) {
   EXPECT_EQ(Again, AB);
 }
 
-TEST(UnsafetyScoreSummaryMergeTest, CapKeepsOneOfEachCategory) {
+TEST(UnsafetyScoreSummaryMergeTest, CapKeepsOneInEachSlot) {
   ExportCounts Row;
   Row[ExportCounts::LifetimeArgument] = 3;
   Row[ExportCounts::LifetimeOpaque] = 2;
   Row[ExportCounts::Cast] = 5;
   Row[ExportCounts::EscapeOpaque] = 2;
   Row[ExportCounts::EscapeInto] = 4;
-  Row.capPerCategory();
+  Row.capPerSlot();
+  // The slots of a category are kept apart: a call may decide the Argument
+  // one, not the Opaque one.
   ExportCounts Expected;
   Expected[ExportCounts::LifetimeArgument] = 1;
+  Expected[ExportCounts::LifetimeOpaque] = 1;
   Expected[ExportCounts::Cast] = 1;
+  Expected[ExportCounts::EscapeOpaque] = 1;
   Expected[ExportCounts::EscapeInto] = 1;
-  EXPECT_EQ(Row, Expected);
-  // An Argument escape is preferred to an escape into the object.
-  Row[ExportCounts::EscapeArgument] = 1;
-  Row.capPerCategory();
-  Expected[ExportCounts::EscapeInto] = 0;
-  Expected[ExportCounts::EscapeArgument] = 1;
   EXPECT_EQ(Row, Expected);
 }
 
@@ -5312,11 +5390,12 @@ void local() {
 )cpp");
   // Copying bytes of another type (or of no known type) into an object with
   // values its bytes may not be is a bit cast; copying into bytes, or into
-  // an object of the same type, is not.
+  // an object of the same type, is not. Of the casts of one parameter, the
+  // first is exported.
   EXPECT_THAT(castsAmong(obligationsOf("copies")),
               ElementsAre("cast@7:3=exported:1", "cast@9:3=exported:2",
-                          "cast@10:3=exported:3", "cast@15:3=exported:1",
-                          "cast@16:3=exported:5", "cast@17:3=exported:1"));
+                          "cast@10:3=exported:3", "cast@15:3",
+                          "cast@16:3=exported:5", "cast@17:3"));
   EXPECT_THAT(castsAmong(obligationsOf("arrays")), IsEmpty());
   EXPECT_THAT(castsAmong(obligationsOf("local")), ElementsAre("cast@26:3"));
 }
@@ -5335,7 +5414,7 @@ void copies(P *p, VB *v, Plain *q, const long *l) {
 )cpp");
   // The bytes of a long are not a virtual table pointer.
   EXPECT_THAT(castsAmong(obligationsOf("copies")),
-              ElementsAre("cast@7:3=exported:3", "cast@8:3=exported:3"));
+              ElementsAre("cast@7:3=exported:3", "cast@8:3"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, OnlyEnumerationsWithoutAFixedTypeTrap) {

@@ -778,9 +778,24 @@ public:
   }
 
 private:
-  /// \returns the index of the tracked variable \p E reads, if it is one.
+  /// \returns the index of the tracked variable \p E reads, if it is one:
+  /// once parentheses and the implicit conversions that keep an integer
+  /// nonzero are stripped (reading it, and converting it to an integer type
+  /// at least as wide; a narrowing conversion may give 0). An unscoped
+  /// enumeration is an integer like any other.
   std::optional<unsigned> variableOf(const Expr *E) const {
-    const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
+    while (true) {
+      E = E->IgnoreParens();
+      const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
+      if (!ICE || !(ICE->getCastKind() == CK_LValueToRValue ||
+                    ICE->getCastKind() == CK_NoOp ||
+                    (ICE->getCastKind() == CK_IntegralCast &&
+                     Ctx.getIntWidth(ICE->getType()) >=
+                         Ctx.getIntWidth(ICE->getSubExpr()->getType()))))
+        break;
+      E = ICE->getSubExpr();
+    }
+    const auto *DRE = dyn_cast<DeclRefExpr>(E);
     const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
     auto It = VD ? Index.find(VD) : Index.end();
     if (It == Index.end())

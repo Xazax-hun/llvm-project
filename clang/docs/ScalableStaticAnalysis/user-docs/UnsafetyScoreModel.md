@@ -217,8 +217,11 @@ give the conditions.
   `if (b != 0)`, `if (!b) return;`, `b == 0 ? 0 : a / b`, `b > 0`, `b < 0`,
   either way round), after an earlier division by it, or after assigning it a
   nonzero constant or a variable known to be nonzero, and nothing assigned it
-  since. Other tests (`b >= 1`), fields, globals and array elements are not
-  followed. A check wins over `sanitizer`. `INT_MIN / -1` stays an `overflow`
+  since. Converting it to a narrower type (`char c = b;`) may give 0 and
+  forgets that it is nonzero; widening it does not. An unscoped enumeration
+  is an integer like any other. A variable a lambda or block captures is not
+  followed, nor are other tests (`b >= 1`), fields, globals and array
+  elements. A check wins over `sanitizer`. `INT_MIN / -1` stays an `overflow`
   obligation.
 - `constant-index`: a constant index inside a known array bound.
 - `lifetime-safety`: the lifetime safety analysis vouches for the pointer
@@ -462,11 +465,12 @@ What a call can decide about each kind:
 When the argument of a call *forwards* a parameter of the caller, whatever the
 call does not decide is exported by the caller in turn.
 
-A function exports **at most one obligation of each category** for each
-parameter (`this` included), what it forwards from its calls included. An
-`argument` and an `opaque` export of one category count as one: the
-`argument` one is kept, so that the callers may still decide it (and, for
-Escape, an `into` export before an `opaque` one). So
+A function exports **at most one obligation of each kind** (each category,
+`argument`, `opaque` or `into`) for each parameter (`this` included), what it
+forwards from its calls included. The kinds of a category are kept apart, as
+a call decides them differently: `f(S *s) { return deref(s->p); }` exports
+both the `argument` dereference of `s` and the `opaque` one of `s->p`, and
+passing `&global` decides only the first. So
 `int g(int *p) { return *p + *p; }` and
 `int g(int *p) { return deref(p) + deref(p); }` both cost each call of `g` one
 Lifetime obligation, as a callee-checkable obligation checked once in the
@@ -476,6 +480,13 @@ arguments: `g(&a); g(&b);` with locals costs two, while a function that calls
 calls counted (as if every call were inlined), the counts would multiply along
 the paths of the call graph and a few deep call chains would dominate the
 score.
+
+No call decides a Bounds, Cast or Union obligation, so for these the excess
+stays in the body: of a function's own obligations of one of these
+categories for a parameter, the first in source order is exported, and the
+others are charged once in the function's body. A function that casts its
+parameter a hundred times costs 99 in its body and one per call. What a
+function forwards from its calls is still capped at one.
 
 For `this`, only Cast, Union and Into obligations are exported. The lifetime of
 `this` is charged where the call names the object (the dereference in
@@ -513,10 +524,10 @@ calls.
 ### Virtual, indirect and unresolved calls
 
 - **Virtual calls** are charged, for each parameter and each kind of export
-  (each category, `argument` or `opaque`, ...), the largest count among the
-  methods of the override family, each counted with what its own calls bring
-  (its virtual calls included). This is as if the worst method for each kind
-  were inlined, then kept to one of each category as for any function; what
+  (each category, `argument` or `opaque`, ...), one obligation if any method
+  of the override family exports one of that kind, each counted with what
+  its own calls bring (its virtual calls included). This is as if the worst
+  method for each kind were inlined; what
   the call's arguments decide is then decided as for any
   call. So a method that discharges most of what it exports cannot hide what
   another method exports (a cast, say), and a method that only delegates (to
@@ -993,13 +1004,16 @@ notes after the table give the exceptions.
 Exports follow chains of forwarding calls. The known exceptions for
 caller-only categories are:
 
-- **One per category.** A function exports at most one obligation of each
-  category for a parameter (see
-  [Export kinds](#export-kinds)), so
-  outlining `*p + *p` into a helper costs one Lifetime obligation per call
-  instead of two, as for callee-checkable categories. Code that uses a
-  parameter's pointee many times costs less behind a helper than inline. This
-  is an under-charge, by design: otherwise counts multiply along call paths.
+- **One per kind.** A function exports at most one obligation of each kind
+  for a parameter (see [Export kinds](#export-kinds)), so outlining `*p + *p`
+  into a helper costs one Lifetime obligation per call instead of two, as for
+  callee-checkable categories. Code that dereferences a parameter many times
+  costs less behind a helper than inline. This is an under-charge, by design:
+  otherwise counts multiply along call paths. For Bounds, Cast and Union,
+  which no call decides, the helper's own obligations beyond the first are
+  charged in its body, so outlining `p[i] + p[j]` costs the same as inline
+  for one call (one in the body, one at the call); only what is forwarded
+  through further calls is capped.
 - The lifetime of `this` is charged where the call names the object, not for
   each dereference through `this`.
 - Recursion: a call inside a call-graph SCC is charged in full (except what a

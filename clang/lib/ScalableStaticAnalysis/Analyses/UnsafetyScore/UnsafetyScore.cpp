@@ -514,30 +514,9 @@ void ExportCounts::max(const ExportCounts &Other) {
     Counts[S] = std::max(Counts[S], Other.Counts[S]);
 }
 
-llvm::ArrayRef<ExportCounts::Slot> ExportCounts::getPreferred(Slot S) {
-  static constexpr Slot ToLifetimeOpaque[] = {LifetimeArgument};
-  static constexpr Slot ToEscapeInto[] = {EscapeArgument};
-  static constexpr Slot ToEscapeOpaque[] = {EscapeArgument, EscapeInto};
-  switch (S) {
-  case LifetimeOpaque:
-    return ToLifetimeOpaque;
-  case EscapeInto:
-    return ToEscapeInto;
-  case EscapeOpaque:
-    return ToEscapeOpaque;
-  default:
-    return {};
-  }
-}
-
-void ExportCounts::capPerCategory() {
-  ExportCounts Before = *this;
-  for (unsigned I = 0; I < NumSlots; ++I) {
-    auto S = static_cast<Slot>(I);
-    if (Counts[S])
-      Counts[S] = llvm::none_of(getPreferred(S),
-                                [&](Slot P) { return Before[P] != 0; });
-  }
+void ExportCounts::capPerSlot() {
+  for (uint64_t &N : Counts)
+    N = N != 0;
 }
 
 std::optional<EntityId> ssaf::mergeTrusts(Mechanism By, Mechanism IntoBy,
@@ -797,11 +776,11 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
   // The copies of a definition are the same code, which exports the same
   // obligations: of copies that differ, the larger count of each slot, so
   // that the result does not depend on the order of the merges, at most one
-  // per category.
+  // per slot.
   for (const auto &[Param, Row] : From.ExportedFor) {
     ExportCounts &Merged = Into.ExportedFor[Param];
     Merged.max(Row);
-    Merged.capPerCategory();
+    Merged.capPerSlot();
   }
   Into.Internal |= From.Internal;
   // TranslationUnit is that of a marker entity, which has internal linkage:
