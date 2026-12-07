@@ -180,3 +180,41 @@ void SaferCppModel::decideArgument(const FunctionDecl &FD, const Expr *Call,
                                    CallArgument &A) {
   I->decideArgument(FD, Call, Arg, ParamType, A);
 }
+
+/// \returns whether \p D is declared in the namespace `WTF` at the top level.
+static bool isInWTF(const Decl &D) {
+  const auto *NS =
+      dyn_cast<NamespaceDecl>(D.getDeclContext()->getRedeclContext());
+  return NS && NS->getName() == "WTF" &&
+         NS->getDeclContext()->getRedeclContext()->isTranslationUnit();
+}
+
+bool ssaf::isCheckedBorrow(QualType T) {
+  const auto *Spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
+      T->getAsCXXRecordDecl());
+  if (!Spec || Spec->getName() != "Borrow" || !isInWTF(*Spec) ||
+      Spec->getTemplateArgs().size() != 1 ||
+      Spec->getTemplateArgs()[0].getKind() != TemplateArgument::Type)
+    return false;
+  const CXXRecordDecl *Borrowed =
+      Spec->getTemplateArgs()[0].getAsType()->getAsCXXRecordDecl();
+  if (!Borrowed || !Borrowed->hasDefinition())
+    return false;
+  // Deriving from CanBorrow declares both.
+  bool Sets = false, Crashes = false;
+  auto Find = [&](const CXXRecordDecl *RD) {
+    for (const CXXMethodDecl *MD : RD->methods())
+      if (const IdentifierInfo *II = MD->getIdentifier()) {
+        Sets |= II->getName() == "setIsBorrowed";
+        Crashes |= II->getName() == "crashIfBorrowed";
+      }
+    return true;
+  };
+  Find(Borrowed->getDefinition());
+  Borrowed->getDefinition()->forallBases(Find);
+  return Sets && Crashes;
+}
+
+bool ssaf::isNoDeleteFunction(const FunctionDecl &FD) {
+  return clang::isNoDeleteFunction(&FD);
+}

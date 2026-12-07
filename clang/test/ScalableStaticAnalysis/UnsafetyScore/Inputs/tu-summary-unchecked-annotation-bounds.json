@@ -15,7 +15,7 @@
                 "by": "unchecked-annotation",
                 "c": 22,
                 "fi": 0,
-                "k": "lifetime",
+                "k": "bounds",
                 "l": 3,
                 "trusts": {
                   "@": 3

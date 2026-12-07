@@ -164,9 +164,9 @@
 // RUN:   | FileCheck %s --check-prefix=CHECK-TRUSTS-WITHOUT-OWNER
 // CHECK-TRUSTS-WITHOUT-OWNER: but expected an entity id at key 'trusts', with 'by' being 'owner-invariant' or 'unchecked-annotation'
 
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-unchecked-annotation-lifetime.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-UNCHECKED-LIFETIME
-// CHECK-UNCHECKED-LIFETIME: but expected a null or escape obligation with a key 'trusts', with 'by' being 'unchecked-annotation'
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-unchecked-annotation-bounds.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-UNCHECKED-BOUNDS
+// CHECK-UNCHECKED-BOUNDS: but expected a null, lifetime or escape obligation with a key 'trusts', with 'by' being 'unchecked-annotation'
 
 // No files and no obligations are written as no keys 'fs' and 'o'.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-no-files.json --pretty -o %t/tu-summary-no-files.json

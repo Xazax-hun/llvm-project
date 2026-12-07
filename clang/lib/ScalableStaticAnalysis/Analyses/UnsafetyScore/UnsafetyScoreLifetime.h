@@ -9,9 +9,10 @@
 // Finds the dereferences whose Lifetime obligation clang's lifetime safety
 // analysis (-Wlifetime-safety) vouches for, so it is discharged, and the call
 // arguments it vouches for, which discharge the Lifetime obligations the
-// callee exports for them. It also tells whether the analysis checks the
-// `noescape` annotations of a definition, which the score only trusts if it
-// does.
+// callee exports for them. It also finds the uses of invalidated borrows the
+// analysis reports, which are charged, and what a `WTF::Borrow` keeps valid.
+// It tells whether the analysis checks the `noescape` annotations of a
+// definition, which the score only trusts if it does.
 //
 //===----------------------------------------------------------------------===//
 
@@ -26,6 +27,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace clang {
 class ASTContext;
@@ -89,9 +91,41 @@ namespace ssaf {
 /// conditions on the function above hold: then what the analysis of its
 /// callers credits of their arguments decides the Lifetime obligations it
 /// exports for them (FunctionDefinition::LifetimeVouched).
+///
+/// Every use of an invalidated borrow the analysis reports (a pointer, a
+/// reference, a view or an iterator into an owner used after a call that may
+/// reallocate or clear it, or after it is reset or destroyed) is one more
+/// Lifetime obligation of the function (Invalidations), wherever Sema runs
+/// the analysis, whatever else holds: enabling the analysis reveals them, as
+/// it reveals warnings.
+///
+/// A dereference, an argument or a reported use is credited by a Borrow
+/// (Mechanism::WebKitBorrow) when the conditions on the function above hold
+/// but that the analysis may report invalidations (not dangling borrows),
+/// and every loan its value holds (and the sources it flows from, as above)
+/// borrows a live `WTF::Borrow` of a class implementing CanBorrow
+/// (isCheckedBorrow): a local variable, or a temporary (`borrow(x)`), its
+/// accessors being `lifetimebound`. The analysis warns if the Borrow ends
+/// before the use; the class crashes rather than being destroyed or ending
+/// what it owns while it is borrowed.
 struct LifetimeProofs {
+  /// A use of an invalidated borrow the analysis reports.
+  struct Invalidation {
+    /// Where it is used: the use, or (for a borrow invalidated before it is
+    /// stored into a field or a global) the invalidation.
+    SourceLocation Loc;
+    /// What invalidated it: a call, or a `delete`.
+    const Expr *By;
+    /// Whether it is credited by a Borrow.
+    bool Borrowed = false;
+  };
+
   llvm::DenseSet<const Expr *> Dereferences;
   llvm::DenseSet<const Expr *> Arguments;
+  /// The dereferences (by site) and arguments credited by a Borrow.
+  llvm::DenseSet<const Expr *> BorrowedDereferences;
+  llvm::DenseSet<const Expr *> BorrowedArguments;
+  std::vector<Invalidation> Invalidations;
   bool Vouches = false;
 };
 
@@ -102,9 +136,9 @@ public:
   /// \returns the dereferences among \p Sites (each a site and the pointer,
   /// or view, it dereferences) in the body of \p FD whose Lifetime
   /// obligation is credited, the arguments of calls among \p Arguments that
-  /// are, and whether \p FD vouches for its parameters (none if there are
-  /// neither sites nor arguments). The analysis runs at most once per
-  /// function, and not at all if Sema does not run it.
+  /// are, whether \p FD vouches for its parameters, and the invalidations the
+  /// analysis reports. The analysis runs at most once per function, and not
+  /// at all if Sema does not run it.
   const LifetimeProofs &findProven(const FunctionDecl &FD,
                                    const DereferenceSites &Sites,
                                    llvm::ArrayRef<const Expr *> Arguments);

@@ -180,6 +180,16 @@ enum class Mechanism : uint8_t {
   /// reused) when an object is destroyed while CheckedPtrs to it exist, so
   /// the violation is trapped rather than proven impossible.
   WebKitChecked,
+  /// The pointer (or view) only holds loans, as the lifetime safety analysis
+  /// computes them where it is used, of a live `WTF::Borrow` of an object
+  /// implementing WebKit's CanBorrow protocol (a local variable, or a
+  /// temporary as in `use(borrow(x)->span())`): the object crashes
+  /// (`RELEASE_ASSERT`) rather than being destroyed, or ending what it owns,
+  /// while it is borrowed, so the violation is trapped. A check at run time,
+  /// not a checker: not conditional. Decides Lifetime obligations of
+  /// dereferences, of uses of invalidated borrows, and of arguments, whatever
+  /// the callee (see UnsafetyScoreLifetime.h).
+  WebKitBorrow,
   /// The pointer is a pointer field of the object a member function of a
   /// class annotated as owning what its pointer fields point to
   /// (`[[gsl::Owner]]`, or Swift's `SWIFT_SELF_CONTAINED`) is called on: the
@@ -210,6 +220,9 @@ enum class Mechanism : uint8_t {
   /// the Escape obligation of an argument of a parameter declared
   /// `noescape`, at a call of a function the link unit does not define or
   /// through a pointer to a function or a block (CallArgument::NoEscape).
+  /// So is WebKit's `NODELETE`, wherever the function is (no checker runs
+  /// when compiling): the Lifetime obligation of a use of a borrow that a
+  /// call of it invalidates (model: Invalidation).
   /// The charge names the declaration trusted (Obligation::Trusts), which
   /// the summary locates (UnsafetyScoreEntitySummary::TrustedDeclarations),
   /// so that reports list what each is credited.
@@ -341,8 +354,8 @@ struct Obligation {
   /// OwnerInvariant or UncheckedAnnotation, trustsAnnotation), the entity
   /// annotated: the owner class; the function not defined in the link unit,
   /// or the variable, parameter or field holding the pointer to a function
-  /// or block called. Reports list what each such entity is credited,
-  /// for reviewers to audit.
+  /// or block called; the `NODELETE` function. Reports list what each such
+  /// entity is credited, for reviewers to audit.
   std::optional<EntityId> Trusts = std::nullopt;
 
   /// \returns the verdict when no conditional mechanism is in force.
@@ -458,7 +471,9 @@ struct CallArgument {
   /// runs on silently (see UnsafetyScoreLifetime.h), which only decides
   /// them for a callee the analysis vouches for too
   /// (FunctionDefinition::LifetimeVouched); StaticStorage when it only
-  /// points to objects of static storage duration.
+  /// points to objects of static storage duration; WebKitBorrow when it only
+  /// holds loans of a live `WTF::Borrow`. The last two decide them whatever
+  /// the callee.
   Mechanism Lifetime = Mechanism::None;
   /// What conditional mechanisms would decide about the Lifetime
   /// obligations, as Obligation::Conditional. Only consulted when
