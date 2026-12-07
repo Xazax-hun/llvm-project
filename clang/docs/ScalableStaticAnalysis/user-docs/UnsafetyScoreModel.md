@@ -168,9 +168,10 @@ give the conditions.
 | `static-storage` | discharged | lifetime and escape (outer level) |
 | `own-storage` | discharged | `into` exports |
 | `owner-invariant` | discharged | null and lifetime |
-| `unchecked-annotation` | discharged | escape (of an argument), null (of a result declared non-null) |
+| `unchecked-annotation` | discharged | escape (of an argument), null (of a result declared non-null), lifetime (of an invalidation by a `NODELETE` call) |
 | `webkit-ref-counted` | discharged, conditional | lifetime |
 | `webkit-checked` | trapped, conditional | lifetime |
+| `webkit-borrow` | trapped | lifetime |
 | `sanitizer` | trapped | null, bounds, overflow, div-by-zero, shift, conversion, nullability conversions |
 | `trapv` | trapped | overflow |
 | `hardening` | trapped | bounds, precondition, null of smart pointers |
@@ -233,8 +234,10 @@ give the conditions.
   [Owner invariants](#owner-invariants)). The class is trusted, and the report
   lists it.
 - `unchecked-annotation`: an annotation of code outside the link unit, which
-  nothing can check, is trusted (see [Annotations](#annotations)). The report
-  lists each declaration trusted with its credit.
+  nothing can check, is trusted (see [Annotations](#annotations)); so is
+  WebKit's `NODELETE`, wherever the function is (see
+  [Invalidation](#invalidation)). The report lists each declaration trusted
+  with its credit.
 - `webkit-ref-counted` and `webkit-checked`: the WebKit SaferCpp rules for
   ref-counted objects and for `CheckedPtr`-capable objects. They count only
   where the configuration puts the family in force. A dereference is decided
@@ -246,6 +249,11 @@ give the conditions.
   parameter because they check the callers' arguments. What the checkers
   accept is trusted to keep the object alive, and
   `[[clang::suppress]]` changes nothing.
+- `webkit-borrow`: what the pointer (or view) points to is borrowed through
+  a live `WTF::Borrow`, whose object stops the program rather than being
+  destroyed or ending what it owns (see [Invalidation](#invalidation)). A
+  check at run time, not a checker: it counts whatever the configuration
+  puts in force.
 - `sanitizer`: a UBSan check that cannot recover (trapping, or not in
   `-fsanitize-recover`), enabled in the function (not disabled by
   `no_sanitize`, nor by the ignorelist for the main file, the function (its
@@ -289,7 +297,8 @@ annotations it needs. A dereference (or an access through a
 - the analysis reports no dangling or invalidated borrow anywhere in the
   function: one report withdraws every lifetime credit of the function, even
   where its warning is disabled (the invalidation warnings, for example,
-  unless enabled on their own);
+  unless enabled on their own); each use of an invalidated borrow it reports
+  is charged besides (see [Invalidation](#invalidation));
 - the pointer, where the dereference evaluates it, holds at least one loan,
   and every loan it holds is of a local variable of the function (or part of
   one, or what it owns), a temporary, or a variable of static storage (or an
@@ -321,6 +330,69 @@ the estimate trends the right way.
 
 `lifetimebound` is credited as the analysis uses it (see
 [Lifetimebound](#lifetimebound)).
+
+### Invalidation
+
+A borrow into an owner (a pointer, reference, view or iterator into a
+container's elements, what a `std::unique_ptr` owns) dangles once the owner
+reallocates, clears or resets what it owns, or is destroyed, even though the
+owner itself is still alive. The lifetime safety analysis reports a use of
+such a borrow after a call it models as invalidating (the mutating members
+of the standard containers, `std::unique_ptr::reset`, assignment), an
+explicit destructor call, `delete`, `free` or `std::destroy_at`. Each use it
+reports costs one more `lifetime` obligation, at the use (for a borrow
+stored into a field or a global, at the invalidation), charged in the body
+(never exported), on top of the obligation of the dereference itself, whose
+credit the report withdraws as any report does (see
+[Lifetime safety](#lifetime-safety)).
+
+- This needs the analysis: it is charged only where Sema runs it (the same
+  condition as for `lifetime-safety`, at the function), whichever of its
+  warnings are enabled: the experimental invalidation warnings need not be.
+  Where the analysis does not run, nothing is charged. So enabling
+  `-Wlifetime-safety` can raise the score, as it reveals warnings: it
+  reveals the bugs. This is accepted.
+- An invalidation by a call of a function declared WebKit's `NODELETE`
+  (`[[clang::annotate("webkit.nodelete")]]`, on it or a method it
+  overrides) is trusted, `unchecked-annotation`: the function promises to
+  destroy nothing. WebKit's NoDelete checker, which checks it, does not run
+  when compiling, so the report lists each such function with its credit in
+  "Trusted annotations" (kind `nodelete`, `not-checked`: "unchecked (no
+  checker runs)" in text), wherever it is defined.
+
+WebKit's `WTF::Borrow` (`wtf/Borrow.h`) keeps what it borrows from being
+invalidated: while a Borrow of an object exists, the object stops the
+program (`RELEASE_ASSERT`, always on) instead of being destroyed or ending
+what it owns (a `Vector` reallocating its buffer). A dereference, an access
+through a view, a use the analysis reports, or a pointer or view passed to a
+call is credited `webkit-borrow` (trapped) when:
+
+- the conditions on the function of [Lifetime safety](#lifetime-safety)
+  hold, but that the analysis may report invalidations: what a Borrow keeps
+  valid cannot be invalidated. A dangling borrow reported still withdraws
+  the credit (the Borrow itself may have ended);
+- the value holds at least one loan, and every loan it holds borrows a
+  `WTF::Borrow<T>` of the function: a local variable
+  (`Borrow v = obj->vector(); use(v->span());`) or a temporary
+  (`use(borrow(obj->vector())->span())`, alive until the end of the full
+  expression). Borrow's accessors are `lifetimebound`, so what they return
+  (`get`, `->`, `operator T&`, `[]`, `begin`, `end`, `keys`, `values`), and
+  what `lifetimebound` members of `T` return from it, borrow the Borrow.
+  Every value flowing into the pointer must hold a loan, as for
+  `lifetime-safety`;
+- `T` implements the CanBorrow protocol: it derives from `WTF::CanBorrow`,
+  or declares `setIsBorrowed` and `crashIfBorrowed` itself.
+
+The analysis warns if the Borrow ends before the use. An argument so
+credited decides the Lifetime obligations its callee exports for it,
+whatever the callee (as `static-storage` does): the Borrow outlives the
+call. Indexing a Borrow (`borrow(x)[0]`) or iterating over it
+(`for (auto &e : borrow(x))`) accesses the elements of what it borrows, as
+indexing or iterating over the container does, which costs nothing. The
+Borrow is recognized by name (`WTF::Borrow`), whatever WebKit families the
+configuration puts in force: it is a check at run time, not a checker. A
+`NonEscapableBorrow` (`wtf/NonEscapableBorrow.h`) lends an object to Swift
+through a lease the analysis does not see into, and is not credited.
 
 ### Weights and penalty
 
@@ -980,6 +1052,8 @@ caller-only categories are:
 - Losing a credit: a disabled warning (`-Wno-lifetime-safety`), removing a
   sanitizer or hardening, a file added to a WebKit expectations file, or a
   `noescape` annotation whose warning fires or is disabled.
+- Enabling `-Wlifetime-safety` where it finds invalidated borrows: each use
+  it reports is charged (see [Invalidation](#invalidation)).
 - Configuration changes: an opened API, higher weights, or removed allowlist
   entries or exclusions.
 
@@ -997,6 +1071,7 @@ caller-only categories are:
 | `-Wlifetime-safety` enabled and its warnings fixed, and checked `noescape` | Pointers holding only local loans are discharged in functions the analysis is silent on. Checked `noescape` keeps escapes in the body instead of at every caller. |
 | `lifetimebound` on helpers that return what they are given | What they return holds what it borrows, and the helper costs what the inline code does. |
 | WebKit SaferCpp rules (`RefPtr`/`Ref` guardians, `CheckedPtr`) with the checkers running | Lifetime is discharged (ref-counted) or trapped (checked), where the family is in force. |
+| Adopting `WTF::Borrow` (`Borrow v = obj->vector(); use(v->span());`, `use(borrow(x)->span())`) for objects implementing CanBorrow, with `-Wlifetime-safety` | `webkit-borrow`: the object crashes rather than invalidating what is borrowed, so the Lifetime obligations are trapped, also at calls, and even in functions where the analysis reports an invalidation. |
 | Owner annotations on classes that really own their pointer fields | `owner-invariant`. Trusted, so reviewers should audit the listed classes. |
 | Deleting dead code | Its body obligations disappear. Its exports were not charged anyway. |
 | Static storage for long-lived data | Lifetime and Escape of the outer level are discharged. |
@@ -1018,6 +1093,7 @@ baseline, which lists the configuration sections that changed (see
 | `noescape` annotations | "Trusted annotations" or "Untrusted annotations (credit withdrawn)" |
 | `lifetimebound` annotations | "Trusted annotations" as `unchecked` |
 | `noescape` on declarations outside the link unit (undefined functions, function pointer types), and the non-null results they declare (`_Nonnull`, `returns_nonnull`) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit (kind `noescape` or `nonnull`); the `unchecked_annotation` credit in JSON |
+| `NODELETE` on functions that invalidate a borrow | "Trusted annotations" as `unchecked (no checker runs)` with their credit (kind `nodelete`); the `unchecked_annotation` credit in JSON |
 | System roots | The `system roots` line, warnings |
 | Analysis version | "the analysis changed (version N)", a warning |
 
@@ -1042,6 +1118,11 @@ Notes:
   not configuration: the delta lists no section for them. Defining
   the function in the link unit replaces the trust by the checked annotation
   of its definition.
+- **`NODELETE`** is trusted without a check wherever the function is defined
+  (WebKit's NoDelete checker does not run when compiling): declaring a
+  mutating member of a container `NODELETE` withdraws the charge of every
+  use invalidated by it. Each such function is listed with what it
+  discharges.
 - **System roots** (`--ssaf-unsafety-system-root=`, a different `-isysroot` or
   resource directory). The report shows one line per distinct set of roots,
   and warns about differing sets. Compare the `system roots` lines of two
@@ -1107,6 +1188,10 @@ Notes:
   `lifetimebound` is trusted whether or not it is right. A `noescape` is
   trusted when its warning is silent, even if the parameter escapes in a way
   the warning does not see (stored through a pointer, into a container).
+- **Invalidation** is charged only where the analysis sees it: the members
+  of the standard containers it models, not those of the project's
+  containers (`WTF::Vector::append`), nor a container given by reference to
+  a call or mutated by a lambda. `NODELETE` is trusted.
 - **Objective-C**: message sends are not calls, methods export nothing, values
   read through Objective-C method parameters are not trusted non-null,
   Objective-C object pointer casts are not Cast obligations, and an

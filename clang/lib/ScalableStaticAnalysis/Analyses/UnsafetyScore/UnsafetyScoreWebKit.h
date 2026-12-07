@@ -9,7 +9,9 @@
 // Finds the dereferences whose Lifetime obligation WebKit's SaferCpp rules
 // would decide, if the WebKit static analyzer checkers enforcing them run on
 // the file and report nothing in it, and likewise the call arguments, which
-// decide the Lifetime obligations the callee exports for them.
+// decide the Lifetime obligations the callee exports for them. Also
+// recognizes WebKit's `WTF::Borrow` and `NODELETE`, which the lifetime
+// safety model uses (UnsafetyScoreLifetime.h).
 //
 //===----------------------------------------------------------------------===//
 
@@ -85,6 +87,21 @@ private:
   class Impl;
   std::unique_ptr<Impl> I;
 };
+
+/// \returns whether \p T is `WTF::Borrow<U>` (WebKit's wtf/Borrow.h) for a
+/// class U implementing the CanBorrow protocol: deriving from
+/// `WTF::CanBorrow`, or declaring `setIsBorrowed` and `crashIfBorrowed`
+/// itself. While such a Borrow is alive, U crashes (`RELEASE_ASSERT`, which
+/// is always on) instead of being destroyed or ending what it owns, so what
+/// is borrowed through it stays valid (Mechanism::WebKitBorrow). It is a
+/// check at run time, independent of the WebKit checkers.
+bool isCheckedBorrow(QualType T);
+
+/// \returns whether \p FD is declared WebKit's `NODELETE`
+/// (`[[clang::annotate("webkit.nodelete")]]`, on it or a method it
+/// overrides): it promises to destroy nothing, which the WebKit NoDelete
+/// checker, not run when compiling, checks.
+bool isNoDeleteFunction(const FunctionDecl &FD);
 
 } // namespace ssaf
 } // namespace clang

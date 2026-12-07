@@ -833,7 +833,7 @@ static llvm::Error readOptionalParam(const Object &Obj, llvm::StringRef Key,
 /// trusts, at key "trusts" of \p Obj, into
 /// \p Out: what trusting an annotation decides (trustsAnnotation) names what
 /// it trusts, and only that: an owner class, Null and Lifetime obligations;
-/// an annotation outside the link unit, Null and Escape obligations.
+/// an unchecked annotation, Null, Escape and Lifetime (`NODELETE`) ones.
 static llvm::Error readTrusts(const Object &Obj, ObligationCategory Category,
                               Mechanism By,
                               JSONFormat::EntityIdFromJSONFn FromJSON,
@@ -852,14 +852,16 @@ static llvm::Error readTrusts(const Object &Obj, ObligationCategory Category,
   }
   if (!trustsAnnotation(By))
     return llvm::Error::success();
-  ObligationCategory Other = By == Mechanism::OwnerInvariant
-                                 ? ObligationCategory::Lifetime
-                                 : ObligationCategory::Escape;
-  if (!Out || (Category != ObligationCategory::Null && Category != Other))
+  // An owner class decides Null and Lifetime obligations; an unchecked
+  // annotation Null, Escape and (`NODELETE`) Lifetime ones.
+  bool Unchecked = By == Mechanism::UncheckedAnnotation;
+  if (!Out || !(Category == ObligationCategory::Null ||
+                Category == ObligationCategory::Lifetime ||
+                (Unchecked && Category == ObligationCategory::Escape)))
     return makeSawButExpectedError(
-        Obj,
-        "a null or %s obligation with a key 'trusts', with 'by' being '%s'",
-        toString(Other).str().c_str(), toString(By).str().c_str());
+        Obj, "a %s obligation with a key 'trusts', with 'by' being '%s'",
+        Unchecked ? "null, lifetime or escape" : "null or lifetime",
+        toString(By).str().c_str());
   return llvm::Error::success();
 }
 
@@ -998,9 +1000,11 @@ readArgument(const llvm::json::Value &V, unsigned Position,
                   "at key 'p', in an argument at key 'a'");
     A.Param = static_cast<unsigned>(*Int);
   }
-  if (llvm::Error Err = readMechanism(
-          *Obj, keys::Lifetime,
-          {Mechanism::LifetimeSafety, Mechanism::StaticStorage}, A.Lifetime))
+  if (llvm::Error Err =
+          readMechanism(*Obj, keys::Lifetime,
+                        {Mechanism::LifetimeSafety, Mechanism::StaticStorage,
+                         Mechanism::WebKitBorrow},
+                        A.Lifetime))
     return std::move(Err);
   // What lifetime safety credits only decides for a callee it vouches for:
   // what conditional mechanisms decide is kept with it.
@@ -1678,9 +1682,11 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     Allowed.append({keys::Lifetime, "if", keys::Escape, "trusts", keys::Into,
                     keys::Forwards, "owners"});
     CallArgument A{0};
-    if (llvm::Error Err = readMechanism(
-            *Obj, keys::Lifetime,
-            {Mechanism::LifetimeSafety, Mechanism::StaticStorage}, A.Lifetime))
+    if (llvm::Error Err =
+            readMechanism(*Obj, keys::Lifetime,
+                          {Mechanism::LifetimeSafety, Mechanism::StaticStorage,
+                           Mechanism::WebKitBorrow},
+                          A.Lifetime))
       return std::move(Err);
     if (llvm::Error Err = readConditional(*Obj, A.Lifetime != Mechanism::None,
                                           keys::Lifetime, A))

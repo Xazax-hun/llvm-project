@@ -349,6 +349,8 @@ struct UnsafetyScoreExtractorTest : TestFixture {
       Facts.push_back("live");
     else if (A.Lifetime == Mechanism::StaticStorage)
       Facts.push_back("live:static");
+    else if (A.Lifetime == Mechanism::WebKitBorrow)
+      Facts.push_back("live:borrow");
     for (const ConditionalVerdict &V : A.Conditional)
       Facts.push_back("if:" + toString(V.By).str());
     if (A.Escape == Mechanism::StaticStorage)
@@ -2399,8 +2401,9 @@ again:
 )cpp",
           LifetimeSafetyArgs);
   EXPECT_THAT(lifetimes(obligationsOf("scope")), ElementsAre("lifetime@9:53"));
+  // The use after the explicit destructor call is one more obligation.
   EXPECT_THAT(lifetimes(obligationsOf("destroyed")),
-              ElementsAre("lifetime@10:51"));
+              ElementsAre("lifetime@10:51", "lifetime@10:53"));
   // What an owner owns may be invalidated by operations the analysis does not
   // see.
   EXPECT_THAT(lifetimes(obligationsOf("contents")),
@@ -2897,6 +2900,151 @@ int toGlobal() { int x = 0; int *p = &x; global = &x; later(); return *p; }
     for (const std::string &O : lifetimes(obligationsOf(Name)))
       EXPECT_THAT(O, testing::HasSubstr("lifetime-safety")) << Name;
   EXPECT_NOT_PROVEN("toGlobal");
+}
+
+/// A mock of a standard container, whose mutations the analysis models as
+/// invalidating what borrows its elements, one declared NODELETE, of WebKit's
+/// Borrow (wtf/Borrow.h, wtf/CanBorrow.h), and of a container and a view.
+constexpr const char *InvalidationMocks = R"cpp(
+namespace std {
+template <class T> struct vector {
+  vector(); ~vector();
+  T *data();
+  void push_back(const T &);
+  [[clang::annotate("webkit.nodelete")]] void clear();
+};
+}
+template <class T> struct [[gsl::Pointer]] span {
+  T *p;
+  T &operator[](unsigned long) const;
+};
+namespace WTF {
+class CanBorrow {
+public:
+  void crashIfBorrowed();
+private:
+  template <class T> friend class Borrow;
+  bool setIsBorrowed(bool) const;
+};
+template <class T> class Borrow {
+public:
+  Borrow(T &r [[clang::lifetimebound]]);
+  ~Borrow();
+  T *operator->() const [[clang::lifetimebound]];
+  T &get() const [[clang::lifetimebound]];
+  auto begin() const [[clang::lifetimebound]] { return r.begin(); }
+  auto end() const [[clang::lifetimebound]] { return r.end(); }
+  decltype(auto) operator[](unsigned long i) const [[clang::lifetimebound]] {
+    return r[i];
+  }
+private:
+  T &r;
+};
+template <class T> Borrow<T> borrow(T &r [[clang::lifetimebound]]);
+template <class T> struct Vector : CanBorrow {
+  T *data() [[clang::lifetimebound]];
+  ::span<T> span() [[clang::lifetimebound]];
+  T *begin() [[clang::lifetimebound]];
+  T *end() [[clang::lifetimebound]];
+  T &operator[](unsigned long) [[clang::lifetimebound]];
+};
+struct Plain {
+  int *data() [[clang::lifetimebound]];
+  ::span<int> span() [[clang::lifetimebound]];
+};
+}
+using WTF::Borrow;
+using WTF::borrow;
+void use(span<int>);
+)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, InvalidationsAreCharged) {
+  extract(std::string(InvalidationMocks) + R"cpp(
+int grown() { std::vector<int> v; int *p = v.data(); v.push_back(1); return *p; }
+int cleared() { std::vector<int> v; int *p = v.data(); v.clear(); return *p; }
+int fine() { std::vector<int> v; v.push_back(1); int *p = v.data(); return *p; }
+)cpp",
+          LifetimeSafetyArgs);
+  // Each use the analysis reports invalidated is one more obligation, at the
+  // use, and the report withdraws the credit of the function.
+  EXPECT_THAT(lifetimes(obligationsOf("grown")),
+              ElementsAre("lifetime@53:77", "lifetime@53:77#1"));
+  // Unless what invalidates it is declared NODELETE, which is trusted
+  // unchecked: no checker runs when compiling.
+  EXPECT_THAT(
+      lifetimes(obligationsOf("cleared")),
+      ElementsAre("lifetime@54:74", "lifetime@54:74#1=unchecked-annotation"));
+  EXPECT_THAT(trustsOf("cleared"),
+              ElementsAre("lifetime@54:74 std::vector::clear@7:47"));
+  EXPECT_THAT(lifetimes(obligationsOf("fine")),
+              ElementsAre("lifetime@55:76=lifetime-safety"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, InvalidationsNeedTheAnalysis) {
+  // Where Sema does not run the analysis, nothing it would report is
+  // charged.
+  extract(std::string(InvalidationMocks) + R"cpp(
+int grown() { std::vector<int> v; int *p = v.data(); v.push_back(1); return *p; }
+)cpp");
+  EXPECT_THAT(lifetimes(obligationsOf("grown")), ElementsAre("lifetime@53:77"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, BorrowsAreCredited) {
+  extract(std::string(InvalidationMocks) + R"cpp(
+struct Obj { WTF::Vector<int> &vector(); WTF::Plain &plain(); };
+int local(Obj *o) { Borrow v = o->vector(); use(v->span()); int *p = v->data(); return *p; }
+int temporary(Obj *o) { use(borrow(o->vector())->span()); return *borrow(o->vector())->data(); }
+int plain(Obj *o) { Borrow v = o->plain(); use(v->span()); int *p = v->data(); return *p; }
+int unborrowed(Obj *o) { WTF::Vector<int> &v = o->vector(); int *p = v.data(); return *p; }
+int invalidated(Obj *o) {
+  std::vector<int> w; int *q = w.data(); w.push_back(1);
+  Borrow v = o->vector(); int *p = v->data(); return *p + *q;
+}
+int indexed(Obj *o) { int s = borrow(o->vector())[0]; for (int i : borrow(o->vector())) s += i; return s; }
+)cpp",
+          LifetimeSafetyArgs);
+  // What only borrows a live Borrow of a class implementing CanBorrow (a
+  // local or a temporary) is trapped, as is an argument, whatever the
+  // callee. (`o->` is exported.)
+  EXPECT_THAT(lifetimes(obligationsOf("local")),
+              ElementsAre("lifetime@54:33=exported:0",
+                          "lifetime@54:50=webkit-borrow",
+                          "lifetime@54:71=webkit-borrow",
+                          "lifetime@54:88=webkit-borrow"));
+  EXPECT_THAT(callsOf("local"),
+              testing::Contains("direct:use@54:45 0:live:borrow,opaque=0"));
+  EXPECT_THAT(
+      lifetimes(obligationsOf("temporary")),
+      ElementsAre("lifetime@55:48=webkit-borrow", "lifetime@55:37=exported:0",
+                  "lifetime@55:66=webkit-borrow",
+                  "lifetime@55:86=webkit-borrow", "lifetime@55:75=exported:0"));
+  EXPECT_THAT(callsOf("temporary"),
+              testing::Contains("direct:use@55:25 0:live:borrow,opaque=0"));
+  // Not a Borrow of a class without the protocol (Borrow would not compile
+  // with it), nor what a reference to the container borrows.
+  for (const char *Name : {"plain", "unborrowed"})
+    for (const std::string &O : lifetimes(obligationsOf(Name)))
+      EXPECT_THAT(O, testing::Not(testing::HasSubstr("webkit-borrow"))) << Name;
+  // A report of an invalidation does not withdraw what a Borrow credits.
+  EXPECT_THAT(lifetimes(obligationsOf("invalidated")),
+              ElementsAre("lifetime@60:15=exported:0",
+                          "lifetime@60:37=webkit-borrow",
+                          "lifetime@60:54=webkit-borrow", "lifetime@60:59",
+                          "lifetime@60:59#1"));
+  // Indexing a Borrow, or iterating over it, accesses the elements of what
+  // it borrows, as indexing a container does, which costs nothing.
+  EXPECT_THAT(
+      lifetimes(obligationsOf("indexed")),
+      ElementsAre("lifetime@62:39=exported:0", "lifetime@62:76=exported:0"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, BorrowsNeedTheAnalysis) {
+  extract(std::string(InvalidationMocks) + R"cpp(
+struct Obj { WTF::Vector<int> &vector(); };
+int local(Obj *o) { Borrow v = o->vector(); int *p = v->data(); return *p; }
+)cpp");
+  for (const std::string &O : lifetimes(obligationsOf("local")))
+    EXPECT_THAT(O, testing::Not(testing::HasSubstr("webkit-borrow")));
 }
 
 /// \returns \p Obligations without their locations, e.g. "null" or
@@ -4344,10 +4492,10 @@ void viaObject() { S x; x.reset(); object(&x); }
   // destructor call invalidating `*p` (although
   // -Wlifetime-safety-experimental-invalidation is off), so it does not
   // vouch for `destroyed`: what its callers pass does not decide its
-  // exports.
-  EXPECT_THAT(
-      lifetimes(obligationsOf("destroyed")),
-      ElementsAre("lifetime@3:24=exported:0", "lifetime@3:40=exported:0"));
+  // exports. The use it reports is charged in the body.
+  EXPECT_THAT(lifetimes(obligationsOf("destroyed")),
+              ElementsAre("lifetime@3:24=exported:0",
+                          "lifetime@3:40=exported:0", "lifetime@3:42"));
   EXPECT_FALSE(summaryOf(declNamed("destroyed"))->Definition->LifetimeVouched);
   EXPECT_TRUE(summaryOf(declNamed("constCall"))->Definition->LifetimeVouched);
   EXPECT_THAT(
@@ -4374,8 +4522,9 @@ TEST_F(UnsafetyScoreExtractorTest, DefinitionsRecordWhetherTheyAreVouched) {
   // is given is exported as an Argument either way, and the whole-program
   // step lets what the analysis of a caller credits decide it only for a
   // function the analysis vouches for (FunctionDefinition::LifetimeVouched).
+  // The use after `delete` it reports is charged in the body.
   EXPECT_THAT(lifetimes(obligationsOf("freed")),
-              ElementsAre("lifetime@2:38=exported:0"));
+              ElementsAre("lifetime@2:38=exported:0", "lifetime@2:38#1"));
   EXPECT_THAT(lifetimes(obligationsOf("read")),
               ElementsAre("lifetime@3:27=exported:0"));
   EXPECT_FALSE(summaryOf(declNamed("freed"))->Definition->LifetimeVouched);

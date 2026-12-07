@@ -109,6 +109,7 @@ Verdict ssaf::getVerdict(Mechanism M) {
   case Mechanism::UncheckedAnnotation:
     return Verdict::Discharged;
   case Mechanism::WebKitChecked:
+  case Mechanism::WebKitBorrow:
   case Mechanism::Sanitizer:
   case Mechanism::Trapv:
   case Mechanism::Hardening:
@@ -196,6 +197,8 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "webkit-ref-counted";
   case Mechanism::WebKitChecked:
     return "webkit-checked";
+  case Mechanism::WebKitBorrow:
+    return "webkit-borrow";
   case Mechanism::OwnerInvariant:
     return "owner-invariant";
   case Mechanism::StaticStorage:
@@ -297,6 +300,7 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("lifetime-safety", Mechanism::LifetimeSafety)
       .Case("webkit-ref-counted", Mechanism::WebKitRefCounted)
       .Case("webkit-checked", Mechanism::WebKitChecked)
+      .Case("webkit-borrow", Mechanism::WebKitBorrow)
       .Case("owner-invariant", Mechanism::OwnerInvariant)
       .Case("static-storage", Mechanism::StaticStorage)
       .Case("own-storage", Mechanism::OwnStorage)

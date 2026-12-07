@@ -1026,7 +1026,9 @@ void Charger::buildParameterGraph() {
         // A trusted `noescape` parameter keeps what escapes through the
         // callee: it is charged at the call (chargeCalls).
         Edges[From].push_back(
-            {*To, A.Lifetime == Mechanism::StaticStorage,
+            {*To,
+             A.Lifetime == Mechanism::StaticStorage ||
+                 A.Lifetime == Mechanism::WebKitBorrow,
              EscapeBy != Mechanism::None ||
                  (!A.ForwardsOpaque && keepsEscapes(Fn, *A.Forwards)),
              A.Into != Mechanism::None, *A.Forwards == ImplicitObjectParam,

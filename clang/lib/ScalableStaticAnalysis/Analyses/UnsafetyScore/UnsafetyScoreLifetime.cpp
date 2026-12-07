@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "UnsafetyScoreLifetime.h"
+#include "UnsafetyScoreWebKit.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
@@ -88,12 +89,21 @@ private:
   }
 };
 
-/// Records what the analysis reports: whether it reports any dangling or
-/// invalidated borrow, and the parameters it reports escaping despite
-/// `noescape`.
+/// Records what the analysis reports: whether it reports any dangling
+/// borrow, the uses of invalidated borrows, and the parameters it reports
+/// escaping despite `noescape`.
 class ReportRecorder final : public LifetimeSafetySemaHelper {
 public:
+  /// A use of an invalidated borrow: where, the use expression if any, and
+  /// what invalidated it.
+  struct Invalidation {
+    SourceLocation Loc;
+    const Expr *Use;
+    const Expr *By;
+  };
+
   bool Dangling = false;
+  std::vector<Invalidation> Invalidations;
   llvm::DenseSet<const ParmVarDecl *> NoEscapeViolations;
 
   void reportNoescapeViolation(const ParmVarDecl *P, const Expr *) override {
@@ -130,32 +140,33 @@ public:
                             bool) override {
     Dangling = true;
   }
-  void reportUseAfterInvalidation(const Expr *, const UseSite &, const Expr *,
+  void reportUseAfterInvalidation(const Expr *, const UseSite &Use,
+                                  const Expr *By,
                                   llvm::ArrayRef<const Expr *>) override {
-    Dangling = true;
+    Invalidations.push_back({Use.getLoc(), Use.getExpr(), By});
   }
-  void reportUseAfterInvalidation(const ParmVarDecl *, const UseSite &,
-                                  const Expr *,
+  void reportUseAfterInvalidation(const ParmVarDecl *, const UseSite &Use,
+                                  const Expr *By,
                                   llvm::ArrayRef<const Expr *>) override {
-    Dangling = true;
+    Invalidations.push_back({Use.getLoc(), Use.getExpr(), By});
   }
-  void reportInvalidatedField(const Expr *, const FieldDecl *, const Expr *,
+  void reportInvalidatedField(const Expr *, const FieldDecl *, const Expr *By,
                               llvm::ArrayRef<const Expr *>) override {
-    Dangling = true;
+    Invalidations.push_back({By->getExprLoc(), nullptr, By});
   }
   void reportInvalidatedField(const ParmVarDecl *, const FieldDecl *,
-                              const Expr *,
+                              const Expr *By,
                               llvm::ArrayRef<const Expr *>) override {
-    Dangling = true;
+    Invalidations.push_back({By->getExprLoc(), nullptr, By});
   }
-  void reportInvalidatedGlobal(const Expr *, const VarDecl *, const Expr *,
+  void reportInvalidatedGlobal(const Expr *, const VarDecl *, const Expr *By,
                                llvm::ArrayRef<const Expr *>) override {
-    Dangling = true;
+    Invalidations.push_back({By->getExprLoc(), nullptr, By});
   }
   void reportInvalidatedGlobal(const ParmVarDecl *, const VarDecl *,
-                               const Expr *,
+                               const Expr *By,
                                llvm::ArrayRef<const Expr *>) override {
-    Dangling = true;
+    Invalidations.push_back({By->getExprLoc(), nullptr, By});
   }
 };
 
@@ -187,6 +198,26 @@ public:
   /// designates) holds a loan where it is evaluated or used, and only loans
   /// of storage the analysis models the end of (see LifetimeProofs).
   bool holdsOnlyLocalLoans(const Expr *E) {
+    return holdsOnly(E, [&](const Loan &L) { return isLocal(L); });
+  }
+
+  /// \returns whether the value of \p E holds a loan where it is evaluated or
+  /// used, and only loans of a `WTF::Borrow` of the function's own (a local
+  /// variable or a temporary) whose class implements CanBorrow.
+  bool holdsOnlyBorrows(const Expr *E) {
+    return holdsOnly(E, [&](const Loan &L) {
+      const AccessPath &Path = L.getAccessPath();
+      if (const auto *VD = dyn_cast_or_null<VarDecl>(Path.getAsValueDecl()))
+        return isOwnAutomaticVariable(VD, FD) &&
+               isCheckedBorrow(VD->getType().getNonReferenceType());
+      const MaterializeTemporaryExpr *MTE =
+          Path.getAsMaterializeTemporaryExpr();
+      return MTE && isCheckedBorrow(MTE->getType());
+    });
+  }
+
+private:
+  bool holdsOnly(const Expr *E, llvm::function_ref<bool(const Loan &)> Pred) {
     while (true) {
       E = E->IgnoreParens();
       if (const auto *EWC = dyn_cast<ExprWithCleanups>(E))
@@ -214,13 +245,12 @@ public:
     for (const Fact *F : Points)
       for (LoanID LID : Loans.getLoans(Value->getOuterOriginID(), F)) {
         Any = true;
-        if (!isLocal(*FactMgr.getLoanMgr().getLoan(LID)))
+        if (!Pred(*FactMgr.getLoanMgr().getLoan(LID)))
           return false;
       }
     return Any && sourcesHoldLoans(Value->getOuterOriginID());
   }
 
-private:
   /// \returns whether \p L borrows storage the analysis models the end of:
   /// an automatic variable of the function (or a part of it, or what it
   /// owns), or a temporary; or storage that does not end, a variable of
@@ -364,27 +394,48 @@ LifetimeSafetyModel::findProven(const FunctionDecl &FD,
                                 llvm::ArrayRef<const Expr *> Arguments) {
   auto [It, Inserted] = Proven.try_emplace(&FD);
   LifetimeProofs &Result = It->second;
-  if (!Inserted || (Sites.empty() && Arguments.empty()) || !semaAnalyzes(FD) ||
-      Ctx.getDiagnostics().isIgnored(diag::warn_lifetime_safety_use_after_scope,
-                                     FD.getBeginLoc()))
+  if (!Inserted || !semaAnalyzes(FD))
     return Result;
-  UnmodeledFlowFinder Finder;
-  Finder.TraverseStmt(FD.getBody());
-  if (Finder.Found)
-    return Result;
+  // The invalidations it reports are charged whatever else holds.
+  bool Credits = !Ctx.getDiagnostics().isIgnored(
+      diag::warn_lifetime_safety_use_after_scope, FD.getBeginLoc());
+  if (Credits) {
+    UnmodeledFlowFinder Finder;
+    Finder.TraverseStmt(FD.getBody());
+    Credits = !Finder.Found;
+  }
   auto Query = [&](const CFG &Cfg, LifetimeSafetyAnalysis &Analysis,
                    const ReportRecorder &Reports) {
     // What the run says about `noescape` is kept for whyNoEscapeUntrusted.
     NoEscapeViolations[&FD] = Reports.NoEscapeViolations;
-    if (Reports.Dangling)
+    std::optional<LoanQuery> Lazy;
+    auto Loans = [&]() -> LoanQuery & {
+      if (!Lazy)
+        Lazy.emplace(FD, Cfg, Analysis);
+      return *Lazy;
+    };
+    // What a Borrow keeps valid cannot be invalidated: a report of an
+    // invalidation does not withdraw its credit.
+    bool Borrows = Credits && !Reports.Dangling;
+    for (const ReportRecorder::Invalidation &I : Reports.Invalidations)
+      Result.Invalidations.push_back(
+          {I.Loc, I.By, Borrows && I.Use && Loans().holdsOnlyBorrows(I.Use)});
+    if (!Borrows || (Sites.empty() && Arguments.empty()))
+      return;
+    for (auto [Site, Pointer] : Sites)
+      if (Loans().holdsOnlyBorrows(Pointer))
+        Result.BorrowedDereferences.insert(Site);
+    for (const Expr *Arg : Arguments)
+      if (Loans().holdsOnlyBorrows(Arg))
+        Result.BorrowedArguments.insert(Arg);
+    if (!Reports.Invalidations.empty())
       return;
     Result.Vouches = true;
-    LoanQuery Loans(FD, Cfg, Analysis);
     for (auto [Site, Pointer] : Sites)
-      if (Loans.holdsOnlyLocalLoans(Pointer))
+      if (Loans().holdsOnlyLocalLoans(Pointer))
         Result.Dereferences.insert(Site);
     for (const Expr *Arg : Arguments)
-      if (Loans.holdsOnlyLocalLoans(Arg))
+      if (Loans().holdsOnlyLocalLoans(Arg))
         Result.Arguments.insert(Arg);
   };
   runAnalysis(Ctx, FD, Query);

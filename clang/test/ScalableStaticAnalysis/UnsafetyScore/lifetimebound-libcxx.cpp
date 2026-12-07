@@ -5,7 +5,8 @@
 // directly or through a variable holding it. The analysis sees `push_back`
 // invalidate what `v.data()` returned, even without
 // -Wlifetime-safety-experimental-invalidation: the report withdraws the
-// credit of the function although nothing is warned about. `v[0]` returns a
+// credit of the function although nothing is warned about, and the use it
+// reports is one more obligation. `v[0]` returns a
 // reference, whose read is no dereference.
 //
 // What a static container owns is not storage that does not end: any call
@@ -25,19 +26,19 @@
 // RUN:   --format=text -o %t/report.txt
 // RUN: FileCheck %s --input-file=%t/report.txt
 
-// CHECK:      lifetime                                        5.000  (5 unsafe)
+// CHECK:      lifetime                                        6.000  (6 unsafe)
 // CHECK-NEXT:   discharged:lifetime-safety{{ +}}5  credit 5.000
-// CHECK-NEXT:   unsafe{{ +}}5
+// CHECK-NEXT:   unsafe{{ +}}6
 // CHECK-NOT:  annotations
 
 // The credited ones: in data, dataCopied, cstr, cstrDeref and localView.
 // RUN: clang-ssaf-format --encoding --pretty %t/tu.json -o %t/tu.pretty.json
 // RUN: FileCheck %s --check-prefix=TU --input-file=%t/tu.pretty.json
-// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 47,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 47{{$}}
-// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 72,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 48{{$}}
-// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 55,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 55{{$}}
-// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 49,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 56{{$}}
-// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 14,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 79{{$}}
+// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 47,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 48{{$}}
+// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 72,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 49{{$}}
+// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 55,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 56{{$}}
+// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 49,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 57{{$}}
+// TU-DAG: "by": "lifetime-safety",{{[[:space:]]+}}"c": 14,{{[[:space:]]+}}"k": "lifetime",{{[[:space:]]+}}"l": 80{{$}}
 
 #include <string>
 #include <string_view>

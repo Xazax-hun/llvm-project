@@ -34,6 +34,9 @@ using namespace ssaf;
 /// whose callee is not known.
 static constexpr llvm::StringLiteral OutsideLinkUnit = "outside-link-unit";
 static constexpr llvm::StringLiteral CalleeUnknown = "callee-unknown";
+/// Of `NODELETE`, trusted wherever the function is: WebKit's NoDelete checker
+/// does not run when compiling.
+static constexpr llvm::StringLiteral NotChecked = "not-checked";
 
 /// \returns how text reports say the check \p Check of an annotation trusted
 /// unchecked, if it is one.
@@ -42,6 +45,8 @@ static std::optional<llvm::StringRef> uncheckedLabel(llvm::StringRef Check) {
     return "unchecked (outside the link unit)";
   if (Check == CalleeUnknown)
     return "unchecked (callee unknown)";
+  if (Check == NotChecked)
+    return "unchecked (no checker runs)";
   return std::nullopt;
 }
 
@@ -367,7 +372,13 @@ private:
       Key.Column = E->TrustedAt->Column;
     }
     Key.Trusted = true;
-    Key.Check = (E && E->TrustedHolder ? CalleeUnknown : OutsideLinkUnit).str();
+    // `NODELETE` is trusted wherever the function is: no checker runs when
+    // compiling.
+    if (Kind == "nodelete")
+      Key.Check = NotChecked.str();
+    else
+      Key.Check =
+          (E && E->TrustedHolder ? CalleeUnknown : OutsideLinkUnit).str();
     auto [It, Inserted] = UncheckedCredits.try_emplace(
         std::tie(Key.File, Key.Line, Key.Column, Key.Kind, Key.Name));
     if (Inserted)
@@ -551,7 +562,9 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
       if (M == Mechanism::UncheckedAnnotation && Ch.Trusts && !F.Excluded)
         creditUnchecked(*Ch.Trusts,
                         P.Category == ObligationCategory::Escape ? "noescape"
-                                                                 : "nonnull",
+                        : P.Category == ObligationCategory::Lifetime
+                            ? "nodelete"
+                            : "nonnull",
                         P.Count, WeightOf(P.Count));
       return;
     }

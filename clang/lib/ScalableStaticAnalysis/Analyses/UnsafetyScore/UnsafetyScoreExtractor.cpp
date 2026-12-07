@@ -985,9 +985,14 @@ public:
     for (auto [Site, Pointer, Index] : LifetimeObligations)
       Sites.try_emplace(Site, Pointer);
     const LifetimeProofs &Proven = Lifetimes.findProven(*FD, Sites, Borrows);
+    // A Borrow keeps what it borrows valid even behind the analysis' back.
     for (auto [Site, Pointer, Index] : LifetimeObligations)
-      if (Proven.Dereferences.contains(Site))
+      if (Proven.BorrowedDereferences.contains(Site))
+        Out.Obligations[Index].By = Mechanism::WebKitBorrow;
+      else if (Proven.Dereferences.contains(Site))
         Out.Obligations[Index].By = Mechanism::LifetimeSafety;
+    for (const LifetimeProofs::Invalidation &I : Proven.Invalidations)
+      addInvalidation(I);
 
     // What proves an obligation is preferred to trusting an annotation.
     for (size_t I = FirstObligation; I < Out.Obligations.size(); ++I)
@@ -3829,6 +3834,8 @@ private:
           if (Arg.ParamType->isObjectPointerType() &&
               pointsToStaticStorage(Arg.Arg)) {
             A.Lifetime = Mechanism::StaticStorage;
+          } else if (Proven && Proven->BorrowedArguments.contains(Arg.Arg)) {
+            A.Lifetime = Mechanism::WebKitBorrow;
           } else {
             if (Proven && Proven->Arguments.contains(Arg.Arg))
               A.Lifetime = Mechanism::LifetimeSafety;
@@ -3845,6 +3852,8 @@ private:
           // anything.
           if (viewsStaticStorage(Arg.Arg))
             A.Lifetime = A.Escape = Mechanism::StaticStorage;
+          else if (Proven && Proven->BorrowedArguments.contains(Arg.Arg))
+            A.Lifetime = Mechanism::WebKitBorrow;
           else if (Proven && Proven->Arguments.contains(Arg.Arg))
             A.Lifetime = Mechanism::LifetimeSafety;
         }
@@ -3979,6 +3988,24 @@ private:
                    llvm::APSInt::compareValues(*Index, Size) < 0
                ? Mechanism::ConstantIndex
                : Mechanism::None;
+  }
+
+  /// Adds the Lifetime obligation of a use of an invalidated borrow the
+  /// lifetime safety analysis reports, charged in the body (model:
+  /// Invalidation). An invalidation by a call of a function declared
+  /// `NODELETE` trusts it, unchecked.
+  void addInvalidation(const LifetimeProofs::Invalidation &I) {
+    const auto *Call = dyn_cast<CallExpr>(I.By);
+    const FunctionDecl *Callee = Call ? Call->getDirectCallee() : nullptr;
+    std::optional<EntityId> NoDelete;
+    if (Callee && isNoDeleteFunction(*Callee))
+      NoDelete = trustUncheckedCallee(*Callee);
+    if (!add(ObligationCategory::Lifetime, I.Loc,
+             NoDelete     ? Mechanism::UncheckedAnnotation
+             : I.Borrowed ? Mechanism::WebKitBorrow
+                          : Mechanism::None))
+      return;
+    Out.Obligations.back().Trusts = NoDelete;
   }
 
   /// Adds the obligations of \p Site dereferencing \p Pointer. \p Trapped

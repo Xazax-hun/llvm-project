@@ -134,7 +134,9 @@
 // it discharges and what they would cost ("nonnull": one per call whose
 // result it declares non-null). The `lifetimebound` annotations of a
 // function the link unit defines are listed as "unchecked": they are trusted
-// wherever the function is.
+// wherever the function is. So is WebKit's `NODELETE` on a function whose
+// call invalidates a borrow (kind "nodelete"), listed as "not-checked"
+// ("unchecked (no checker runs)" in text) with what it discharges.
 //
 // Allowlist entries match the readable names of entities, decoded from their
 // USRs (getReadableNameFromUSR): qualified names
@@ -300,7 +302,10 @@ constexpr unsigned NumObligationCategories =
 /// forgotten at any call or store; every access to a union member that is
 /// not a store is a read; the heat map has only the paid view. Summaries use
 /// short keys, names come from USRs, and exports are counts. A divisor
-/// checked against zero is credited (Mechanism::KnownNonZero).
+/// checked against zero is credited (Mechanism::KnownNonZero). Each use of
+/// an invalidated borrow the lifetime safety analysis reports is a Lifetime
+/// obligation (trusted if a `NODELETE` call invalidates it), and what a
+/// `WTF::Borrow` borrows is trapped (Mechanism::WebKitBorrow).
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
@@ -523,7 +528,9 @@ struct UnsafetyScoreReport {
     /// "noescape", "nonnull" (`_Nonnull` or `returns_nonnull` on the result
     /// of a function outside the link unit, or of the type of a pointer to a
     /// function or block; one obligation per call relying on it),
-    /// "lifetimebound", or "owner" for an owner class.
+    /// "lifetimebound", "nodelete" (WebKit's `NODELETE` on a function whose
+    /// call invalidates a borrow; one obligation per use it invalidates), or
+    /// "owner" for an owner class.
     std::string Kind;
     /// The readable name of the function (with its file if it has internal
     /// linkage), of the owner class, or of the declaration outside the link
@@ -547,10 +554,12 @@ struct UnsafetyScoreReport {
     /// not run), "unchecked" for a `lifetimebound` or
     /// an owner class, or, for an annotation of code outside the link unit,
     /// "outside-link-unit" (a function the link unit does not define) or
-    /// "callee-unknown" (the type of a pointer to a function or block).
+    /// "callee-unknown" (the type of a pointer to a function or block), and
+    /// "not-checked" for a `NODELETE`, wherever the function is.
     std::string Check;
-    /// For an annotation outside the link unit: the obligations outside
-    /// excluded files it discharges, and what they would cost otherwise.
+    /// For an annotation outside the link unit, and a `NODELETE`: the
+    /// obligations outside excluded files it discharges, and what they would
+    /// cost otherwise.
     uint64_t Obligations = 0;
     uint64_t Credit = 0;
   };
