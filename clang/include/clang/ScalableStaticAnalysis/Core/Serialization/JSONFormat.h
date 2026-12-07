@@ -32,8 +32,6 @@ class SummaryName;
 
 class JSONFormat final : public SerializationFormat {
   using Array = llvm::json::Array;
-  /// Members of a JSON object kept as unparsed JSON text.
-  using RawMembers = llvm::StringMap<llvm::StringRef>;
   using Object = llvm::json::Object;
   using Value = llvm::json::Value;
   using OStream = llvm::json::OStream;
@@ -41,6 +39,9 @@ class JSONFormat final : public SerializationFormat {
   friend class JSONEntitySummaryEncoding;
 
 public:
+  /// Members of a JSON object kept as unparsed JSON text.
+  using RawMembers = llvm::StringMap<llvm::StringRef>;
+
   llvm::Expected<TUSummary> readTUSummary(llvm::StringRef Path) override;
 
   llvm::Error writeTUSummary(const TUSummary &Summary,
@@ -124,6 +125,36 @@ public:
       SerializationFormat::AnalysisResultRegistryGenerator<
           JSONFormat, AnalysisResultSerializerFn, AnalysisResultDeserializerFn>;
 
+  /// An optional codec of an analysis result that writes it as JSON text and
+  /// reads it back without holding it as one JSON value, which takes many
+  /// times the memory of its text. It is registered in
+  /// llvm::Registry<AnalysisResultStreamer> under the name of the analysis, in
+  /// addition to the codec in AnalysisResultRegistry, and JSONFormat prefers it
+  /// when it writes and reads a WPASuite file.
+  struct AnalysisResultStreamer {
+    virtual ~AnalysisResultStreamer() = default;
+    /// Writes \p R as exactly one JSON value: the one the serializer of the
+    /// analysis returns.
+    virtual void write(const AnalysisResult &R, OStream &J,
+                       EntityIdToJSONFn ToJSON) const = 0;
+    /// Reads a result from \p Text, a JSON object the serializer writes.
+    virtual llvm::Expected<std::unique_ptr<AnalysisResult>>
+    read(llvm::StringRef Text, EntityIdFromJSONFn FromJSON) const = 0;
+  };
+
+  /// Splits \p Text, a JSON object, into its members. The members named in
+  /// \p RawKeys are kept as text in \p Raw; the others are parsed into
+  /// \p Small.
+  static llvm::Error splitObject(llvm::StringRef Text,
+                                 llvm::ArrayRef<llvm::StringRef> RawKeys,
+                                 Object &Small, RawMembers &Raw);
+
+  /// Calls \p F with each element of \p Text, a JSON array, parsed one at a
+  /// time.
+  static llvm::Error
+  forEachArrayElement(llvm::StringRef Text,
+                      llvm::function_ref<llvm::Error(const Value &)> F);
+
 private:
   static std::map<SummaryName, FormatInfo> initFormatInfos();
   const std::map<SummaryName, FormatInfo> FormatInfos = initFormatInfos();
@@ -188,8 +219,10 @@ private:
   void luSummaryEncodingToJSON(OStream &J, const LUSummaryEncoding &E) const;
 
   /// Parses a WPASuite from an already-validated root JSON object. See
-  /// \c readTUSummaryFromObject for caller responsibilities.
-  llvm::Expected<WPASuite> readWPASuiteFromObject(const Object &Root);
+  /// \c readTUSummaryFromObject for caller responsibilities. Its members
+  /// kept as text (see \c readJSONObject) are in \p Raw.
+  llvm::Expected<WPASuite> readWPASuiteFromObject(const Object &Root,
+                                                  const RawMembers &Raw);
 
   EntityId entityIdFromJSON(const uint64_t EntityIdIndex) const;
   uint64_t entityIdToJSON(EntityId EI) const;
@@ -317,13 +350,14 @@ private:
           &EncodingSummaryDataMap) const;
 
   llvm::Expected<std::pair<AnalysisName, std::unique_ptr<AnalysisResult>>>
-  analysisResultMapEntryFromJSON(const Object &Entry) const;
+  analysisResultMapEntryFromJSON(const Object &Entry,
+                                 const RawMembers &Raw) const;
   llvm::Expected<Object> analysisResultMapEntryToJSON(
       const AnalysisName &Name,
       const std::unique_ptr<AnalysisResult> &Result) const;
 
   llvm::Expected<std::map<AnalysisName, std::unique_ptr<AnalysisResult>>>
-  analysisResultMapFromJSON(const Array &ResultsArray) const;
+  analysisResultMapFromJSON(const JSONObjectArray &ResultsArray) const;
   llvm::Error analysisResultMapToJSON(
       OStream &J,
       const std::map<AnalysisName, std::unique_ptr<AnalysisResult>> &Data)
@@ -337,5 +371,8 @@ LLVM_DECLARE_REGISTRY_EX(CLANG_ABI_EXPORT,
 LLVM_DECLARE_REGISTRY_EX(
     CLANG_ABI_EXPORT,
     llvm::Registry<clang::ssaf::JSONFormat::AnalysisResultRegistry::Codec>)
+LLVM_DECLARE_REGISTRY_EX(
+    CLANG_ABI_EXPORT,
+    llvm::Registry<clang::ssaf::JSONFormat::AnalysisResultStreamer>)
 
 #endif // LLVM_CLANG_SCALABLESTATICANALYSIS_CORE_SERIALIZATION_JSONFORMAT_H

@@ -197,6 +197,12 @@ llvm::Error scanJSONObject(llvm::StringRef Text,
                            llvm::ArrayRef<llvm::StringRef> RawKeys,
                            Object &Small, RawMembers &Raw);
 
+/// Calls \p F with the index and the text of each element of \p Text, a JSON
+/// array, in order.
+llvm::Error forEachJSONArrayElementText(
+    llvm::StringRef Text,
+    llvm::function_ref<llvm::Error(size_t, llvm::StringRef)> F);
+
 /// Reads the JSON object in \p Path as \c readJSON does, but splits it with
 /// \c scanJSONObject. \p Raw points into the returned buffer. Errors when the
 /// file does not hold a JSON object, which \p Desc names.
