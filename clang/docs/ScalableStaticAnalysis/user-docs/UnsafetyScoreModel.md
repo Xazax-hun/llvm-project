@@ -532,11 +532,19 @@ function forwards from its calls is still capped at one.
 For `this`, only Into obligations and the Cast obligation of a downcast of
 `this` itself are exported: what type the object really has is up to the code
 naming it, so `static_cast<Derived &>(*this)` (or `static_cast<Derived *>(this)`,
-as in a CRTP base) is charged at each call. Other casts and union reads that
-depend on `this` (`static_cast<T *>(m_ptr)`, `reinterpret_cast<long *>(this)`,
-reading a union member of the object) are charged once, in the member
-function's body: no caller can do anything about them, and an accessor called
-from everywhere would otherwise cost one at each of its calls. The lifetime of
+as in a CRTP base) is charged at each call. Whether the operand is `this`
+itself is decided by where its value comes from, so a copy of `this`
+(`Base *p = this;`), a reference bound to `*this` (`Base &self = *this;`)
+and `&*this` count; a field (a pointer or a reference) does not. Other casts
+and union reads that depend on `this` (`static_cast<T *>(m_ptr)`,
+`reinterpret_cast<long *>(this)`, reading a union member of the object) are
+charged once, in the member function's body: no caller can do anything about
+them, and an accessor called from everywhere would otherwise cost one at each
+of its calls. A lambda is charged so for its captures, which are the fields
+of its closure object: a cast or union read of the captured `this` or
+`*this`, of what is reached through them, or of a captured variable is
+charged once in the lambda's body, however many times it is called; one of a
+parameter of the lambda is exported, as for any function. The lifetime of
 `this` is charged where the call names the object (the dereference in
 `p->f()`). The exception is a view of the scored code: its const member
 functions export the Lifetime obligations of what they dereference through
@@ -1082,7 +1090,19 @@ caller-only categories are:
   it at every call made a few accessors dominate the score. A downcast of
   `this` itself is still charged at each call. A member function passing
   `this` to a free function (`helper(this)`) forwards the helper's Cast
-  exports to its own callers, as for any parameter.
+  exports to its own callers, as for any parameter, and so does one passing
+  a part of the object (`helper(&m_val)`, an address within `this`): these
+  are charged at each call of the member function, while the helper's casts
+  written inline in it would be charged once. The same holds for
+  lambdas and their captures: the captured `this`, `*this` and variables are
+  fields of the closure object, charged once in the lambda's body.
+- Wrapping a pointer in a struct and casting it in a member function
+  (`Box{p}.as<T>()`) costs one Cast per member function instead of one per
+  call, as a field cast does; so does capturing it in a lambda. The
+  under-charge is bounded by the number of such functions, and the lifetime
+  of what a struct field points to is laundered the same way already (a
+  pointer field of a by-value parameter is an opaque export, and one of
+  `this` is not exported at all).
 - Recursion: a call inside a call-graph SCC is charged in full (except what a
   self-recursive call forwards). It is not propagated around the cycle.
 - An uncalled internal helper is dead and exports nothing. An external helper
@@ -1238,7 +1258,8 @@ Notes:
 - One lifetime warning in a function withdraws every lifetime credit of it.
 - A lambda stored in a variable is assumed to escape, which adds a body
   fallback.
-- What a lambda exports for its captures is charged at its calls, and also
+- What a lambda exports for its captures (not its casts and union reads of
+  them, which are charged in its body) is charged at its calls, and also
   as a body fallback, as a lambda is address-taken (its call operator is
   reached through the closure object): once for the lambda, however many
   specializations of an enclosing template and translation units have it.
@@ -1319,6 +1340,8 @@ Notes:
   specialization as it is compiled there (a configuration macro, `sizeof(T)`
   in a specialization), not in a template's pattern. Code that only a debug
   configuration enables is therefore charged only in that configuration.
+  Skipped code containing a label or a `case` of an enclosing `switch` is
+  charged, as a jump may reach it (as CodeGen emits it).
 - **Trusted without a check**: owner classes, annotations of code outside the
   link unit (`noescape` of undefined functions and of function and block
   pointer types), every `lifetimebound`,
