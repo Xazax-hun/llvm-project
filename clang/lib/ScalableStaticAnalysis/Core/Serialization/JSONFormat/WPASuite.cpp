@@ -56,8 +56,8 @@ JSONFormat::analysisResultMapEntryFromJSON(const Object &Entry,
   // the codec of the analysis.
   std::optional<Value> Parsed;
   const Object *ResultObj = Entry.getObject("result");
-  auto RawIt = Raw.find("result");
-  if (RawIt != Raw.end()) {
+  auto RawIt = Raw.Members.find("result");
+  if (RawIt != Raw.Members.end()) {
     if (!RawIt->second.starts_with("{"))
       return NotObject();
     if (auto Streamer = findStreamer(Name)) {

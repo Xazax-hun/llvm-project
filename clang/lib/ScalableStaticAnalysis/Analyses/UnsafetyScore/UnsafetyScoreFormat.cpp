@@ -1795,8 +1795,8 @@ static llvm::Error
 forEachElement(const Object &Obj, const JSONFormat::RawMembers &Raw,
                llvm::StringRef Key, bool Required,
                llvm::function_ref<llvm::Error(const llvm::json::Value &)> F) {
-  auto It = Raw.find(Key);
-  if (It != Raw.end()) {
+  auto It = Raw.Members.find(Key);
+  if (It != Raw.Members.end()) {
     if (!It->second.starts_with("["))
       return makeSawButExpectedError(Obj, "an array at key '%s'",
                                      Key.str().c_str());
