@@ -1273,18 +1273,11 @@ void Charger::chargeCalls() {
 }
 
 void Charger::chargeFallbacks() {
-  // A function local to its translation unit (with internal linkage or none,
-  // a lambda among them) defined in a header is one entity per translation
-  // unit including it: its copies are the same code. The fallbacks charged
-  // the same at the same definition are one charge, named by the first copy
-  // by entity (whose name is that of every copy) and owned by every copy.
-  using CopyKey =
-      std::tuple<ChargeOrigin, ChargeLocation, unsigned, ExportCounts>;
-  auto KeyOf = [&](const ChargedObligation &C) {
-    return CopyKey{C.Origin, C.At, *C.Param, Rows[C.Counts]};
-  };
-  std::map<CopyKey, EntityId> Copies;
-  size_t First = Charges.size();
+  // A fallback is that of a definition: the specializations of a template
+  // (or of a lambda in one), and the copies of a function local to its
+  // translation unit in a header (one entity per translation unit including
+  // it), are one function, charged once at their definition, with the
+  // per-slot maximum of what each brings (mergeCharge), owned by all.
   for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
     ChargeOrigin Origin;
     switch (Fallbacks[Fn]) {
@@ -1300,16 +1293,19 @@ void Charger::chargeFallbacks() {
     }
     ChargedObligation Charge;
     Charge.Origin = Origin;
-    Charge.Callee = F.Id;
+    // The set of the function alone (UnsafetyScoreGraphResult::Owners).
+    Charge.Owners = Fn;
     // A function without a definition (that has no location) is charged in
-    // the first file its summary refers to.
-    if (F.Definition)
+    // the first file its summary refers to, keyed by the function.
+    if (F.Definition) {
       Charge.At = {F.Definition->File, F.Definition->Line, F.Definition->Column,
                    F.Definition->Expansion, 0};
-    else if (F.FirstFile)
+    } else if (F.FirstFile) {
       Charge.At = {*F.FirstFile, 0, 0, 0, 0};
-    else
+      Charge.Callee = F.Id;
+    } else {
       continue;
+    }
     for (auto It = ParamNodes.lower_bound({Fn, 0});
          It != ParamNodes.end() && It->first.first == Fn; ++It) {
       if (Rows[It->second].empty())
@@ -1317,19 +1313,9 @@ void Charger::chargeFallbacks() {
       ChargedObligation ParamCharge = Charge;
       ParamCharge.Param = It->first.second;
       ParamCharge.Counts = It->second;
-      // The set of the function alone (UnsafetyScoreGraphResult::Owners).
-      ParamCharge.Owners = Fn;
-      if (F.Definition) {
-        auto [Copy, Inserted] = Copies.try_emplace(KeyOf(ParamCharge), F.Id);
-        if (!Inserted)
-          Copy->second = std::min(Copy->second, F.Id);
-      }
       Charges.push_back(std::move(ParamCharge));
     }
   }
-  for (ChargedObligation &C : llvm::drop_begin(Charges, First))
-    if (auto It = Copies.find(KeyOf(C)); It != Copies.end())
-      C.Callee = It->second;
 }
 
 class UnsafetyScoreAnalysis final

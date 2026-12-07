@@ -301,10 +301,17 @@ private:
     if (llvm::any_of(C.Api.Paths,
                      [&](const ScorePattern &P) { return P.match(F.Rel); }))
       return true;
-    const ChargedEntity *E = Ch.Callee ? R.getEntity(*Ch.Callee) : nullptr;
-    return E && llvm::any_of(C.Api.Functions, [&](const ScorePattern &P) {
-             return matchesScope(P, E->Name);
-           });
+    // The function of the fallback: its callee, or every function defined
+    // where it is charged (the specializations of a template).
+    auto Opens = [&](EntityId Id) {
+      const ChargedEntity *E = R.getEntity(Id);
+      return E && llvm::any_of(C.Api.Functions, [&](const ScorePattern &P) {
+               return matchesScope(P, E->Name);
+             });
+    };
+    if (Ch.Callee)
+      return Opens(*Ch.Callee);
+    return Ch.Owners && llvm::all_of(R.Owners[*Ch.Owners], Opens);
   }
 
   /// The function a charge is attributed to.

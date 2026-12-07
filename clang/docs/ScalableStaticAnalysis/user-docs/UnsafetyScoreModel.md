@@ -539,7 +539,10 @@ the view's pointer fields, as `opaque` exports (see [Views](#views)).
 
 A fallback charges, at the definition, everything that a call that knows
 nothing would be charged. Fallbacks are charged *in addition to* the known
-calls.
+calls. Like the exports at calls, they are charged per definition, not per
+instantiation: the specializations of a template (or of a lambda in one)
+share the location of its definition, and are charged one fallback for
+each parameter, with the per-slot maximum of what each would be charged.
 
 - A function gets a `body-fallback` when its address is taken (it is named
   other than to call it), it is `main`, it overrides a method declared in
@@ -983,9 +986,11 @@ same key, the obligation is counted once with its worst verdict. Calls and
 fallbacks are deduplicated in the same way. A function local to its
 translation unit (with internal linkage, or no linkage, as a lambda) defined
 in a header is one entity per translation unit including it; the copies are
-one function, whose fallback is charged once (a fallback charged the same at
-the same definition is one charge, attributed to every copy). Linking merges
-summaries, so the result does not depend on link order.
+one function, whose fallback is charged once. A fallback is keyed by the
+definition: the copies and specializations defined there are charged one
+fallback for each parameter, the per-slot maximum of theirs, attributed to
+all of them. Linking merges summaries, so the result does not depend on link
+order.
 
 ## Invariances
 
@@ -1024,10 +1029,12 @@ notes after the table give the exceptions.
   copies are the same code).
 - **Template instantiations.** Body obligations are keyed by the pattern's
   location, with the worst verdict across instantiations. Exports are charged
-  per call site, not per instantiation. Implicit instantiations are
+  per call site, not per instantiation, and fallbacks once per definition
+  (the template, or a lambda in it), with the per-slot maximum across
+  instantiations. Implicit instantiations are
   discardable and have no API fallback. With an open API, each *explicit*
-  instantiation definition is an external function with its own API
-  fallback, so N explicit instantiations cost N fallbacks.
+  instantiation definition is an external function with an API fallback,
+  charged once for the template, with the per-slot maximum across them.
 - **Macros.** Each expansion counts, as each hand-written copy would. A macro
   used inside a template counts once per expansion site, not per
   instantiation. In a macro defined in a system header, warning-gated analyses
@@ -1059,6 +1066,12 @@ caller-only categories are:
 - An uncalled internal helper is dead and exports nothing. An external helper
   with no caller in the link unit is charged only through its API fallback,
   which a closed API does not count.
+- A fallback is charged once per definition: a template (or a lambda in one)
+  whose address is taken in N specializations costs its worst specialization
+  for each kind once, while N hand-written functions would cost N fallbacks.
+  This is an under-charge, by design, as for exports at calls: the cost of a
+  template does not depend on how often the link unit instantiates it. The
+  calls of each specialization are still charged.
 - Passing a pointer through a non-const reference (`fwd(q)`) stops
   forwarding, so the helper's obligations are charged at that call. This is an
   over-charge.
@@ -1205,8 +1218,10 @@ Notes:
   fallback.
 - What a lambda exports for its captures is charged at its calls, and also
   as a body fallback, as a lambda is address-taken (its call operator is
-  reached through the closure object). The same code outlined into a named
-  function is charged only at its calls.
+  reached through the closure object): once for the lambda, however many
+  specializations of an enclosing template and translation units have it.
+  The same code outlined into a named function is charged only at its
+  calls.
 - A sanitizer that checks dereferences of a `_Nonnull` parameter in the callee
   does not discharge the conversion at the call.
 - Out-parameters (`*out = q` into the caller's local) are charged as escapes.

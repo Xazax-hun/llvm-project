@@ -79,6 +79,12 @@
 //    reaches from outside its strongly connected component of the call graph
 //    and whose address is not taken is dead: nothing is charged for what it
 //    exports.
+// A fallback is charged once per definition, as exports are charged per call
+// rather than per specialization: the specializations of a template (or of
+// a lambda in one), which share the location of its definition, and the
+// copies of a function local to its translation unit in a header, are
+// charged one fallback for each parameter, the per-slot maximum of theirs,
+// owned by all of them.
 //
 // Checked annotations (UnsafetyScoreModel.md, Annotations): for a parameter
 // declared `noescape` whose annotation is trusted
@@ -150,19 +156,18 @@
 // parameter). The callee is not part of the key, so that a call in a header to
 // a function with internal linkage, seen in several translation units, is
 // charged once (the callee is then left out if the copies disagree, so the
-// result does not depend on the link order). A function local to its
-// translation unit (with internal linkage or none: a lambda, a static inline
-// function) defined in a header is one entity per translation unit; the
-// fallbacks of its copies, charged the same at the same definition, name the
-// first copy by entity, so that they are one charge, owned by every copy.
+// result does not depend on the link order). A fallback is keyed by its
+// definition, not by its function (but for a function without a
+// definition, charged in a file without a location, keyed by the function).
 //
 // What a report needs to attribute charges to functions and to apply an
 // allowlist of trusted functions and classes:
 //  - The charges made in code (body obligations, calls, indirect calls)
 //    record the contributors whose copies of the code have them (Owners),
-//    the union over the copies merged. The charges of exported obligations
-//    (calls, fallbacks) record their callee: a report trusting it trusts
-//    all they charge, what it forwards to other functions included.
+//    the union over the copies merged; the fallbacks, the functions defined
+//    where they are charged. The charges of calls record their callee: a
+//    report trusting it trusts all they charge, what it forwards to other
+//    functions included.
 //  - The readable names (and files) the summaries give for those entities
 //    (Entities), for reports to match allowlists against.
 //  - The owner class whose annotation a body charge decided by
@@ -261,8 +266,9 @@ struct ChargedObligation {
   /// (EscapeBy is UncheckedAnnotation, CallArgument::NoEscape).
   std::optional<EntityId> Trusts;
 
-  /// Call: the callee the call names; the fallbacks: the function. Left out
-  /// when copies of the charge disagree.
+  /// Call: the callee the call names, left out when copies of the charge
+  /// disagree. A fallback of a function without a definition: the function
+  /// (the other fallbacks name theirs in Owners).
   std::optional<EntityId> Callee;
   /// Call and the fallbacks: the parameter the counts are for.
   std::optional<unsigned> Param;
@@ -284,15 +290,15 @@ struct ChargedObligation {
   /// of the contributors whose code has the obligation or the call: every
   /// copy of it, e.g. each instantiation of a template, or each copy of a
   /// function with internal linkage in a header. A report attributes the
-  /// charge to them (top functions, allowlists). The fallbacks: the copies
-  /// of the function charged (one per translation unit for a function local
-  /// to it, e.g. a lambda in a header).
+  /// charge to them (top functions, allowlists). The fallbacks: the
+  /// functions defined where it is charged, e.g. each specialization of a
+  /// template, or each copy of a lambda in a header.
   std::optional<unsigned> Owners;
 
-  /// What identifies a charge. A fallback is that of its function: the
-  /// specializations of a template, say, share their definition's location.
-  /// The copies of a function local to its translation unit charged the same
-  /// share their callee, the first copy by entity.
+  /// What identifies a charge. A fallback is that of its definition: the
+  /// specializations of a template, say, share their definition's location,
+  /// and are charged once. A function without a definition has no location:
+  /// its fallback is keyed by the function.
   auto key() const {
     bool Fallback = Origin == ChargeOrigin::BodyFallback ||
                     Origin == ChargeOrigin::ApiFallback;

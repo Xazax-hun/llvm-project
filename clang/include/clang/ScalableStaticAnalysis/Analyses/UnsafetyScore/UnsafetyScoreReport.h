@@ -94,8 +94,9 @@
 //     files nor listed by one of its expectations files).
 //  4. An unsafe part is "allowlisted" by the first entry that
 //     lists its category and matches
-//      - every owner of the charge (its code is in trusted functions), or
-//      - for a call or a fallback, its callee (the function the call names):
+//      - every owner of the charge (its code is in trusted functions; for a
+//        fallback, the functions defined where it is charged), or
+//      - for a call, its callee (the function the call names):
 //        all of it, what the callee forwards its parameters to included.
 //        Trusting a wrapper trusts what it passes on.
 //  5. An unsafe part costs the weight of its category per
@@ -315,8 +316,10 @@ constexpr unsigned NumObligationCategories =
 /// (Mechanism::WebKitBorrow) without the warnings too; only the
 /// lifetime-safety credit needs -Wlifetime-safety-use-after-scope. The
 /// copies of a function local to its translation unit in a header (a lambda
-/// in an inline function, a static function) are charged one fallback, owned
-/// by every copy, rather than one per translation unit.
+/// in an inline function, a static function) and the specializations of a
+/// template (or of a lambda in one) are charged one fallback per parameter
+/// at their definition, the per-slot maximum of theirs, owned by all of
+/// them, rather than one per translation unit and specialization.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
