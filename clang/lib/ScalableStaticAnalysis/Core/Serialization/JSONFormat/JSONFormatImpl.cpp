@@ -1201,7 +1201,7 @@ JSONFormat::encodingDataMapEntryFromJSON(
   }
 
   std::unique_ptr<EntitySummaryEncoding> Encoding(
-      new JSONEntitySummaryEncoding(Value(Object(*OptEntitySummaryObject))));
+      new JSONEntitySummaryEncoding(*OptEntitySummaryObject));
 
   return std::make_pair(std::move(EI), std::move(Encoding));
 }
@@ -1217,7 +1217,14 @@ void JSONFormat::encodingDataMapEntryToJSON(
 
   J.object([&] {
     J.attribute("entity_id", entityIdToJSON(EI));
-    J.attribute("entity_summary", JSONEncoding->Data);
+    // The stored text is compact; only indenting it needs a JSON value.
+    if (PrettyPrint) {
+      J.attribute("entity_summary", llvm::cantFail(JSONEncoding->parse()));
+    } else {
+      J.attributeBegin("entity_summary");
+      J.rawValue(JSONEncoding->Text);
+      J.attributeEnd();
+    }
   });
 }
 

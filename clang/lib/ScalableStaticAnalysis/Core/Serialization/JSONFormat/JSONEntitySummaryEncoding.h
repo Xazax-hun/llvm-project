@@ -7,8 +7,10 @@
 //===----------------------------------------------------------------------===//
 //
 // Opaque JSON-based entity summary encoding used by JSONFormat. Stores raw
-// EntitySummary JSON blobs and patches embedded entity ID references without
-// requiring knowledge of the analysis schema.
+// EntitySummary JSON blobs as compact JSON text and patches embedded entity ID
+// references without requiring knowledge of the analysis schema. Text, not a
+// JSON value tree, because a linker keeps every summary of a link unit, and a
+// tree takes many times the memory of its text.
 //
 //===----------------------------------------------------------------------===//
 
@@ -34,8 +36,12 @@ public:
                     EntityIdTable &IdTable) override;
 
 private:
-  explicit JSONEntitySummaryEncoding(llvm::json::Value Data)
-      : Data(std::move(Data)) {}
+  /// Prints \p Summary as the compact text that writing it as a JSON value
+  /// gives.
+  explicit JSONEntitySummaryEncoding(const llvm::json::Object &Summary);
+
+  /// Parses the stored text back into a JSON value.
+  llvm::Expected<llvm::json::Value> parse() const;
 
   llvm::Error patchEntityIdObject(llvm::json::Object &Obj,
                                   const std::map<EntityId, EntityId> &Table,
@@ -47,7 +53,8 @@ private:
   llvm::Error patchValue(llvm::json::Value &V,
                          const std::map<EntityId, EntityId> &Table);
 
-  llvm::json::Value Data;
+  /// The summary object, as compact JSON text.
+  std::string Text;
 };
 
 } // namespace clang::ssaf
