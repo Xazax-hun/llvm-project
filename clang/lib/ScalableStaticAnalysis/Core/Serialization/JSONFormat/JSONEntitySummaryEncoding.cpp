@@ -80,9 +80,32 @@ llvm::Error JSONEntitySummaryEncoding::patchValue(
   return llvm::Error::success();
 }
 
+JSONEntitySummaryEncoding::JSONEntitySummaryEncoding(
+    const llvm::json::Object &Summary) {
+  llvm::raw_string_ostream OS(Text);
+  llvm::json::OStream J(OS);
+  // Sorted keys, as writing the object as a JSON value does; this does not
+  // copy the object into one.
+  J.object([&] {
+    for (const Object::value_type *KV : llvm::json::sortedElements(Summary))
+      J.attribute(KV->first, KV->second);
+  });
+}
+
+llvm::Expected<llvm::json::Value> JSONEntitySummaryEncoding::parse() const {
+  return llvm::json::parse(Text);
+}
+
 llvm::Error JSONEntitySummaryEncoding::patch(
     const std::map<EntityId, EntityId> &EntityResolutionTable) {
-  return patchValue(Data, EntityResolutionTable);
+  auto Data = parse();
+  if (!Data)
+    return Data.takeError();
+  if (auto Err = patchValue(*Data, EntityResolutionTable))
+    return Err;
+  Text.clear();
+  llvm::raw_string_ostream(Text) << *Data;
+  return llvm::Error::success();
 }
 
 llvm::Error JSONEntitySummaryEncoding::merge(const SummaryName &Name,
@@ -95,8 +118,14 @@ llvm::Error JSONEntitySummaryEncoding::merge(const SummaryName &Name,
 
   // Every encoding a JSONFormat reads is a JSONEntitySummaryEncoding.
   auto &OtherJSON = static_cast<JSONEntitySummaryEncoding &>(Other);
-  const llvm::json::Object *IntoObj = Data.getAsObject();
-  const llvm::json::Object *FromObj = OtherJSON.Data.getAsObject();
+  auto IntoData = parse();
+  if (!IntoData)
+    return IntoData.takeError();
+  auto FromData = OtherJSON.parse();
+  if (!FromData)
+    return FromData.takeError();
+  const llvm::json::Object *IntoObj = IntoData->getAsObject();
+  const llvm::json::Object *FromObj = FromData->getAsObject();
   if (!IntoObj || !FromObj)
     return ErrorBuilder::create(std::errc::invalid_argument,
                                 "cannot merge '{0}' summaries that are not "
@@ -117,7 +146,7 @@ llvm::Error JSONEntitySummaryEncoding::merge(const SummaryName &Name,
   auto Merged = Format.entitySummaryToJSON(Name, **Into);
   if (!Merged)
     return Merged.takeError();
-  Data = std::move(*Merged);
+  Text = JSONEntitySummaryEncoding(*Merged).Text;
   return llvm::Error::success();
 }
 
