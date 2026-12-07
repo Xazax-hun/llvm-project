@@ -125,8 +125,10 @@ in names, so `mylib::*` matches `mylib::RefPtr` but not
 `mylib::RefPtr::get`), `**` matches any characters, `?` matches one character
 except the separator, and `\` escapes. Nothing else is special.
 
-An allowlist entry matches a charge if it matches every owner of the charge,
-or the callee of a call or fallback (the function the call names). Matching
+An allowlist entry matches a charge if it matches every owner of the charge
+(for a fallback, every function defined where it is charged: the
+specializations of a template, or the copies of a lambda in a header), or
+the callee of a call (the function the call names). Matching
 the callee covers all of the charge, including what the callee forwards its
 parameters to: allowlisting a wrapper also trusts what it passes on.
 Entities with internal linkage need `file`, which an entity matches by the
@@ -165,7 +167,8 @@ the report fails: the `prefix` is probably wrong.
   `api-fallback`, `indirect-call`).
 - **Components**, **Top files** and **Top functions**: a charge is attributed
   to the functions whose code contains it. Fallbacks are attributed to the
-  function itself. `--top` sets how many files and functions are ranked.
+  function itself (one charge for all its specializations and copies).
+  `--top` sets how many files and functions are ranked.
 - **Allowlist**, **Owner invariants (trusted)**, **Trusted annotations** and
   **Untrusted annotations (credit withdrawn)**: the review surface for trust.
   Annotations of code outside the link unit, trusted unchecked, are listed

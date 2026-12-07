@@ -594,6 +594,44 @@ open_api: { paths: [ "api/*" ], functions: [ "WebKit::WK*" ] }
   EXPECT_EQ(cell(Rep.Total, "cast", "not-counted").Obligations, 1u);
 }
 
+TEST_F(UnsafetyScoreReportFixture, FallbacksAreOwnedByTheirFunctions) {
+  // The fallback of a template is charged once, owned by its
+  // specializations, without a callee: they decide whether the API is open,
+  // whether it is allowlisted and where it is attributed.
+  EntityId Int = entity("WebKit::WKPageLoad", "/p/src/a.cpp");
+  EntityId Long = entity("WebKit::WKPageLoad", "/p/src/b.cpp");
+  EntityId Helper = entity("helper", "/p/src/a.cpp");
+  ExportCounts Row;
+  Row[ExportCounts::Cast] = 1;
+  for (std::vector<EntityId> Owners :
+       {std::vector<EntityId>{Int, Long}, std::vector<EntityId>{Int, Helper}}) {
+    ChargedObligation &C =
+        charge(ChargeOrigin::ApiFallback, "/p/src/a.cpp", Int, Row);
+    C.Callee.reset();
+    C.Owners = set(Owners);
+  }
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+open_api: { functions: [ "WebKit::WK*" ] }
+)");
+  // The second is not opened: helper is not WebKit's.
+  EXPECT_EQ(Rep.Total.Penalty, 1000u);
+  EXPECT_EQ(cell(Rep.Total, "cast", "not-counted").Obligations, 1u);
+  ASSERT_FALSE(Rep.TopFunctions.empty());
+  EXPECT_EQ(Rep.TopFunctions[0].Name, "WebKit::WKPageLoad");
+  Rep = report(R"(
+version: 1
+open_api: { all: true }
+allowlist:
+  - name: WebKit::WKPageLoad
+    discharges: [ cast ]
+    justification: Trusted.
+    owner: me
+)");
+  EXPECT_EQ(Rep.Total.Penalty, 1000u);
+  EXPECT_EQ(cell(Rep.Total, "cast", "allowlisted").Obligations, 1u);
+}
+
 TEST_F(UnsafetyScoreReportFixture, AllowlistByOwners) {
   EntityId Get = entity("WTF::RefPtr::get", "/p/RefPtr.h");
   EntityId Lambda =

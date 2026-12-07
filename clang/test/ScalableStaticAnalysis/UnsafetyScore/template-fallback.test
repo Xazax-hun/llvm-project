@@ -1,0 +1,48 @@
+// A fallback is charged once per definition, as exports are charged per call
+// rather than per specialization: the specializations of a function template
+// whose addresses are taken, and of a lambda in a template that is stored
+// rather than called at once, are charged one fallback for each parameter,
+// the per-slot maximum of theirs.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   --text -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+
+// read<int> and read<char> export the Lifetime obligation of `*p`,
+// read<long> also the Bounds obligation of `p + 1`: one fallback of read
+// charges one of each. The lambda's three specializations export the
+// Lifetime obligation of its capture: one fallback.
+// CHECK:      by origin:
+// CHECK:        body-fallback {{.*}}3.000  (3 obligations)
+// CHECK:      Top functions
+// CHECK-DAG:  read [(unassigned)] {{.*}}4.000  (4 unsafe)
+// CHECK-DAG:  each::(lambda)::operator() [(unassigned)] {{.*}}2.000  (2 unsafe)
+
+//--- a.cpp
+template <typename T> long read(T *p) {
+  if constexpr (sizeof(T) > 4)
+    return *(p + 1);
+  else
+    return *p;
+}
+long (*ri)(int *) = read<int>;
+long (*rl)(long *) = read<long>;
+long (*rc)(char *) = read<char>;
+
+template <typename T> long each(T *p) {
+  auto l = [p] { return (long)*p; };
+  return l();
+}
+long ei(int *p) { return each(p); }
+long el(long *p) { return each(p); }
+long ec(char *p) { return each(p); }
+
+//--- config.yaml
+version: 1

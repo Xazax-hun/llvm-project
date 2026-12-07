@@ -1259,7 +1259,7 @@ TEST_F(UnsafetyScoreAnalysisTest, ChargesInCodeRecordEveryCopyOfTheCode) {
   EXPECT_EQ(OwnersOf(3), std::vector<EntityId>{entity("u")});
   // A fallback is owned by the function.
   EXPECT_EQ(OwnersOf(4), std::vector<EntityId>{entity("deref")});
-  EXPECT_EQ(R.Charges[4].Callee, entity("deref"));
+  EXPECT_FALSE(R.Charges[4].Callee);
   // The sets are shared, sorted and unique.
   EXPECT_EQ(R.Owners.size(), 4u);
   EXPECT_TRUE(llvm::is_sorted(R.Owners));
@@ -1318,24 +1318,40 @@ TEST_F(UnsafetyScoreAnalysisTest, CopiesOfACallForwardingDifferently) {
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, FallbacksOfFunctionsAtOneLocation) {
-  // Two specializations of a template, defined at the same location, whose
+  // Three specializations of a template, defined at the same location, whose
   // addresses are taken and that export different obligations: the unknown
-  // callers of each are charged.
+  // callers are charged once for the template, the per-slot maximum of what
+  // each brings, as exports are charged per call, not per specialization.
   exported("read<int>", Cast, 1, 0);
   exported("read<double>", Bounds, 1, 0);
-  define("read<int>", 50, FunctionVisibility::Discardable);
-  define("read<double>", 50, FunctionVisibility::Discardable);
-  addressTaken("use", "read<int>");
-  addressTaken("use", "read<double>");
-  EXPECT_EQ(charges(), (Charges{"body-fallback@50#0 [cast=1]",
-                                "body-fallback@50#0 [bounds=1]"}));
-  EXPECT_NE(R.Charges[0].Callee, R.Charges[1].Callee);
+  exported("read<char>", Cast, 1, 0);
+  exported("read<char>", Lifetime, 1, 1);
+  for (llvm::StringRef Fn : {"read<int>", "read<double>", "read<char>"}) {
+    define(Fn, 50, FunctionVisibility::Discardable);
+    addressTaken("use", Fn);
+  }
+  // The template's calls are charged per call, as before.
+  exported("deref", Cast, 2, 0);
+  call("read<int>", "deref", 3);
+  call("read<double>", "deref", 4);
+  EXPECT_EQ(charges(), (Charges{"call@3#0 [cast=1]", "call@4#0 [cast=1]",
+                                "body-fallback@50#0 [bounds=1,cast=1]",
+                                "body-fallback@50#1 [lifetime=1]"}));
+  std::vector<EntityId> All = {entity("read<int>"), entity("read<double>"),
+                               entity("read<char>")};
+  llvm::sort(All);
+  EXPECT_FALSE(R.Charges[2].Callee);
+  ASSERT_TRUE(R.Charges[2].Owners);
+  EXPECT_EQ(R.Owners[*R.Charges[2].Owners], All);
+  ASSERT_TRUE(R.Charges[3].Owners);
+  EXPECT_EQ(R.Owners[*R.Charges[3].Owners],
+            std::vector<EntityId>{entity("read<char>")});
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, CopiesOfAFunctionLocalToItsTranslationUnit) {
   // A lambda in an inline function of a header, passed on rather than
   // called: one entity per translation unit, the same code. Its fallback is
-  // charged once, named by the first copy, owned by both.
+  // charged once, owned by both.
   for (llvm::StringRef TU : {"1", "2"}) {
     std::string Lambda = ("lambda." + TU).str();
     exported(Lambda, Cast, 1, 0);
@@ -1355,7 +1371,6 @@ TEST_F(UnsafetyScoreAnalysisTest, CopiesOfAFunctionLocalToItsTranslationUnit) {
                                 "body-fallback@50#0 [cast=1]"}));
   std::vector<EntityId> Both = {entity("lambda.1"), entity("lambda.2")};
   llvm::sort(Both);
-  EXPECT_EQ(R.Charges[2].Callee, Both.front());
   ASSERT_TRUE(R.Charges[2].Owners);
   EXPECT_EQ(R.Owners[*R.Charges[2].Owners], Both);
   EXPECT_NE(R.Charges[0].At.File, R.Charges[1].At.File);
@@ -1363,14 +1378,18 @@ TEST_F(UnsafetyScoreAnalysisTest, CopiesOfAFunctionLocalToItsTranslationUnit) {
 
 TEST_F(UnsafetyScoreAnalysisTest, FallbackWithoutDefinition) {
   // A function without a definition is charged in the first by path of the
-  // files its summary refers to; it has no file of its own.
-  exported("f", Cast, 1, 0);
-  summary("f").Definition.reset();
-  summary("f").Files.push_back(file("a.cpp"));
+  // files its summary refers to; it has no file of its own. Without a
+  // location, its fallback is keyed by the function.
+  for (llvm::StringRef Fn : {"f", "g"}) {
+    exported(Fn, Cast, 1, 0);
+    summary(Fn).Definition.reset();
+    summary(Fn).Files.push_back(file("a.cpp"));
+  }
   charges();
-  ASSERT_EQ(R.Charges.size(), 1u);
+  ASSERT_EQ(R.Charges.size(), 2u);
   EXPECT_EQ(R.Charges[0].Origin, ChargeOrigin::ApiFallback);
   EXPECT_EQ(R.Files[R.Charges[0].At.File], "a.cpp");
+  EXPECT_NE(R.Charges[0].Callee, R.Charges[1].Callee);
   ASSERT_TRUE(R.getEntity(entity("f")));
   EXPECT_FALSE(R.getEntity(entity("f"))->File);
 }
