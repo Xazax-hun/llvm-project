@@ -1494,112 +1494,136 @@ static void serializeLocation(Object &Obj, const ChargeLocation &L) {
     Obj[keys::Ordinal] = L.Ordinal;
 }
 
+static Object serializeCharge(const ChargedObligation &C,
+                              JSONFormat::EntityIdToJSONFn ToJSON) {
+  Object Obj;
+  if (C.Origin != ChargeOrigin::Body)
+    Obj["origin"] = toString(C.Origin);
+  serializeLocation(Obj, C.At);
+  switch (C.Origin) {
+  case ChargeOrigin::Body:
+    Obj[keys::Category] = toString(C.Category);
+    if (C.By != Mechanism::None)
+      Obj["by"] = toString(C.By);
+    serializeConditional(Obj, C.Conditional);
+    if (C.Trusts)
+      Obj["trusts"] = ToJSON(*C.Trusts);
+    break;
+  case ChargeOrigin::Call:
+    if (C.LifetimeBy != Mechanism::None)
+      Obj[keys::Lifetime] = toString(C.LifetimeBy);
+    serializeConditional(Obj, C.Conditional);
+    if (C.EscapeBy != Mechanism::None)
+      Obj[keys::Escape] = toString(C.EscapeBy);
+    if (C.Trusts)
+      Obj["trusts"] = ToJSON(*C.Trusts);
+    if (C.IntoBy != Mechanism::None)
+      Obj[keys::Into] = toString(C.IntoBy);
+    if (C.Forwards)
+      Obj[keys::Forwards] = *C.Forwards;
+    [[fallthrough]];
+  case ChargeOrigin::BodyFallback:
+  case ChargeOrigin::ApiFallback:
+    if (C.Param)
+      Obj[keys::Param] = *C.Param;
+    Obj["counts"] = C.Counts;
+    break;
+  case ChargeOrigin::IndirectCall:
+    break;
+  }
+  if (C.Callee)
+    Obj[keys::Callee] = ToJSON(*C.Callee);
+  if (C.Owners)
+    Obj["owners"] = *C.Owners;
+  return Obj;
+}
+
+static Object serializeEntity(const ChargedEntity &E,
+                              JSONFormat::EntityIdToJSONFn ToJSON) {
+  Object Obj{{"id", ToJSON(E.Id)}};
+  if (!E.Name.empty())
+    Obj["name"] = E.Name;
+  if (E.File)
+    Obj[keys::File] = *E.File;
+  if (E.Internal)
+    Obj["internal"] = true;
+  if (E.OwnerInvariant) {
+    Object At;
+    serializeLocation(At, *E.OwnerInvariant);
+    Obj["owner_invariant"] = std::move(At);
+  }
+  if (E.TrustedAt) {
+    Object At;
+    serializeLocation(At, *E.TrustedAt);
+    Obj["trusted_at"] = std::move(At);
+    if (E.TrustedHolder)
+      Obj["trusted_holder"] = true;
+  }
+  return Obj;
+}
+
+/// Writes \p R one element at a time: a result can be too large to hold as
+/// one JSON value. The keys are written in sorted order, as printing a JSON
+/// value does.
+static void writeResult(const UnsafetyScoreResult &R, llvm::json::OStream &J,
+                        JSONFormat::EntityIdToJSONFn ToJSON) {
+  J.object([&] {
+    if (!R.Annotations.empty()) {
+      J.attributeArray("annotations", [&] {
+        for (const AnnotationRecord &A : R.Annotations) {
+          Object Obj = serializeAnnotation(A.Annotation);
+          Obj["function"] = ToJSON(A.Function);
+          serializeLocation(Obj, A.At);
+          J.value(std::move(Obj));
+        }
+      });
+    }
+    J.attributeArray("charges", [&] {
+      for (const ChargedObligation &C : R.Charges)
+        J.value(serializeCharge(C, ToJSON));
+    });
+    J.attributeArray("counts", [&] {
+      for (const ExportCounts &Row : R.Counts) {
+        Object Obj;
+        serializeCounts(Obj, Row);
+        J.value(std::move(Obj));
+      }
+    });
+    J.attributeArray("entities", [&] {
+      for (const ChargedEntity &E : R.Entities)
+        J.value(serializeEntity(E, ToJSON));
+    });
+    J.attributeArray("files", [&] {
+      for (const std::string &F : R.Files)
+        J.value(F);
+    });
+    J.attributeArray("owners", [&] {
+      for (const std::vector<EntityId> &Set : R.Owners) {
+        J.array([&] {
+          for (EntityId Id : Set)
+            J.value(ToJSON(Id));
+        });
+      }
+    });
+    if (!R.SystemRoots.empty()) {
+      J.attributeArray("system_roots", [&] {
+        for (const SystemRootSet &S : R.SystemRoots)
+          J.value(Object{{"roots", serializeRoots(S.Roots)},
+                         {"translation_units", S.TranslationUnits}});
+      });
+    }
+  });
+}
+
 static Object serializeResult(const UnsafetyScoreResult &R,
                               JSONFormat::EntityIdToJSONFn ToJSON) {
-  Array Files;
-  for (const std::string &F : R.Files)
-    Files.push_back(F);
-  Array Counts;
-  for (const ExportCounts &Row : R.Counts) {
-    Object Obj;
-    serializeCounts(Obj, Row);
-    Counts.push_back(std::move(Obj));
+  std::string Text;
+  {
+    llvm::raw_string_ostream OS(Text);
+    llvm::json::OStream J(OS);
+    writeResult(R, J, ToJSON);
   }
-  Array Charges;
-  for (const ChargedObligation &C : R.Charges) {
-    Object Obj;
-    if (C.Origin != ChargeOrigin::Body)
-      Obj["origin"] = toString(C.Origin);
-    serializeLocation(Obj, C.At);
-    switch (C.Origin) {
-    case ChargeOrigin::Body:
-      Obj[keys::Category] = toString(C.Category);
-      if (C.By != Mechanism::None)
-        Obj["by"] = toString(C.By);
-      serializeConditional(Obj, C.Conditional);
-      if (C.Trusts)
-        Obj["trusts"] = ToJSON(*C.Trusts);
-      break;
-    case ChargeOrigin::Call:
-      if (C.LifetimeBy != Mechanism::None)
-        Obj[keys::Lifetime] = toString(C.LifetimeBy);
-      serializeConditional(Obj, C.Conditional);
-      if (C.EscapeBy != Mechanism::None)
-        Obj[keys::Escape] = toString(C.EscapeBy);
-      if (C.Trusts)
-        Obj["trusts"] = ToJSON(*C.Trusts);
-      if (C.IntoBy != Mechanism::None)
-        Obj[keys::Into] = toString(C.IntoBy);
-      if (C.Forwards)
-        Obj[keys::Forwards] = *C.Forwards;
-      [[fallthrough]];
-    case ChargeOrigin::BodyFallback:
-    case ChargeOrigin::ApiFallback:
-      if (C.Param)
-        Obj[keys::Param] = *C.Param;
-      Obj["counts"] = C.Counts;
-      break;
-    case ChargeOrigin::IndirectCall:
-      break;
-    }
-    if (C.Callee)
-      Obj[keys::Callee] = ToJSON(*C.Callee);
-    if (C.Owners)
-      Obj["owners"] = *C.Owners;
-    Charges.push_back(std::move(Obj));
-  }
-  Array Owners;
-  for (const std::vector<EntityId> &Set : R.Owners) {
-    Array Ids;
-    for (EntityId Id : Set)
-      Ids.push_back(ToJSON(Id));
-    Owners.push_back(std::move(Ids));
-  }
-  Array Entities;
-  for (const ChargedEntity &E : R.Entities) {
-    Object Obj{{"id", ToJSON(E.Id)}};
-    if (!E.Name.empty())
-      Obj["name"] = E.Name;
-    if (E.File)
-      Obj[keys::File] = *E.File;
-    if (E.Internal)
-      Obj["internal"] = true;
-    if (E.OwnerInvariant) {
-      Object At;
-      serializeLocation(At, *E.OwnerInvariant);
-      Obj["owner_invariant"] = std::move(At);
-    }
-    if (E.TrustedAt) {
-      Object At;
-      serializeLocation(At, *E.TrustedAt);
-      Obj["trusted_at"] = std::move(At);
-      if (E.TrustedHolder)
-        Obj["trusted_holder"] = true;
-    }
-    Entities.push_back(std::move(Obj));
-  }
-  Object Result{{"files", std::move(Files)},
-                {"counts", std::move(Counts)},
-                {"owners", std::move(Owners)},
-                {"entities", std::move(Entities)},
-                {"charges", std::move(Charges)}};
-  if (!R.SystemRoots.empty()) {
-    Array Sets;
-    for (const SystemRootSet &S : R.SystemRoots)
-      Sets.push_back(Object{{"roots", serializeRoots(S.Roots)},
-                            {"translation_units", S.TranslationUnits}});
-    Result["system_roots"] = std::move(Sets);
-  }
-  Array Annotations;
-  for (const AnnotationRecord &A : R.Annotations) {
-    Object Obj = serializeAnnotation(A.Annotation);
-    Obj["function"] = ToJSON(A.Function);
-    serializeLocation(Obj, A.At);
-    Annotations.push_back(std::move(Obj));
-  }
-  if (!Annotations.empty())
-    Result["annotations"] = std::move(Annotations);
-  return Result;
+  return std::move(*llvm::cantFail(llvm::json::parse(Text)).getAsObject());
 }
 
 /// Reads the location of a charge, written by serializeLocation.
@@ -1765,13 +1789,47 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
   return C;
 }
 
+/// Calls \p F with each element of the array at \p Key of a result split by
+/// JSONFormat::splitObject into \p Obj and \p Raw, parsed one at a time.
+static llvm::Error
+forEachElement(const Object &Obj, const JSONFormat::RawMembers &Raw,
+               llvm::StringRef Key, bool Required,
+               llvm::function_ref<llvm::Error(const llvm::json::Value &)> F) {
+  auto It = Raw.find(Key);
+  if (It != Raw.end()) {
+    if (!It->second.starts_with("["))
+      return makeSawButExpectedError(Obj, "an array at key '%s'",
+                                     Key.str().c_str());
+    return JSONFormat::forEachArrayElement(It->second, F);
+  }
+  const llvm::json::Value *V = Obj.get(Key);
+  if (!V) {
+    if (!Required)
+      return llvm::Error::success();
+    return makeSawButExpectedError(Obj, "an array at key '%s'",
+                                   Key.str().c_str());
+  }
+  const Array *A = V->getAsArray();
+  if (!A)
+    return makeSawButExpectedError(*V, "an array at key '%s'",
+                                   Key.str().c_str());
+  for (const llvm::json::Value &Element : *A)
+    if (llvm::Error Err = F(Element))
+      return Err;
+  return llvm::Error::success();
+}
+
+/// The members kept as text when a result is read from a file: each is read
+/// one element at a time.
+static constexpr llvm::StringLiteral LargeResultKeys[] = {
+    "annotations", "charges", "counts", "entities", "files", "owners"};
+
 static llvm::Expected<std::unique_ptr<AnalysisResult>>
-deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
+deserializeResult(const Object &Obj, const JSONFormat::RawMembers &Raw,
+                  JSONFormat::EntityIdFromJSONFn FromJSON) {
   auto Result = std::make_unique<UnsafetyScoreResult>();
-  const Array *Files = Obj.getArray("files");
-  if (!Files)
-    return makeSawButExpectedError(Obj, "an array at key 'files'");
-  for (const llvm::json::Value &F : *Files) {
+  using llvm::json::Value;
+  auto Files = [&](const Value &F) -> llvm::Error {
     std::optional<llvm::StringRef> Path = F.getAsString();
     if (!Path)
       return makeSawButExpectedError(F, "a string");
@@ -1779,28 +1837,23 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
       return makeSawButExpectedError(F, "a file after '%s'",
                                      Result->Files.back().c_str());
     Result->Files.push_back(Path->str());
-  }
-  const Array *Counts = Obj.getArray("counts");
-  if (!Counts)
-    return makeSawButExpectedError(Obj, "an array at key 'counts'");
-  for (const llvm::json::Value &V : *Counts) {
+    return llvm::Error::success();
+  };
+  auto Counts = [&](const Value &V) -> llvm::Error {
     llvm::Expected<ExportCounts> Row = readCounts(V);
     if (!Row)
       return Row.takeError();
     if (!Result->Counts.empty() && !(Result->Counts.back() < *Row))
       return makeSawButExpectedError(V, "rows of counts sorted and unique");
     Result->Counts.push_back(*Row);
-  }
-  const Array NoOwners;
-  const Array *Owners = Obj.getArray("owners");
-  if (!Owners && Obj.get("owners"))
-    return makeSawButExpectedError(Obj, "an array at key 'owners'");
-  for (const llvm::json::Value &V : Owners ? *Owners : NoOwners) {
+    return llvm::Error::success();
+  };
+  auto Owners = [&](const Value &V) -> llvm::Error {
     const Array *Ids = V.getAsArray();
     if (!Ids || Ids->empty())
       return makeSawButExpectedError(V, "a non-empty array of entity ids");
     std::vector<EntityId> Set;
-    for (const llvm::json::Value &IdValue : *Ids) {
+    for (const Value &IdValue : *Ids) {
       const Object *IdObj = IdValue.getAsObject();
       if (!IdObj)
         return makeSawButExpectedError(IdValue, "an entity id");
@@ -1814,17 +1867,15 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
     if (!Result->Owners.empty() && !(Result->Owners.back() < Set))
       return makeSawButExpectedError(V, "sets of owners sorted and unique");
     Result->Owners.push_back(std::move(Set));
-  }
-  const Array *Entities = Obj.getArray("entities");
-  if (!Entities && Obj.get("entities"))
-    return makeSawButExpectedError(Obj, "an array at key 'entities'");
-  for (const llvm::json::Value &V : Entities ? *Entities : NoOwners) {
+    return llvm::Error::success();
+  };
+  auto Entities = [&](const Value &V) -> llvm::Error {
     const Object *E = V.getAsObject();
     const Object *IdObj = E ? E->getObject("id") : nullptr;
     if (!IdObj)
       return makeSawButExpectedError(V, "an entity with an 'id'");
     std::string Name;
-    if (const llvm::json::Value *NameValue = E->get("name")) {
+    if (const Value *NameValue = E->get("name")) {
       std::optional<llvm::StringRef> N = NameValue->getAsString();
       if (!N || N->empty())
         return makeSawButExpectedError(*NameValue,
@@ -1836,7 +1887,7 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
       return Id.takeError();
     ChargedEntity Entity{*Id, std::move(Name), std::nullopt, false};
     if (llvm::Error Err = readOptionalUnsigned(*E, keys::File, Entity.File))
-      return std::move(Err);
+      return Err;
     if (Entity.File && *Entity.File >= Result->Files.size())
       return makeSawButExpectedError(*E->get(keys::File),
                                      "a file index less than %zu",
@@ -1844,7 +1895,7 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
     for (auto [Key, Field] :
          {std::pair{"internal", &Entity.Internal},
           std::pair{"trusted_holder", &Entity.TrustedHolder}}) {
-      const llvm::json::Value *Flag = E->get(Key);
+      const Value *Flag = E->get(Key);
       if (!Flag)
         continue;
       std::optional<bool> B = Flag->getAsBoolean();
@@ -1855,7 +1906,7 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
     for (auto [Key, Field] :
          {std::pair{"owner_invariant", &Entity.OwnerInvariant},
           std::pair{"trusted_at", &Entity.TrustedAt}}) {
-      const llvm::json::Value *At = E->get(Key);
+      const Value *At = E->get(Key);
       if (!At)
         continue;
       const Object *AtObj = At->getAsObject();
@@ -1873,11 +1924,9 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
     if (!Result->Entities.empty() && !(Result->Entities.back().Id < Entity.Id))
       return makeSawButExpectedError(V, "entities sorted by id and unique");
     Result->Entities.push_back(std::move(Entity));
-  }
-  const Array *Charges = Obj.getArray("charges");
-  if (!Charges)
-    return makeSawButExpectedError(Obj, "an array at key 'charges'");
-  for (const llvm::json::Value &V : *Charges) {
+    return llvm::Error::success();
+  };
+  auto Charges = [&](const Value &V) -> llvm::Error {
     llvm::Expected<ChargedObligation> C =
         readCharge(V, Result->Files.size(), Result->Counts.size(),
                    Result->Owners.size(), FromJSON);
@@ -1895,66 +1944,109 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
     if (!Result->Charges.empty() && !(Result->Charges.back().key() < C->key()))
       return makeSawButExpectedError(V, "charges sorted by key and unique");
     Result->Charges.push_back(std::move(*C));
-  }
-  if (const llvm::json::Value *V = Obj.get("system_roots")) {
-    const Array *Sets = V->getAsArray();
-    if (!Sets)
-      return makeSawButExpectedError(*V, "an array at key 'system_roots'");
-    for (const llvm::json::Value &SetValue : *Sets) {
-      const Object *Set = SetValue.getAsObject();
-      const llvm::json::Value *Roots = Set ? Set->get("roots") : nullptr;
-      std::optional<uint64_t> Count =
-          Set ? Set->getInteger("translation_units") : std::nullopt;
-      if (!Roots || !Count || !*Count ||
-          *Count > std::numeric_limits<unsigned>::max())
-        return makeSawButExpectedError(
-            SetValue, "an object with 'roots' and 'translation_units'");
-      SystemRootSet S;
-      S.TranslationUnits = static_cast<unsigned>(*Count);
-      if (llvm::Error Err = readRoots(*Roots, S.Roots))
-        return std::move(Err);
-      if (!Result->SystemRoots.empty() &&
-          !(Result->SystemRoots.back().Roots < S.Roots))
-        return makeSawButExpectedError(
-            SetValue, "sets of system roots sorted and unique");
-      Result->SystemRoots.push_back(std::move(S));
-    }
-  }
-  if (const llvm::json::Value *V = Obj.get("annotations")) {
-    const Array *Annotations = V->getAsArray();
-    if (!Annotations)
-      return makeSawButExpectedError(*V, "an array at key 'annotations'");
-    for (const llvm::json::Value &AV : *Annotations) {
-      llvm::Expected<CheckedAnnotation> A = readAnnotation(AV);
-      if (!A)
-        return A.takeError();
-      llvm::Expected<DeclarationLocation> At =
-          readLocation(*AV.getAsObject(), Result->Files.size());
-      if (!At)
-        return At.takeError();
-      const Object *FunctionObj = AV.getAsObject()->getObject("function");
-      if (!FunctionObj)
-        return makeSawButExpectedError(
-            AV, "an annotation with an entity id at key 'function'");
-      llvm::Expected<EntityId> Function = FromJSON(*FunctionObj);
-      if (!Function)
-        return Function.takeError();
-      if (!Result->getEntity(*Function))
-        return makeSawButExpectedError(
-            AV, "an annotation of a function among 'entities'");
-      AnnotationRecord R{*Function, *At, *A};
-      if (!Result->Annotations.empty() &&
-          std::make_tuple(Result->Annotations.back().Function,
-                          Result->Annotations.back().Annotation.key()) >=
-              std::make_tuple(R.Function, R.Annotation.key()))
-        return makeSawButExpectedError(
-            AV, "annotations sorted by function, kind and parameter, and "
-                "unique");
-      Result->Annotations.push_back(R);
-    }
-  }
+    return llvm::Error::success();
+  };
+  auto SystemRoots = [&](const Value &SetValue) -> llvm::Error {
+    const Object *Set = SetValue.getAsObject();
+    const Value *Roots = Set ? Set->get("roots") : nullptr;
+    std::optional<uint64_t> Count =
+        Set ? Set->getInteger("translation_units") : std::nullopt;
+    if (!Roots || !Count || !*Count ||
+        *Count > std::numeric_limits<unsigned>::max())
+      return makeSawButExpectedError(
+          SetValue, "an object with 'roots' and 'translation_units'");
+    SystemRootSet S;
+    S.TranslationUnits = static_cast<unsigned>(*Count);
+    if (llvm::Error Err = readRoots(*Roots, S.Roots))
+      return Err;
+    if (!Result->SystemRoots.empty() &&
+        !(Result->SystemRoots.back().Roots < S.Roots))
+      return makeSawButExpectedError(SetValue,
+                                     "sets of system roots sorted and unique");
+    Result->SystemRoots.push_back(std::move(S));
+    return llvm::Error::success();
+  };
+  auto Annotations = [&](const Value &AV) -> llvm::Error {
+    llvm::Expected<CheckedAnnotation> A = readAnnotation(AV);
+    if (!A)
+      return A.takeError();
+    llvm::Expected<DeclarationLocation> At =
+        readLocation(*AV.getAsObject(), Result->Files.size());
+    if (!At)
+      return At.takeError();
+    const Object *FunctionObj = AV.getAsObject()->getObject("function");
+    if (!FunctionObj)
+      return makeSawButExpectedError(
+          AV, "an annotation with an entity id at key 'function'");
+    llvm::Expected<EntityId> Function = FromJSON(*FunctionObj);
+    if (!Function)
+      return Function.takeError();
+    if (!Result->getEntity(*Function))
+      return makeSawButExpectedError(
+          AV, "an annotation of a function among 'entities'");
+    AnnotationRecord R{*Function, *At, *A};
+    if (!Result->Annotations.empty() &&
+        std::make_tuple(Result->Annotations.back().Function,
+                        Result->Annotations.back().Annotation.key()) >=
+            std::make_tuple(R.Function, R.Annotation.key()))
+      return makeSawButExpectedError(
+          AV, "annotations sorted by function, kind and parameter, and "
+              "unique");
+    Result->Annotations.push_back(R);
+    return llvm::Error::success();
+  };
+  // In dependency order: each reads what the ones before it read.
+  if (llvm::Error Err = forEachElement(Obj, Raw, "files", true, Files))
+    return std::move(Err);
+  if (llvm::Error Err = forEachElement(Obj, Raw, "counts", true, Counts))
+    return std::move(Err);
+  if (llvm::Error Err = forEachElement(Obj, Raw, "owners", false, Owners))
+    return std::move(Err);
+  if (llvm::Error Err = forEachElement(Obj, Raw, "entities", false, Entities))
+    return std::move(Err);
+  if (llvm::Error Err = forEachElement(Obj, Raw, "charges", true, Charges))
+    return std::move(Err);
+  if (llvm::Error Err =
+          forEachElement(Obj, Raw, "system_roots", false, SystemRoots))
+    return std::move(Err);
+  if (llvm::Error Err =
+          forEachElement(Obj, Raw, "annotations", false, Annotations))
+    return std::move(Err);
   return std::move(Result);
 }
+
+static llvm::Expected<std::unique_ptr<AnalysisResult>>
+deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
+  return deserializeResult(Obj, JSONFormat::RawMembers(), FromJSON);
+}
+
+namespace {
+/// Writes and reads a result one element at a time (see writeResult).
+struct ResultStreamer final : JSONFormat::AnalysisResultStreamer {
+  void write(const AnalysisResult &R, llvm::json::OStream &J,
+             JSONFormat::EntityIdToJSONFn ToJSON) const override {
+    writeResult(static_cast<const UnsafetyScoreResult &>(R), J, ToJSON);
+  }
+
+  llvm::Expected<std::unique_ptr<AnalysisResult>>
+  read(llvm::StringRef Text,
+       JSONFormat::EntityIdFromJSONFn FromJSON) const override {
+    Object Small;
+    JSONFormat::RawMembers Raw;
+    llvm::SmallVector<llvm::StringRef> Keys(std::begin(LargeResultKeys),
+                                            std::end(LargeResultKeys));
+    if (llvm::Error Err = JSONFormat::splitObject(Text, Keys, Small, Raw))
+      return std::move(Err);
+    return deserializeResult(Small, Raw, FromJSON);
+  }
+};
+} // namespace
+
+// llvm::Registry keeps the name as a StringRef.
+static const std::string ResultName =
+    UnsafetyScoreResult::analysisName().str().str();
+static llvm::Registry<JSONFormat::AnalysisResultStreamer>::Add<ResultStreamer>
+    RegisterResultStreamer(ResultName, "");
 
 static JSONFormat::AnalysisResultRegistry::Add<UnsafetyScoreResult>
     RegisterResult(serializeResult, deserializeResult);
