@@ -152,6 +152,10 @@ enum class Mechanism : uint8_t {
   /// The pointer is non-null on every path reaching the dereference (or the
   /// conversion to a pointer declared non-null).
   KnownNonNull,
+  /// The divisor, a local variable or parameter, is nonzero on every path
+  /// reaching the division (or remainder): it was compared against zero, or
+  /// divided by, and nothing since changed it.
+  KnownNonZero,
   /// The index is a constant within the bounds of the array.
   ConstantIndex,
   /// A sanitizer that cannot recover checks the operation.

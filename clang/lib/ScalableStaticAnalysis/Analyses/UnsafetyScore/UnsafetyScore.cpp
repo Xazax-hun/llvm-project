@@ -99,6 +99,7 @@ Verdict ssaf::getVerdict(Mechanism M) {
   case Mechanism::None:
     return Verdict::Unsafe;
   case Mechanism::KnownNonNull:
+  case Mechanism::KnownNonZero:
   case Mechanism::ConstantIndex:
   case Mechanism::LifetimeSafety:
   case Mechanism::WebKitRefCounted:
@@ -179,6 +180,8 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "none";
   case Mechanism::KnownNonNull:
     return "known-non-null";
+  case Mechanism::KnownNonZero:
+    return "known-nonzero";
   case Mechanism::ConstantIndex:
     return "constant-index";
   case Mechanism::Sanitizer:
@@ -286,6 +289,7 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
   return llvm::StringSwitch<std::optional<Mechanism>>(Name)
       .Case("none", Mechanism::None)
       .Case("known-non-null", Mechanism::KnownNonNull)
+      .Case("known-nonzero", Mechanism::KnownNonZero)
       .Case("constant-index", Mechanism::ConstantIndex)
       .Case("sanitizer", Mechanism::Sanitizer)
       .Case("trapv", Mechanism::Trapv)

@@ -162,6 +162,7 @@ give the conditions.
 | Mechanism | Verdict | Decides |
 |---|---|---|
 | `known-non-null` | discharged | null |
+| `known-nonzero` | discharged | div-by-zero |
 | `constant-index` | discharged | bounds |
 | `lifetime-safety` | discharged | lifetime |
 | `static-storage` | discharged | lifetime and escape (outer level) |
@@ -208,6 +209,16 @@ give the conditions.
   obligation of a smart pointer's dereference even where `hardening` would
   also trap it, and that of an owner's field, which `owner-invariant` would
   otherwise discharge.
+- `known-nonzero`: the divisor of `a / b` or `a % b` (or `/=`, `%=`) is a
+  local variable or parameter whose address is never taken, and which is
+  only read or assigned (not incremented, not compound-assigned), and it is
+  nonzero on every path to the division: after a check (`if (b)`,
+  `if (b != 0)`, `if (!b) return;`, `b == 0 ? 0 : a / b`, `b > 0`, `b < 0`,
+  either way round), after an earlier division by it, or after assigning it a
+  nonzero constant or a variable known to be nonzero, and nothing assigned it
+  since. Other tests (`b >= 1`), fields, globals and array elements are not
+  followed. A check wins over `sanitizer`. `INT_MIN / -1` stays an `overflow`
+  obligation.
 - `constant-index`: a constant index inside a known array bound.
 - `lifetime-safety`: the lifetime safety analysis vouches for the pointer
   (or the view). See [Lifetime safety](#lifetime-safety). If the warning is
@@ -879,7 +890,7 @@ notes after the table give the exceptions.
 - **Splitting expressions.** A local copy keeps the parameter's identity. A
   dereference proves the pointer non-null for later uses, so the second `*p`
   has no unsafe Null obligation in both forms. Flow-sensitive credits
-  (`known-non-null`, `lifetime-safety`) may differ if the
+  (`known-non-null`, `known-nonzero`, `lifetime-safety`) may differ if the
   split changes the control flow, for example by moving code into a loop.
 - **Moving code between translation units.** Unresolved-call charges depend
   only on whether the link unit defines the callee. All translation units must
@@ -976,7 +987,7 @@ caller-only categories are:
 
 | Change | Why it is real |
 |---|---|
-| Local checks (`if (!p) return;` on locals, fields, globals or smart pointers, bounds checks before indexing) | `known-non-null` or `constant-index` proves the obligation. |
+| Local checks (`if (!p) return;` on locals, fields, globals or smart pointers, `if (b != 0)` on a local divisor, bounds checks before indexing) | `known-non-null`, `known-nonzero` or `constant-index` proves the obligation. |
 | `_Nonnull` with conversions that are proven or checked | The Null obligation moves to conversions. They are free only where they are proven non-null, or where a trapping nullability sanitizer checks them. |
 | References instead of nullable pointers | A body is charged neither a dereference nor indexing of a reference parameter. The risk moves to where the reference is formed (`*p` at the caller) and where it escapes. |
 | `std::unique_ptr` / `std::shared_ptr` instead of raw owning pointers | A dereference is a Null precondition with no Lifetime obligation. It is trapped where the library's implementation checks it. |

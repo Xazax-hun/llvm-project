@@ -874,6 +874,7 @@ public:
         Out.OwnerInvariant = {L->File, L->Line, L->Column, L->Expansion};
     Traps.enter(Contributor);
     NullObligations.clear();
+    DivisorObligations.clear();
     LifetimeObligations.clear();
     BoundsObligations.clear();
     CastObligations.clear();
@@ -966,6 +967,14 @@ public:
         O.Trusts.reset();
       }
     }
+    Sites.clear();
+    for (auto [Site, Divisor, Index] : DivisorObligations)
+      Sites.try_emplace(Site, Divisor);
+    llvm::DenseSet<const Expr *> NonZero = analyzeNonZero(FD, Sites, Ctx);
+    // A check wins over a sanitizer.
+    for (auto [Site, Divisor, Index] : DivisorObligations)
+      if (NonZero.contains(Site))
+        Out.Obligations[Index].By = Mechanism::KnownNonZero;
     ParameterOrigins Origins(FD);
     if (!FD) {
       finishCalls(nullptr, nullptr, Origins);
@@ -1268,11 +1277,13 @@ public:
         break;
       {
         std::optional<llvm::APSInt> Divisor = constantValue(RHS);
-        if (!Divisor || Divisor->isZero())
-          add(ObligationCategory::DivByZero, Loc,
-              trappedBy(SanitizerKind::IntegerDivideByZero, Loc)
-                  ? Mechanism::Sanitizer
-                  : Mechanism::None);
+        if ((!Divisor || Divisor->isZero()) &&
+            add(ObligationCategory::DivByZero, Loc,
+                trappedBy(SanitizerKind::IntegerDivideByZero, Loc)
+                    ? Mechanism::Sanitizer
+                    : Mechanism::None) &&
+            !Divisor)
+          DivisorObligations.push_back({BO, RHS, Out.Obligations.size() - 1});
         // INT_MIN / -1 overflows.
         if (IsSigned && signedWidth(LHS) >= Width &&
             (Divisor ? Divisor->isAllOnes() && Divisor->isSigned()
@@ -4248,6 +4259,11 @@ private:
   /// a conversion to a pointer declared non-null, the value converted (twice)
   /// and the index.
   std::vector<std::tuple<const Expr *, const Expr *, size_t>> NullObligations;
+  /// The DivByZero obligations of the current contributor whose divisor is
+  /// not a constant: the division, its divisor, and the index of the
+  /// obligation in Out.
+  std::vector<std::tuple<const Expr *, const Expr *, size_t>>
+      DivisorObligations;
   /// The Lifetime obligations of the current contributor, likewise.
   std::vector<std::tuple<const Expr *, const Expr *, size_t>>
       LifetimeObligations;
