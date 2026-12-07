@@ -1257,10 +1257,11 @@ TEST_F(UnsafetyScoreAnalysisTest, ChargesInCodeRecordEveryCopyOfTheCode) {
   EXPECT_EQ(OwnersOf(1), std::vector<EntityId>{entity("t<int>")});
   EXPECT_EQ(OwnersOf(2), std::vector<EntityId>{entity("u")});
   EXPECT_EQ(OwnersOf(3), std::vector<EntityId>{entity("u")});
-  // A fallback is the function's own: its callee says which.
-  EXPECT_FALSE(R.Charges[4].Owners);
+  // A fallback is owned by the function.
+  EXPECT_EQ(OwnersOf(4), std::vector<EntityId>{entity("deref")});
+  EXPECT_EQ(R.Charges[4].Callee, entity("deref"));
   // The sets are shared, sorted and unique.
-  EXPECT_EQ(R.Owners.size(), 3u);
+  EXPECT_EQ(R.Owners.size(), 4u);
   EXPECT_TRUE(llvm::is_sorted(R.Owners));
 }
 
@@ -1318,16 +1319,46 @@ TEST_F(UnsafetyScoreAnalysisTest, CopiesOfACallForwardingDifferently) {
 
 TEST_F(UnsafetyScoreAnalysisTest, FallbacksOfFunctionsAtOneLocation) {
   // Two specializations of a template, defined at the same location, whose
-  // addresses are taken: the unknown callers of each are charged.
+  // addresses are taken and that export different obligations: the unknown
+  // callers of each are charged.
   exported("read<int>", Cast, 1, 0);
-  exported("read<double>", Cast, 1, 0);
+  exported("read<double>", Bounds, 1, 0);
   define("read<int>", 50, FunctionVisibility::Discardable);
   define("read<double>", 50, FunctionVisibility::Discardable);
   addressTaken("use", "read<int>");
   addressTaken("use", "read<double>");
   EXPECT_EQ(charges(), (Charges{"body-fallback@50#0 [cast=1]",
-                                "body-fallback@50#0 [cast=1]"}));
+                                "body-fallback@50#0 [bounds=1]"}));
   EXPECT_NE(R.Charges[0].Callee, R.Charges[1].Callee);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, CopiesOfAFunctionLocalToItsTranslationUnit) {
+  // A lambda in an inline function of a header, passed on rather than
+  // called: one entity per translation unit, the same code. Its fallback is
+  // charged once, named by the first copy, owned by both.
+  for (llvm::StringRef TU : {"1", "2"}) {
+    std::string Lambda = ("lambda." + TU).str();
+    exported(Lambda, Cast, 1, 0);
+    define(Lambda, 50, FunctionVisibility::Discardable);
+    addressTaken(("use." + TU).str(), Lambda);
+  }
+  // Static functions of the same name in two files are two functions.
+  for (llvm::StringRef Path : {"a.cpp", "b.cpp"}) {
+    std::string Fn = ("helper." + Path).str();
+    exported(Fn, Bounds, 1, 0);
+    define(Fn, 60, FunctionVisibility::Internal);
+    summary(Fn).Files[0] = file(Path);
+    addressTaken(("use." + Path).str(), Fn);
+  }
+  EXPECT_EQ(charges(), (Charges{"body-fallback@60#0 [bounds=1]",
+                                "body-fallback@60#0 [bounds=1]",
+                                "body-fallback@50#0 [cast=1]"}));
+  std::vector<EntityId> Both = {entity("lambda.1"), entity("lambda.2")};
+  llvm::sort(Both);
+  EXPECT_EQ(R.Charges[2].Callee, Both.front());
+  ASSERT_TRUE(R.Charges[2].Owners);
+  EXPECT_EQ(R.Owners[*R.Charges[2].Owners], Both);
+  EXPECT_NE(R.Charges[0].At.File, R.Charges[1].At.File);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, FallbackWithoutDefinition) {

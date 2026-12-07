@@ -1273,18 +1273,18 @@ void Charger::chargeCalls() {
 }
 
 void Charger::chargeFallbacks() {
-  // The copies of a function with internal linkage (or none) defined in a
-  // header, one per translation unit including it, are the same code: their
-  // fallbacks are charged once, as that of the first copy by entity (whose
-  // name is that of every copy), so that they merge.
-  std::map<DeclarationLocation, EntityId> InternalCopies;
-  for (const Function &F : Graph.Functions)
-    if (F.Definition && F.Definition->Vis == FunctionVisibility::Internal) {
-      auto [It, Inserted] =
-          InternalCopies.try_emplace(F.Definition->getLocation(), F.Id);
-      if (!Inserted)
-        It->second = std::min(It->second, F.Id);
-    }
+  // A function local to its translation unit (with internal linkage or none,
+  // a lambda among them) defined in a header is one entity per translation
+  // unit including it: its copies are the same code. The fallbacks charged
+  // the same at the same definition are one charge, named by the first copy
+  // by entity (whose name is that of every copy) and owned by every copy.
+  using CopyKey =
+      std::tuple<ChargeOrigin, ChargeLocation, unsigned, ExportCounts>;
+  auto KeyOf = [&](const ChargedObligation &C) {
+    return CopyKey{C.Origin, C.At, *C.Param, Rows[C.Counts]};
+  };
+  std::map<CopyKey, EntityId> Copies;
+  size_t First = Charges.size();
   for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
     ChargeOrigin Origin;
     switch (Fallbacks[Fn]) {
@@ -1301,8 +1301,6 @@ void Charger::chargeFallbacks() {
     ChargedObligation Charge;
     Charge.Origin = Origin;
     Charge.Callee = F.Id;
-    if (F.Definition && F.Definition->Vis == FunctionVisibility::Internal)
-      Charge.Callee = InternalCopies.at(F.Definition->getLocation());
     // A function without a definition (that has no location) is charged in
     // the first file its summary refers to.
     if (F.Definition)
@@ -1319,9 +1317,19 @@ void Charger::chargeFallbacks() {
       ChargedObligation ParamCharge = Charge;
       ParamCharge.Param = It->first.second;
       ParamCharge.Counts = It->second;
+      // The set of the function alone (UnsafetyScoreGraphResult::Owners).
+      ParamCharge.Owners = Fn;
+      if (F.Definition) {
+        auto [Copy, Inserted] = Copies.try_emplace(KeyOf(ParamCharge), F.Id);
+        if (!Inserted)
+          Copy->second = std::min(Copy->second, F.Id);
+      }
       Charges.push_back(std::move(ParamCharge));
     }
   }
+  for (ChargedObligation &C : llvm::drop_begin(Charges, First))
+    if (auto It = Copies.find(KeyOf(C)); It != Copies.end())
+      C.Callee = It->second;
 }
 
 class UnsafetyScoreAnalysis final

@@ -313,7 +313,10 @@ constexpr unsigned NumObligationCategories =
 /// (trusted if a `NODELETE` call, of a function with a body that frees no
 /// memory, invalidates it), and what a `WTF::Borrow` borrows is trapped
 /// (Mechanism::WebKitBorrow) without the warnings too; only the
-/// lifetime-safety credit needs -Wlifetime-safety-use-after-scope.
+/// lifetime-safety credit needs -Wlifetime-safety-use-after-scope. The
+/// copies of a function local to its translation unit in a header (a lambda
+/// in an inline function, a static function) are charged one fallback, owned
+/// by every copy, rather than one per translation unit.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
