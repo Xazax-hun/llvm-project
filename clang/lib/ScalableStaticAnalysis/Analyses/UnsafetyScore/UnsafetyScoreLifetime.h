@@ -47,27 +47,42 @@ namespace ssaf {
 /// proof.
 ///
 /// The score runs the analysis itself, privately (it reports nothing), with
-/// options of its own, whatever the warnings enabled, so that enabling
-/// -Wlifetime-safety cannot raise the score (canRun). It runs it on a
-/// function that dereferences a pointer (or accesses a view), passes a
-/// pointer or view to a call, returns a pointer, a reference or a view, or
+/// options of its own, whatever the warnings and the analysis' flags
+/// (-lifetime-safety-max-cfg-blocks, -fno-lifetime-safety-c), so that
+/// neither enabling -Wlifetime-safety nor those flags can lower the charges
+/// (canRun). It runs it on a function where it may credit something (see
+/// below), or where it may report something (ReportableFinder): one that has
+/// a temporary, uses a variable of automatic storage (a parameter too) other
+/// than by loading or assigning its value (its address taken, a reference
+/// bound to it, a member called on it, a capture by reference...), or
 /// contains what the analysis takes to invalidate (a `delete`, a mutating
 /// member of a standard container, a destructor call, `std::destroy_at`, a
-/// call freeing memory, see mayInvalidate); not on one where nothing it
-/// reports could be used.
+/// call freeing memory). Not on a function larger than MaxCFGBlocks blocks,
+/// a cap on the cost of huge (often generated) functions, not an option:
+/// those are neither charged what it would report nor credited.
+///
+/// One exception: -flifetime-safety-inference (cc1, experimental) adds
+/// implicit `lifetimebound` attributes to the functions the analysis
+/// infers them for, which then propagate loans into what calls of them
+/// return, so enabling it with the warnings may raise the score.
 ///
 /// Every use of a dangling or invalidated borrow the analysis reports is one
-/// more Lifetime obligation of the function (Reports): a pointer, a
-/// reference, a view or an iterator used once what it borrows is out of
-/// scope or returned, or into an owner used after a call that may reallocate
-/// or clear it, or after it is reset or destroyed. The analysis reports the
-/// first use of each, and a borrow stored into a field or a global once (at
-/// the borrow or the invalidation).
+/// more Lifetime obligation of the function (Reports), however many borrows
+/// of it are reported: a pointer, a reference, a view or an iterator used
+/// once what it borrows is out of scope or returned, or into an owner used
+/// after a call that may reallocate or clear it, or after it is reset or
+/// destroyed. The analysis reports the first use of each, and a borrow
+/// stored into a field or a global once (at the borrow or the invalidation).
+/// What it only suspects is not charged (nor credited): a borrow of
+/// something moved from (the "could be a false positive" warnings), and a
+/// local of `main` stored into a global (which dangles after `main`
+/// returns).
 ///
 /// A dereference (or an access through a view, see getAccessedView in
 /// UnsafetyScoreLibrary.h) is credited when:
 ///  - Sema runs the analysis on the function too (semaAnalyzes), and
-///    -Wlifetime-safety-use-after-scope is enabled at the function;
+///    -Wlifetime-safety-use-after-scope is enabled at the function, which is
+///    not larger than -lifetime-safety-max-cfg-blocks (Sema skips those);
 ///  - the function has no control flow the CFG does not model: no `try`
 ///    (including function-try-blocks) or `__try`, no indirect `goto` or `asm
 ///    goto`, no call to a `returns_twice` function such as `setjmp`, and it
@@ -168,14 +183,19 @@ public:
   std::optional<llvm::StringRef> whyNoEscapeUntrusted(const FunctionDecl &FD,
                                                       const ParmVarDecl &P);
 
+  /// The largest CFG (in blocks) the score runs the analysis on, whatever
+  /// -lifetime-safety-max-cfg-blocks (which Sema obeys, and has no limit by
+  /// default): a cap on the cost of huge, often generated, functions. A few
+  /// thousand blocks is far more than hand-written functions have.
+  static constexpr unsigned MaxCFGBlocks = 5000;
+
 private:
   /// \returns whether the score runs the analysis on \p FD, if anything it
   /// reports may matter: \p FD has a body that is not dependent, nor
   /// defaulted or implicit (Sema analyzes those of a defaulted function
   /// with its class's default member initializers); the translation unit
-  /// has no error that stops compilation; it is C++ or C (unless
-  /// -fno-lifetime-safety-c), not Objective-C, which Sema does not analyze
-  /// either.
+  /// has no error that stops compilation; it is not Objective-C, which Sema
+  /// does not analyze either. In C too, whatever -fno-lifetime-safety-c.
   bool canRun(const FunctionDecl &FD) const;
 
   /// \returns whether Sema runs the analysis on \p FD.

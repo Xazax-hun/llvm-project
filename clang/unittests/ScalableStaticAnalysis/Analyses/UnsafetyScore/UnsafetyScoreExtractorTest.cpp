@@ -2377,12 +2377,17 @@ int local() { int x = 0; int *p = &x; return *p; }
 TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyLargeFunctionsAreSkipped) {
   std::vector<std::string> Args = LifetimeSafetyArgs;
   Args.push_back("-Xclang");
-  Args.push_back("-lifetime-safety-max-cfg-blocks=2");
+  Args.push_back("-lifetime-safety-max-cfg-blocks=1");
   extract(R"cpp(
 int local() { int x = 0; int *p = &x; return *p; }
+int scope() { int *p; { int x = 0; p = &x; } return *p; }
 )cpp",
           Args);
+  // Sema skips them, so nothing is credited; but the score's own run does
+  // not, so what it reports is charged the same.
   EXPECT_THAT(lifetimes(obligationsOf("local")), ElementsAre("lifetime@2:46"));
+  EXPECT_THAT(lifetimes(obligationsOf("scope")),
+              ElementsAre("lifetime@3:53", "lifetime@3:53#1"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyOnlyTracksLocalBorrows) {
@@ -2875,6 +2880,24 @@ int c(void) { int x = 0; int *p = &x; return *p; }
               ElementsAre("lifetime@2:46=lifetime-safety"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyInCIsChargedWithoutIt) {
+  // Sema does not run the analysis on C then, so nothing is credited; the
+  // score still charges what its own run reports.
+  AST = tooling::buildASTFromCodeWithArgs(
+      R"c(
+int c(void) { int x = 0; int *p = &x; return *p; }
+int scope(void) { int *p; { int x = 0; p = &x; } return *p; }
+)c",
+      {"-std=c11", "-Wlifetime-safety", "-fno-lifetime-safety-c"}, "input.c");
+  ASSERT_TRUE(AST);
+  auto Extractor =
+      makeTUSummaryExtractor(UnsafetyScoreEntitySummary::Name.str(), Builder);
+  Extractor->HandleTranslationUnit(AST->getASTContext());
+  EXPECT_THAT(lifetimes(obligationsOf("c")), ElementsAre("lifetime@2:46"));
+  EXPECT_THAT(lifetimes(obligationsOf("scope")),
+              ElementsAre("lifetime@3:57", "lifetime@3:57#1"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyAtTheEndOfTheTU) {
   extract(R"cpp(
 int local() { int x = 0; int *p = &x; return *p; }
@@ -3130,6 +3153,96 @@ TEST_F(UnsafetyScoreExtractorTest, InvalidationsDoNotNeedTheWarnings) {
               ElementsAre("lifetime@77:55", "lifetime@77:55#1"));
   EXPECT_THAT(lifetimes(obligationsOf("dangling")),
               ElementsAre("lifetime@78:37"));
+}
+
+/// Owners and views the analysis recognizes, for the dangling borrows below.
+constexpr const char *DanglingMocks = R"cpp(
+namespace std {
+template <class T> struct remove_reference { using type = T; };
+template <class T> struct remove_reference<T &> { using type = T; };
+template <class T> typename remove_reference<T>::type &&move(T &&t) noexcept;
+template <class C> struct basic_string_view {
+  basic_string_view();
+  unsigned long size() const;
+};
+using string_view = basic_string_view<char>;
+template <class C> struct basic_string {
+  basic_string();
+  basic_string(basic_string &&);
+  basic_string(basic_string_view<C>);
+  ~basic_string();
+  operator basic_string_view<C>() const;
+};
+using string = basic_string<char>;
+template <class F> struct function {
+  template <class G> function &operator=(G) { return *this; }
+  ~function();
+};
+}
+)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, DanglingBorrowsAreCharged) {
+  // What the analysis reports in functions that dereference nothing and pass
+  // no pointer: stores of a borrow of a local into a field or a global, and
+  // uses of a view out of scope, by a call or a construction.
+  extract(std::string(DanglingMocks) + R"cpp(
+struct S {
+  std::string_view v, a;
+  std::function<int()> cb;
+  void set();
+  void callback();
+};
+std::string_view gv;
+void S::set() { std::string t; v = t; }
+void g(S &s) { std::string t; s.a = t; }
+void S::callback() { int x = 0; cb = [&x] { return x; }; }
+void construct() { std::string_view v; { std::string s; v = s; } std::string t(v); }
+void called() { std::string_view v; { std::string s; v = s; } (void)v.size(); }
+void global() { std::string t; gv = t; }
+)cpp");
+  // At the borrow stored, or the use.
+  EXPECT_THAT(lifetimes(obligationsOf("set")), ElementsAre("lifetime@32:36"));
+  // The analysis only sees the fields of `this` dangle.
+  EXPECT_THAT(lifetimes(obligationsOf("g")), IsEmpty());
+  EXPECT_THAT(lifetimes(obligationsOf("callback")),
+              ElementsAre("lifetime@34:40"));
+  EXPECT_THAT(lifetimes(obligationsOf("construct")),
+              ElementsAre("lifetime@35:80"));
+  EXPECT_THAT(lifetimes(obligationsOf("called")),
+              ElementsAre("lifetime@36:69"));
+  EXPECT_THAT(lifetimes(obligationsOf("global")),
+              ElementsAre("lifetime@37:37"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, DanglingUsesAreChargedOnce) {
+  extract(R"cpp(
+int three(bool c) {
+  int *p;
+  { int x = 0, y = 0, z = 0; p = c ? &x : (c ? &y : &z); }
+  return *p;
+}
+)cpp");
+  // Three borrows are reported at the one use: one more obligation, on top
+  // of the dereference.
+  EXPECT_THAT(lifetimes(obligationsOf("three")),
+              ElementsAre("lifetime@5:10", "lifetime@5:10#1"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SuspectedDanglingUsesAreNotCharged) {
+  extract(std::string(DanglingMocks) + R"cpp(
+void moved() {
+  std::string_view v;
+  { std::string s; v = s; std::string u = std::move(s); }
+  (void)v.size();
+}
+int *gp;
+int main() { int x = 0; gp = &x; return 0; }
+)cpp");
+  // A borrow of what may have been moved ("could be a false positive"), and
+  // a local of `main` stored into a global, which dangles after `main`
+  // returns.
+  EXPECT_THAT(lifetimes(obligationsOf("moved")), IsEmpty());
+  EXPECT_THAT(lifetimes(obligationsOf("main")), IsEmpty());
 }
 
 TEST_F(UnsafetyScoreExtractorTest, BorrowsAreCredited) {
@@ -5751,7 +5864,9 @@ void heap(int *p) { int **h = new int *(p); }
   EXPECT_THAT(
       obligationsOf("literal"),
       ElementsAre("escape@7:23=static-storage", "escape@7:59=static-storage"));
-  EXPECT_THAT(obligationsOf("dangling"), ElementsAre("escape@8:28"));
+  // The lifetime safety analysis reports the dangling global too.
+  EXPECT_THAT(obligationsOf("dangling"),
+              ElementsAre("escape@8:28", "lifetime@8:31"));
   EXPECT_THAT(ofCategory(obligationsOf("through"), "escape"),
               ElementsAre("escape@9:40=exported:1"));
   EXPECT_THAT(obligationsOf("staticLocal"),
@@ -6155,9 +6270,12 @@ auto implicit() { int x = 0; return [&] { return x; }; }
 auto referee(int &r) { return [&r] { return r; }; }
 auto copied() { int x = 0; return [x] { return x; }; }
 )cpp");
-  // A closure returned that refers to a local dangles.
-  EXPECT_THAT(obligationsOf("dangling"), ElementsAre("escape@2:39"));
-  EXPECT_THAT(obligationsOf("implicit"), ElementsAre("escape@3:38"));
+  // A closure returned that refers to a local dangles, which the lifetime
+  // safety analysis reports too.
+  EXPECT_THAT(obligationsOf("dangling"),
+              ElementsAre("escape@2:39", "lifetime@2:37"));
+  EXPECT_THAT(obligationsOf("implicit"),
+              ElementsAre("escape@3:38", "lifetime@3:37"));
   EXPECT_THAT(obligationsOf("referee"), IsEmpty());
   EXPECT_THAT(obligationsOf("copied"), IsEmpty());
 }

@@ -68,8 +68,9 @@ hardening mode of the standard library, `-Wlifetime-safety`,
 `-Wunsafe-buffer-usage` and the sysroot all change verdicts (see
 [Verdicts and mechanisms](UnsafetyScoreModel.md#verdicts-and-mechanisms)).
 Extract with the flags of the build you ship. The score runs the lifetime
-safety analysis itself whatever the warnings, so enabling `-Wlifetime-safety`
-only adds credit (see
+safety analysis itself whatever the warnings and the analysis' flags, so
+enabling `-Wlifetime-safety` only adds credit (but with the experimental
+`-flifetime-safety-inference`, see
 [Invalidation](UnsafetyScoreModel.md#invalidation)).
 
 ## Configuration
