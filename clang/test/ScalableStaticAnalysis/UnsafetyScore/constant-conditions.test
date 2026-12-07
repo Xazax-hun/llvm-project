@@ -1,0 +1,58 @@
+// Code under a condition that is a constant does not run: it is not charged,
+// as a discarded `if constexpr` branch is not. A logging statement under
+// `static const bool verbose = false;` costs nothing, in C as in C++, nor
+// does what its calls would export.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only %t/a.c \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: %clang_cc1 -fsyntax-only -x c++ -std=c++20 %t/a.c \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/b.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/a-lu.json
+// RUN: clang-ssaf-linker %t/b.json -o %t/b-lu.json
+// RUN: clang-ssaf-analyzer %t/a-lu.json -o %t/a-wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-analyzer %t/b-lu.json -o %t/b-wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/a-wpa.json --config %t/config.yaml \
+// RUN:   --text -o %t/a.txt
+// RUN: clang-ssaf-unsafety-report %t/b-wpa.json --config %t/config.yaml \
+// RUN:   --text -o %t/b.txt
+// RUN: FileCheck %s --input-file=%t/a.txt
+// RUN: FileCheck %s --input-file=%t/b.txt
+
+// Only the cast in `live` is charged: the casts in `release` are dead, and
+// so is what `log_ptr` (only called from dead code) would export; the Null
+// obligation in its body is still charged there.
+// CHECK:      Total
+// CHECK-NEXT:   penalty 2.000 points: 2 of 2 obligations cost, 0 indirect calls
+// CHECK-NEXT:   by category (penalty, and obligations by outcome):
+// CHECK-NEXT:     cast                                            1.000  (1 unsafe)
+// CHECK-NEXT:       unsafe                                  1
+// CHECK-NEXT:     null                                            1.000  (1 unsafe)
+// CHECK:      Top functions
+// CHECK-NEXT:   live [(unassigned)]                             1.000  (1 unsafe)
+// CHECK-NEXT:   log_ptr ({{.*}}) [(unassigned)]        1.000  (1 unsafe)
+
+//--- a.c
+static void log_ptr(long n) { (void)*(int *)n; }
+static inline void release(long begin) {
+  static const int verbose = 0;
+  if (verbose)
+    log_ptr(begin);
+  if (verbose && *(int *)begin)
+    log_ptr(begin);
+  while (0)
+    (void)(char *)begin;
+  (void)(0 ? (short *)begin : 0);
+}
+long g;
+void free_it(void) { release(g); release(g); }
+void live(int on) {
+  if (on)
+    (void)(int *)g;
+}
+
+//--- config.yaml
+version: 1

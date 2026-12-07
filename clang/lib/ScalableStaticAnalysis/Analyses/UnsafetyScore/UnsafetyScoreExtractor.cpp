@@ -1203,14 +1203,49 @@ public:
   }
 
   // Only one branch of `if constexpr` and of `if consteval` runs at run time.
+  // Neither does code under a condition that is a constant (`if (verbose)`
+  // with `static const bool verbose = false;`, `while (0)`): dead code is
+  // not charged.
   bool TraverseIfStmt(const IfStmt *S) override {
     if (S->isConsteval())
       return TraverseStmt(S->isNegatedConsteval() ? S->getThen()
                                                   : S->getElse());
     std::optional<const Stmt *> Taken = S->getNondiscardedCase(Ctx);
+    if (!Taken && !S->getConditionVariable())
+      if (std::optional<bool> Value = getConstantCondition(S->getCond()))
+        return TraverseStmt(S->getInit()) && TraverseStmt(S->getCond()) &&
+               TraverseStmt(*Value ? S->getThen() : S->getElse());
     if (!Taken)
       return ConstDynamicRecursiveASTVisitor::TraverseIfStmt(S);
     return TraverseStmt(S->getInit()) && TraverseStmt(*Taken);
+  }
+  bool TraverseConditionalOperator(const ConditionalOperator *E) override {
+    if (std::optional<bool> Value = getConstantCondition(E->getCond()))
+      return TraverseStmt(E->getCond()) &&
+             TraverseStmt(*Value ? E->getTrueExpr() : E->getFalseExpr());
+    return ConstDynamicRecursiveASTVisitor::TraverseConditionalOperator(E);
+  }
+  bool TraverseBinaryOperator(const BinaryOperator *E) override {
+    // `false && x`, `true || x`.
+    if (E->isLogicalOp())
+      if (std::optional<bool> Value = getConstantCondition(E->getLHS());
+          Value && *Value == (E->getOpcode() == BO_LOr))
+        return TraverseStmt(E->getLHS());
+    return ConstDynamicRecursiveASTVisitor::TraverseBinaryOperator(E);
+  }
+  bool TraverseWhileStmt(const WhileStmt *S) override {
+    if (!S->getConditionVariable())
+      if (std::optional<bool> Value = getConstantCondition(S->getCond());
+          Value && !*Value)
+        return TraverseStmt(S->getCond());
+    return ConstDynamicRecursiveASTVisitor::TraverseWhileStmt(S);
+  }
+  bool TraverseForStmt(const ForStmt *S) override {
+    if (!S->getConditionVariable())
+      if (std::optional<bool> Value = getConstantCondition(S->getCond());
+          Value && !*Value)
+        return TraverseStmt(S->getInit()) && TraverseStmt(S->getCond());
+    return ConstDynamicRecursiveASTVisitor::TraverseForStmt(S);
   }
 
   bool VisitUnaryOperator(const UnaryOperator *UO) override {
@@ -1629,6 +1664,17 @@ public:
   }
 
 private:
+  /// \returns the value of the condition \p Cond if it folds to a constant,
+  /// as `if (0)` or a `static const bool` initialized to a constant does;
+  /// none if it is dependent.
+  std::optional<bool> getConstantCondition(const Expr *Cond) const {
+    bool Value;
+    if (!Cond || Cond->isValueDependent() ||
+        !Cond->EvaluateAsBooleanCondition(Value, Ctx))
+      return std::nullopt;
+    return Value;
+  }
+
   void addCast(const CastExpr *CE) {
     const auto *Explicit = dyn_cast<ExplicitCastExpr>(CE);
     addCast(Explicit ? Explicit->getSubExprAsWritten() : CE->getSubExpr(),
