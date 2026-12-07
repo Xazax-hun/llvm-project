@@ -352,16 +352,18 @@ private:
   llvm::Expected<std::pair<AnalysisName, std::unique_ptr<AnalysisResult>>>
   analysisResultMapEntryFromJSON(const Object &Entry,
                                  const RawMembers &Raw) const;
-  llvm::Expected<Object> analysisResultMapEntryToJSON(
-      const AnalysisName &Name,
-      const std::unique_ptr<AnalysisResult> &Result) const;
+  llvm::Expected<Object>
+  analysisResultMapEntryToJSON(const AnalysisName &Name,
+                               const std::unique_ptr<AnalysisResult> &Result,
+                               EntityIdToJSONFn ToJSON) const;
 
   llvm::Expected<std::map<AnalysisName, std::unique_ptr<AnalysisResult>>>
   analysisResultMapFromJSON(const JSONObjectArray &ResultsArray) const;
+  /// Writes \p Data with \p ToJSON writing each entity id.
   llvm::Error analysisResultMapToJSON(
       OStream &J,
-      const std::map<AnalysisName, std::unique_ptr<AnalysisResult>> &Data)
-      const;
+      const std::map<AnalysisName, std::unique_ptr<AnalysisResult>> &Data,
+      EntityIdToJSONFn ToJSON) const;
 };
 
 } // namespace clang::ssaf

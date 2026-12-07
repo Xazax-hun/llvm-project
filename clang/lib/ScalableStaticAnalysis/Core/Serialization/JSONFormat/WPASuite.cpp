@@ -86,8 +86,8 @@ JSONFormat::analysisResultMapEntryFromJSON(const Object &Entry,
 }
 
 llvm::Expected<Object> JSONFormat::analysisResultMapEntryToJSON(
-    const AnalysisName &Name,
-    const std::unique_ptr<AnalysisResult> &Result) const {
+    const AnalysisName &Name, const std::unique_ptr<AnalysisResult> &Result,
+    EntityIdToJSONFn ToJSON) const {
   auto ExpectedCodec = AnalysisResultRegistry::instantiate(Name);
   if (!ExpectedCodec) {
     return ExpectedCodec.takeError();
@@ -95,7 +95,7 @@ llvm::Expected<Object> JSONFormat::analysisResultMapEntryToJSON(
 
   Object Entry;
   Entry["analysis_name"] = analysisNameToJSON(Name);
-  Entry["result"] = (*ExpectedCodec)->serialize(*Result, &entityIdToJSONObject);
+  Entry["result"] = (*ExpectedCodec)->serialize(*Result, ToJSON);
   return Entry;
 }
 
@@ -136,19 +136,20 @@ JSONFormat::analysisResultMapFromJSON(
 
 llvm::Error JSONFormat::analysisResultMapToJSON(
     OStream &J,
-    const std::map<AnalysisName, std::unique_ptr<AnalysisResult>> &Data) const {
+    const std::map<AnalysisName, std::unique_ptr<AnalysisResult>> &Data,
+    EntityIdToJSONFn ToJSON) const {
   J.arrayBegin();
   for (const auto &[Name, Result] : Data) {
     if (auto Streamer = findStreamer(Name)) {
       J.object([&] {
         J.attribute("analysis_name", analysisNameToJSON(Name));
         J.attributeBegin("result");
-        Streamer->write(*Result, J, &entityIdToJSONObject);
+        Streamer->write(*Result, J, ToJSON);
         J.attributeEnd();
       });
       continue;
     }
-    auto ExpectedEntry = analysisResultMapEntryToJSON(Name, Result);
+    auto ExpectedEntry = analysisResultMapEntryToJSON(Name, Result, ToJSON);
     if (!ExpectedEntry) {
       J.arrayEnd();
       return ExpectedEntry.takeError();
@@ -241,15 +242,35 @@ JSONFormat::readWPASuiteFromObject(const Object &RootObject,
 
 llvm::Error JSONFormat::writeWPASuite(const WPASuite &Suite,
                                       llvm::StringRef Path) {
+  // Only the entities the results refer to are written: the id table of the
+  // whole link unit would be most of the file. They are found by writing the
+  // results to nowhere first.
+  std::set<EntityId> Referenced;
+  {
+    llvm::raw_null_ostream Nowhere;
+    OStream J(Nowhere);
+    auto Record = [&](EntityId EI) {
+      Referenced.insert(EI);
+      return entityIdToJSONObject(EI);
+    };
+    // An error is returned by the write below.
+    llvm::consumeError(analysisResultMapToJSON(J, getData(Suite), Record));
+  }
+
   auto Emit = [&](OStream &J) -> llvm::Error {
     J.objectBegin();
 
-    J.attributeBegin("id_table");
-    luEntityIdTableToJSON(J, getIdTable(Suite));
-    J.attributeEnd();
+    J.attributeArray("id_table", [&] {
+      for (const auto &[EntityName, EntityId] :
+           getEntities(getIdTable(Suite))) {
+        if (Referenced.count(EntityId))
+          J.value(luEntityIdTableEntryToJSON(EntityName, EntityId));
+      }
+    });
 
     J.attributeBegin("results");
-    llvm::Error Err = analysisResultMapToJSON(J, getData(Suite));
+    llvm::Error Err =
+        analysisResultMapToJSON(J, getData(Suite), &entityIdToJSONObject);
     J.attributeEnd();
     if (Err) {
       J.objectEnd();

@@ -292,10 +292,9 @@ TEST_F(JSONFormatOutputLayoutTest, WPASuite) {
   expectLayouts("wpa", [&](JSONFormat &F, StringRef Path) {
     return F.writeWPASuite(Suite, Path);
   });
+  // The id table keeps only the entities the results refer to: none here.
   EXPECT_EQ(readFile("wpa.json"),
-            "{\"id_table\":[{\"id\":0,\"name\":{\"namespace\":[{\"kind\":"
-            "\"LinkUnit\",\"name\":\"lu\"}],\"suffix\":\"\",\"usr\":\"c:@F@foo"
-            "\"}}],\"results\":[],\"type\":\"WPASuite\"}\n");
+            "{\"id_table\":[],\"results\":[],\"type\":\"WPASuite\"}\n");
 }
 
 TEST_F(JSONFormatOutputLayoutTest, PrettyPrintCanBeTurnedOff) {
