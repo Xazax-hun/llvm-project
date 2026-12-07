@@ -932,6 +932,52 @@ TEST_F(UnsafetyScoreReportFixture, ShowsTheSystemRoots) {
   EXPECT_TRUE(warns(Same, "2 different sets of system roots"));
 }
 
+TEST_F(UnsafetyScoreReportFixture, ShowsReportedUsesApart) {
+  // The Lifetime obligations of uses the lifetime safety analysis reports,
+  // dangling or invalidated, unsafe or trusted (an invalidation by a call of
+  // a function declared `NODELETE`), are shown apart under their outcome.
+  EntityId F = entity("f");
+  body("/p/a.cpp", Lifetime, {F}).Reported = ReportedUse::Dangling;
+  body("/p/a.cpp", Lifetime, {F}).Reported = ReportedUse::Invalidated;
+  body("/p/a.cpp", Lifetime, {F}).Reported = ReportedUse::Invalidated;
+  ChargedObligation &Trusted =
+      body("/p/a.cpp", Lifetime, {F}, Mechanism::UncheckedAnnotation);
+  Trusted.Reported = ReportedUse::Invalidated;
+  body("/p/a.cpp", Lifetime, {F});
+  body("/p/a.cpp", Null, {F});
+  UnsafetyScoreReport Rep = report("version: 1\n");
+  EXPECT_EQ(cell(Rep.Total, "lifetime", "unsafe").Obligations, 4u);
+  EXPECT_EQ(Rep.Total.ReportedUses["unsafe"]["dangling"], 1u);
+  EXPECT_EQ(Rep.Total.ReportedUses["unsafe"]["invalidated"], 2u);
+  EXPECT_EQ(
+      Rep.Total.ReportedUses["discharged:unchecked-annotation"]["invalidated"],
+      1u);
+  std::string Text;
+  llvm::raw_string_ostream OS(Text);
+  printText(OS, Rep);
+  EXPECT_NE(Text.find("      unsafe                                  4\n"
+                      "        of which reported dangling 1, reported "
+                      "invalidated 2\n"),
+            std::string::npos)
+      << Text;
+  EXPECT_NE(Text.find("credit 1.000\n        of which reported invalidated "
+                      "1\n"),
+            std::string::npos)
+      << Text;
+  // Null has none.
+  EXPECT_EQ(Text.find("of which", Text.find("null")), std::string::npos);
+  llvm::json::Value V = toJSON(Rep);
+  const llvm::json::Object *Unsafe = V.getAsObject()
+                                         ->getObject("total")
+                                         ->getObject("matrix")
+                                         ->getObject("lifetime")
+                                         ->getObject("unsafe");
+  ASSERT_TRUE(Unsafe);
+  EXPECT_EQ(*Unsafe->get("reported"),
+            llvm::json::Value(
+                llvm::json::Object{{"dangling", "1"}, {"invalidated", "2"}}));
+}
+
 TEST_F(UnsafetyScoreReportFixture, NotesTranslationUnitsWithWrapv) {
   body("/p/a.cpp", Null, {entity("use")});
   R.SystemRoots = {{{}, 5}};

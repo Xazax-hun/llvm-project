@@ -293,6 +293,20 @@ TEST_F(UnsafetyScoreAnalysisTest, BodyObligationsAreDeduplicated) {
                                 "body:null@4?webkit-ref-counted"}));
 }
 
+TEST_F(UnsafetyScoreAnalysisTest, ReportedUsesSayWhichReport) {
+  // A use the lifetime safety analysis reports, in two instantiations, one
+  // of which sees it invalidated: the copies keep the larger.
+  body("t<int>", Lifetime, 1).Reported = ReportedUse::Invalidated;
+  body("t<long>", Lifetime, 1).Reported = ReportedUse::Dangling;
+  body("t<int>", Lifetime, 2).Reported = ReportedUse::Dangling;
+  body("t<int>", Lifetime, 3);
+  EXPECT_EQ(charges(),
+            (Charges{"body:lifetime@1", "body:lifetime@2", "body:lifetime@3"}));
+  EXPECT_EQ(R.Charges[0].Reported, ReportedUse::Invalidated);
+  EXPECT_EQ(R.Charges[1].Reported, ReportedUse::Dangling);
+  EXPECT_EQ(R.Charges[2].Reported, ReportedUse::None);
+}
+
 TEST_F(UnsafetyScoreAnalysisTest, LocationsColumnsOrdinalsAndExpansions) {
   body("f", Null, 1);
   body("f", Null, 1).Ordinal = 1;

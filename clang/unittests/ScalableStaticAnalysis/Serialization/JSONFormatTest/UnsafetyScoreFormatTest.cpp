@@ -80,6 +80,11 @@ protected:
     Body.Category = ObligationCategory::Null;
     Body.Conditional = {{Mechanism::WebKitRefCounted}};
     Body.Owners = 1;
+    ChargedObligation Reported;
+    Reported.At = {0, 8, 5, 0, 0};
+    Reported.Category = ObligationCategory::Lifetime;
+    Reported.Reported = ReportedUse::Dangling;
+    Reported.Owners = 1;
     ChargedObligation Call;
     Call.Origin = ChargeOrigin::Call;
     Call.At = {1, 4, 1, 0, 0};
@@ -100,7 +105,7 @@ protected:
     Indirect.Origin = ChargeOrigin::IndirectCall;
     Indirect.At = {0, 9, 2, 0, 0};
     Indirect.Owners = 0;
-    R.Charges = {Body, Call, Second, Fallback, Indirect};
+    R.Charges = {Body, Reported, Call, Second, Fallback, Indirect};
     return R;
   }
 };
@@ -198,7 +203,7 @@ TEST_F(UnsafetyScoreFormatTest, RejectsUnsortedCharges) {
 
 TEST_F(UnsafetyScoreFormatTest, RejectsRowsOutOfRange) {
   UnsafetyScoreResult R = sample();
-  R.Charges[1].Counts = 7;
+  R.Charges[2].Counts = 7;
   auto Round = roundTrip(R);
   EXPECT_THAT_EXPECTED(Round, llvm::Failed());
 }

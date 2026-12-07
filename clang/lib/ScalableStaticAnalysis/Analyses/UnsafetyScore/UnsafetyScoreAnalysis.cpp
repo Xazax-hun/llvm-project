@@ -88,7 +88,7 @@ void UnsafetyScoreResult::forEachPart(
     llvm::function_ref<void(const ChargePart &)> Fn) const {
   switch (C.Origin) {
   case ChargeOrigin::Body:
-    Fn({1, C.Category, C.By, C.Conditional});
+    Fn({1, C.Category, C.By, C.Conditional, C.Reported});
     return;
   case ChargeOrigin::IndirectCall:
     return;
@@ -284,6 +284,7 @@ void mergeBody(ChargedObligation &Into, const ChargedObligation &From) {
   Mechanism IntoBy = Into.By;
   mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
   Into.Trusts = mergeTrusts(Into.By, IntoBy, Into.Trusts, From.By, From.Trusts);
+  Into.Reported = std::max(Into.Reported, From.Reported);
 }
 
 /// Sorts \p Charges by key and merges those with the same key with \p Merge.
@@ -483,6 +484,7 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       C.By = O.By;
       C.Conditional = O.Conditional;
       C.Trusts = O.Trusts;
+      C.Reported = O.Reported;
       if (Untrusted(O)) {
         C.By = Mechanism::None;
         C.Conditional.clear();
