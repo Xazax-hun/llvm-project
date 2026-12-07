@@ -1789,39 +1789,29 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
   return C;
 }
 
-/// Calls \p F with each element of the array at \p Key of a result split by
-/// JSONFormat::splitObject into \p Obj and \p Raw, parsed one at a time.
+/// Calls \p F with each element of the array at \p Key of a result split
+/// into \p Obj and \p Raw, parsed one at a time if it is kept as text.
 static llvm::Error
 forEachElement(const Object &Obj, const JSONFormat::RawMembers &Raw,
                llvm::StringRef Key, bool Required,
                llvm::function_ref<llvm::Error(const llvm::json::Value &)> F) {
-  auto It = Raw.Members.find(Key);
-  if (It != Raw.Members.end()) {
-    if (!It->second.starts_with("["))
-      return makeSawButExpectedError(Obj, "an array at key '%s'",
-                                     Key.str().c_str());
-    return JSONFormat::forEachArrayElement(It->second, F);
-  }
+  if (std::optional<JSONFormat::LazyArray> A =
+          JSONFormat::LazyArray::get(Obj, Raw, Key))
+    return A->forEach(
+        [&](size_t, const llvm::json::Value &Element) { return F(Element); });
   const llvm::json::Value *V = Obj.get(Key);
-  if (!V) {
-    if (!Required)
-      return llvm::Error::success();
-    return makeSawButExpectedError(Obj, "an array at key '%s'",
-                                   Key.str().c_str());
-  }
-  const Array *A = V->getAsArray();
-  if (!A)
+  if (V)
     return makeSawButExpectedError(*V, "an array at key '%s'",
                                    Key.str().c_str());
-  for (const llvm::json::Value &Element : *A)
-    if (llvm::Error Err = F(Element))
-      return Err;
-  return llvm::Error::success();
+  if (!Raw.Members.contains(Key) && !Required)
+    return llvm::Error::success();
+  return makeSawButExpectedError(Obj, "an array at key '%s'",
+                                 Key.str().c_str());
 }
 
 /// The members kept as text when a result is read from a file: each is read
 /// one element at a time.
-static constexpr llvm::StringLiteral LargeResultKeys[] = {
+static const llvm::StringRef LargeResultKeys[] = {
     "annotations", "charges", "counts", "entities", "files", "owners"};
 
 static llvm::Expected<std::unique_ptr<AnalysisResult>>
@@ -2020,36 +2010,15 @@ deserializeResult(const Object &Obj, JSONFormat::EntityIdFromJSONFn FromJSON) {
   return deserializeResult(Obj, JSONFormat::RawMembers(), FromJSON);
 }
 
-namespace {
-/// Writes and reads a result one element at a time (see writeResult).
-struct ResultStreamer final : JSONFormat::AnalysisResultStreamer {
-  void write(const AnalysisResult &R, llvm::json::OStream &J,
-             JSONFormat::EntityIdToJSONFn ToJSON) const override {
-    writeResult(static_cast<const UnsafetyScoreResult &>(R), J, ToJSON);
-  }
+static void writeResultHook(const AnalysisResult &R, llvm::json::OStream &J,
+                            JSONFormat::EntityIdToJSONFn ToJSON) {
+  writeResult(static_cast<const UnsafetyScoreResult &>(R), J, ToJSON);
+}
 
-  llvm::Expected<std::unique_ptr<AnalysisResult>>
-  read(llvm::StringRef Text,
-       JSONFormat::EntityIdFromJSONFn FromJSON) const override {
-    Object Small;
-    JSONFormat::RawMembers Raw;
-    llvm::SmallVector<llvm::StringRef> Keys(std::begin(LargeResultKeys),
-                                            std::end(LargeResultKeys));
-    if (llvm::Error Err = JSONFormat::splitObject(Text, Keys, Small, Raw))
-      return std::move(Err);
-    return deserializeResult(Small, Raw, FromJSON);
-  }
-};
-} // namespace
-
-// llvm::Registry keeps the name as a StringRef.
-static const std::string ResultName =
-    UnsafetyScoreResult::analysisName().str().str();
-static llvm::Registry<JSONFormat::AnalysisResultStreamer>::Add<ResultStreamer>
-    RegisterResultStreamer(ResultName, "");
-
+// A result is written and read one element at a time (see writeResult).
 static JSONFormat::AnalysisResultRegistry::Add<UnsafetyScoreResult>
-    RegisterResult(serializeResult, deserializeResult);
+    RegisterResult(serializeResult, deserializeResult,
+                   {writeResultHook, deserializeResult, LargeResultKeys});
 
 namespace clang::ssaf {
 // NOLINTNEXTLINE(misc-use-internal-linkage)

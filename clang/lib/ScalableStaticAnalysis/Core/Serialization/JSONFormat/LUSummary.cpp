@@ -87,8 +87,8 @@ JSONFormat::readLUSummaryFromObject(const Object &RootObject,
   LUSummary Summary(std::move(T), std::move(*ExpectedLUNamespace));
 
   {
-    std::optional<JSONObjectArray> IdTableArray =
-        getObjectArray(RootObject, Raw, "id_table");
+    std::optional<LazyArray> IdTableArray =
+        LazyArray::get(RootObject, Raw, "id_table");
     if (!IdTableArray) {
       return ErrorBuilder::create(std::errc::invalid_argument,
                                   ErrorMessages::FailedToReadObjectAtField,
@@ -107,8 +107,8 @@ JSONFormat::readLUSummaryFromObject(const Object &RootObject,
   }
 
   {
-    std::optional<JSONObjectArray> LinkageTableArray =
-        getObjectArray(RootObject, Raw, "linkage_table");
+    std::optional<LazyArray> LinkageTableArray =
+        LazyArray::get(RootObject, Raw, "linkage_table");
     if (!LinkageTableArray) {
       return ErrorBuilder::create(std::errc::invalid_argument,
                                   ErrorMessages::FailedToReadObjectAtField,
@@ -136,8 +136,8 @@ JSONFormat::readLUSummaryFromObject(const Object &RootObject,
   }
 
   {
-    std::optional<JSONObjectArray> SummaryDataArray =
-        getObjectArray(RootObject, Raw, "data");
+    std::optional<LazyArray> SummaryDataArray =
+        LazyArray::get(RootObject, Raw, "data");
     if (!SummaryDataArray) {
       return ErrorBuilder::create(std::errc::invalid_argument,
                                   ErrorMessages::FailedToReadObjectAtField,

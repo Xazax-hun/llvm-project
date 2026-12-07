@@ -16,21 +16,19 @@
 namespace clang::ssaf {
 
 llvm::Expected<Artifact> JSONFormat::readArtifact(llvm::StringRef Path) {
-  auto ExpectedJSON = readJSON(Path);
-  if (!ExpectedJSON) {
-    return ErrorBuilder::wrap(ExpectedJSON.takeError())
+  // As the readers of each artifact, the large members are read one entry at
+  // a time from the text.
+  Object RootObject;
+  RawMembers Raw;
+  auto ExpectedBuffer = readJSONObject(
+      Path, "Artifact", {"data", "id_table", "linkage_table", "results"},
+      RootObject, Raw);
+  if (!ExpectedBuffer) {
+    return ErrorBuilder::wrap(ExpectedBuffer.takeError())
         .context(ErrorMessages::ReadingFromFile, "Artifact", Path)
         .build();
   }
-
-  Object *RootObjectPtr = ExpectedJSON->getAsObject();
-  if (!RootObjectPtr) {
-    return ErrorBuilder::create(std::errc::invalid_argument,
-                                ErrorMessages::FailedToReadObject, "Artifact",
-                                "object")
-        .context(ErrorMessages::ReadingFromFile, "Artifact", Path)
-        .build();
-  }
+  Object *RootObjectPtr = &RootObject;
 
   auto ExpectedType = readSummaryType(*RootObjectPtr);
   if (!ExpectedType) {
@@ -40,10 +38,10 @@ llvm::Expected<Artifact> JSONFormat::readArtifact(llvm::StringRef Path) {
   }
 
   // Dispatch by the self-describing type field. The helpers operate on
-  // the already-parsed root object so the file is read and parsed only
-  // once per readArtifact call.
+  // the already-split root object so the file is read only once per
+  // readArtifact call.
   if (*ExpectedType == JSONTypeValueTUSummary) {
-    auto ExpectedTU = readTUSummaryFromObject(*RootObjectPtr);
+    auto ExpectedTU = readTUSummaryFromObject(*RootObjectPtr, Raw);
     if (!ExpectedTU) {
       return ErrorBuilder::wrap(ExpectedTU.takeError())
           .context(ErrorMessages::ReadingFromFile, "Artifact", Path)
@@ -53,7 +51,7 @@ llvm::Expected<Artifact> JSONFormat::readArtifact(llvm::StringRef Path) {
   }
 
   if (*ExpectedType == JSONTypeValueLUSummary) {
-    auto ExpectedLU = readLUSummaryFromObject(*RootObjectPtr, RawMembers());
+    auto ExpectedLU = readLUSummaryFromObject(*RootObjectPtr, Raw);
     if (!ExpectedLU) {
       return ErrorBuilder::wrap(ExpectedLU.takeError())
           .context(ErrorMessages::ReadingFromFile, "Artifact", Path)
@@ -63,7 +61,7 @@ llvm::Expected<Artifact> JSONFormat::readArtifact(llvm::StringRef Path) {
   }
 
   if (*ExpectedType == JSONTypeValueWPASuite) {
-    auto ExpectedWPA = readWPASuiteFromObject(*RootObjectPtr, RawMembers());
+    auto ExpectedWPA = readWPASuiteFromObject(*RootObjectPtr, Raw);
     if (!ExpectedWPA) {
       return ErrorBuilder::wrap(ExpectedWPA.takeError())
           .context(ErrorMessages::ReadingFromFile, "Artifact", Path)

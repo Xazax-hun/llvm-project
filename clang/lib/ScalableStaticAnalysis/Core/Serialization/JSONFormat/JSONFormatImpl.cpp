@@ -19,8 +19,6 @@ LLVM_DEFINE_REGISTRY_EX(CLANG_ABI_EXPORT,
                         llvm::Registry<JSONFormat::FormatInfo>)
 LLVM_DEFINE_REGISTRY_EX(
     CLANG_ABI_EXPORT, llvm::Registry<JSONFormat::AnalysisResultRegistry::Codec>)
-LLVM_DEFINE_REGISTRY_EX(CLANG_ABI_EXPORT,
-                        llvm::Registry<JSONFormat::AnalysisResultStreamer>)
 
 static SerializationFormatRegistry::Add<JSONFormat>
     RegisterJSONFormat("json", "JSON serialization format");
@@ -217,10 +215,7 @@ private:
 
 } // namespace
 
-/// Parses \p Text, part of the document that begins at \p Base. A parse
-/// error counts its offsets from \p Text; it is told where \p Text begins.
-static llvm::Expected<Value> parseJSONSlice(llvm::StringRef Text,
-                                            const char *Base) {
+llvm::Expected<Value> parseJSONSlice(llvm::StringRef Text, const char *Base) {
   auto V = llvm::json::parse(Text);
   if (!V) {
     return ErrorBuilder::wrap(V.takeError())
@@ -328,9 +323,28 @@ readJSONObject(llvm::StringRef Path, llvm::StringRef Desc,
   return std::move(*Buffer);
 }
 
-llvm::Error JSONObjectArray::forEach(llvm::StringRef Desc,
-                                     llvm::ArrayRef<llvm::StringRef> RawKeys,
-                                     Callback F) const {
+llvm::Error JSONFormat::LazyArray::forEach(
+    llvm::function_ref<llvm::Error(size_t, const Value &)> F) const {
+  if (Parsed) {
+    for (const auto &[Index, Element] : llvm::enumerate(*Parsed))
+      if (auto Err = F(Index, Element))
+        return Err;
+    return llvm::Error::success();
+  }
+  return forEachJSONArrayElementText(
+      Text, Base,
+      [&](size_t Index, llvm::StringRef ElementText) -> llvm::Error {
+        auto Element = parseJSONSlice(ElementText, Base);
+        if (!Element)
+          return Element.takeError();
+        return F(Index, *Element);
+      });
+}
+
+llvm::Error JSONFormat::LazyArray::forEachObject(
+    llvm::StringRef Desc, llvm::ArrayRef<llvm::StringRef> RawKeys,
+    llvm::function_ref<llvm::Error(size_t, const Object &, const RawMembers &)>
+        F) const {
   auto NotObject = [&](size_t Index) {
     return ErrorBuilder::create(std::errc::invalid_argument,
                                 ErrorMessages::FailedToReadObjectAtIndex, Desc,
@@ -388,35 +402,17 @@ llvm::Error forEachJSONArrayElementText(
   return llvm::Error::success();
 }
 
-llvm::Error JSONFormat::splitObject(llvm::StringRef Text,
-                                    llvm::ArrayRef<llvm::StringRef> RawKeys,
-                                    Object &Small, RawMembers &Raw) {
-  return scanJSONObject(Text, RawKeys, Small, Raw, Text.data());
-}
-
-llvm::Error JSONFormat::forEachArrayElement(
-    llvm::StringRef Text, llvm::function_ref<llvm::Error(const Value &)> F) {
-  return forEachJSONArrayElementText(
-      Text, Text.data(),
-      [&](size_t, llvm::StringRef ElementText) -> llvm::Error {
-        auto Element = parseJSONSlice(ElementText, Text.data());
-        if (!Element)
-          return Element.takeError();
-        return F(*Element);
-      });
-}
-
-std::optional<JSONObjectArray> getObjectArray(const Object &Small,
-                                              const RawMembers &Raw,
-                                              llvm::StringRef Key) {
+std::optional<JSONFormat::LazyArray>
+JSONFormat::LazyArray::get(const Object &Small, const RawMembers &Raw,
+                           llvm::StringRef Key) {
   auto It = Raw.Members.find(Key);
   if (It != Raw.Members.end()) {
     if (!It->second.starts_with("["))
       return std::nullopt;
-    return JSONObjectArray::fromText(It->second, Raw.Base);
+    return LazyArray(It->second, Raw.Base);
   }
   if (const Array *A = Small.getArray(Key))
-    return {JSONObjectArray(*A)};
+    return LazyArray(*A);
   return std::nullopt;
 }
 
@@ -969,7 +965,7 @@ Object JSONFormat::luEntityIdTableEntryToJSON(const EntityName &EN,
 /// \p EntryReader is called for each entry object to produce an
 /// (EntityName, EntityId) pair.
 static llvm::Expected<EntityIdTable> entityIdTableFromJSONImpl(
-    const JSONObjectArray &EntityIdTableArray,
+    const JSONFormat::LazyArray &EntityIdTableArray,
     llvm::function_ref<
         llvm::Expected<std::pair<EntityName, EntityId>>(const Object &)>
         EntryReader,
@@ -978,7 +974,7 @@ static llvm::Expected<EntityIdTable> entityIdTableFromJSONImpl(
   EntityIdTable IdTable;
   std::map<EntityName, EntityId> &Entities = GetEntities(IdTable);
 
-  auto Err = EntityIdTableArray.forEach(
+  auto Err = EntityIdTableArray.forEachObject(
       "EntityIdTable entry", {},
       [&](size_t Index, const Object &EntityIdTableEntryObject,
           const RawMembers &) -> llvm::Error {
@@ -1007,8 +1003,8 @@ static llvm::Expected<EntityIdTable> entityIdTableFromJSONImpl(
   return IdTable;
 }
 
-llvm::Expected<EntityIdTable> JSONFormat::tuEntityIdTableFromJSON(
-    const JSONObjectArray &EntityIdTableArray) const {
+llvm::Expected<EntityIdTable>
+JSONFormat::tuEntityIdTableFromJSON(const LazyArray &EntityIdTableArray) const {
   return entityIdTableFromJSONImpl(
       EntityIdTableArray,
       [this](const Object &O) { return tuEntityIdTableEntryFromJSON(O); },
@@ -1026,8 +1022,8 @@ void JSONFormat::tuEntityIdTableToJSON(OStream &J,
   });
 }
 
-llvm::Expected<EntityIdTable> JSONFormat::luEntityIdTableFromJSON(
-    const JSONObjectArray &EntityIdTableArray) const {
+llvm::Expected<EntityIdTable>
+JSONFormat::luEntityIdTableFromJSON(const LazyArray &EntityIdTableArray) const {
   return entityIdTableFromJSONImpl(
       EntityIdTableArray,
       [this](const Object &O) { return luEntityIdTableEntryFromJSON(O); },
@@ -1109,11 +1105,11 @@ Object JSONFormat::linkageTableEntryToJSON(EntityId EI,
 // during parsing: each successfully matched id is erased from the set, and any
 // ids remaining at the end are reported as missing.
 llvm::Expected<std::map<EntityId, EntityLinkage>>
-JSONFormat::linkageTableFromJSON(const JSONObjectArray &LinkageTableArray,
+JSONFormat::linkageTableFromJSON(const LazyArray &LinkageTableArray,
                                  std::set<EntityId> ExpectedIds) const {
   std::map<EntityId, EntityLinkage> LinkageTable;
 
-  auto Err = LinkageTableArray.forEach(
+  auto Err = LinkageTableArray.forEachObject(
       "LinkageTable entry", {},
       [&](size_t Index, const Object &LinkageTableEntryObject,
           const RawMembers &) -> llvm::Error {
@@ -1317,11 +1313,11 @@ llvm::Expected<Object> JSONFormat::entityDataMapEntryToJSON(
 
 llvm::Expected<std::map<EntityId, std::unique_ptr<EntitySummary>>>
 JSONFormat::entityDataMapFromJSON(const SummaryName &SN,
-                                  const JSONObjectArray &EntityDataArray,
+                                  const LazyArray &EntityDataArray,
                                   EntityIdTable &IdTable) const {
   std::map<EntityId, std::unique_ptr<EntitySummary>> EntityDataMap;
 
-  auto Err = EntityDataArray.forEach(
+  auto Err = EntityDataArray.forEachObject(
       "EntitySummary entry", {},
       [&](size_t Index, const Object &EntityDataMapEntryObject,
           const RawMembers &) -> llvm::Error {
@@ -1400,8 +1396,8 @@ JSONFormat::summaryDataMapEntryFromJSON(const Object &SummaryDataMapEntryObject,
 
   SummaryName SN = summaryNameFromJSON(*OptSummaryNameStr);
 
-  std::optional<JSONObjectArray> OptEntityDataArray =
-      getObjectArray(SummaryDataMapEntryObject, Raw, "summary_data");
+  std::optional<LazyArray> OptEntityDataArray =
+      LazyArray::get(SummaryDataMapEntryObject, Raw, "summary_data");
   if (!OptEntityDataArray) {
     return ErrorBuilder::create(std::errc::invalid_argument,
                                 ErrorMessages::FailedToReadObjectAtField,
@@ -1450,12 +1446,12 @@ llvm::Error JSONFormat::summaryDataMapEntryToJSON(
 
 llvm::Expected<
     std::map<SummaryName, std::map<EntityId, std::unique_ptr<EntitySummary>>>>
-JSONFormat::summaryDataMapFromJSON(const JSONObjectArray &SummaryDataArray,
+JSONFormat::summaryDataMapFromJSON(const LazyArray &SummaryDataArray,
                                    EntityIdTable &IdTable) const {
   std::map<SummaryName, std::map<EntityId, std::unique_ptr<EntitySummary>>>
       SummaryDataMap;
 
-  auto Err = SummaryDataArray.forEach(
+  auto Err = SummaryDataArray.forEachObject(
       "SummaryData entry", {"summary_data"},
       [&](size_t Index, const Object &SummaryDataMapEntryObject,
           const RawMembers &Raw) -> llvm::Error {
