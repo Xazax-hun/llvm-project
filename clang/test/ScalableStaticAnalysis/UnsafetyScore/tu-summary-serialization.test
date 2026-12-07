@@ -49,8 +49,9 @@
 // RUN: diff %S/Inputs/tu-summary-lifetimebound.json %t/tu-summary-lifetimebound.json
 
 // Obligations are written one per entry, sorted by key whatever their
-// order. Duplicates stay apart; exported obligations are counted. Writing
-// what is read gives the same.
+// order. Duplicates stay apart; exported obligations are counted, one of each
+// category, the Argument one rather than the Opaque one. Writing what is read
+// gives the same.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-order.json --pretty -o %t/tu-summary-order.json
 // RUN: FileCheck %s --check-prefix=ORDER --input-file=%t/tu-summary-order.json
 // RUN: clang-ssaf-format --type tu %t/tu-summary-order.json --pretty -o %t/tu-summary-order.2.json
@@ -59,7 +60,6 @@
 // ORDER-NEXT:   {
 // ORDER-NEXT:     "escape": 1,
 // ORDER-NEXT:     "lifetime": 1,
-// ORDER-NEXT:     "lifetime-opaque": 1,
 // ORDER-NEXT:     "p": 0
 // ORDER-NEXT:   }
 // ORDER-NEXT: ],

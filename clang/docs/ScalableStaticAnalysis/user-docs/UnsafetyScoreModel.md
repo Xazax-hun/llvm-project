@@ -377,10 +377,22 @@ What a call can decide about each kind:
 - `into`: `own-storage`, when the call's object is a local or a temporary.
 
 When the argument of a call *forwards* a parameter of the caller, whatever the
-call does not decide is exported by the caller in turn. Every chain of
-forwarding calls counts. So
-`int g(int *p) { return deref(p) + deref(p); }` costs its callers two Lifetime
-obligations, as `*p + *p` would.
+call does not decide is exported by the caller in turn.
+
+A function exports **at most one obligation of each category** for each
+parameter (`this` included), what it forwards from its calls included. An
+`argument` and an `opaque` export of one category count as one: the
+`argument` one is kept, so that the callers may still decide it (and, for
+Escape, an `into` export before an `opaque` one). So
+`int g(int *p) { return *p + *p; }` and
+`int g(int *p) { return deref(p) + deref(p); }` both cost each call of `g` one
+Lifetime obligation, as a callee-checkable obligation checked once in the
+helper does. A call still pays what its callee exports for each of its
+arguments: `g(&a); g(&b);` with locals costs two, while a function that calls
+`g` twice with its own parameter exports one. Were every chain of forwarding
+calls counted (as if every call were inlined), the counts would multiply along
+the paths of the call graph and a few deep call chains would dominate the
+score.
 
 For `this`, only Cast, Union and Into obligations are exported. The lifetime of
 `this` is charged where the call names the object (the dereference in
@@ -421,7 +433,8 @@ calls.
   (each category, `argument` or `opaque`, ...), the largest count among the
   methods of the override family, each counted with what its own calls bring
   (its virtual calls included). This is as if the worst method for each kind
-  were inlined; what the call's arguments decide is then decided as for any
+  were inlined, then kept to one of each category as for any function; what
+  the call's arguments decide is then decided as for any
   call. So a method that discharges most of what it exports cannot hide what
   another method exports (a cast, say), and a method that only delegates (to
   its own family, as a decorator does, or to another method) costs what it
@@ -894,9 +907,16 @@ notes after the table give the exceptions.
 
 ### Exceptions to outlining invariance
 
-Exports follow chains of forwarding calls, and each chain counts. The known
-exceptions for caller-only categories are:
+Exports follow chains of forwarding calls. The known exceptions for
+caller-only categories are:
 
+- **One per category.** A function exports at most one obligation of each
+  category for a parameter (see
+  [Export kinds](#export-kinds)), so
+  outlining `*p + *p` into a helper costs one Lifetime obligation per call
+  instead of two, as for callee-checkable categories. Code that uses a
+  parameter's pointee many times costs less behind a helper than inline. This
+  is an under-charge, by design: otherwise counts multiply along call paths.
 - The lifetime of `this` is charged where the call names the object, not for
   each dereference through `this`.
 - Recursion: a call inside a call-graph SCC is charged in full (except what a

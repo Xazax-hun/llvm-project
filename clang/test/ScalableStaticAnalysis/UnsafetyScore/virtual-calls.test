@@ -1,7 +1,7 @@
 // A virtual call is charged, for each slot of what it is charged (each
 // category, and how it is exported), the largest count among the methods of
 // the override family, each with what its own calls bring, whatever the
-// link order.
+// link order: at most one obligation of each category.
 
 // DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t/src \
 // DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
@@ -37,19 +37,20 @@
 // RUN: FileCheck %s --check-prefix=PAID \
 // RUN:   --input-file=%t/forward.heat/paid.info
 
-// The call of area is charged Circle::area's two Lifetime and two Bounds
-// obligations, not those of every method (one more Lifetime obligation, of
-// Square::area); the call of same one Lifetime obligation, not three (all
-// the methods of same export one).
-// TEXT:      Unsafety score: 11.000 points
+// The call of area is charged Circle::area's Lifetime and Bounds
+// obligations (one of each category, though it has two of each), not those
+// of every method (one more Lifetime obligation, of Square::area); the call
+// of same one Lifetime obligation, not three (all the methods of same export
+// one).
+// TEXT:      Unsafety score: 9.000 points
 // TEXT:      by origin:
-// TEXT:        call 5.000 (5 obligations)
+// TEXT:        call 3.000 (3 obligations)
 // PAID:      SF:use.cpp
-// PAID-NEXT: DA:2,4
+// PAID-NEXT: DA:2,2
 // PAID-NEXT: DA:3,1
 
-// E::f's two escapes and N::f's index are charged, both when a function
-// forwards its parameter to the virtual call and when the code is inlined;
+// E::f's escape (one for its two) and N::f's index are charged, both when a
+// function forwards its parameter to the virtual call and when the code is inlined;
 // `outer` passes static storage, which decides the escapes, not the index.
 // The chain is charged as the same code inlined.
 // RUN: %{extract} %t/src/chain.cpp --ssaf-compilation-unit-id=chain \
@@ -67,7 +68,7 @@
 // SAME:      Unsafety score: 3.000 points
 // SAME:      bounds {{.*}}1.000  (1 unsafe)
 // SAME:      escape {{.*}}0.000  (0 unsafe)
-// SAME-NEXT:   discharged:static-storage 2
+// SAME-NEXT:   discharged:static-storage 1
 
 // A method that discharges what it exports most of (Decoy::f's
 // dereferences, of what the caller proves alive) does not hide the cast of
@@ -78,11 +79,11 @@
 // REDEFINE: %{inputs} = %t/decoy.json
 // RUN: %{link}
 // RUN: FileCheck %s --check-prefix=DECOY --input-file=%t/decoy.txt
-// DECOY:      bounds {{.*}}2.000  (2 unsafe)
+// DECOY:      bounds {{.*}}1.000  (1 unsafe)
 // DECOY:      cast {{.*}}1.000  (1 unsafe)
 // DECOY:      lifetime {{.*}}0.000  (0 unsafe)
 // DECOY:      by origin:
-// DECOY:        call {{.*}}3.000  (3 obligations)
+// DECOY:        call {{.*}}2.000  (2 obligations)
 
 // A decorator (D::f, which forwards to its own family) and a method that
 // only delegates (G::f, to a method it calls directly) cost what the

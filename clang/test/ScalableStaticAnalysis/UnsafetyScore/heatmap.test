@@ -18,9 +18,10 @@
 // RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/report.txt
 // TEXT: Unsafety score: 13.100 points
 
-// The call of twice in use (use.cpp:3) is charged two Lifetime obligations
-// (2 points each), at the call: each comes from the dereference in deref
-// (util.h:1), once per call of deref in twice. The obligations of the bodies
+// The two calls of twice in use (use.cpp:3) are charged a Lifetime obligation
+// each (2 points each), at the call: it comes from the dereference in deref
+// (util.h:1), which twice exports once for its parameter however many times it
+// calls deref. The obligations of the bodies
 // are where they are: the two expansions of LOAD on line 4 add up, and the
 // indirect call costs 0.100 points on line 5. Hits are points, rounded up.
 // Nothing of the excluded file is shown, nor what is not counted (the
@@ -107,7 +108,7 @@
 // RUN: FileCheck %s --check-prefix=OPEN-PAID --input-file=%t/open/paid.info
 // OPEN-PAID:      SF:WebCore/util.h
 // OPEN-PAID-NEXT: DA:1,3
-// OPEN-PAID-NEXT: DA:2,5
+// OPEN-PAID-NEXT: DA:2,3
 
 // The output is the same twice.
 // RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
@@ -142,7 +143,7 @@ inline int twice(int *p) { return deref(p) + deref(p); }
 //--- src/WebCore/use.cpp
 #include "util.h"
 int *unknown();
-int use() { return twice(unknown()); }
+void use() { twice(unknown()); twice(unknown()); }
 int mac() { return LOAD(unknown()) + LOAD(unknown()); }
 void call(void (*fp)(int *), int *q) { fp(q); }
 
