@@ -827,6 +827,46 @@ int unevaluated(int *p, NonPolymorphic *np) {
   EXPECT_THAT(obligationsOf("unevaluated"), ElementsAre("overflow@11:40"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, DeadCodeUnderConstantConditions) {
+  extract(R"cpp(
+void sink(void *);
+static const bool verbose = false;
+constexpr bool enabled = true;
+void dead(long n, int *p) {
+  if (verbose) sink((void *)n);
+  if (0) sink((void *)n); else sink((char *)n);
+  if (!enabled) sink((void *)n);
+  if (enabled) sink((short *)n); else sink((void *)n);
+  while (0) sink((void *)n);
+  for (; false;) sink((void *)n);
+  sink(verbose ? (void *)n : (long *)n);
+  if (verbose && *p) sink(p);
+  (void)(enabled || *p);
+}
+void live(long n, int *p, bool b) {
+  if (b) sink((void *)n);
+  while (b) sink((char *)n);
+  sink(b ? (void *)n : p);
+  (void)(b && *p);
+}
+)cpp");
+  // What a constant condition skips is dead: `if`, `?:`, `while`, `for`,
+  // and the right operand of `&&` and `||`.
+  auto Kept = [&](StringRef Name) {
+    std::vector<std::string> Kept;
+    for (std::string &O : obligationsOf(Name))
+      if (StringRef(O).starts_with("cast@") ||
+          StringRef(O).starts_with("null@"))
+        Kept.push_back(O);
+    return Kept;
+  };
+  EXPECT_THAT(Kept("dead"), UnorderedElementsAre("cast@7:37=opaque:0",
+                                                 "cast@9:21", "cast@12:30"));
+  EXPECT_THAT(Kept("live"),
+              UnorderedElementsAre("cast@17:15=opaque:0", "cast@18:18",
+                                   "cast@19:12", "null@20:15"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, MacroExpansionsCountSeparately) {
   extract(R"cpp(
 #define TWICE(x) (*x + *x)

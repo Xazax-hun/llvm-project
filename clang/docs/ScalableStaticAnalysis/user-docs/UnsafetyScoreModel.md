@@ -1309,6 +1309,16 @@ Notes:
 - **Escapes** are recognized syntactically. Escapes through unions, byte
   copies in loops, and storing `Derived *` into `vector<Base *>` through
   `emplace` may be missed.
+- **Dead code is not charged**: what a condition that folds to a constant
+  skips (`if (verbose)` with `static const bool verbose = false;`, `if (0)`,
+  the `else` of a constant true condition, `?:`, `while (0)` and
+  `for (; false;)` bodies, the right operand of `false && x`), as the
+  discarded branch of `if constexpr` and unevaluated operands (`sizeof`,
+  `decltype`) are not. Neither are its calls, so a helper only called from it
+  exports nothing. The condition is folded in each translation unit and
+  specialization as it is compiled there (a configuration macro, `sizeof(T)`
+  in a specialization), not in a template's pattern. Code that only a debug
+  configuration enables is therefore charged only in that configuration.
 - **Trusted without a check**: owner classes, annotations of code outside the
   link unit (`noescape` of undefined functions and of function and block
   pointer types), every `lifetimebound`,

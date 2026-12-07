@@ -328,7 +328,8 @@ constexpr unsigned NumObligationCategories =
 /// whether the borrow dangles or is invalidated (Obligation::Reported), which
 /// reports show apart. Of the Cast and Union obligations about `this`, only
 /// a downcast of `this` itself is exported; the others are charged once in
-/// the member function's body.
+/// the member function's body. Code under a condition that folds to a
+/// constant (`if (verbose)`, `while (0)`) is dead and not charged.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
