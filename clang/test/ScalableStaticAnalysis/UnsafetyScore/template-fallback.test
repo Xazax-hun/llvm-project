@@ -15,6 +15,17 @@
 // RUN:   --text -o %t/report.txt
 // RUN: FileCheck %s --input-file=%t/report.txt
 
+// Functions a macro defines share the spelling location of their definitions
+// but not its expansion: each keeps its own fallback.
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/m.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=m --ssaf-tu-summary-file=%t/m.json
+// RUN: clang-ssaf-linker %t/m.json -o %t/m-lu.json
+// RUN: clang-ssaf-analyzer %t/m-lu.json -o %t/m-wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/m-wpa.json --config %t/config.yaml \
+// RUN:   --text -o %t/m-report.txt
+// RUN: FileCheck %s --check-prefix=MACRO --input-file=%t/m-report.txt
+
 // read<int> and read<char> export the Lifetime obligation of `*p`,
 // read<long> also the Bounds obligation of `p + 1`: one fallback of read
 // charges one of each. The lambda's three specializations export the
@@ -43,6 +54,37 @@ template <typename T> long each(T *p) {
 long ei(int *p) { return each(p); }
 long el(long *p) { return each(p); }
 long ec(char *p) { return each(p); }
+
+// m1, m2 (DEF on two lines), f1, f2, f3 (FOR_EACH(DEF) on one line), and
+// the two overloads ov and the two read_ functions token pasting names (OV
+// on one line): nine fallbacks, one per function, each charging the Lifetime
+// obligation of `*p` (the Null one is charged in the body). The report lists
+// the overloads of ov under one name.
+// MACRO:      by origin:
+// MACRO:        body-fallback {{.*}}9.000  (9 obligations)
+// MACRO:      Top functions
+// MACRO-DAG:  ov [(unassigned)] {{.*}}4.000  (4 unsafe)
+// MACRO-DAG:  m1 [(unassigned)] {{.*}}2.000  (2 unsafe)
+// MACRO-DAG:  m2 [(unassigned)] {{.*}}2.000  (2 unsafe)
+// MACRO-DAG:  f1 [(unassigned)] {{.*}}2.000  (2 unsafe)
+// MACRO-DAG:  f2 [(unassigned)] {{.*}}2.000  (2 unsafe)
+// MACRO-DAG:  f3 [(unassigned)] {{.*}}2.000  (2 unsafe)
+// MACRO-DAG:  read_int [(unassigned)] {{.*}}2.000  (2 unsafe)
+// MACRO-DAG:  read_short [(unassigned)] {{.*}}2.000  (2 unsafe)
+
+//--- m.cpp
+#define DEF(n) long n(int *p) { return *p; }
+#define FOR_EACH(X) X(f1) X(f2) X(f3)
+#define OV(T) long ov(T *p) { return *p; } long read_##T(T *p) { return *p; }
+DEF(m1)
+DEF(m2)
+FOR_EACH(DEF)
+OV(int) OV(short)
+long (*a[])(int *) = {m1, m2, f1, f2, f3};
+long (*oi)(int *) = ov;
+long (*os)(short *) = ov;
+long (*ri)(int *) = read_int;
+long (*rs)(short *) = read_short;
 
 //--- config.yaml
 version: 1

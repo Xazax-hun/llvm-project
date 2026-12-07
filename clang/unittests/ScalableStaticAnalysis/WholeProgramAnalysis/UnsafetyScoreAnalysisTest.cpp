@@ -295,16 +295,33 @@ TEST_F(UnsafetyScoreAnalysisTest, BodyObligationsAreDeduplicated) {
 
 TEST_F(UnsafetyScoreAnalysisTest, ReportedUsesSayWhichReport) {
   // A use the lifetime safety analysis reports, in two instantiations, one
-  // of which sees it invalidated: the copies keep the larger.
+  // of which sees it dangling: as within a function, dangling wins.
   body("t<int>", Lifetime, 1).Reported = ReportedUse::Invalidated;
   body("t<long>", Lifetime, 1).Reported = ReportedUse::Dangling;
   body("t<int>", Lifetime, 2).Reported = ReportedUse::Dangling;
   body("t<int>", Lifetime, 3);
+  // The copy whose verdict is kept says which report it is: an unsafe
+  // dangling use and an invalidation by a `NODELETE` call, trusted...
+  body("t<int>", Lifetime, 4).Reported = ReportedUse::Dangling;
+  body("t<long>", Lifetime, 4, Mechanism::UncheckedAnnotation).Reported =
+      ReportedUse::Invalidated;
+  // ... an unsafe invalidated use and one credited where it dangles ...
+  body("t<int>", Lifetime, 5).Reported = ReportedUse::Invalidated;
+  body("t<long>", Lifetime, 5, Mechanism::UncheckedAnnotation).Reported =
+      ReportedUse::Dangling;
+  // ... and an unsafe use not reported.
+  body("t<int>", Lifetime, 6);
+  body("t<long>", Lifetime, 6, Mechanism::UncheckedAnnotation).Reported =
+      ReportedUse::Invalidated;
   EXPECT_EQ(charges(),
-            (Charges{"body:lifetime@1", "body:lifetime@2", "body:lifetime@3"}));
-  EXPECT_EQ(R.Charges[0].Reported, ReportedUse::Invalidated);
+            (Charges{"body:lifetime@1", "body:lifetime@2", "body:lifetime@3",
+                     "body:lifetime@4", "body:lifetime@5", "body:lifetime@6"}));
+  EXPECT_EQ(R.Charges[0].Reported, ReportedUse::Dangling);
   EXPECT_EQ(R.Charges[1].Reported, ReportedUse::Dangling);
   EXPECT_EQ(R.Charges[2].Reported, ReportedUse::None);
+  EXPECT_EQ(R.Charges[3].Reported, ReportedUse::Dangling);
+  EXPECT_EQ(R.Charges[4].Reported, ReportedUse::Invalidated);
+  EXPECT_EQ(R.Charges[5].Reported, ReportedUse::None);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, LocationsColumnsOrdinalsAndExpansions) {

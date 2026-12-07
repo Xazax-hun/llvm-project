@@ -282,9 +282,10 @@ struct UnsafetyScoreGraphResult final : AnalysisResult {
 
 void mergeBody(ChargedObligation &Into, const ChargedObligation &From) {
   Mechanism IntoBy = Into.By;
+  Into.Reported = mergeReported(Into.By, Into.Conditional, Into.Reported,
+                                From.By, From.Conditional, From.Reported);
   mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
   Into.Trusts = mergeTrusts(Into.By, IntoBy, Into.Trusts, From.By, From.Trusts);
-  Into.Reported = std::max(Into.Reported, From.Reported);
 }
 
 /// Sorts \p Charges by key and merges those with the same key with \p Merge.

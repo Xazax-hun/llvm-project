@@ -553,6 +553,17 @@ std::optional<EntityId> ssaf::mergeTrusts(Mechanism By, Mechanism IntoBy,
   return std::min(*Into, *From);
 }
 
+ReportedUse ssaf::mergeReported(
+    Mechanism IntoBy, const std::vector<ConditionalVerdict> &IntoConditional,
+    ReportedUse Into, Mechanism FromBy,
+    const std::vector<ConditionalVerdict> &FromConditional, ReportedUse From) {
+  unsigned IntoRank = getMergeRank(IntoBy, IntoConditional);
+  unsigned FromRank = getMergeRank(FromBy, FromConditional);
+  if (IntoRank != FromRank)
+    return IntoRank < FromRank ? Into : From;
+  return std::max(Into, From);
+}
+
 namespace {
 /// Rewrites the file indices of summaries into those of a merged file list,
 /// sorted by entity (the paths are in the summaries of the files).
@@ -628,9 +639,10 @@ void mergeObligation(Obligation &Into, const Obligation &From) {
   bool IntoExported = Into.By == Mechanism::Exported;
   bool FromExported = From.By == Mechanism::Exported;
   Mechanism IntoBy = Into.By;
+  Into.Reported = mergeReported(Into.By, Into.Conditional, Into.Reported,
+                                From.By, From.Conditional, From.Reported);
   mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
   Into.Trusts = mergeTrusts(Into.By, IntoBy, Into.Trusts, From.By, From.Trusts);
-  Into.Reported = std::max(Into.Reported, From.Reported);
   if (Into.By != Mechanism::Exported) {
     Into.Export = ExportKind::Argument;
     Into.Param = std::nullopt;

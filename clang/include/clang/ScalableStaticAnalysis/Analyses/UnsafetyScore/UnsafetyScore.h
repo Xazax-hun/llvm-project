@@ -321,16 +321,18 @@ struct ConditionalVerdict {
 
 /// For a Lifetime obligation of a use of a borrow the lifetime safety
 /// analysis reports (model: Invalidation), which report it is, for reports
-/// to show apart.
+/// to show apart. Ordered so that the larger wins where several borrows are
+/// reported used at one location, or copies are merged (mergeReported): a
+/// use is invalidated only if no borrow it uses dangles.
 enum class ReportedUse : uint8_t {
   /// Not a reported use.
   None,
-  /// A use once what it borrows is out of scope or returned, or a borrow
-  /// stored into a field or a global that outlives it.
-  Dangling,
   /// A use after a call that may reallocate or clear what it borrows, or
   /// after it is reset or destroyed.
   Invalidated,
+  /// A use once what it borrows is out of scope or returned, or a borrow
+  /// stored into a field or a global that outlives it.
+  Dangling,
 };
 
 llvm::StringRef toString(ReportedUse R);
@@ -379,7 +381,8 @@ struct Obligation {
   /// entity is credited, for reviewers to audit.
   std::optional<EntityId> Trusts = std::nullopt;
   /// For a Lifetime obligation of a use the lifetime safety analysis
-  /// reports, which report it is. Copies keep the larger (Invalidated).
+  /// reports, which report it is. Copies keep that of the copy whose verdict
+  /// is kept, at equal rank the larger (Dangling; mergeReported).
   ReportedUse Reported = ReportedUse::None;
 
   /// \returns the verdict when no conditional mechanism is in force.
@@ -1024,6 +1027,17 @@ std::optional<EntityId> mergeTrusts(Mechanism By, Mechanism IntoBy,
                                     std::optional<EntityId> Into,
                                     Mechanism FromBy,
                                     std::optional<EntityId> From);
+
+/// \returns which report the merge of two copies of an obligation is a use
+/// of (Obligation::Reported), given those of the copies before mergeVerdict,
+/// \p Into decided by \p IntoBy, \p IntoConditional and \p From by \p FromBy,
+/// \p FromConditional: that of the copy whose verdict the merge keeps (the
+/// worse, getMergeRank); at equal rank the larger, so a dangling use wins
+/// over an invalidated one as it does within a function.
+ReportedUse mergeReported(
+    Mechanism IntoBy, const std::vector<ConditionalVerdict> &IntoConditional,
+    ReportedUse Into, Mechanism FromBy,
+    const std::vector<ConditionalVerdict> &FromConditional, ReportedUse From);
 
 /// Merges \p From into \p Into, two summaries of one entity from different
 /// translation units: the union of their obligations and calls, keyed as

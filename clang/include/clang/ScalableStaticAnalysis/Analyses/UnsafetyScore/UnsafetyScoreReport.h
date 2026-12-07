@@ -98,7 +98,8 @@
 //     lists its category and matches
 //      - every owner of the charge (its code is in trusted functions; for a
 //        fallback, the functions defined where it is charged), or
-//      - for a call, its callee (the function the call names):
+//      - for a call, its callee (the function the call names), and for a
+//        fallback of a function without a definition, that function:
 //        all of it, what the callee forwards its parameters to included.
 //        Trusting a wrapper trusts what it passes on.
 //  5. An unsafe part costs the weight of its category per

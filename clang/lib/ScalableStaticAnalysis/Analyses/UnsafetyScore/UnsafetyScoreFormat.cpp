@@ -1492,13 +1492,19 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 //      {"origin": "call", "fi": 0, "l": 4, "c": 3, "n": 1,
 //       "f": <entity id>, "p": 0, "counts": 0, "lt": "lifetime-safety",
 //       "if": {...}, "es": "static-storage", "fw": 1, "owners": 1},
-//      {"origin": "body-fallback", "fi": 0, "l": 1, "c": 5,
-//       "f": <entity id>, "p": 0, "counts": 0, "owners": 3},
+//      {"origin": "body-fallback", "fi": 0, "l": 1, "c": 5, "p": 0,
+//       "counts": 0, "owners": 3},
+//      {"origin": "api-fallback", "fi": 0, "l": 0, "c": 0,
+//       "f": <entity id>, "p": 0, "counts": 0, "owners": 4},
 //      {"origin": "indirect-call", "fi": 0, "l": 6, "c": 3, "owners": 2}]}
 //
 // A charge is located as an obligation (its file always written), with its
 // expansion and ordinal when they are not 0, and "origin" omitted for
-// "body". A body charge has its category, and "by", "if", "trusts" and "rp" as
+// "body". A call has its callee as "f"; a fallback is located at the
+// definition of its functions and has no "f", but for a function without a
+// definition, located (line and column 0) in the first file its summary
+// refers to, which "f" names. A body charge has its category, and "by",
+// "if", "trusts" and "rp" as
 // an obligation (the class it trusts one of "entities" with
 // "owner_invariant", the declaration one with "trusted_at"). The other
 // charges but indirect calls have

@@ -1,6 +1,8 @@
 // -fwrapv defines signed overflow to wrap: a translation unit compiled with
 // it has no Overflow obligation, records that it defines signed overflow,
 // and the report notes how many translation units do. Nothing else changes.
+// -ftrapv wins over -fwrapv whatever their order (c.cpp traps), and the last
+// of -fwrapv and -fno-wrapv wins (d.cpp does not wrap): neither is recorded.
 
 // DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 \
 // DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
@@ -11,9 +13,16 @@
 // RUN:   --ssaf-tu-summary-file=%t/a.json
 // RUN: %{extract} %t/b.cpp --ssaf-compilation-unit-id=b \
 // RUN:   --ssaf-tu-summary-file=%t/b.json
+// RUN: %{extract} -ftrapv -fwrapv %t/c.cpp --ssaf-compilation-unit-id=c \
+// RUN:   --ssaf-tu-summary-file=%t/c.json
+// RUN: %{extract} -fwrapv -fno-wrapv %t/d.cpp --ssaf-compilation-unit-id=d \
+// RUN:   --ssaf-tu-summary-file=%t/d.json
 // RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.json
 // RUN: FileCheck %s --check-prefix=PLAIN --input-file=%t/b.json
-// RUN: clang-ssaf-linker %t/a.json %t/b.json -o %t/lu.json
+// RUN: FileCheck %s --check-prefix=PLAIN --input-file=%t/c.json
+// RUN: FileCheck %s --check-prefix=PLAIN --input-file=%t/d.json
+// RUN: clang-ssaf-linker %t/a.json %t/b.json %t/c.json %t/d.json \
+// RUN:   -o %t/lu.json
 // RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
 // RUN: FileCheck %s --check-prefix=WPA --input-file=%t/wpa.json
 // RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
@@ -27,10 +36,11 @@
 // PLAIN-NOT: "wrapv"
 // WPA: "wrapv_translation_units":1
 
-// CHECK:      translation units: 2
-// CHECK:      -fwrapv: signed overflow is defined in 1 of 2 translation units (wrapping arithmetic is not charged)
-// Only b.cpp's addition is an Overflow obligation.
-// CHECK:      overflow {{.*}}1.000  (1 unsafe)
+// CHECK:      translation units: 4
+// CHECK:      -fwrapv: signed overflow is defined in 1 of 4 translation units (wrapping arithmetic is not charged)
+// b.cpp's and d.cpp's additions are unsafe Overflow obligations, c.cpp's is
+// trapped; a.cpp's is none.
+// CHECK:      overflow {{.*}}2.000  (2 unsafe
 
 // JSON: "wrapv_translation_units": 1
 
@@ -39,6 +49,12 @@ int add_a(int x, int y) { return x + y; }
 
 //--- b.cpp
 int add_b(int x, int y) { return x + y; }
+
+//--- c.cpp
+int add_c(int x, int y) { return x + y; }
+
+//--- d.cpp
+int add_d(int x, int y) { return x + y; }
 
 //--- config.yaml
 version: 1
