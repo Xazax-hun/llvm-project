@@ -171,7 +171,25 @@ llvm::Error JSONEntitySummaryEncoding::patchAndMerge(
       makeEntitySummaryMerger(Name.str());
   if (!Merger)
     return llvm::Error::success();
-  return mergeValue(Name, *Merger, *FromData, IdTable);
+  if (!Merger->isIdempotent())
+    return mergeValue(Name, *Merger, *FromData, IdTable);
+
+  // Most duplicates are copies of the same summary, from a header many
+  // translation units include. Once this summary is merged, a copy of what
+  // it started from or of what it is now changes nothing. (Before the first
+  // merge it may: a merge also rewrites a summary into a normal form.)
+  std::string FromText;
+  llvm::raw_string_ostream(FromText) << *FromData;
+  if (Merged && (FromText == Text || FromText == Original))
+    return llvm::Error::success();
+  std::string Before = Text;
+  if (auto Err = mergeValue(Name, *Merger, *FromData, IdTable))
+    return Err;
+  // Until the text first changes, it is what the summary started from.
+  if (Original.empty() && Text != Before)
+    Original = std::move(Before);
+  Merged = true;
+  return llvm::Error::success();
 }
 
 } // namespace clang::ssaf

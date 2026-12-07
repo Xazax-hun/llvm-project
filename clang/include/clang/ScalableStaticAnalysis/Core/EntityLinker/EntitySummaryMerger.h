@@ -42,6 +42,11 @@ public:
   /// result must not depend on the order in which summaries are merged. The
   /// EntityLinker only merges encodings of the same serialization format.
   virtual void merge(EntitySummary &Into, const EntitySummary &From) const = 0;
+
+  /// Whether merging into a summary one it already includes, the summary it
+  /// started from or one merged into it, leaves it as it is. A linker may
+  /// then skip merging a duplicate whose encoding equals one of those.
+  virtual bool isIdempotent() const { return false; }
 };
 
 using EntitySummaryMergerRegistry = llvm::Registry<EntitySummaryMerger>;
