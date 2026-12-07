@@ -1,6 +1,9 @@
-// The copies of a function with internal linkage defined in a header, one
-// in each translation unit including it, are the same code: the fallback of
-// its address being taken is charged once, at its definition.
+// The copies of a function local to its translation unit defined in a
+// header, one in each translation unit including it, are the same code: a
+// function with internal linkage, or a lambda (which has no linkage) in an
+// inline function. The fallback of its address being taken (of the lambda
+// being stored rather than called at once) is charged once, at its
+// definition.
 
 // DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t \
 // DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
@@ -24,20 +27,31 @@
 // RUN: FileCheck %s --input-file=%t/one.txt
 // RUN: FileCheck %s --input-file=%t/two.txt
 
-// The dereference in `deref` is one Lifetime obligation of the fallback,
-// with one or two translation units.
-// CHECK:      body-fallback {{.*}}1.000  (1 obligations)
+// The dereference in `deref` is one Lifetime obligation of its fallback,
+// and that of the capture in the lambda one of the lambda's, with one or two
+// translation units (with the Null obligation of each dereference, charged
+// in the body).
+// CHECK:      body-fallback {{.*}}2.000  (2 obligations)
+// CHECK:      Top functions
+// CHECK-DAG:  deref ({{.*}}h.h) [(unassigned)] {{.*}}2.000  (2 unsafe)
+// CHECK-DAG:  each::(lambda)::operator() [(unassigned)] {{.*}}2.000  (2 unsafe)
 
 //--- h.h
 static int deref(int *p) { return *p; }
+inline int each(int *p) {
+  auto l = [p] { return *p; };
+  return l();
+}
 
 //--- a.cpp
 #include "h.h"
 int (*fa)(int *) = deref;
+int ua(int *p) { return each(p); }
 
 //--- b.cpp
 #include "h.h"
 int (*fb)(int *) = deref;
+int ub(int *p) { return each(p); }
 
 //--- config.yaml
 version: 1

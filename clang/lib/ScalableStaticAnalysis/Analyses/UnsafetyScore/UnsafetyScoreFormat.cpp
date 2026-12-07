@@ -1453,7 +1453,7 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 //       "f": <entity id>, "p": 0, "counts": 0, "lt": "lifetime-safety",
 //       "if": {...}, "es": "static-storage", "fw": 1, "owners": 1},
 //      {"origin": "body-fallback", "fi": 0, "l": 1, "c": 5,
-//       "f": <entity id>, "p": 0, "counts": 0},
+//       "f": <entity id>, "p": 0, "counts": 0, "owners": 3},
 //      {"origin": "indirect-call", "fi": 0, "l": 6, "c": 3, "owners": 2}]}
 //
 // A charge is located as an obligation (its file always written), with its
@@ -1466,8 +1466,9 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // digits above 2^53, which JSON numbers do not represent exactly everywhere. A
 // call has what its argument knows as an argument of a summary does (its escape
 // may also be "unchecked-annotation", for a callee that is not known, with the
-// declaration trusted as "trusts"). The charges in code have the index of the
-// set of their owners in "owners". "entities" names the entities with a summary
+// declaration trusted as "trusts"). The charges in code, and the fallbacks,
+// have the index of the set of their owners in "owners". "entities" names the
+// entities with a summary
 // that the charges refer to, sorted by id (file and "internal" omitted when
 // unknown and false; the file is that of the definition of a function or
 // class, none without one; no "name", which reports decode from the USR of
@@ -1756,7 +1757,7 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
   }
   case ChargeOrigin::BodyFallback:
   case ChargeOrigin::ApiFallback: {
-    Allowed.append({keys::Param, "counts"});
+    Allowed.append({keys::Param, "counts", "owners"});
     if (llvm::Error Err = readOptionalUnsigned(*Obj, keys::Param, C.Param))
       return std::move(Err);
     llvm::Expected<unsigned> Row = readUnsigned(*Obj, "counts");

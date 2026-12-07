@@ -150,7 +150,11 @@
 // parameter). The callee is not part of the key, so that a call in a header to
 // a function with internal linkage, seen in several translation units, is
 // charged once (the callee is then left out if the copies disagree, so the
-// result does not depend on the link order).
+// result does not depend on the link order). A function local to its
+// translation unit (with internal linkage or none: a lambda, a static inline
+// function) defined in a header is one entity per translation unit; the
+// fallbacks of its copies, charged the same at the same definition, name the
+// first copy by entity, so that they are one charge, owned by every copy.
 //
 // What a report needs to attribute charges to functions and to apply an
 // allowlist of trusted functions and classes:
@@ -280,12 +284,15 @@ struct ChargedObligation {
   /// of the contributors whose code has the obligation or the call: every
   /// copy of it, e.g. each instantiation of a template, or each copy of a
   /// function with internal linkage in a header. A report attributes the
-  /// charge to them (top functions, allowlists). The fallbacks have none:
-  /// their Callee is the function.
+  /// charge to them (top functions, allowlists). The fallbacks: the copies
+  /// of the function charged (one per translation unit for a function local
+  /// to it, e.g. a lambda in a header).
   std::optional<unsigned> Owners;
 
   /// What identifies a charge. A fallback is that of its function: the
   /// specializations of a template, say, share their definition's location.
+  /// The copies of a function local to its translation unit charged the same
+  /// share their callee, the first copy by entity.
   auto key() const {
     bool Fallback = Origin == ChargeOrigin::BodyFallback ||
                     Origin == ChargeOrigin::ApiFallback;

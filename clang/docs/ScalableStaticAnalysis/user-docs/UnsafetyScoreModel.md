@@ -980,10 +980,12 @@ the Lifetime obligation.
 A body obligation is keyed by (file, line, column, macro expansion chain,
 ordinal, category). If several translation units or instantiations have the
 same key, the obligation is counted once with its worst verdict. Calls and
-fallbacks are deduplicated in the same way; the copies of a function with
-internal linkage defined in a header (one per translation unit) are one
-function, whose fallback is charged once. Linking merges summaries, so the
-result does not depend on link order.
+fallbacks are deduplicated in the same way. A function local to its
+translation unit (with internal linkage, or no linkage, as a lambda) defined
+in a header is one entity per translation unit including it; the copies are
+one function, whose fallback is charged once (a fallback charged the same at
+the same definition is one charge, attributed to every copy). Linking merges
+summaries, so the result does not depend on link order.
 
 ## Invariances
 
@@ -1015,7 +1017,8 @@ notes after the table give the exceptions.
   use the same flags; otherwise the worst verdict wins, and the report warns
   about differing system roots.
 - **Translation units including a header.** Copies are deduplicated by key,
-  and inline and internal functions in headers are charged once. A
+  and inline and internal functions in headers, and the lambdas in them, are
+  charged once. A
   translation unit that checks a `noescape`
   annotation when the others do not makes it trusted (decrease, by design: the
   copies are the same code).

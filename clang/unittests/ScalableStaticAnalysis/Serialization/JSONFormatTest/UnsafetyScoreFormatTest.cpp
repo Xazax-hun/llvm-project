@@ -95,6 +95,7 @@ protected:
     ChargedObligation Fallback;
     Fallback.Origin = ChargeOrigin::ApiFallback;
     Fallback.At = {0, 1, 5, 0, 0};
+    Fallback.Owners = 0;
     ChargedObligation Indirect;
     Indirect.Origin = ChargeOrigin::IndirectCall;
     Indirect.At = {0, 9, 2, 0, 0};
