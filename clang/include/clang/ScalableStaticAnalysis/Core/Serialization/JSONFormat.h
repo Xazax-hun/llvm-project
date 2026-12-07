@@ -27,7 +27,6 @@ namespace clang::ssaf {
 
 class EntityIdTable;
 class EntitySummary;
-class JSONObjectArray;
 class SummaryName;
 
 class JSONFormat final : public SerializationFormat {
@@ -126,39 +125,62 @@ public:
       llvm::function_ref<llvm::Expected<std::unique_ptr<AnalysisResult>>(
           const Object &, EntityIdFromJSONFn)>;
 
-  using AnalysisResultRegistry =
-      SerializationFormat::AnalysisResultRegistryGenerator<
-          JSONFormat, AnalysisResultSerializerFn, AnalysisResultDeserializerFn>;
-
-  /// An optional codec of an analysis result that writes it as JSON text and
-  /// reads it back without holding it as one JSON value, which takes many
-  /// times the memory of its text. It is registered in
-  /// llvm::Registry<AnalysisResultStreamer> under the name of the analysis, in
-  /// addition to the codec in AnalysisResultRegistry, and JSONFormat prefers it
-  /// when it writes and reads a WPASuite file.
-  struct AnalysisResultStreamer {
-    virtual ~AnalysisResultStreamer() = default;
-    /// Writes \p R as exactly one JSON value: the one the serializer of the
-    /// analysis returns.
-    virtual void write(const AnalysisResult &R, OStream &J,
-                       EntityIdToJSONFn ToJSON) const = 0;
-    /// Reads a result from \p Text, a JSON object the serializer writes.
-    virtual llvm::Expected<std::unique_ptr<AnalysisResult>>
-    read(llvm::StringRef Text, EntityIdFromJSONFn FromJSON) const = 0;
+  /// Optional hooks of the codec of an analysis result, for results too large
+  /// to hold as one JSON value, which takes many times the memory of its
+  /// text. They are given to AnalysisResultRegistry::Add after the serializer
+  /// and the deserializer, which are used where a hook is missing.
+  struct AnalysisResultStreamHooks {
+    /// Writes the result as exactly the JSON value the serializer returns,
+    /// for instance one element at a time.
+    void (*Write)(const AnalysisResult &, OStream &,
+                  EntityIdToJSONFn) = nullptr;
+    /// Reads a result from a file. The members of the result named in
+    /// \c RawKeys are kept as text in the RawMembers (see LazyArray::get);
+    /// the others are parsed into the Object.
+    llvm::Expected<std::unique_ptr<AnalysisResult>> (*Read)(
+        const Object &, const RawMembers &, EntityIdFromJSONFn) = nullptr;
+    llvm::ArrayRef<llvm::StringRef> RawKeys;
   };
 
-  /// Splits \p Text, a JSON object, into its members. The members named in
-  /// \p RawKeys are kept as text in \p Raw; the others are parsed into
-  /// \p Small.
-  static llvm::Error splitObject(llvm::StringRef Text,
-                                 llvm::ArrayRef<llvm::StringRef> RawKeys,
-                                 Object &Small, RawMembers &Raw);
+  using AnalysisResultRegistry =
+      SerializationFormat::AnalysisResultRegistryGenerator<
+          JSONFormat, AnalysisResultSerializerFn, AnalysisResultDeserializerFn,
+          AnalysisResultStreamHooks>;
 
-  /// Calls \p F with each element of \p Text, a JSON array, parsed one at a
-  /// time.
-  static llvm::Error
-  forEachArrayElement(llvm::StringRef Text,
-                      llvm::function_ref<llvm::Error(const Value &)> F);
+  /// A JSON array: either parsed, or the text of a member kept as text
+  /// (see RawMembers), whose elements are parsed one at a time.
+  class LazyArray {
+  public:
+    explicit LazyArray(const Array &Parsed) : Parsed(&Parsed) {}
+
+    /// The array at \p Key of an object split into the parsed members
+    /// \p Small and the members kept as text \p Raw, or std::nullopt if it
+    /// is missing or not an array.
+    static std::optional<LazyArray>
+    get(const Object &Small, const RawMembers &Raw, llvm::StringRef Key);
+
+    /// Calls \p F with each element in order.
+    llvm::Error forEach(
+        llvm::function_ref<llvm::Error(size_t Index, const Value &Element)> F)
+        const;
+
+    /// Calls \p F with each element in order, each an object, which \p Desc
+    /// names in errors. The members named in \p RawKeys of an element read
+    /// from text are kept as text.
+    llvm::Error forEachObject(
+        llvm::StringRef Desc, llvm::ArrayRef<llvm::StringRef> RawKeys,
+        llvm::function_ref<llvm::Error(size_t Index, const Object &Element,
+                                       const RawMembers &Raw)>
+            F) const;
+
+  private:
+    LazyArray(llvm::StringRef Text, const char *Base)
+        : Text(Text), Base(Base) {}
+
+    const Array *Parsed = nullptr;
+    llvm::StringRef Text;
+    const char *Base = nullptr;
+  };
 
 private:
   static std::map<SummaryName, FormatInfo> initFormatInfos();
@@ -169,8 +191,10 @@ private:
 
   /// Parses a TUSummary from an already-validated root JSON object. The
   /// caller is responsible for verifying the self-describing type field
-  /// and for wrapping any returned error with file-path context.
-  llvm::Expected<TUSummary> readTUSummaryFromObject(const Object &Root);
+  /// and for wrapping any returned error with file-path context. Its members
+  /// kept as text (see \c readJSONObject) are in \p Raw.
+  llvm::Expected<TUSummary> readTUSummaryFromObject(const Object &Root,
+                                                    const RawMembers &Raw);
 
   /// Parses an LUSummary from an already-validated root JSON object. See
   /// \c readTUSummaryFromObject for caller responsibilities. Its members
@@ -259,14 +283,14 @@ private:
   llvm::Expected<std::pair<EntityName, EntityId>>
   tuEntityIdTableEntryFromJSON(const Object &EntityIdTableEntryObject) const;
   llvm::Expected<EntityIdTable>
-  tuEntityIdTableFromJSON(const JSONObjectArray &EntityIdTableArray) const;
+  tuEntityIdTableFromJSON(const LazyArray &EntityIdTableArray) const;
   Object tuEntityIdTableEntryToJSON(const EntityName &EN, EntityId EI) const;
   void tuEntityIdTableToJSON(OStream &J, const EntityIdTable &IdTable) const;
 
   llvm::Expected<std::pair<EntityName, EntityId>>
   luEntityIdTableEntryFromJSON(const Object &EntityIdTableEntryObject) const;
   llvm::Expected<EntityIdTable>
-  luEntityIdTableFromJSON(const JSONObjectArray &EntityIdTableArray) const;
+  luEntityIdTableFromJSON(const LazyArray &EntityIdTableArray) const;
   Object luEntityIdTableEntryToJSON(const EntityName &EN, EntityId EI) const;
   void luEntityIdTableToJSON(OStream &J, const EntityIdTable &IdTable) const;
 
@@ -275,7 +299,7 @@ private:
   Object linkageTableEntryToJSON(EntityId EI, const EntityLinkage &EL) const;
 
   llvm::Expected<std::map<EntityId, EntityLinkage>>
-  linkageTableFromJSON(const JSONObjectArray &LinkageTableArray,
+  linkageTableFromJSON(const LazyArray &LinkageTableArray,
                        std::set<EntityId> ExpectedIds) const;
   void linkageTableToJSON(
       OStream &J, const std::map<EntityId, EntityLinkage> &LinkageTable) const;
@@ -296,8 +320,7 @@ private:
                            const std::unique_ptr<EntitySummary> &EntitySummary,
                            const SummaryName &SN) const;
   llvm::Expected<std::map<EntityId, std::unique_ptr<EntitySummary>>>
-  entityDataMapFromJSON(const SummaryName &SN,
-                        const JSONObjectArray &EntityDataArray,
+  entityDataMapFromJSON(const SummaryName &SN, const LazyArray &EntityDataArray,
                         EntityIdTable &IdTable) const;
   llvm::Error
   entityDataMapToJSON(OStream &J, const SummaryName &SN,
@@ -315,7 +338,7 @@ private:
 
   llvm::Expected<
       std::map<SummaryName, std::map<EntityId, std::unique_ptr<EntitySummary>>>>
-  summaryDataMapFromJSON(const JSONObjectArray &SummaryDataArray,
+  summaryDataMapFromJSON(const LazyArray &SummaryDataArray,
                          EntityIdTable &IdTable) const;
   llvm::Error summaryDataMapToJSON(
       OStream &J,
@@ -363,7 +386,7 @@ private:
                                EntityIdToJSONFn ToJSON) const;
 
   llvm::Expected<std::map<AnalysisName, std::unique_ptr<AnalysisResult>>>
-  analysisResultMapFromJSON(const JSONObjectArray &ResultsArray) const;
+  analysisResultMapFromJSON(const LazyArray &ResultsArray) const;
   /// Writes \p Data with \p ToJSON writing each entity id.
   llvm::Error analysisResultMapToJSON(
       OStream &J,
@@ -378,8 +401,5 @@ LLVM_DECLARE_REGISTRY_EX(CLANG_ABI_EXPORT,
 LLVM_DECLARE_REGISTRY_EX(
     CLANG_ABI_EXPORT,
     llvm::Registry<clang::ssaf::JSONFormat::AnalysisResultRegistry::Codec>)
-LLVM_DECLARE_REGISTRY_EX(
-    CLANG_ABI_EXPORT,
-    llvm::Registry<clang::ssaf::JSONFormat::AnalysisResultStreamer>)
 
 #endif // LLVM_CLANG_SCALABLESTATICANALYSIS_CORE_SERIALIZATION_JSONFORMAT_H

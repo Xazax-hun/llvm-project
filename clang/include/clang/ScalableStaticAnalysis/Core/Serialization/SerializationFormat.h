@@ -166,6 +166,10 @@ protected:
   ///       Reg(serializeFn, deserializeFn);
   /// \endcode
   ///
+  /// A format may let a codec have more hooks, of a type \c StreamHooks it
+  /// defines and interprets (default-constructed when not given), for
+  /// instance to write and read a result a piece at a time.
+  ///
   /// The serializer receives a \c const reference to \c MyAnalysisResult
   /// directly and the \c Add wrapper handles the downcast from \c
   /// AnalysisResult internally via virtual dispatch.
@@ -174,14 +178,15 @@ protected:
   ///   instantiations. \c llvm::Registry is keyed on the \c Entry type,
   ///   so two formats sharing the same serializer/deserializer signatures
   ///   would collide on the same registry without this parameter.
-  template <class FormatT, class SerializerFn, class DeserializerFn>
+  template <class FormatT, class SerializerFn, class DeserializerFn,
+            class StreamHooks = std::monostate>
   class AnalysisResultRegistryGenerator;
 
   template <class FormatT, class SerRet, class... SerArgs, class DesRet,
-            class... DesArgs>
+            class... DesArgs, class StreamHooks>
   class AnalysisResultRegistryGenerator<
       FormatT, llvm::function_ref<SerRet(const AnalysisResult &, SerArgs...)>,
-      llvm::function_ref<DesRet(DesArgs...)>> {
+      llvm::function_ref<DesRet(DesArgs...)>, StreamHooks> {
 
     using DeserializerFn = DesRet (*)(DesArgs...);
 
@@ -199,6 +204,7 @@ protected:
       virtual ~Codec() = default;
       virtual SerRet serialize(const AnalysisResult &, SerArgs...) const = 0;
       virtual DesRet deserialize(DesArgs...) const = 0;
+      virtual const StreamHooks &hooks() const = 0;
     };
 
     template <class AnalysisResultT> struct Add {
@@ -206,10 +212,13 @@ protected:
 
       static inline TypedSerializerFn SavedSerialize;
       static inline DeserializerFn SavedDeserialize;
+      static inline StreamHooks SavedHooks;
 
-      /// Takes the plugin's typed serializer and the deserializer, and
-      /// inserts them into \c llvm::Registry<Codec>.
-      Add(TypedSerializerFn TypedSerialize, DeserializerFn Deserialize) {
+      /// Takes the plugin's typed serializer, the deserializer and the
+      /// format's optional hooks, and inserts them into
+      /// \c llvm::Registry<Codec>.
+      Add(TypedSerializerFn TypedSerialize, DeserializerFn Deserialize,
+          StreamHooks Hooks = StreamHooks()) {
         /// Per-\c AnalysisResultT guard: each template instantiation gets
         /// its own \c static \c bool, so double-registration of the same
         /// analysis is caught even across translation units.
@@ -234,6 +243,7 @@ protected:
         /// \c inline members).
         SavedSerialize = TypedSerialize;
         SavedDeserialize = Deserialize;
+        SavedHooks = Hooks;
 
         /// Concrete subclass of \c Codec for \c AnalysisResultT.
         /// The \c serialize() override performs the downcast from
@@ -241,8 +251,11 @@ protected:
         struct ConcreteCodec final : Codec {
           TypedSerializerFn SerFn;
           DeserializerFn DesFn;
+          StreamHooks Hooks;
 
-          ConcreteCodec() : SerFn(SavedSerialize), DesFn(SavedDeserialize) {}
+          ConcreteCodec()
+              : SerFn(SavedSerialize), DesFn(SavedDeserialize),
+                Hooks(SavedHooks) {}
 
           SerRet serialize(const AnalysisResult &Base,
                            SerArgs... args) const override {
@@ -252,6 +265,8 @@ protected:
           DesRet deserialize(DesArgs... args) const override {
             return DesFn(args...);
           }
+
+          const StreamHooks &hooks() const override { return Hooks; }
         };
 
         /// \c llvm::Registry stores the name as a \c StringRef, so the

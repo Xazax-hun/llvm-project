@@ -12,17 +12,6 @@
 
 namespace clang::ssaf {
 
-/// The streaming codec registered for the analysis \p Name, if any.
-static std::unique_ptr<JSONFormat::AnalysisResultStreamer>
-findStreamer(const AnalysisName &Name) {
-  for (const auto &E :
-       llvm::Registry<JSONFormat::AnalysisResultStreamer>::entries()) {
-    if (E.getName() == Name.str())
-      return E.instantiate();
-  }
-  return nullptr;
-}
-
 //----------------------------------------------------------------------------
 // AnalysisResultMapEntry
 //----------------------------------------------------------------------------
@@ -52,22 +41,29 @@ JSONFormat::analysisResultMapEntryFromJSON(const Object &Entry,
         .build();
   };
 
-  // A result kept as text is read by its streaming codec, or parsed whole for
-  // the codec of the analysis.
+  // A result kept as text is read by the read hook of its codec, or parsed
+  // whole for the deserializer.
   std::optional<Value> Parsed;
   const Object *ResultObj = Entry.getObject("result");
   auto RawIt = Raw.Members.find("result");
   if (RawIt != Raw.Members.end()) {
-    if (!RawIt->second.starts_with("{"))
+    llvm::StringRef Text = RawIt->second;
+    if (!Text.starts_with("{"))
       return NotObject();
-    if (auto Streamer = findStreamer(Name)) {
+    const AnalysisResultStreamHooks &Hooks = (*ExpectedCodec)->hooks();
+    if (Hooks.Read) {
+      Object Small;
+      RawMembers ResultRaw;
+      if (auto Err =
+              scanJSONObject(Text, Hooks.RawKeys, Small, ResultRaw, Raw.Base))
+        return std::move(Err);
       auto ExpectedResult =
-          Streamer->read(RawIt->second, &entityIdFromJSONObject);
+          Hooks.Read(Small, ResultRaw, &entityIdFromJSONObject);
       if (!ExpectedResult)
         return ExpectedResult.takeError();
       return std::make_pair(std::move(Name), std::move(*ExpectedResult));
     }
-    auto ExpectedValue = llvm::json::parse(RawIt->second);
+    auto ExpectedValue = parseJSONSlice(Text, Raw.Base);
     if (!ExpectedValue)
       return ExpectedValue.takeError();
     Parsed = std::move(*ExpectedValue);
@@ -104,11 +100,10 @@ llvm::Expected<Object> JSONFormat::analysisResultMapEntryToJSON(
 //----------------------------------------------------------------------------
 
 llvm::Expected<std::map<AnalysisName, std::unique_ptr<AnalysisResult>>>
-JSONFormat::analysisResultMapFromJSON(
-    const JSONObjectArray &ResultsArray) const {
+JSONFormat::analysisResultMapFromJSON(const LazyArray &ResultsArray) const {
   std::map<AnalysisName, std::unique_ptr<AnalysisResult>> Results;
 
-  auto Err = ResultsArray.forEach(
+  auto Err = ResultsArray.forEachObject(
       "WPA result entry", {"result"},
       [&](size_t I, const Object &Entry, const RawMembers &Raw) -> llvm::Error {
         auto ExpectedPair = analysisResultMapEntryFromJSON(Entry, Raw);
@@ -139,12 +134,19 @@ llvm::Error JSONFormat::analysisResultMapToJSON(
     const std::map<AnalysisName, std::unique_ptr<AnalysisResult>> &Data,
     EntityIdToJSONFn ToJSON) const {
   J.arrayBegin();
-  for (const auto &[Name, Result] : Data) {
-    if (auto Streamer = findStreamer(Name)) {
+  for (const auto &Entry : Data) {
+    const AnalysisName &Name = Entry.first;
+    const std::unique_ptr<AnalysisResult> &Result = Entry.second;
+    auto ExpectedCodec = AnalysisResultRegistry::instantiate(Name);
+    if (!ExpectedCodec) {
+      J.arrayEnd();
+      return ExpectedCodec.takeError();
+    }
+    if (auto *Write = (*ExpectedCodec)->hooks().Write) {
       J.object([&] {
         J.attribute("analysis_name", analysisNameToJSON(Name));
         J.attributeBegin("result");
-        Streamer->write(*Result, J, ToJSON);
+        Write(*Result, J, ToJSON);
         J.attributeEnd();
       });
       continue;
@@ -198,8 +200,8 @@ JSONFormat::readWPASuiteFromObject(const Object &RootObject,
   WPASuite Suite = makeWPASuite();
 
   {
-    std::optional<JSONObjectArray> IdTableArray =
-        getObjectArray(RootObject, Raw, "id_table");
+    std::optional<LazyArray> IdTableArray =
+        LazyArray::get(RootObject, Raw, "id_table");
     if (!IdTableArray) {
       return ErrorBuilder::create(std::errc::invalid_argument,
                                   ErrorMessages::FailedToReadObjectAtField,
@@ -218,8 +220,8 @@ JSONFormat::readWPASuiteFromObject(const Object &RootObject,
   }
 
   {
-    std::optional<JSONObjectArray> ResultsArray =
-        getObjectArray(RootObject, Raw, "results");
+    std::optional<LazyArray> ResultsArray =
+        LazyArray::get(RootObject, Raw, "results");
     if (!ResultsArray) {
       return ErrorBuilder::create(std::errc::invalid_argument,
                                   ErrorMessages::FailedToReadObjectAtField,
@@ -244,7 +246,7 @@ llvm::Error JSONFormat::writeWPASuite(const WPASuite &Suite,
                                       llvm::StringRef Path) {
   // Only the entities the results refer to are written: the id table of the
   // whole link unit would be most of the file. They are found by writing the
-  // results to nowhere first.
+  // results to nowhere first, which serializes the results twice.
   std::set<EntityId> Referenced;
   {
     llvm::raw_null_ostream Nowhere;

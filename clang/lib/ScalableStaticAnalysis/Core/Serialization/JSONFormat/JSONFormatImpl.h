@@ -215,44 +215,11 @@ readJSONObject(llvm::StringRef Path, llvm::StringRef Desc,
                llvm::ArrayRef<llvm::StringRef> RawKeys, Object &Root,
                RawMembers &Raw);
 
-/// A JSON array of objects: either parsed, or JSON text whose elements are
-/// parsed one at a time.
-class JSONObjectArray {
-public:
-  explicit JSONObjectArray(const Array &Parsed) : Parsed(&Parsed) {}
+using LazyArray = JSONFormat::LazyArray;
 
-  /// \p Text must be a JSON array, in the document that begins at \p Base;
-  /// its elements are checked as they are read.
-  static JSONObjectArray fromText(llvm::StringRef Text, const char *Base) {
-    assert(Text.starts_with("[") && "not a JSON array");
-    JSONObjectArray A;
-    A.Text = Text;
-    A.Base = Base;
-    return A;
-  }
-
-  using Callback = llvm::function_ref<llvm::Error(
-      size_t Index, const Object &Element, const RawMembers &Raw)>;
-
-  /// Calls \p F with each element in order. The members named in \p RawKeys
-  /// of an element read from text are kept as text (see \c scanJSONObject).
-  /// \p Desc names an element in errors.
-  llvm::Error forEach(llvm::StringRef Desc,
-                      llvm::ArrayRef<llvm::StringRef> RawKeys,
-                      Callback F) const;
-
-private:
-  JSONObjectArray() = default;
-
-  const Array *Parsed = nullptr;
-  llvm::StringRef Text;
-  const char *Base = nullptr;
-};
-
-/// The array member \p Key of an object split by \c scanJSONObject, or
-/// std::nullopt if it is missing or not an array.
-std::optional<JSONObjectArray>
-getObjectArray(const Object &Small, const RawMembers &Raw, llvm::StringRef Key);
+/// Parses \p Text, part of the document that begins at \p Base. A parse
+/// error counts its offsets from \p Text; it is told where \p Text begins.
+llvm::Expected<Value> parseJSONSlice(llvm::StringRef Text, const char *Base);
 
 /// Creates \p Path and writes to it the JSON value that \p Emit streams,
 /// followed by a newline. The output is indented by two spaces per level if

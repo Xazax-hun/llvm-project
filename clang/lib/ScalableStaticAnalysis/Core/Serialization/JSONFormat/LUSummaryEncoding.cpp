@@ -99,8 +99,7 @@ JSONFormat::readLUSummaryEncodingFromObject(const Object &RootObject) {
           .build();
     }
 
-    auto ExpectedIdTable =
-        luEntityIdTableFromJSON(JSONObjectArray(*IdTableArray));
+    auto ExpectedIdTable = luEntityIdTableFromJSON(LazyArray(*IdTableArray));
     if (!ExpectedIdTable) {
       return ErrorBuilder::wrap(ExpectedIdTable.takeError())
           .context(ErrorMessages::ReadingFromField, "IdTable", "id_table")
@@ -127,7 +126,7 @@ JSONFormat::readLUSummaryEncodingFromObject(const Object &RootObject) {
     // Move ExpectedIds in since linkageTableFromJSON consumes it to verify
     // that the linkage table contains exactly the ids present in the IdTable.
     auto ExpectedLinkageTable = linkageTableFromJSON(
-        JSONObjectArray(*LinkageTableArray), std::move(ExpectedIds));
+        LazyArray(*LinkageTableArray), std::move(ExpectedIds));
     if (!ExpectedLinkageTable) {
       return ErrorBuilder::wrap(ExpectedLinkageTable.takeError())
           .context(ErrorMessages::ReadingFromField, "LinkageTable",
