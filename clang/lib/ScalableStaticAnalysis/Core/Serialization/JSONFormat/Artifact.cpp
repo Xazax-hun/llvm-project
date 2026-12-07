@@ -53,7 +53,7 @@ llvm::Expected<Artifact> JSONFormat::readArtifact(llvm::StringRef Path) {
   }
 
   if (*ExpectedType == JSONTypeValueLUSummary) {
-    auto ExpectedLU = readLUSummaryFromObject(*RootObjectPtr);
+    auto ExpectedLU = readLUSummaryFromObject(*RootObjectPtr, RawMembers());
     if (!ExpectedLU) {
       return ErrorBuilder::wrap(ExpectedLU.takeError())
           .context(ErrorMessages::ReadingFromFile, "Artifact", Path)
