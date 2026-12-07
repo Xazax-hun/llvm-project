@@ -323,7 +323,9 @@ constexpr unsigned NumObligationCategories =
 /// at their definition, the per-slot maximum of theirs, owned by all of
 /// them, rather than one per translation unit and specialization. Each
 /// translation unit records whether it defines signed overflow (-fwrapv);
-/// reports note how many do.
+/// reports note how many do. The Lifetime obligations of reported uses say
+/// whether the borrow dangles or is invalidated (Obligation::Reported), which
+/// reports show apart.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
@@ -480,6 +482,10 @@ struct ScoreSection {
   /// Category -> outcome ("unsafe", "discharged:<mechanism>",
   /// "trapped:<mechanism>", "allowlisted", "not-counted").
   std::map<std::string, std::map<std::string, ScoreCell>> Matrix;
+  /// Outcome -> kind of report ("dangling", "invalidated") -> how many of
+  /// the Lifetime obligations of that outcome are uses of borrows the
+  /// lifetime safety analysis reports (ChargePart::Reported), shown apart.
+  std::map<std::string, std::map<std::string, uint64_t>> ReportedUses;
   /// Conditional family -> what would no longer cost if it were in force
   /// where it is not.
   std::map<std::string, ScoreTally> Counterfactuals;

@@ -190,6 +190,11 @@
 // RUN:   | FileCheck %s --check-prefix=CHECK-BAD-CATEGORY
 // CHECK-BAD-CATEGORY: saw "nope" but expected an obligation category
 
+// Only a Lifetime obligation may be a reported use.
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-reported-not-lifetime.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-REPORTED
+// CHECK-REPORTED: saw "dangling" but expected 'dangling' or 'invalidated' at key 'rp' of a lifetime obligation
+
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-negative-line.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-NEGATIVE-LINE
 // CHECK-NEGATIVE-LINE: saw -3 but expected an unsigned integer at key 'l'

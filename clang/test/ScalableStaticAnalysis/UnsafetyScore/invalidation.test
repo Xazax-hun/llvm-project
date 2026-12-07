@@ -39,13 +39,16 @@
 // NODELETE). `fine` dereferences a local (lifetime-safety). `local`
 // dereferences what its Borrow borrows (`v->`, twice, and `*`), and passes it
 // to `read`, whose dereference it exports. (`read`'s export is also charged
-// to its callers outside the link unit, not counted.)
+// to its callers outside the link unit, not counted.) The reported uses are
+// shown apart.
 // ON:      lifetime                                        3.000  (3 unsafe)
 // ON-NEXT:   discharged:lifetime-safety{{ +}}1  credit 1.000
 // ON-NEXT:   discharged:unchecked-annotation{{ +}}1  credit 1.000
+// ON-NEXT:     of which reported invalidated 1
 // ON-NEXT:   not-counted{{ +}}1  credit 1.000
 // ON-NEXT:   trapped:webkit-borrow{{ +}}4  credit 4.000
 // ON-NEXT:   unsafe{{ +}}3
+// ON-NEXT:     of which reported invalidated 1
 // ON:      Trusted annotations
 // ON-NEXT:   nodelete Buf::~Buf at {{.*}}mocks.h:10:42: unchecked (no checker runs), 1.000 points (1 obligation)
 
@@ -55,13 +58,24 @@
 // JSON-NEXT: "file": "{{.*}}mocks.h",
 // JSON-NEXT: "kind": "nodelete",
 
+// JSON:      "discharged:unchecked-annotation": {
+// JSON-NEXT:   "credit": "1000",
+// JSON-NEXT:   "obligations": "1",
+// JSON-NEXT:   "penalty": "0",
+// JSON-NEXT:   "reported": {
+// JSON-NEXT:     "invalidated": "1"
+// JSON-NEXT:   }
+// JSON-NEXT: },
+
 // Without the warnings, the same is charged, trusted and trapped; only
 // `fine` is not credited.
 // OFF:      lifetime                                        4.000  (4 unsafe)
 // OFF-NEXT:   discharged:unchecked-annotation{{ +}}1  credit 1.000
+// OFF-NEXT:     of which reported invalidated 1
 // OFF-NEXT:   not-counted{{ +}}1  credit 1.000
 // OFF-NEXT:   trapped:webkit-borrow{{ +}}4  credit 4.000
 // OFF-NEXT:   unsafe{{ +}}4
+// OFF-NEXT:     of which reported invalidated 1
 // OFF:      Trusted annotations
 // OFF-NEXT:   nodelete Buf::~Buf at {{.*}}mocks.h:10:42: unchecked (no checker runs), 1.000 points (1 obligation)
 

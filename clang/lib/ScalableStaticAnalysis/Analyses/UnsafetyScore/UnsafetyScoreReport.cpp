@@ -72,6 +72,9 @@ void ScoreSection::add(const ScoreSection &O) {
   for (const auto &[Category, Row] : O.Matrix)
     for (const auto &[Outcome, Cell] : Row)
       Matrix[Category][Outcome].add(Cell);
+  for (const auto &[Outcome, Kinds] : O.ReportedUses)
+    for (const auto &[Kind, N] : Kinds)
+      addTo(ReportedUses[Outcome][Kind], N);
   for (const auto &[K, T] : O.Counterfactuals)
     Counterfactuals[K].add(T);
   for (const auto &[K, T] : O.Origins)
@@ -556,13 +559,19 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
     };
     addTo(S.Obligations, P.Count);
     auto &Row = S.Matrix[toString(P.Category).str()];
+    // The uses the lifetime safety analysis reports, shown apart.
+    auto Add = [&](const std::string &Outcome, const ScoreCell &Cell) {
+      Row[Outcome].add(Cell);
+      if (P.Reported != ReportedUse::None)
+        addTo(S.ReportedUses[Outcome][toString(P.Reported).str()], P.Count);
+    };
     if (NotCounted) {
       Row["not-counted"].add({P.Count, 0, WeightOf(P.Count)});
       return;
     }
     auto [V, M] = verdict(P.By, P.Conditional, InForce);
     if (V != Verdict::Unsafe) {
-      Row[(toString(V) + ":" + toString(M)).str()].add(
+      Add((toString(V) + ":" + toString(M)).str(),
           {P.Count, 0, WeightOf(P.Count)});
       if (M == Mechanism::OwnerInvariant && Ch.Trusts && !F.Excluded)
         creditOwner(*Ch.Trusts, P.Count, WeightOf(P.Count));
@@ -589,14 +598,14 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
           break;
         }
     if (Entry) {
-      Row["allowlisted"].add({P.Count, 0, WeightOf(P.Count)});
+      Add("allowlisted", {P.Count, 0, WeightOf(P.Count)});
       credit(*Entry, F, P.Count, WeightOf(P.Count));
       return;
     }
     uint64_t N = P.Count;
     uint64_t W = WeightOf(N);
     addTo(S.Unsafe, N);
-    Row["unsafe"].add({N, W, 0});
+    Add("unsafe", {N, W, 0});
     // What each conditional family not in force here would discharge.
     for (Mechanism Cond : ConditionalMechanisms) {
       if (InForce(Cond))
@@ -847,9 +856,18 @@ static Object sectionToJSON(const ScoreSection &S) {
     Object Cells;
     for (const auto &[Outcome, Cell] : Row) {
       addTo(All, Cell.Obligations);
-      Cells[Outcome] = Object{{"obligations", amount(Cell.Obligations)},
-                              {"penalty", amount(Cell.Penalty)},
-                              {"credit", amount(Cell.Credit)}};
+      Object CellObj{{"obligations", amount(Cell.Obligations)},
+                     {"penalty", amount(Cell.Penalty)},
+                     {"credit", amount(Cell.Credit)}};
+      if (Category == toString(ObligationCategory::Lifetime))
+        if (auto It = S.ReportedUses.find(Outcome);
+            It != S.ReportedUses.end()) {
+          Object Reported;
+          for (const auto &[Kind, N] : It->second)
+            Reported[Kind] = amount(N);
+          CellObj["reported"] = std::move(Reported);
+        }
+      Cells[Outcome] = std::move(CellObj);
     }
     Matrix[Category] = std::move(Cells);
     const ScoreTally &Cost = Costs[Category];
@@ -1245,6 +1263,15 @@ void printSection(llvm::raw_ostream &OS, const ScoreSection &S,
            << llvm::right_justify(std::to_string(Cell.Obligations), 10);
         if (Cell.Credit)
           OS << "  credit " << Points{Cell.Credit};
+        OS << "\n";
+        auto It = S.ReportedUses.find(Outcome);
+        if (Category != toString(ObligationCategory::Lifetime) ||
+            It == S.ReportedUses.end())
+          continue;
+        OS << Deepest << "  of which ";
+        llvm::ListSeparator LS;
+        for (const auto &[Kind, N] : It->second)
+          OS << LS << "reported " << Kind << " " << N;
         OS << "\n";
       }
     }

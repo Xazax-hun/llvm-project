@@ -357,7 +357,13 @@ one per use, and one per use however many borrows of it are reported
 (`p = c ? &x : &y;` used out of scope costs one). What it only suspects is
 not charged (nor credited): a borrow of something moved from (its warnings
 say it "could be a false positive"), and a local of `main` stored into a
-global (which dangles only after `main` returns).
+global (which dangles only after `main` returns). Each such obligation
+records whether it is a use of a dangling borrow (out of scope, returned,
+stored into a field or a global) or of an invalidated one (after an
+invalidating call, a destructor call, `delete`); reports show them apart
+under the `lifetime` outcome they have ("of which reported dangling N,
+reported invalidated M"; JSON `reported` in the matrix cell), the trusted
+`NODELETE` invalidations included.
 
 - The score runs the analysis itself, with options of its own, and reports
   nothing: whatever the warnings enabled (`-Wlifetime-safety`, `-w`) and the

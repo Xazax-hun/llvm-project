@@ -145,6 +145,9 @@ struct LifetimeProofs {
     /// (getNoDeleteDeclaration), which is trusted: the declaration that
     /// carries the annotation.
     const FunctionDecl *NoDelete = nullptr;
+    /// Whether it is an invalidated borrow rather than a dangling one (only
+    /// if every use reported there is).
+    bool Invalidated = false;
   };
 
   llvm::DenseSet<const Expr *> Dereferences;

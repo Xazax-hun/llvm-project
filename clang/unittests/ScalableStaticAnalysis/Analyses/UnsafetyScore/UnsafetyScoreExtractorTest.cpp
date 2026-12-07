@@ -278,6 +278,18 @@ struct UnsafetyScoreExtractorTest : TestFixture {
   /// (TrustedDeclarations): "name@line:column"; and likewise the arguments
   /// of its calls whose `noescape` is trusted unchecked
   /// (CallArgument::NoEscape), as "escape@line:column" of the call.
+  /// \returns the reported uses of \p Name: "kind@line:column[#ordinal]".
+  std::vector<std::string> reportedOf(StringRef Name) {
+    std::vector<std::string> Result;
+    if (const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name)))
+      for (const Obligation &O : S->Obligations)
+        if (O.Reported != ReportedUse::None)
+          Result.push_back(llvm::formatv(
+              "{0}@{1}:{2}{3}", toString(O.Reported), O.Line, O.Column,
+              O.Ordinal ? "#" + std::to_string(O.Ordinal) : ""));
+    return Result;
+  }
+
   std::vector<std::string> trustsOf(StringRef Name) {
     std::vector<std::string> Result;
     const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name));
@@ -3133,6 +3145,12 @@ TEST_F(UnsafetyScoreExtractorTest, InvalidationsAreCharged) {
   // A dangling borrow reported is charged too, at the return.
   EXPECT_THAT(lifetimes(obligationsOf("dangling")),
               ElementsAre("lifetime@78:37"));
+  // The obligations of reported uses say which report they are, trusted or
+  // not.
+  EXPECT_THAT(reportedOf("grown"), ElementsAre("invalidated@71:77#1"));
+  EXPECT_THAT(reportedOf("destroyed"), ElementsAre("invalidated@73:62#1"));
+  EXPECT_THAT(reportedOf("dangling"), ElementsAre("dangling@78:37"));
+  EXPECT_THAT(reportedOf("fine"), IsEmpty());
 }
 
 TEST_F(UnsafetyScoreExtractorTest, InvalidationsDoNotNeedTheWarnings) {
@@ -3212,6 +3230,9 @@ void global() { std::string t; gv = t; }
               ElementsAre("lifetime@36:69"));
   EXPECT_THAT(lifetimes(obligationsOf("global")),
               ElementsAre("lifetime@37:37"));
+  for (StringRef Fn : {"set", "callback", "construct", "called", "global"})
+    EXPECT_THAT(reportedOf(Fn), ElementsAre(testing::StartsWith("dangling@")))
+        << Fn.str();
 }
 
 TEST_F(UnsafetyScoreExtractorTest, DanglingUsesAreChargedOnce) {

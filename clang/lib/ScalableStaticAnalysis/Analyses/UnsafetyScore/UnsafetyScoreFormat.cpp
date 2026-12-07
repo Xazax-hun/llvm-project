@@ -21,6 +21,7 @@
 //   l     line             n     ordinal          lt    lifetime
 //   c     column           ne    noescape         es    escape
 //   e     expansion        lv    lifetime vouched in    into
+//   rp    reported
 //
 // The whole-program result uses the same keys for what it shares with
 // summaries (locations, "f", "p", "k", "fw", "lt", "es", "in"), and words
@@ -94,6 +95,9 @@
 // Lifetime obligation decided by "owner-invariant" names the owner class it
 // trusts as "trusts" (Obligation::Trusts), and a Null obligation decided by
 // "unchecked-annotation" the declaration it trusts; nothing else has it.
+// A Lifetime obligation of a use the lifetime safety analysis reports has
+// which report it is as its reported, "dangling" or "invalidated"
+// (Obligation::Reported; omitted for the others).
 //
 // Exported obligations are counted rather than located, as the
 // whole-program step only counts them (the calls are where they are
@@ -231,6 +235,7 @@ constexpr llvm::StringLiteral Into = "in";
 constexpr llvm::StringLiteral NoEscape = "ne";
 constexpr llvm::StringLiteral ExportCounts = "ec";
 constexpr llvm::StringLiteral LifetimeVouched = "lv";
+constexpr llvm::StringLiteral Reported = "rp";
 } // namespace keys
 
 /// The code of an argument that only has its into, "own-storage".
@@ -352,6 +357,8 @@ static Object serializeObligation(const Obligation &O,
   serializeExpansion(Obj, O.Expansion);
   if (O.Trusts)
     Obj["trusts"] = ToJSON(*O.Trusts);
+  if (O.Reported != ReportedUse::None)
+    Obj[keys::Reported] = toString(O.Reported);
   return Obj;
 }
 
@@ -877,6 +884,23 @@ readCategory(const llvm::json::Value &V) {
   return Name ? categoryFromString(*Name) : std::nullopt;
 }
 
+/// Reads the reported use of \p Obj, a charge in a body or an obligation of
+/// category \p Category, if it has one: only Lifetime obligations do.
+static llvm::Error readReported(const Object &Obj, ObligationCategory Category,
+                                ReportedUse &Out) {
+  const llvm::json::Value *V = Obj.get(keys::Reported);
+  if (!V)
+    return llvm::Error::success();
+  std::optional<llvm::StringRef> Name = V->getAsString();
+  std::optional<ReportedUse> R =
+      Name ? reportedUseFromString(*Name) : std::nullopt;
+  if (!R || Category != ObligationCategory::Lifetime)
+    return makeSawButExpectedError(
+        *V, "'dangling' or 'invalidated' at key 'rp' of a lifetime obligation");
+  Out = *R;
+  return llvm::Error::success();
+}
+
 /// Reads the obligation \p Obj.
 static llvm::Expected<Obligation>
 readObligation(const Object *Obj, size_t NumFiles,
@@ -949,6 +973,8 @@ readObligation(const Object *Obj, size_t NumFiles,
   if (llvm::Error Err = readExpansion(*Obj, O.Expansion))
     return std::move(Err);
   if (llvm::Error Err = readTrusts(*Obj, O.Category, O.By, FromJSON, O.Trusts))
+    return std::move(Err);
+  if (llvm::Error Err = readReported(*Obj, O.Category, O.Reported))
     return std::move(Err);
   return O;
 }
@@ -1472,9 +1498,10 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 //
 // A charge is located as an obligation (its file always written), with its
 // expansion and ordinal when they are not 0, and "origin" omitted for
-// "body". A body charge has its category, and "by", "if" and "trusts" as an
-// obligation (the class it trusts one of "entities" with "owner_invariant", the
-// declaration one with "trusted_at"). The other charges but indirect calls have
+// "body". A body charge has its category, and "by", "if", "trusts" and "rp" as
+// an obligation (the class it trusts one of "entities" with
+// "owner_invariant", the declaration one with "trusted_at"). The other
+// charges but indirect calls have
 // the index of their row of "counts", which maps the name of each slot of
 // ExportCounts to its count, omitted when 0: a number, or a string of decimal
 // digits above 2^53, which JSON numbers do not represent exactly everywhere. A
@@ -1529,6 +1556,8 @@ static Object serializeCharge(const ChargedObligation &C,
     serializeConditional(Obj, C.Conditional);
     if (C.Trusts)
       Obj["trusts"] = ToJSON(*C.Trusts);
+    if (C.Reported != ReportedUse::None)
+      Obj[keys::Reported] = toString(C.Reported);
     break;
   case ChargeOrigin::Call:
     if (C.LifetimeBy != Mechanism::None)
@@ -1696,7 +1725,8 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
       keys::Expansion, keys::Ordinal, keys::Callee};
   switch (C.Origin) {
   case ChargeOrigin::Body: {
-    Allowed.append({keys::Category, "by", "if", "trusts", "owners"});
+    Allowed.append(
+        {keys::Category, "by", "if", "trusts", "owners", keys::Reported});
     const llvm::json::Value *Category = Obj->get(keys::Category);
     std::optional<llvm::StringRef> Name =
         Category ? Category->getAsString() : std::nullopt;
@@ -1722,6 +1752,8 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
       return std::move(Err);
     if (llvm::Error Err =
             readTrusts(*Obj, C.Category, C.By, FromJSON, C.Trusts))
+      return std::move(Err);
+    if (llvm::Error Err = readReported(*Obj, C.Category, C.Reported))
       return std::move(Err);
     break;
   }

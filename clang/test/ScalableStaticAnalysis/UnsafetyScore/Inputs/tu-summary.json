@@ -21,7 +21,8 @@
                 "c": 5,
                 "k": "lifetime",
                 "l": 3,
-                "n": 1
+                "n": 1,
+                "rp": "invalidated"
               },
               {
                 "by": "sanitizer",

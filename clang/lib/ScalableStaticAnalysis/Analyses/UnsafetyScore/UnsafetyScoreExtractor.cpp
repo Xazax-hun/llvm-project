@@ -4031,14 +4031,17 @@ private:
 
   /// Adds the Lifetime obligation of a use of a dangling or invalidated
   /// borrow the lifetime safety analysis reports, charged in the body (model:
-  /// Invalidation). An invalidation by a call of a function declared
-  /// `NODELETE` trusts it, unchecked.
+  /// Invalidation), which records which it is. An invalidation by a call of
+  /// a function declared `NODELETE` trusts it, unchecked.
   void addReported(const LifetimeProofs::Report &R) {
     std::optional<EntityId> NoDelete =
         R.NoDelete ? trustUncheckedCallee(*R.NoDelete) : std::nullopt;
     if (add(ObligationCategory::Lifetime, R.Loc,
-            NoDelete ? Mechanism::UncheckedAnnotation : Mechanism::None))
+            NoDelete ? Mechanism::UncheckedAnnotation : Mechanism::None)) {
       Out.Obligations.back().Trusts = NoDelete;
+      Out.Obligations.back().Reported =
+          R.Invalidated ? ReportedUse::Invalidated : ReportedUse::Dangling;
+    }
   }
 
   /// Adds the obligations of \p Site dereferencing \p Pointer. \p Trapped

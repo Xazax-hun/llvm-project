@@ -256,6 +256,9 @@ struct ChargedObligation {
   ObligationCategory Category = ObligationCategory::Null;
   /// Body: what decides the obligation whatever the configuration.
   Mechanism By = Mechanism::None;
+  /// Body: which report of the lifetime safety analysis the obligation is a
+  /// use of, as Obligation::Reported.
+  ReportedUse Reported = ReportedUse::None;
   /// Body: what conditional mechanisms decide, as Obligation::Conditional.
   /// Call: what they decide about the Lifetime Argument exports.
   std::vector<ConditionalVerdict> Conditional;
@@ -307,12 +310,12 @@ struct ChargedObligation {
   }
 
   bool operator==(const ChargedObligation &O) const {
-    return std::tie(Origin, At, Category, By, Conditional, Trusts, Callee,
-                    Param, Counts, LifetimeBy, EscapeBy, IntoBy, Forwards,
-                    Owners) ==
-           std::tie(O.Origin, O.At, O.Category, O.By, O.Conditional, O.Trusts,
-                    O.Callee, O.Param, O.Counts, O.LifetimeBy, O.EscapeBy,
-                    O.IntoBy, O.Forwards, O.Owners);
+    return std::tie(Origin, At, Category, By, Reported, Conditional, Trusts,
+                    Callee, Param, Counts, LifetimeBy, EscapeBy, IntoBy,
+                    Forwards, Owners) ==
+           std::tie(O.Origin, O.At, O.Category, O.By, O.Reported, O.Conditional,
+                    O.Trusts, O.Callee, O.Param, O.Counts, O.LifetimeBy,
+                    O.EscapeBy, O.IntoBy, O.Forwards, O.Owners);
   }
 };
 
@@ -324,6 +327,9 @@ struct ChargePart {
   /// mechanisms are in force, as Obligation::By and Obligation::Conditional.
   Mechanism By = Mechanism::None;
   llvm::ArrayRef<ConditionalVerdict> Conditional;
+  /// For a body charge, which report of the lifetime safety analysis it is a
+  /// use of, if any.
+  ReportedUse Reported = ReportedUse::None;
 };
 
 /// An entity the charges refer to, as its summary names it.

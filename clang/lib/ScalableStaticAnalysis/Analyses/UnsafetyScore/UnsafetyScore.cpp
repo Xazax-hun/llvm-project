@@ -251,6 +251,25 @@ ssaf::unknownArgumentFromString(llvm::StringRef Name) {
       .Default(std::nullopt);
 }
 
+llvm::StringRef ssaf::toString(ReportedUse R) {
+  switch (R) {
+  case ReportedUse::None:
+    return "none";
+  case ReportedUse::Dangling:
+    return "dangling";
+  case ReportedUse::Invalidated:
+    return "invalidated";
+  }
+  llvm_unreachable("unknown ReportedUse");
+}
+
+std::optional<ReportedUse> ssaf::reportedUseFromString(llvm::StringRef Name) {
+  return llvm::StringSwitch<std::optional<ReportedUse>>(Name)
+      .Case("dangling", ReportedUse::Dangling)
+      .Case("invalidated", ReportedUse::Invalidated)
+      .Default(std::nullopt);
+}
+
 llvm::StringRef ssaf::toString(CallKind K) {
   switch (K) {
   case CallKind::Direct:
@@ -611,6 +630,7 @@ void mergeObligation(Obligation &Into, const Obligation &From) {
   Mechanism IntoBy = Into.By;
   mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
   Into.Trusts = mergeTrusts(Into.By, IntoBy, Into.Trusts, From.By, From.Trusts);
+  Into.Reported = std::max(Into.Reported, From.Reported);
   if (Into.By != Mechanism::Exported) {
     Into.Export = ExportKind::Argument;
     Into.Param = std::nullopt;

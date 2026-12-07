@@ -539,11 +539,17 @@ LifetimeSafetyModel::findProven(const FunctionDecl &FD,
       const FunctionDecl *NoDelete =
           U.By ? getNoDeleteDeclaration(*U.By) : nullptr;
       Reported |= !NoDelete;
+      // Only the invalidations say what invalidated the borrow.
+      bool Invalidated = U.By;
       auto [It, New] = At.try_emplace(U.Loc, Result.Reports.size());
-      if (New)
-        Result.Reports.push_back({U.Loc, NoDelete});
-      else if (!NoDelete)
-        Result.Reports[It->second].NoDelete = nullptr;
+      if (New) {
+        Result.Reports.push_back({U.Loc, NoDelete, Invalidated});
+        continue;
+      }
+      LifetimeProofs::Report &R = Result.Reports[It->second];
+      if (!NoDelete)
+        R.NoDelete = nullptr;
+      R.Invalidated &= Invalidated;
     }
     if (!Borrows || Reported)
       return;

@@ -319,6 +319,23 @@ struct ConditionalVerdict {
   }
 };
 
+/// For a Lifetime obligation of a use of a borrow the lifetime safety
+/// analysis reports (model: Invalidation), which report it is, for reports
+/// to show apart.
+enum class ReportedUse : uint8_t {
+  /// Not a reported use.
+  None,
+  /// A use once what it borrows is out of scope or returned, or a borrow
+  /// stored into a field or a global that outlives it.
+  Dangling,
+  /// A use after a call that may reallocate or clear what it borrows, or
+  /// after it is reset or destroyed.
+  Invalidated,
+};
+
+llvm::StringRef toString(ReportedUse R);
+std::optional<ReportedUse> reportedUseFromString(llvm::StringRef Name);
+
 /// One obligation: a category at the location of an operation.
 struct Obligation {
   ObligationCategory Category;
@@ -361,6 +378,9 @@ struct Obligation {
   /// or block called; the `NODELETE` function. Reports list what each such
   /// entity is credited, for reviewers to audit.
   std::optional<EntityId> Trusts = std::nullopt;
+  /// For a Lifetime obligation of a use the lifetime safety analysis
+  /// reports, which report it is. Copies keep the larger (Invalidated).
+  ReportedUse Reported = ReportedUse::None;
 
   /// \returns the verdict when no conditional mechanism is in force.
   Verdict getVerdict() const { return ssaf::getVerdict(By); }
@@ -376,10 +396,10 @@ struct Obligation {
 
   bool operator==(const Obligation &Other) const {
     return std::tie(Category, File, Line, Column, Ordinal, By, Conditional,
-                    Export, Param, Expansion, Trusts) ==
+                    Export, Param, Expansion, Trusts, Reported) ==
            std::tie(Other.Category, Other.File, Other.Line, Other.Column,
                     Other.Ordinal, Other.By, Other.Conditional, Other.Export,
-                    Other.Param, Other.Expansion, Other.Trusts);
+                    Other.Param, Other.Expansion, Other.Trusts, Other.Reported);
   }
 };
 
