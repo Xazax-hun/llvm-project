@@ -272,6 +272,8 @@ struct UnsafetyScoreGraphResult final : AnalysisResult {
   /// The sets of system roots of the translation units, as
   /// UnsafetyScoreResult::SystemRoots.
   std::vector<SystemRootSet> SystemRoots;
+  /// As UnsafetyScoreResult::SignedOverflowDefined.
+  unsigned SignedOverflowDefined = 0;
   /// The declarations charges trust unchecked, each the first by path where
   /// a contributor sees it (UnsafetyScoreEntitySummary::TrustedDeclarations),
   /// with At.File an index into Files.
@@ -401,8 +403,10 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
     R.Files.push_back(Path.str());
   }
   std::map<std::vector<SystemRoot>, unsigned> RootSets;
-  for (const TranslationUnitFacts *TU : TranslationUnits)
+  for (const TranslationUnitFacts *TU : TranslationUnits) {
     ++RootSets[TU->SystemRoots];
+    R.SignedOverflowDefined += TU->SignedOverflowDefined;
+  }
   for (auto &[Roots, Count] : RootSets)
     R.SystemRoots.push_back({Roots, Count});
 
@@ -862,6 +866,7 @@ void Charger::run(UnsafetyScoreResult &Out) {
 
   Out.Files = Graph.Files;
   Out.SystemRoots = Graph.SystemRoots;
+  Out.SignedOverflowDefined = Graph.SignedOverflowDefined;
   Out.Counts = std::move(Table);
   Out.Owners = std::move(OwnerTable);
   Out.Charges = std::move(Charges);

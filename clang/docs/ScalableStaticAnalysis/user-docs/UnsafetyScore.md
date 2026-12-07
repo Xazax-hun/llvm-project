@@ -159,8 +159,10 @@ the report fails: the `prefix` is probably wrong.
 ## Reading the report
 
 - **Header**: the configuration fingerprint, the conditional mechanisms in
-  force, whether the API is open, the number of translation units, and the
-  system root sets.
+  force, whether the API is open, the number of translation units, the
+  system root sets, and, if any translation unit is compiled with `-fwrapv`,
+  how many (their wrapping signed arithmetic is not charged; JSON
+  `wrapv_translation_units`).
 - **Total**: the penalty, the category × outcome matrix (penalty and credit in
   each cell), counterfactuals (what a family would save if it
   were in force), and the cost by origin (`body`, `call`, `body-fallback`,

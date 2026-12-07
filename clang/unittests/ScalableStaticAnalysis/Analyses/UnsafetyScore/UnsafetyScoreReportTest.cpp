@@ -932,6 +932,30 @@ TEST_F(UnsafetyScoreReportFixture, ShowsTheSystemRoots) {
   EXPECT_TRUE(warns(Same, "2 different sets of system roots"));
 }
 
+TEST_F(UnsafetyScoreReportFixture, NotesTranslationUnitsWithWrapv) {
+  body("/p/a.cpp", Null, {entity("use")});
+  R.SystemRoots = {{{}, 5}};
+  auto TextOf = [](const UnsafetyScoreReport &Rep) {
+    std::string Text;
+    llvm::raw_string_ostream OS(Text);
+    printText(OS, Rep);
+    return Text;
+  };
+  // Nothing is noted when no translation unit defines signed overflow.
+  UnsafetyScoreReport None = report("version: 1\n");
+  EXPECT_EQ(TextOf(None).find("-fwrapv"), std::string::npos);
+  EXPECT_FALSE(toJSON(None).getAsObject()->get("wrapv_translation_units"));
+  R.SignedOverflowDefined = 2;
+  UnsafetyScoreReport Two = report("version: 1\n");
+  EXPECT_EQ(Two.SignedOverflowDefined, 2u);
+  EXPECT_NE(TextOf(Two).find("  -fwrapv: signed overflow is defined in 2 of 5 "
+                             "translation units (wrapping arithmetic is not "
+                             "charged)\n"),
+            std::string::npos);
+  EXPECT_EQ(toJSON(Two).getAsObject()->getInteger("wrapv_translation_units"),
+            2);
+}
+
 TEST_F(UnsafetyScoreReportFixture, WritesAmountsAsStrings) {
   EntityId F = entity("f");
   body("/p/a.cpp", Null, {F});

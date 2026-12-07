@@ -29,7 +29,7 @@ expressions or lines.
 | `cast` | A cast that the type system does not check (see [Casts](#casts)). | caller-only |
 | `union` | Accessing a union member that may not be active (`u.i`, `p->s`, `u.*m`): one obligation per access, whatever was stored before, unless it is stored to (by `=`, or a trivial `operator=`, also to a part of it: `u.s.a = 1`). Reading it, copying it, binding a reference to it, taking its address, calling its member functions, a compound assignment and constructing an object in it all count. In C, only loads of values of a type that [may hold invalid values](#types-that-may-hold-invalid-values) count. | caller-only |
 | `escape` | Storing a pointer, or an object that holds pointers, where it outlives the function. One per store (see [Escapes](#escapes)). | caller-only |
-| `overflow` | Signed integer arithmetic that may overflow, after promotion. | callee-checkable |
+| `overflow` | Signed integer arithmetic that may overflow, after promotion. Under `-fwrapv`, which defines signed overflow to wrap, there is none; reports note how many translation units use it. | callee-checkable |
 | `div-by-zero` | Integer division or remainder by a value that is not a nonzero constant. | callee-checkable |
 | `shift` | A shift whose amount may be negative or too large. | callee-checkable |
 | `conversion` | A floating-point to integer conversion. | callee-checkable |

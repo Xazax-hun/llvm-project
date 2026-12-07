@@ -805,9 +805,14 @@ struct SystemRoot {
 struct TranslationUnitFacts {
   /// The system roots of the translation unit, sorted by path and unique.
   std::vector<SystemRoot> SystemRoots;
+  /// Whether signed overflow is defined to wrap (-fwrapv,
+  /// LangOptions::isSignedOverflowDefined), so that the translation unit has
+  /// no Overflow obligation. Reports note how many translation units did.
+  bool SignedOverflowDefined = false;
 
   bool operator==(const TranslationUnitFacts &O) const {
-    return SystemRoots == O.SystemRoots;
+    return SystemRoots == O.SystemRoots &&
+           SignedOverflowDefined == O.SignedOverflowDefined;
   }
 };
 

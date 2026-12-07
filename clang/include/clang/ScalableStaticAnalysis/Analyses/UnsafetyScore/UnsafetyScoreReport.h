@@ -81,7 +81,9 @@
 // A report also lists the system roots the translation units trusted
 // (UnsafetyScoreResult::SystemRoots), with their kinds and how many
 // translation units trusted each set: it warns if they are not the same in
-// every translation unit (code one trusts, another scores).
+// every translation unit (code one trusts, another scores). It notes how many
+// translation units define signed overflow (-fwrapv), whose wrapping
+// arithmetic has no Overflow obligation, if any do.
 //
 // How a charge is scored, for each part of it (one category, one verdict):
 //  1. Charges in an excluded file go to the excluded section, not the score.
@@ -319,7 +321,9 @@ constexpr unsigned NumObligationCategories =
 /// in an inline function, a static function) and the specializations of a
 /// template (or of a lambda in one) are charged one fallback per parameter
 /// at their definition, the per-slot maximum of theirs, owned by all of
-/// them, rather than one per translation unit and specialization.
+/// them, rather than one per translation unit and specialization. Each
+/// translation unit records whether it defines signed overflow (-fwrapv);
+/// reports note how many do.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
@@ -619,6 +623,10 @@ struct UnsafetyScoreReport {
   /// The translation units of the link unit, as their marker entities count
   /// them (TranslationUnitMarkerUSR).
   unsigned TranslationUnits = 0;
+  /// UnsafetyScoreResult::SignedOverflowDefined: how many of them define
+  /// signed overflow (-fwrapv), so that their wrapping arithmetic is not
+  /// charged. Noted only when not 0.
+  unsigned SignedOverflowDefined = 0;
   /// UnsafetyScoreResult::SystemRoots: what the translation units trusted
   /// as system code. More than one set is warned about.
   std::vector<SystemRootSet> SystemRoots;

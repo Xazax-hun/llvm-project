@@ -417,6 +417,11 @@ struct UnsafetyScoreResult final : AnalysisResult {
   /// counted by their marker entities (TranslationUnitMarkerUSR).
   std::vector<SystemRootSet> SystemRoots;
 
+  /// How many translation units define signed overflow to wrap
+  /// (TranslationUnitFacts::SignedOverflowDefined, -fwrapv), counted by their
+  /// marker entities: they have no Overflow obligation.
+  unsigned SignedOverflowDefined = 0;
+
   /// The annotations of the function definitions of the link unit that
   /// reports list, trusted or not, each located where its function is
   /// defined, sorted by function, then by key. What an untrusted one would
@@ -434,7 +439,9 @@ struct UnsafetyScoreResult final : AnalysisResult {
   bool operator==(const UnsafetyScoreResult &O) const {
     return Files == O.Files && Counts == O.Counts && Owners == O.Owners &&
            Entities == O.Entities && Charges == O.Charges &&
-           SystemRoots == O.SystemRoots && Annotations == O.Annotations;
+           SystemRoots == O.SystemRoots &&
+           SignedOverflowDefined == O.SignedOverflowDefined &&
+           Annotations == O.Annotations;
   }
 };
 

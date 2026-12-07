@@ -4666,6 +4666,8 @@ private:
     auto Marker = std::make_unique<UnsafetyScoreEntitySummary>();
     Marker->TranslationUnit.emplace();
     llvm::append_range(Marker->TranslationUnit->SystemRoots, Roots.roots());
+    Marker->TranslationUnit->SignedOverflowDefined =
+        Ctx.getLangOpts().isSignedOverflowDefined();
     SummaryBuilder.addSummary(
         SummaryBuilder.addEntity(EntityName(TranslationUnitMarkerUSR, "", {}),
                                  EntityLinkageType::Internal),
