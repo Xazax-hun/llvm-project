@@ -89,19 +89,25 @@ private:
 };
 
 /// \returns whether \p T is `WTF::Borrow<U>` (WebKit's wtf/Borrow.h) for a
-/// class U implementing the CanBorrow protocol: deriving from
-/// `WTF::CanBorrow`, or declaring `setIsBorrowed` and `crashIfBorrowed`
-/// itself. While such a Borrow is alive, U crashes (`RELEASE_ASSERT`, which
-/// is always on) instead of being destroyed or ending what it owns, so what
-/// is borrowed through it stays valid (Mechanism::WebKitBorrow). It is a
+/// class U implementing the CanBorrow protocol: U or one of its bases
+/// (private ones too) derives from `WTF::CanBorrow` or declares
+/// `setIsBorrowed` and `crashIfBorrowed`. While such a Borrow is alive, U
+/// crashes (`RELEASE_ASSERT`, which is always on) instead of reallocating or
+/// freeing what it owns, so what is borrowed through it stays valid
+/// (Mechanism::WebKitBorrow): its mutators are trusted to check. It is a
 /// check at run time, independent of the WebKit checkers.
 bool isCheckedBorrow(QualType T);
 
-/// \returns whether \p FD is declared WebKit's `NODELETE`
-/// (`[[clang::annotate("webkit.nodelete")]]`, on it or a method it
-/// overrides): it promises to destroy nothing, which the WebKit NoDelete
-/// checker, not run when compiling, checks.
-bool isNoDeleteFunction(const FunctionDecl &FD);
+/// \returns the declaration declaring WebKit's `NODELETE`
+/// (`[[clang::annotate("webkit.nodelete")]]`) that a call \p By the lifetime
+/// safety analysis reports invalidating a borrow is trusted for, if any: it
+/// promises to destroy nothing, which the WebKit NoDelete checker, not run
+/// when compiling, checks. The callee, or for `std::destroy_at` the
+/// destructor of what it destroys, must be so declared (a redeclaration of
+/// it, or a method it overrides, carries the annotation), have a body in the
+/// translation unit (for the checker to check), and not free memory (a
+/// builtin such as `free`, or `ownership_takes`), which it says it does.
+const FunctionDecl *getNoDeleteDeclaration(const Expr &By);
 
 } // namespace ssaf
 } // namespace clang

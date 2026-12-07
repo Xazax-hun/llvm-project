@@ -13,8 +13,10 @@
 
 #include "UnsafetyScoreWebKit.h"
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
 #include "clang/StaticAnalyzer/Checkers/WebKit/ASTUtils.h"
@@ -215,6 +217,54 @@ bool ssaf::isCheckedBorrow(QualType T) {
   return Sets && Crashes;
 }
 
-bool ssaf::isNoDeleteFunction(const FunctionDecl &FD) {
-  return clang::isNoDeleteFunction(&FD);
+/// \returns whether \p FD itself carries `NODELETE`, as WebKit's checkers
+/// recognize it (hasAnnotationForFunction in PtrTypesSemantics.cpp): on the
+/// declaration (not inherited from an earlier one), or on its return type.
+static bool declaresNoDelete(const FunctionDecl &FD) {
+  auto IsNoDelete = [](llvm::StringRef A) { return A == "webkit.nodelete"; };
+  for (const AnnotateAttr *A : FD.specific_attrs<AnnotateAttr>())
+    if (!A->isInherited() && IsNoDelete(A->getAnnotation()))
+      return true;
+  const Type *T = FD.getReturnType().getTypePtrOrNull();
+  if (const auto *MQ = dyn_cast_or_null<MacroQualifiedType>(T))
+    T = MQ->desugar().getTypePtrOrNull();
+  const auto *AT = dyn_cast_or_null<AttributedType>(T);
+  const auto *A =
+      AT ? dyn_cast_or_null<AnnotateTypeAttr>(AT->getAttr()) : nullptr;
+  return A && IsNoDelete(A->getAnnotation());
+}
+
+const FunctionDecl *ssaf::getNoDeleteDeclaration(const Expr &By) {
+  const auto *Call = dyn_cast<CallExpr>(&By);
+  const FunctionDecl *Callee = Call ? Call->getDirectCallee() : nullptr;
+  if (!Callee)
+    return nullptr;
+  if (lifetimes::destructsFirstArg(*Callee) &&
+      !isa<CXXDestructorDecl>(Callee)) {
+    // std::destroy_at runs the destructor of what it is given.
+    const CXXRecordDecl *RD =
+        Call->getNumArgs()
+            ? Call->getArg(0)->getType()->getPointeeCXXRecordDecl()
+            : nullptr;
+    Callee = RD ? RD->getDestructor() : nullptr;
+    if (!Callee)
+      return nullptr;
+  }
+  if (lifetimes::isFreeingFunction(*Callee) || !Callee->hasBody())
+    return nullptr;
+  for (const FunctionDecl *R : Callee->redecls())
+    if (declaresNoDelete(*R))
+      return R;
+  // As isNoDeleteFunction: a method a virtual one overrides.
+  const auto *MD = dyn_cast<CXXMethodDecl>(Callee);
+  if (!MD || !MD->isVirtual())
+    return nullptr;
+  llvm::SmallVector<const CXXMethodDecl *> Work(MD->overridden_methods());
+  while (!Work.empty()) {
+    const CXXMethodDecl *O = Work.pop_back_val();
+    if (declaresNoDelete(*O))
+      return O;
+    llvm::append_range(Work, O->overridden_methods());
+  }
+  return nullptr;
 }

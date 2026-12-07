@@ -135,8 +135,9 @@
 // result it declares non-null). The `lifetimebound` annotations of a
 // function the link unit defines are listed as "unchecked": they are trusted
 // wherever the function is. So is WebKit's `NODELETE` on a function whose
-// call invalidates a borrow (kind "nodelete"), listed as "not-checked"
-// ("unchecked (no checker runs)" in text) with what it discharges.
+// call invalidates a borrow (kind "nodelete", at the declaration carrying
+// it), listed as "not-checked" ("unchecked (no checker runs)" in text) with
+// what it discharges.
 //
 // Allowlist entries match the readable names of entities, decoded from their
 // USRs (getReadableNameFromUSR): qualified names
@@ -306,10 +307,13 @@ constexpr unsigned NumObligationCategories =
 /// parameter, its calls' included (ExportCounts::capPerSlot); of its own
 /// Bounds, Cast and Union obligations for a parameter, the first is exported
 /// and the others are charged in its body. A divisor
-/// checked against zero is credited (Mechanism::KnownNonZero). Each use of
-/// an invalidated borrow the lifetime safety analysis reports is a Lifetime
-/// obligation (trusted if a `NODELETE` call invalidates it), and what a
-/// `WTF::Borrow` borrows is trapped (Mechanism::WebKitBorrow).
+/// checked against zero is credited (Mechanism::KnownNonZero). The score
+/// runs the lifetime safety analysis itself, whatever the warnings: each use
+/// of a dangling or invalidated borrow it reports is a Lifetime obligation
+/// (trusted if a `NODELETE` call, of a function with a body that frees no
+/// memory, invalidates it), and what a `WTF::Borrow` borrows is trapped
+/// (Mechanism::WebKitBorrow) without the warnings too; only the
+/// lifetime-safety credit needs -Wlifetime-safety-use-after-scope.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

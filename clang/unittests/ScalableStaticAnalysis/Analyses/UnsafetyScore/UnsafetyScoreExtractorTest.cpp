@@ -2329,9 +2329,10 @@ int previous(int n) {
                           "lifetime@6:57=lifetime-safety"));
   EXPECT_THAT(lifetimes(obligationsOf("walk")),
               ElementsAre("lifetime@13:10=lifetime-safety"));
-  // `q` points to the `x` of the previous iteration, which has ended.
+  // `q` points to the `x` of the previous iteration, which has ended: the use
+  // the analysis reports is one more obligation.
   EXPECT_THAT(lifetimes(obligationsOf("previous")),
-              ElementsAre("lifetime@22:12"));
+              ElementsAre("lifetime@22:12", "lifetime@22:12#1"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyNeedsTheWarning) {
@@ -2480,15 +2481,18 @@ again:
 }
 )cpp",
           LifetimeSafetyArgs);
-  EXPECT_THAT(lifetimes(obligationsOf("scope")), ElementsAre("lifetime@9:53"));
-  // The use after the explicit destructor call is one more obligation.
+  // Each use the analysis reports, out of scope or after the explicit
+  // destructor call, is one more obligation.
+  EXPECT_THAT(lifetimes(obligationsOf("scope")),
+              ElementsAre("lifetime@9:53", "lifetime@9:53#1"));
   EXPECT_THAT(lifetimes(obligationsOf("destroyed")),
               ElementsAre("lifetime@10:51", "lifetime@10:53"));
   // What an owner owns may be invalidated by operations the analysis does not
   // see.
   EXPECT_THAT(lifetimes(obligationsOf("contents")),
               ElementsAre("lifetime@11:67", "lifetime@11:72"));
-  EXPECT_THAT(lifetimes(obligationsOf("jumps")), ElementsAre("lifetime@17:12"));
+  EXPECT_THAT(lifetimes(obligationsOf("jumps")),
+              ElementsAre("lifetime@17:12", "lifetime@17:12#1"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyReportedBorrowsStayUnsafe) {
@@ -2510,8 +2514,9 @@ int reported(int n) {
           LifetimeSafetyArgs);
   // `*p` cannot dangle, but the analysis reports the borrow of `x` it holds,
   // which `q` still holds in the next iteration.
-  EXPECT_THAT(lifetimes(obligationsOf("reported")),
-              ElementsAre("lifetime@8:10", "lifetime@10:12"));
+  EXPECT_THAT(
+      lifetimes(obligationsOf("reported")),
+      ElementsAre("lifetime@8:10", "lifetime@10:12", "lifetime@10:12#1"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, LifetimeBoundResultsAreTracked) {
@@ -2549,7 +2554,7 @@ int nested() { int x = 0; return *pickp(pickp(&x)); }
   // The result of a call ending what it borrows dangles (reported);
   // nothing propagates through an unannotated call.
   EXPECT_THAT(lifetimes(obligationsOf("dangling")),
-              ElementsAre("lifetime@12:63"));
+              ElementsAre("lifetime@12:63", "lifetime@12:63#1"));
   EXPECT_THAT(lifetimes(obligationsOf("unannotated")),
               ElementsAre("lifetime@13:39"));
   // Only the argument for the `lifetimebound` parameter is borrowed.
@@ -2570,9 +2575,9 @@ int alive() { int y = 1; int *x = &y; return *deref(&x); }
 )cpp",
           LifetimeSafetyArgs);
   // `x` dangles where it is given to `deref`, which the analysis reports:
-  // nothing in the function is credited.
+  // nothing in the function is credited, and the use it reports is charged.
   EXPECT_THAT(lifetimes(obligationsOf("dangling")),
-              ElementsAre("lifetime@3:76"));
+              ElementsAre("lifetime@3:76", "lifetime@3:64"));
   EXPECT_THAT(lifetimes(obligationsOf("alive")),
               ElementsAre("lifetime@4:46=lifetime-safety"));
 }
@@ -2983,17 +2988,26 @@ int toGlobal() { int x = 0; int *p = &x; global = &x; later(); return *p; }
 }
 
 /// A mock of a standard container, whose mutations the analysis models as
-/// invalidating what borrows its elements, one declared NODELETE, of WebKit's
-/// Borrow (wtf/Borrow.h, wtf/CanBorrow.h), and of a container and a view.
+/// invalidating what borrows its elements, of classes with a destructor
+/// declared NODELETE, of WebKit's Borrow (wtf/Borrow.h, wtf/CanBorrow.h), of
+/// containers implementing CanBorrow, directly or as WTF::Vector does (through
+/// private bases), and of a view.
 constexpr const char *InvalidationMocks = R"cpp(
 namespace std {
 template <class T> struct vector {
   vector(); ~vector();
   T *data();
   void push_back(const T &);
-  [[clang::annotate("webkit.nodelete")]] void clear();
 };
+template <class T> void destroy_at(T *p) { p->~T(); }
 }
+extern "C" void free(void *);
+#define NODELETE [[clang::annotate("webkit.nodelete")]]
+struct Buf { int *data() [[clang::lifetimebound]]; NODELETE ~Buf(); };
+Buf::~Buf() {}
+struct Undefined { int *data() [[clang::lifetimebound]]; NODELETE ~Undefined(); };
+NODELETE void release(int *p) __attribute__((ownership_takes(malloc, 1))) {}
+int *alloc() __attribute__((ownership_returns(malloc)));
 template <class T> struct [[gsl::Pointer]] span {
   T *p;
   T &operator[](unsigned long) const;
@@ -3001,9 +3015,7 @@ template <class T> struct [[gsl::Pointer]] span {
 namespace WTF {
 class CanBorrow {
 public:
-  void crashIfBorrowed();
-private:
-  template <class T> friend class Borrow;
+  void crashIfBorrowed() const;
   bool setIsBorrowed(bool) const;
 };
 template <class T> class Borrow {
@@ -3028,6 +3040,19 @@ template <class T> struct Vector : CanBorrow {
   T *end() [[clang::lifetimebound]];
   T &operator[](unsigned long) [[clang::lifetimebound]];
 };
+template <class T> class VectorBufferBase : public CanBorrow {};
+template <class T> class VectorBuffer : private VectorBufferBase<T> {
+  using Base = VectorBufferBase<T>;
+public:
+  using Base::crashIfBorrowed;
+  using Base::setIsBorrowed;
+};
+template <class T> class PrivateVector : private VectorBuffer<T> {
+  using Base = VectorBuffer<T>;
+public:
+  using Base::setIsBorrowed;
+  T *data() [[clang::lifetimebound]];
+};
 struct Plain {
   int *data() [[clang::lifetimebound]];
   ::span<int> span() [[clang::lifetimebound]];
@@ -3038,40 +3063,78 @@ using WTF::borrow;
 void use(span<int>);
 )cpp";
 
-TEST_F(UnsafetyScoreExtractorTest, InvalidationsAreCharged) {
-  extract(std::string(InvalidationMocks) + R"cpp(
+/// The functions invalidating borrows, after InvalidationMocks.
+constexpr const char *Invalidations = R"cpp(
 int grown() { std::vector<int> v; int *p = v.data(); v.push_back(1); return *p; }
-int cleared() { std::vector<int> v; int *p = v.data(); v.clear(); return *p; }
 int fine() { std::vector<int> v; v.push_back(1); int *p = v.data(); return *p; }
-)cpp",
-          LifetimeSafetyArgs);
+int destroyed() { Buf b; int *p = b.data(); b.~Buf(); return *p; }
+int destroyedAt() { Buf b; int *p = b.data(); std::destroy_at(&b); return *p; }
+int others() { int y = 0; int *q = &y; Buf b; int *p = b.data(); b.~Buf(); return *p + *q; }
+int undefined() { Undefined u; int *p = u.data(); u.~Undefined(); return *p; }
+int released() { int *p = alloc(); release(p); return *p; }
+int *dangling() { int x = 0; return &x; }
+)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, InvalidationsAreCharged) {
+  extract(std::string(InvalidationMocks) + Invalidations, LifetimeSafetyArgs);
   // Each use the analysis reports invalidated is one more obligation, at the
   // use, and the report withdraws the credit of the function.
   EXPECT_THAT(lifetimes(obligationsOf("grown")),
-              ElementsAre("lifetime@53:77", "lifetime@53:77#1"));
-  // Unless what invalidates it is declared NODELETE, which is trusted
-  // unchecked: no checker runs when compiling.
-  EXPECT_THAT(
-      lifetimes(obligationsOf("cleared")),
-      ElementsAre("lifetime@54:74", "lifetime@54:74#1=unchecked-annotation"));
-  EXPECT_THAT(trustsOf("cleared"),
-              ElementsAre("lifetime@54:74 std::vector::clear@7:47"));
+              ElementsAre("lifetime@71:77", "lifetime@71:77#1"));
   EXPECT_THAT(lifetimes(obligationsOf("fine")),
-              ElementsAre("lifetime@55:76=lifetime-safety"));
+              ElementsAre("lifetime@72:76=lifetime-safety"));
+  // Unless what invalidates it, a destructor (called explicitly or by
+  // std::destroy_at), is declared NODELETE, which is trusted unchecked (no
+  // checker runs when compiling) where the annotation is, if it has a body.
+  EXPECT_THAT(
+      lifetimes(obligationsOf("destroyed")),
+      ElementsAre("lifetime@73:62", "lifetime@73:62#1=unchecked-annotation"));
+  // The trusted annotation is on the declaration in the class.
+  EXPECT_THAT(trustsOf("destroyed"),
+              ElementsAre("lifetime@73:62 Buf::~Buf@12:61"));
+  EXPECT_THAT(
+      lifetimes(obligationsOf("destroyedAt")),
+      ElementsAre("lifetime@74:75", "lifetime@74:75#1=unchecked-annotation"));
+  // What it trusts does not withdraw the credit of the rest of the function,
+  // only of the use reported.
+  EXPECT_THAT(lifetimes(obligationsOf("others")),
+              ElementsAre("lifetime@75:83", "lifetime@75:88=lifetime-safety",
+                          "lifetime@75:83#1=unchecked-annotation"));
+  EXPECT_TRUE(summaryOf(declNamed("others"))->Definition->LifetimeVouched);
+  // Not without a body, nor a function freeing what it is given.
+  EXPECT_THAT(lifetimes(obligationsOf("undefined")),
+              ElementsAre("lifetime@76:74", "lifetime@76:74#1"));
+  EXPECT_THAT(lifetimes(obligationsOf("released")),
+              ElementsAre("lifetime@77:55", "lifetime@77:55#1"));
+  EXPECT_THAT(trustsOf("released"), IsEmpty());
+  // A dangling borrow reported is charged too, at the return.
+  EXPECT_THAT(lifetimes(obligationsOf("dangling")),
+              ElementsAre("lifetime@78:37"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, InvalidationsNeedTheAnalysis) {
-  // Where Sema does not run the analysis, nothing it would report is
-  // charged.
-  extract(std::string(InvalidationMocks) + R"cpp(
-int grown() { std::vector<int> v; int *p = v.data(); v.push_back(1); return *p; }
-)cpp");
-  EXPECT_THAT(lifetimes(obligationsOf("grown")), ElementsAre("lifetime@53:77"));
+TEST_F(UnsafetyScoreExtractorTest, InvalidationsDoNotNeedTheWarnings) {
+  // The score runs the analysis whatever the warnings: what it reports is
+  // charged the same, and only the credit needs the warning.
+  extract(std::string(InvalidationMocks) + Invalidations);
+  EXPECT_THAT(lifetimes(obligationsOf("grown")),
+              ElementsAre("lifetime@71:77", "lifetime@71:77#1"));
+  EXPECT_THAT(lifetimes(obligationsOf("fine")), ElementsAre("lifetime@72:76"));
+  EXPECT_THAT(
+      lifetimes(obligationsOf("destroyed")),
+      ElementsAre("lifetime@73:62", "lifetime@73:62#1=unchecked-annotation"));
+  EXPECT_THAT(lifetimes(obligationsOf("others")),
+              ElementsAre("lifetime@75:83", "lifetime@75:88",
+                          "lifetime@75:83#1=unchecked-annotation"));
+  EXPECT_FALSE(summaryOf(declNamed("others"))->Definition->LifetimeVouched);
+  EXPECT_THAT(lifetimes(obligationsOf("released")),
+              ElementsAre("lifetime@77:55", "lifetime@77:55#1"));
+  EXPECT_THAT(lifetimes(obligationsOf("dangling")),
+              ElementsAre("lifetime@78:37"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, BorrowsAreCredited) {
   extract(std::string(InvalidationMocks) + R"cpp(
-struct Obj { WTF::Vector<int> &vector(); WTF::Plain &plain(); };
+struct Obj { WTF::Vector<int> &vector(); WTF::Plain &plain(); WTF::PrivateVector<int> &buffer(); };
 int local(Obj *o) { Borrow v = o->vector(); use(v->span()); int *p = v->data(); return *p; }
 int temporary(Obj *o) { use(borrow(o->vector())->span()); return *borrow(o->vector())->data(); }
 int plain(Obj *o) { Borrow v = o->plain(); use(v->span()); int *p = v->data(); return *p; }
@@ -3081,50 +3144,71 @@ int invalidated(Obj *o) {
   Borrow v = o->vector(); int *p = v->data(); return *p + *q;
 }
 int indexed(Obj *o) { int s = borrow(o->vector())[0]; for (int i : borrow(o->vector())) s += i; return s; }
+int privateBases(Obj *o) { Borrow v = o->buffer(); return *v->data(); }
+int freed(Obj *o) { Borrow b(o->vector()); int *p = b->data(); free(p); return *p; }
+int ended(Obj *o) { Borrow b(o->vector()); int *p = b->data(); b.~Borrow(); return *p; }
 )cpp",
           LifetimeSafetyArgs);
   // What only borrows a live Borrow of a class implementing CanBorrow (a
   // local or a temporary) is trapped, as is an argument, whatever the
   // callee. (`o->` is exported.)
   EXPECT_THAT(lifetimes(obligationsOf("local")),
-              ElementsAre("lifetime@54:33=exported:0",
-                          "lifetime@54:50=webkit-borrow",
-                          "lifetime@54:71=webkit-borrow",
-                          "lifetime@54:88=webkit-borrow"));
+              ElementsAre("lifetime@72:33=exported:0",
+                          "lifetime@72:50=webkit-borrow",
+                          "lifetime@72:71=webkit-borrow",
+                          "lifetime@72:88=webkit-borrow"));
   EXPECT_THAT(callsOf("local"),
-              testing::Contains("direct:use@54:45 0:live:borrow,opaque=0"));
+              testing::Contains("direct:use@72:45 0:live:borrow,opaque=0"));
   EXPECT_THAT(
       lifetimes(obligationsOf("temporary")),
-      ElementsAre("lifetime@55:48=webkit-borrow", "lifetime@55:37=exported:0",
-                  "lifetime@55:66=webkit-borrow",
-                  "lifetime@55:86=webkit-borrow", "lifetime@55:75=exported:0"));
+      ElementsAre("lifetime@73:48=webkit-borrow", "lifetime@73:37=exported:0",
+                  "lifetime@73:66=webkit-borrow",
+                  "lifetime@73:86=webkit-borrow", "lifetime@73:75=exported:0"));
   EXPECT_THAT(callsOf("temporary"),
-              testing::Contains("direct:use@55:25 0:live:borrow,opaque=0"));
+              testing::Contains("direct:use@73:25 0:live:borrow,opaque=0"));
   // Not a Borrow of a class without the protocol (Borrow would not compile
   // with it), nor what a reference to the container borrows.
   for (const char *Name : {"plain", "unborrowed"})
     for (const std::string &O : lifetimes(obligationsOf(Name)))
       EXPECT_THAT(O, testing::Not(testing::HasSubstr("webkit-borrow"))) << Name;
-  // A report of an invalidation does not withdraw what a Borrow credits.
+  // A report of an invalidation withdraws what a Borrow credits, as any
+  // credit of the function.
   EXPECT_THAT(lifetimes(obligationsOf("invalidated")),
-              ElementsAre("lifetime@60:15=exported:0",
-                          "lifetime@60:37=webkit-borrow",
-                          "lifetime@60:54=webkit-borrow", "lifetime@60:59",
-                          "lifetime@60:59#1"));
+              ElementsAre("lifetime@78:15=exported:0",
+                          "lifetime@78:37=opaque:0", "lifetime@78:54=opaque:0",
+                          "lifetime@78:59", "lifetime@78:59#1"));
   // Indexing a Borrow, or iterating over it, accesses the elements of what
   // it borrows, as indexing a container does, which costs nothing.
   EXPECT_THAT(
       lifetimes(obligationsOf("indexed")),
-      ElementsAre("lifetime@62:39=exported:0", "lifetime@62:76=exported:0"));
+      ElementsAre("lifetime@80:39=exported:0", "lifetime@80:76=exported:0"));
+  // WTF::Vector implements CanBorrow through private bases.
+  EXPECT_THAT(lifetimes(obligationsOf("privateBases")),
+              ElementsAre("lifetime@81:40=exported:0",
+                          "lifetime@81:59=webkit-borrow",
+                          "lifetime@81:61=webkit-borrow"));
+  // What the analysis reports invalidated (freed, or the Borrow ended) is not
+  // credited.
+  EXPECT_THAT(lifetimes(obligationsOf("freed")),
+              ElementsAre("lifetime@82:31=exported:0",
+                          "lifetime@82:54=opaque:0", "lifetime@82:80=opaque:0",
+                          "lifetime@82:80#1"));
+  EXPECT_THAT(lifetimes(obligationsOf("ended")),
+              ElementsAre("lifetime@83:31=exported:0",
+                          "lifetime@83:54=opaque:0", "lifetime@83:84=opaque:0",
+                          "lifetime@83:84#1"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, BorrowsNeedTheAnalysis) {
+TEST_F(UnsafetyScoreExtractorTest, BorrowsDoNotNeedTheWarnings) {
+  // A Borrow is checked at run time: no warning need be enabled.
   extract(std::string(InvalidationMocks) + R"cpp(
 struct Obj { WTF::Vector<int> &vector(); };
 int local(Obj *o) { Borrow v = o->vector(); int *p = v->data(); return *p; }
 )cpp");
-  for (const std::string &O : lifetimes(obligationsOf("local")))
-    EXPECT_THAT(O, testing::Not(testing::HasSubstr("webkit-borrow")));
+  EXPECT_THAT(lifetimes(obligationsOf("local")),
+              ElementsAre("lifetime@72:33=exported:0",
+                          "lifetime@72:55=webkit-borrow",
+                          "lifetime@72:72=webkit-borrow"));
 }
 
 /// \returns \p Obligations without their locations, e.g. "null" or
@@ -3378,7 +3462,9 @@ bool use(void *v) { return as<int>(v) == as<int>(v); }
   EXPECT_THAT(obligationsOf("wide"), ElementsAre("cast@6:38=opaque:0"));
   EXPECT_THAT(obligationsOf("narrow"), ElementsAre("cast@7:29"));
   EXPECT_THAT(callsOf("narrow"), IsEmpty());
-  EXPECT_THAT(obligationsOf("local"), ElementsAre("cast@8:26"));
+  // The analysis reports the address of a local returned.
+  EXPECT_THAT(obligationsOf("local"),
+              ElementsAre("cast@8:26", "lifetime@8:26"));
   EXPECT_THAT(obligationsOf("operator()"),
               ElementsAre("cast@9:46=opaque:this"));
 }
@@ -4106,8 +4192,9 @@ static int refs(int *q) {
 )cpp",
           {"-std=c++20", "-Wno-everything"});
   // Binding a reference to a pointer declared non-null converts, as
-  // initializing one does; `q` is known to be non-null after that.
-  EXPECT_THAT(obligationsOf("bad"), ElementsAre("null@6:44"));
+  // initializing one does; `q` is known to be non-null after that. The
+  // reference returned binds a temporary, which the analysis reports.
+  EXPECT_THAT(obligationsOf("bad"), ElementsAre("null@6:44", "lifetime@6:44"));
   EXPECT_THAT(obligationsOf("refs"),
               UnorderedElementsAre("null@8:28", "null@9:7=known-non-null",
                                    "lifetime@10:10=opaque:0", "overflow@10:13",
@@ -4614,10 +4701,11 @@ TEST_F(UnsafetyScoreExtractorTest, DefinitionsRecordWhetherTheyAreVouched) {
 
 TEST_F(UnsafetyScoreExtractorTest, CalleesWithoutTheAnalysisAreNotVouched) {
   // Nor does the analysis vouch for a function of a translation unit that
-  // does not enable it.
+  // does not enable it, though the use after `delete` it reports is charged
+  // all the same.
   extract(VouchedCallees);
   EXPECT_THAT(lifetimes(obligationsOf("freed")),
-              ElementsAre("lifetime@2:38=exported:0"));
+              ElementsAre("lifetime@2:38=exported:0", "lifetime@2:38#1"));
   EXPECT_THAT(lifetimes(obligationsOf("read")),
               ElementsAre("lifetime@3:27=exported:0"));
   EXPECT_FALSE(summaryOf(declNamed("read"))->Definition->LifetimeVouched);

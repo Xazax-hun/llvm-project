@@ -113,10 +113,11 @@
 // Credited through `pickp`, `pick` and `S::get`, directly and through the
 // variables holding what they return, and the argument `&x` of the call of
 // `plain` (which the link unit does not define). Neither the dangling result
-// (the analysis reports it) nor the unannotated helper is.
-// ONE:      lifetime                                        2.000  (2 unsafe)
+// (the analysis reports it, and its use is charged once more) nor the
+// unannotated helper is.
+// ONE:      lifetime                                        3.000  (3 unsafe)
 // ONE-NEXT:   discharged:lifetime-safety{{ +}}5  credit 5.000
-// ONE-NEXT:   unsafe{{ +}}2
+// ONE-NEXT:   unsafe{{ +}}3
 // ONE:      Trusted annotations
 // ONE-NEXT:   lifetimebound pickp param 0 (p) at {{.*}}one.cpp:1:6: unchecked
 // ONE-NEXT:   lifetimebound pick param 0 (x) at {{.*}}one.cpp:2:6: unchecked

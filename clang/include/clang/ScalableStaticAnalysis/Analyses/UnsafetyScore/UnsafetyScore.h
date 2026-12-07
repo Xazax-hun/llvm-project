@@ -186,11 +186,12 @@ enum class Mechanism : uint8_t {
   /// computes them where it is used, of a live `WTF::Borrow` of an object
   /// implementing WebKit's CanBorrow protocol (a local variable, or a
   /// temporary as in `use(borrow(x)->span())`): the object crashes
-  /// (`RELEASE_ASSERT`) rather than being destroyed, or ending what it owns,
+  /// (`RELEASE_ASSERT`) rather than reallocating or freeing what it owns
   /// while it is borrowed, so the violation is trapped. A check at run time,
   /// not a checker: not conditional. Decides Lifetime obligations of
-  /// dereferences, of uses of invalidated borrows, and of arguments, whatever
-  /// the callee (see UnsafetyScoreLifetime.h).
+  /// dereferences and of arguments, whatever the callee, in a function the
+  /// lifetime safety analysis reports nothing in (see
+  /// UnsafetyScoreLifetime.h).
   WebKitBorrow,
   /// The pointer is a pointer field of the object a member function of a
   /// class annotated as owning what its pointer fields point to
@@ -223,8 +224,9 @@ enum class Mechanism : uint8_t {
   /// `noescape`, at a call of a function the link unit does not define or
   /// through a pointer to a function or a block (CallArgument::NoEscape).
   /// So is WebKit's `NODELETE`, wherever the function is (no checker runs
-  /// when compiling): the Lifetime obligation of a use of a borrow that a
-  /// call of it invalidates (model: Invalidation).
+  /// when compiling), if the translation unit has its body and it frees
+  /// no memory: the Lifetime obligation of a use of a borrow that a call of
+  /// it invalidates (model: Invalidation).
   /// The charge names the declaration trusted (Obligation::Trusts), which
   /// the summary locates (UnsafetyScoreEntitySummary::TrustedDeclarations),
   /// so that reports list what each is credited.

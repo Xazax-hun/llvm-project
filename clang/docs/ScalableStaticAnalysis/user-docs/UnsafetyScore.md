@@ -67,7 +67,10 @@ The compiler flags used for extraction matter. A sanitizer, `-ftrapv`, the
 hardening mode of the standard library, `-Wlifetime-safety`,
 `-Wunsafe-buffer-usage` and the sysroot all change verdicts (see
 [Verdicts and mechanisms](UnsafetyScoreModel.md#verdicts-and-mechanisms)).
-Extract with the flags of the build you ship.
+Extract with the flags of the build you ship. The score runs the lifetime
+safety analysis itself whatever the warnings, so enabling `-Wlifetime-safety`
+only adds credit (see
+[Invalidation](UnsafetyScoreModel.md#invalidation)).
 
 ## Configuration
 
