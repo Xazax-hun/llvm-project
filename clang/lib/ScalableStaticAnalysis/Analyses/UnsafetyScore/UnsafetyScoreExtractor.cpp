@@ -530,6 +530,32 @@ const FunctionDecl *getNamedFunction(const Expr *E) {
   return nullptr;
 }
 
+/// Calls \p Found with the functions the elements of the braced list \p E
+/// name without calling them, as `f` or `&f`. Its semantic form is looked
+/// at: only there is an element naming an overload set resolved (as a
+/// template-id `f<1>` is), and visitors traverse the syntactic form.
+void forEachFunctionElement(
+    const InitListExpr *E,
+    llvm::function_ref<void(const FunctionDecl *)> Found) {
+  const InitListExpr *Semantic = E->isSemanticForm() ? E : E->getSemanticForm();
+  if (!Semantic)
+    return;
+  for (const Expr *Init : Semantic->inits()) {
+    if (!Init)
+      continue;
+    if (const auto *Nested = dyn_cast<InitListExpr>(Init)) {
+      forEachFunctionElement(Nested, Found);
+      continue;
+    }
+    const Expr *Named = Init->IgnoreParenImpCasts();
+    if (const auto *UO = dyn_cast<UnaryOperator>(Named);
+        UO && UO->getOpcode() == UO_AddrOf)
+      Named = UO->getSubExpr()->IgnoreParens();
+    if (const FunctionDecl *FD = getNamedFunction(Named))
+      Found(FD);
+  }
+}
+
 /// \returns whether \p D or a scope enclosing it is not visible outside the
 /// translation unit: it has internal linkage, is in an anonymous namespace,
 /// or is a specialization for, or a function of, a type that is.
@@ -571,6 +597,10 @@ public:
   }
   bool VisitDeclRefExpr(const DeclRefExpr *E) override { return visit(E); }
   bool VisitMemberExpr(const MemberExpr *E) override { return visit(E); }
+  bool VisitInitListExpr(const InitListExpr *E) override {
+    forEachFunctionElement(E, Found);
+    return true;
+  }
 
   // A lambda may be converted to a function pointer, or called, where
   // nothing shows it; its body is code of its own.
@@ -1785,12 +1815,15 @@ public:
 
   // Only the syntactic form of a braced list is traversed; the semantic
   // form tells which member each element (or value-initialization)
-  // initializes.
+  // initializes, and which function an element naming an overload set
+  // names.
   bool VisitInitListExpr(const InitListExpr *E) override {
     const InitListExpr *Semantic =
         E->isSemanticForm() ? E : E->getSemanticForm();
     if (Semantic)
       addAggregateConversions(Semantic);
+    forEachFunctionElement(
+        E, [this](const FunctionDecl *Fn) { addAddressTaken(Fn); });
     return true;
   }
   bool VisitCXXParenListInitExpr(const CXXParenListInitExpr *E) override {
