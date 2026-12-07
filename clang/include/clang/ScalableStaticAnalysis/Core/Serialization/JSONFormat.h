@@ -17,6 +17,7 @@
 #include "clang/ScalableStaticAnalysis/Core/Serialization/SerializationFormat.h"
 #include "clang/Support/Compiler.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/Registry.h"
 
@@ -26,10 +27,13 @@ namespace clang::ssaf {
 
 class EntityIdTable;
 class EntitySummary;
+class JSONObjectArray;
 class SummaryName;
 
 class JSONFormat final : public SerializationFormat {
   using Array = llvm::json::Array;
+  /// Members of a JSON object kept as unparsed JSON text.
+  using RawMembers = llvm::StringMap<llvm::StringRef>;
   using Object = llvm::json::Object;
   using Value = llvm::json::Value;
   using OStream = llvm::json::OStream;
@@ -133,8 +137,10 @@ private:
   llvm::Expected<TUSummary> readTUSummaryFromObject(const Object &Root);
 
   /// Parses an LUSummary from an already-validated root JSON object. See
-  /// \c readTUSummaryFromObject for caller responsibilities.
-  llvm::Expected<LUSummary> readLUSummaryFromObject(const Object &Root);
+  /// \c readTUSummaryFromObject for caller responsibilities. Its members
+  /// kept as text (see \c readJSONObject) are in \p Raw.
+  llvm::Expected<LUSummary> readLUSummaryFromObject(const Object &Root,
+                                                    const RawMembers &Raw);
 
   /// Parses a TUSummaryEncoding from an already-validated root JSON
   /// object. See \c readTUSummaryFromObject for caller responsibilities.
@@ -215,14 +221,14 @@ private:
   llvm::Expected<std::pair<EntityName, EntityId>>
   tuEntityIdTableEntryFromJSON(const Object &EntityIdTableEntryObject) const;
   llvm::Expected<EntityIdTable>
-  tuEntityIdTableFromJSON(const Array &EntityIdTableArray) const;
+  tuEntityIdTableFromJSON(const JSONObjectArray &EntityIdTableArray) const;
   Object tuEntityIdTableEntryToJSON(const EntityName &EN, EntityId EI) const;
   void tuEntityIdTableToJSON(OStream &J, const EntityIdTable &IdTable) const;
 
   llvm::Expected<std::pair<EntityName, EntityId>>
   luEntityIdTableEntryFromJSON(const Object &EntityIdTableEntryObject) const;
   llvm::Expected<EntityIdTable>
-  luEntityIdTableFromJSON(const Array &EntityIdTableArray) const;
+  luEntityIdTableFromJSON(const JSONObjectArray &EntityIdTableArray) const;
   Object luEntityIdTableEntryToJSON(const EntityName &EN, EntityId EI) const;
   void luEntityIdTableToJSON(OStream &J, const EntityIdTable &IdTable) const;
 
@@ -231,7 +237,7 @@ private:
   Object linkageTableEntryToJSON(EntityId EI, const EntityLinkage &EL) const;
 
   llvm::Expected<std::map<EntityId, EntityLinkage>>
-  linkageTableFromJSON(const Array &LinkageTableArray,
+  linkageTableFromJSON(const JSONObjectArray &LinkageTableArray,
                        std::set<EntityId> ExpectedIds) const;
   void linkageTableToJSON(
       OStream &J, const std::map<EntityId, EntityLinkage> &LinkageTable) const;
@@ -252,7 +258,8 @@ private:
                            const std::unique_ptr<EntitySummary> &EntitySummary,
                            const SummaryName &SN) const;
   llvm::Expected<std::map<EntityId, std::unique_ptr<EntitySummary>>>
-  entityDataMapFromJSON(const SummaryName &SN, const Array &EntityDataArray,
+  entityDataMapFromJSON(const SummaryName &SN,
+                        const JSONObjectArray &EntityDataArray,
                         EntityIdTable &IdTable) const;
   llvm::Error
   entityDataMapToJSON(OStream &J, const SummaryName &SN,
@@ -262,6 +269,7 @@ private:
   llvm::Expected<std::pair<SummaryName,
                            std::map<EntityId, std::unique_ptr<EntitySummary>>>>
   summaryDataMapEntryFromJSON(const Object &SummaryDataObject,
+                              const RawMembers &Raw,
                               EntityIdTable &IdTable) const;
   llvm::Error summaryDataMapEntryToJSON(
       OStream &J, const SummaryName &SN,
@@ -269,7 +277,7 @@ private:
 
   llvm::Expected<
       std::map<SummaryName, std::map<EntityId, std::unique_ptr<EntitySummary>>>>
-  summaryDataMapFromJSON(const Array &SummaryDataArray,
+  summaryDataMapFromJSON(const JSONObjectArray &SummaryDataArray,
                          EntityIdTable &IdTable) const;
   llvm::Error summaryDataMapToJSON(
       OStream &J,

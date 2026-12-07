@@ -20,29 +20,25 @@ namespace clang::ssaf {
 //----------------------------------------------------------------------------
 
 llvm::Expected<LUSummary> JSONFormat::readLUSummary(llvm::StringRef Path) {
-  auto ExpectedJSON = readJSON(Path);
-  if (!ExpectedJSON) {
-    return ErrorBuilder::wrap(ExpectedJSON.takeError())
+  // The tables and the summaries are read one entry at a time from the text.
+  Object RootObject;
+  RawMembers Raw;
+  auto ExpectedBuffer =
+      readJSONObject(Path, "LUSummary", {"data", "id_table", "linkage_table"},
+                     RootObject, Raw);
+  if (!ExpectedBuffer) {
+    return ErrorBuilder::wrap(ExpectedBuffer.takeError())
         .context(ErrorMessages::ReadingFromFile, "LUSummary", Path)
         .build();
   }
 
-  Object *RootObjectPtr = ExpectedJSON->getAsObject();
-  if (!RootObjectPtr) {
-    return ErrorBuilder::create(std::errc::invalid_argument,
-                                ErrorMessages::FailedToReadObject, "LUSummary",
-                                "object")
-        .context(ErrorMessages::ReadingFromFile, "LUSummary", Path)
-        .build();
-  }
-
-  if (auto Err = checkSummaryType(*RootObjectPtr, JSONTypeValueLUSummary)) {
+  if (auto Err = checkSummaryType(RootObject, JSONTypeValueLUSummary)) {
     return ErrorBuilder::wrap(std::move(Err))
         .context(ErrorMessages::ReadingFromFile, "LUSummary", Path)
         .build();
   }
 
-  auto ExpectedSummary = readLUSummaryFromObject(*RootObjectPtr);
+  auto ExpectedSummary = readLUSummaryFromObject(RootObject, Raw);
   if (!ExpectedSummary) {
     return ErrorBuilder::wrap(ExpectedSummary.takeError())
         .context(ErrorMessages::ReadingFromFile, "LUSummary", Path)
@@ -53,7 +49,8 @@ llvm::Expected<LUSummary> JSONFormat::readLUSummary(llvm::StringRef Path) {
 }
 
 llvm::Expected<LUSummary>
-JSONFormat::readLUSummaryFromObject(const Object &RootObject) {
+JSONFormat::readLUSummaryFromObject(const Object &RootObject,
+                                    const RawMembers &Raw) {
   auto OptTargetTriple = RootObject.getString("target_triple");
   if (!OptTargetTriple) {
     return ErrorBuilder::create(std::errc::invalid_argument,
@@ -90,7 +87,8 @@ JSONFormat::readLUSummaryFromObject(const Object &RootObject) {
   LUSummary Summary(std::move(T), std::move(*ExpectedLUNamespace));
 
   {
-    const Array *IdTableArray = RootObject.getArray("id_table");
+    std::optional<JSONObjectArray> IdTableArray =
+        getObjectArray(RootObject, Raw, "id_table");
     if (!IdTableArray) {
       return ErrorBuilder::create(std::errc::invalid_argument,
                                   ErrorMessages::FailedToReadObjectAtField,
@@ -109,7 +107,8 @@ JSONFormat::readLUSummaryFromObject(const Object &RootObject) {
   }
 
   {
-    const Array *LinkageTableArray = RootObject.getArray("linkage_table");
+    std::optional<JSONObjectArray> LinkageTableArray =
+        getObjectArray(RootObject, Raw, "linkage_table");
     if (!LinkageTableArray) {
       return ErrorBuilder::create(std::errc::invalid_argument,
                                   ErrorMessages::FailedToReadObjectAtField,
@@ -137,7 +136,8 @@ JSONFormat::readLUSummaryFromObject(const Object &RootObject) {
   }
 
   {
-    const Array *SummaryDataArray = RootObject.getArray("data");
+    std::optional<JSONObjectArray> SummaryDataArray =
+        getObjectArray(RootObject, Raw, "data");
     if (!SummaryDataArray) {
       return ErrorBuilder::create(std::errc::invalid_argument,
                                   ErrorMessages::FailedToReadObjectAtField,

@@ -32,7 +32,8 @@ volatile int JSONFormatAnchorSource = 0;
 // JSON Reader and Writer
 //----------------------------------------------------------------------------
 
-llvm::Expected<Value> readJSON(llvm::StringRef Path) {
+static llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>>
+readJSONBuffer(llvm::StringRef Path) {
   if (!llvm::sys::fs::exists(Path)) {
     return ErrorBuilder::create(std::errc::no_such_file_or_directory,
                                 ErrorMessages::FailedToReadFile, Path,
@@ -63,7 +64,239 @@ llvm::Expected<Value> readJSON(llvm::StringRef Path) {
         .build();
   }
 
-  return llvm::json::parse(BufferOrError.get()->getBuffer());
+  return std::move(*BufferOrError);
+}
+
+llvm::Expected<Value> readJSON(llvm::StringRef Path) {
+  auto Buffer = readJSONBuffer(Path);
+  if (!Buffer)
+    return Buffer.takeError();
+  return llvm::json::parse((*Buffer)->getBuffer());
+}
+
+//----------------------------------------------------------------------------
+// JSON Scanner
+//----------------------------------------------------------------------------
+
+namespace {
+
+/// Finds where the JSON values in a text begin and end, without parsing
+/// them. It checks only what it needs to find the ends; llvm::json::parse
+/// checks the values when they are parsed.
+class JSONScanner {
+public:
+  explicit JSONScanner(llvm::StringRef Text) : Text(Text) {}
+
+  void skipSpace() {
+    while (Pos < Text.size() && llvm::is_contained(" \t\r\n", Text[Pos]))
+      ++Pos;
+  }
+
+  bool consume(char C) {
+    skipSpace();
+    if (Pos == Text.size() || Text[Pos] != C)
+      return false;
+    ++Pos;
+    return true;
+  }
+
+  bool atEnd() {
+    skipSpace();
+    return Pos == Text.size();
+  }
+
+  /// Skips the next value and returns its text, or std::nullopt if the text
+  /// ends first.
+  std::optional<llvm::StringRef> value() {
+    skipSpace();
+    size_t Begin = Pos;
+    if (Pos == Text.size())
+      return std::nullopt;
+    char C = Text[Pos];
+    if (C == '"') {
+      if (!skipString())
+        return std::nullopt;
+    } else if (C == '{' || C == '[') {
+      ++Pos;
+      for (unsigned Depth = 1; Depth != 0;) {
+        if (Pos == Text.size())
+          return std::nullopt;
+        C = Text[Pos];
+        if (C == '"') {
+          if (!skipString())
+            return std::nullopt;
+          continue;
+        }
+        if (C == '{' || C == '[')
+          ++Depth;
+        else if (C == '}' || C == ']')
+          --Depth;
+        ++Pos;
+      }
+    } else {
+      while (Pos < Text.size() && !llvm::is_contained(",]} \t\r\n", Text[Pos]))
+        ++Pos;
+      if (Pos == Begin)
+        return std::nullopt;
+    }
+    return Text.slice(Begin, Pos);
+  }
+
+  llvm::Error error() const {
+    return ErrorBuilder::create(std::errc::invalid_argument,
+                                "invalid JSON at byte {0}", Pos)
+        .build();
+  }
+
+private:
+  bool skipString() {
+    for (++Pos; Pos < Text.size(); ++Pos) {
+      if (Text[Pos] == '\\') {
+        ++Pos;
+      } else if (Text[Pos] == '"') {
+        ++Pos;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  llvm::StringRef Text;
+  size_t Pos = 0;
+};
+
+} // namespace
+
+llvm::Error scanJSONObject(llvm::StringRef Text,
+                           llvm::ArrayRef<llvm::StringRef> RawKeys,
+                           Object &Small, RawMembers &Raw) {
+  JSONScanner S(Text);
+  if (!S.consume('{'))
+    return S.error();
+  if (!S.consume('}')) {
+    do {
+      std::optional<llvm::StringRef> KeyText = S.value();
+      if (!KeyText || !KeyText->starts_with("\""))
+        return S.error();
+      auto Key = llvm::json::parse(*KeyText);
+      if (!Key)
+        return Key.takeError();
+      if (!S.consume(':'))
+        return S.error();
+      std::optional<llvm::StringRef> ValueText = S.value();
+      if (!ValueText)
+        return S.error();
+      llvm::StringRef KeyStr = *Key->getAsString();
+      if (llvm::is_contained(RawKeys, KeyStr)) {
+        Raw[KeyStr] = *ValueText;
+        continue;
+      }
+      auto V = llvm::json::parse(*ValueText);
+      if (!V)
+        return V.takeError();
+      // An ObjectKey made from a StringRef does not own it.
+      Small[KeyStr.str()] = std::move(*V);
+    } while (S.consume(','));
+    if (!S.consume('}'))
+      return S.error();
+  }
+  if (!S.atEnd())
+    return S.error();
+  return llvm::Error::success();
+}
+
+llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>>
+readJSONObject(llvm::StringRef Path, llvm::StringRef Desc,
+               llvm::ArrayRef<llvm::StringRef> RawKeys, Object &Root,
+               RawMembers &Raw) {
+  auto Buffer = readJSONBuffer(Path);
+  if (!Buffer)
+    return Buffer.takeError();
+  llvm::Error ScanErr =
+      scanJSONObject((*Buffer)->getBuffer(), RawKeys, Root, Raw);
+  if (!ScanErr)
+    return std::move(*Buffer);
+
+  // Not a well-formed object: parse it whole for the error to report.
+  llvm::consumeError(std::move(ScanErr));
+  Root.clear();
+  Raw.clear();
+  auto Parsed = llvm::json::parse((*Buffer)->getBuffer());
+  if (!Parsed)
+    return Parsed.takeError();
+  Object *RootPtr = Parsed->getAsObject();
+  if (!RootPtr) {
+    return ErrorBuilder::create(std::errc::invalid_argument,
+                                ErrorMessages::FailedToReadObject, Desc,
+                                "object")
+        .build();
+  }
+  Root = std::move(*RootPtr);
+  return std::move(*Buffer);
+}
+
+llvm::Error JSONObjectArray::forEach(llvm::StringRef Desc,
+                                     llvm::ArrayRef<llvm::StringRef> RawKeys,
+                                     Callback F) const {
+  auto NotObject = [&](size_t Index) {
+    return ErrorBuilder::create(std::errc::invalid_argument,
+                                ErrorMessages::FailedToReadObjectAtIndex, Desc,
+                                Index, "object")
+        .build();
+  };
+
+  if (Parsed) {
+    const RawMembers NoRaw;
+    for (const auto &[Index, Element] : llvm::enumerate(*Parsed)) {
+      const Object *Obj = Element.getAsObject();
+      if (!Obj)
+        return NotObject(Index);
+      if (auto Err = F(Index, *Obj, NoRaw))
+        return Err;
+    }
+    return llvm::Error::success();
+  }
+
+  JSONScanner S(Text);
+  if (!S.consume('['))
+    return S.error();
+  if (S.consume(']'))
+    return S.atEnd() ? llvm::Error::success() : S.error();
+  size_t Index = 0;
+  do {
+    std::optional<llvm::StringRef> ElementText = S.value();
+    if (!ElementText)
+      return S.error();
+    if (!ElementText->starts_with("{"))
+      return NotObject(Index);
+    Object Small;
+    RawMembers Raw;
+    if (auto Err = scanJSONObject(*ElementText, RawKeys, Small, Raw)) {
+      return ErrorBuilder::wrap(std::move(Err))
+          .context(ErrorMessages::ReadingFromIndex, Desc, Index)
+          .build();
+    }
+    if (auto Err = F(Index, Small, Raw))
+      return Err;
+    ++Index;
+  } while (S.consume(','));
+  if (!S.consume(']') || !S.atEnd())
+    return S.error();
+  return llvm::Error::success();
+}
+
+std::optional<JSONObjectArray> getObjectArray(const Object &Small,
+                                              const RawMembers &Raw,
+                                              llvm::StringRef Key) {
+  auto It = Raw.find(Key);
+  if (It != Raw.end()) {
+    if (!It->second.starts_with("["))
+      return std::nullopt;
+    return JSONObjectArray::fromText(It->second);
+  }
+  if (const Array *A = Small.getArray(Key))
+    return JSONObjectArray(*A);
+  return std::nullopt;
 }
 
 llvm::Error
@@ -615,7 +848,7 @@ Object JSONFormat::luEntityIdTableEntryToJSON(const EntityName &EN,
 /// \p EntryReader is called for each entry object to produce an
 /// (EntityName, EntityId) pair.
 static llvm::Expected<EntityIdTable> entityIdTableFromJSONImpl(
-    const Array &EntityIdTableArray,
+    const JSONObjectArray &EntityIdTableArray,
     llvm::function_ref<
         llvm::Expected<std::pair<EntityName, EntityId>>(const Object &)>
         EntryReader,
@@ -624,41 +857,37 @@ static llvm::Expected<EntityIdTable> entityIdTableFromJSONImpl(
   EntityIdTable IdTable;
   std::map<EntityName, EntityId> &Entities = GetEntities(IdTable);
 
-  for (const auto &[Index, EntityIdTableEntryValue] :
-       llvm::enumerate(EntityIdTableArray)) {
-    const Object *OptEntityIdTableEntryObject =
-        EntityIdTableEntryValue.getAsObject();
-    if (!OptEntityIdTableEntryObject) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedToReadObjectAtIndex,
-                                  "EntityIdTable entry", Index, "object")
-          .build();
-    }
+  auto Err = EntityIdTableArray.forEach(
+      "EntityIdTable entry", {},
+      [&](size_t Index, const Object &EntityIdTableEntryObject,
+          const RawMembers &) -> llvm::Error {
+        auto ExpectedEntityIdTableEntry = EntryReader(EntityIdTableEntryObject);
+        if (!ExpectedEntityIdTableEntry) {
+          return ErrorBuilder::wrap(ExpectedEntityIdTableEntry.takeError())
+              .context(ErrorMessages::ReadingFromIndex, "EntityIdTable entry",
+                       Index)
+              .build();
+        }
 
-    auto ExpectedEntityIdTableEntry = EntryReader(*OptEntityIdTableEntryObject);
-    if (!ExpectedEntityIdTableEntry) {
-      return ErrorBuilder::wrap(ExpectedEntityIdTableEntry.takeError())
-          .context(ErrorMessages::ReadingFromIndex, "EntityIdTable entry",
-                   Index)
-          .build();
-    }
-
-    auto [EntityIt, EntityInserted] =
-        Entities.emplace(std::move(*ExpectedEntityIdTableEntry));
-    if (!EntityInserted) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedInsertionOnDuplication,
-                                  "EntityIdTable entry", Index,
-                                  EntityIt->second)
-          .build();
-    }
-  }
+        auto [EntityIt, EntityInserted] =
+            Entities.emplace(std::move(*ExpectedEntityIdTableEntry));
+        if (!EntityInserted) {
+          return ErrorBuilder::create(
+                     std::errc::invalid_argument,
+                     ErrorMessages::FailedInsertionOnDuplication,
+                     "EntityIdTable entry", Index, EntityIt->second)
+              .build();
+        }
+        return llvm::Error::success();
+      });
+  if (Err)
+    return std::move(Err);
 
   return IdTable;
 }
 
-llvm::Expected<EntityIdTable>
-JSONFormat::tuEntityIdTableFromJSON(const Array &EntityIdTableArray) const {
+llvm::Expected<EntityIdTable> JSONFormat::tuEntityIdTableFromJSON(
+    const JSONObjectArray &EntityIdTableArray) const {
   return entityIdTableFromJSONImpl(
       EntityIdTableArray,
       [this](const Object &O) { return tuEntityIdTableEntryFromJSON(O); },
@@ -676,8 +905,8 @@ void JSONFormat::tuEntityIdTableToJSON(OStream &J,
   });
 }
 
-llvm::Expected<EntityIdTable>
-JSONFormat::luEntityIdTableFromJSON(const Array &EntityIdTableArray) const {
+llvm::Expected<EntityIdTable> JSONFormat::luEntityIdTableFromJSON(
+    const JSONObjectArray &EntityIdTableArray) const {
   return entityIdTableFromJSONImpl(
       EntityIdTableArray,
       [this](const Object &O) { return luEntityIdTableEntryFromJSON(O); },
@@ -759,48 +988,47 @@ Object JSONFormat::linkageTableEntryToJSON(EntityId EI,
 // during parsing: each successfully matched id is erased from the set, and any
 // ids remaining at the end are reported as missing.
 llvm::Expected<std::map<EntityId, EntityLinkage>>
-JSONFormat::linkageTableFromJSON(const Array &LinkageTableArray,
+JSONFormat::linkageTableFromJSON(const JSONObjectArray &LinkageTableArray,
                                  std::set<EntityId> ExpectedIds) const {
   std::map<EntityId, EntityLinkage> LinkageTable;
 
-  for (const auto &[Index, LinkageTableEntryValue] :
-       llvm::enumerate(LinkageTableArray)) {
-    const Object *OptLinkageTableEntryObject =
-        LinkageTableEntryValue.getAsObject();
-    if (!OptLinkageTableEntryObject) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedToReadObjectAtIndex,
-                                  "LinkageTable entry", Index, "object")
-          .build();
-    }
+  auto Err = LinkageTableArray.forEach(
+      "LinkageTable entry", {},
+      [&](size_t Index, const Object &LinkageTableEntryObject,
+          const RawMembers &) -> llvm::Error {
+        auto ExpectedLinkageTableEntry =
+            linkageTableEntryFromJSON(LinkageTableEntryObject);
+        if (!ExpectedLinkageTableEntry) {
+          return ErrorBuilder::wrap(ExpectedLinkageTableEntry.takeError())
+              .context(ErrorMessages::ReadingFromIndex, "LinkageTable entry",
+                       Index)
+              .build();
+        }
 
-    auto ExpectedLinkageTableEntry =
-        linkageTableEntryFromJSON(*OptLinkageTableEntryObject);
-    if (!ExpectedLinkageTableEntry) {
-      return ErrorBuilder::wrap(ExpectedLinkageTableEntry.takeError())
-          .context(ErrorMessages::ReadingFromIndex, "LinkageTable entry", Index)
-          .build();
-    }
+        const EntityId EI = ExpectedLinkageTableEntry->first;
 
-    const EntityId EI = ExpectedLinkageTableEntry->first;
+        auto [It, Inserted] =
+            LinkageTable.insert(std::move(*ExpectedLinkageTableEntry));
+        if (!Inserted) {
+          return ErrorBuilder::create(
+                     std::errc::invalid_argument,
+                     ErrorMessages::FailedInsertionOnDuplication,
+                     "LinkageTable entry", Index, It->first)
+              .build();
+        }
 
-    auto [It, Inserted] =
-        LinkageTable.insert(std::move(*ExpectedLinkageTableEntry));
-    if (!Inserted) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedInsertionOnDuplication,
-                                  "LinkageTable entry", Index, It->first)
-          .build();
-    }
-
-    if (ExpectedIds.erase(EI) == 0) {
-      return ErrorBuilder::create(
-                 std::errc::invalid_argument,
-                 ErrorMessages::FailedToDeserializeLinkageTableExtraId, EI)
-          .context(ErrorMessages::ReadingFromIndex, "LinkageTable entry", Index)
-          .build();
-    }
-  }
+        if (ExpectedIds.erase(EI) == 0) {
+          return ErrorBuilder::create(
+                     std::errc::invalid_argument,
+                     ErrorMessages::FailedToDeserializeLinkageTableExtraId, EI)
+              .context(ErrorMessages::ReadingFromIndex, "LinkageTable entry",
+                       Index)
+              .build();
+        }
+        return llvm::Error::success();
+      });
+  if (Err)
+    return std::move(Err);
 
   if (!ExpectedIds.empty()) {
     return ErrorBuilder::create(
@@ -968,39 +1196,36 @@ llvm::Expected<Object> JSONFormat::entityDataMapEntryToJSON(
 
 llvm::Expected<std::map<EntityId, std::unique_ptr<EntitySummary>>>
 JSONFormat::entityDataMapFromJSON(const SummaryName &SN,
-                                  const Array &EntityDataArray,
+                                  const JSONObjectArray &EntityDataArray,
                                   EntityIdTable &IdTable) const {
   std::map<EntityId, std::unique_ptr<EntitySummary>> EntityDataMap;
 
-  for (const auto &[Index, EntityDataMapEntryValue] :
-       llvm::enumerate(EntityDataArray)) {
-    const Object *OptEntityDataMapEntryObject =
-        EntityDataMapEntryValue.getAsObject();
-    if (!OptEntityDataMapEntryObject) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedToReadObjectAtIndex,
-                                  "EntitySummary entry", Index, "object")
-          .build();
-    }
+  auto Err = EntityDataArray.forEach(
+      "EntitySummary entry", {},
+      [&](size_t Index, const Object &EntityDataMapEntryObject,
+          const RawMembers &) -> llvm::Error {
+        auto ExpectedEntityDataMapEntry =
+            entityDataMapEntryFromJSON(EntityDataMapEntryObject, SN, IdTable);
+        if (!ExpectedEntityDataMapEntry) {
+          return ErrorBuilder::wrap(ExpectedEntityDataMapEntry.takeError())
+              .context(ErrorMessages::ReadingFromIndex, "EntitySummary entry",
+                       Index)
+              .build();
+        }
 
-    auto ExpectedEntityDataMapEntry =
-        entityDataMapEntryFromJSON(*OptEntityDataMapEntryObject, SN, IdTable);
-    if (!ExpectedEntityDataMapEntry) {
-      return ErrorBuilder::wrap(ExpectedEntityDataMapEntry.takeError())
-          .context(ErrorMessages::ReadingFromIndex, "EntitySummary entry",
-                   Index)
-          .build();
-    }
-
-    auto [DataIt, DataInserted] =
-        EntityDataMap.insert(std::move(*ExpectedEntityDataMapEntry));
-    if (!DataInserted) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedInsertionOnDuplication,
-                                  "EntitySummary entry", Index, DataIt->first)
-          .build();
-    }
-  }
+        auto [DataIt, DataInserted] =
+            EntityDataMap.insert(std::move(*ExpectedEntityDataMapEntry));
+        if (!DataInserted) {
+          return ErrorBuilder::create(
+                     std::errc::invalid_argument,
+                     ErrorMessages::FailedInsertionOnDuplication,
+                     "EntitySummary entry", Index, DataIt->first)
+              .build();
+        }
+        return llvm::Error::success();
+      });
+  if (Err)
+    return std::move(Err);
 
   return std::move(EntityDataMap);
 }
@@ -1040,6 +1265,7 @@ llvm::Error JSONFormat::entityDataMapToJSON(
 llvm::Expected<
     std::pair<SummaryName, std::map<EntityId, std::unique_ptr<EntitySummary>>>>
 JSONFormat::summaryDataMapEntryFromJSON(const Object &SummaryDataMapEntryObject,
+                                        const RawMembers &Raw,
                                         EntityIdTable &IdTable) const {
 
   std::optional<llvm::StringRef> OptSummaryNameStr =
@@ -1053,8 +1279,8 @@ JSONFormat::summaryDataMapEntryFromJSON(const Object &SummaryDataMapEntryObject,
 
   SummaryName SN = summaryNameFromJSON(*OptSummaryNameStr);
 
-  const Array *OptEntityDataArray =
-      SummaryDataMapEntryObject.getArray("summary_data");
+  std::optional<JSONObjectArray> OptEntityDataArray =
+      getObjectArray(SummaryDataMapEntryObject, Raw, "summary_data");
   if (!OptEntityDataArray) {
     return ErrorBuilder::create(std::errc::invalid_argument,
                                 ErrorMessages::FailedToReadObjectAtField,
@@ -1103,39 +1329,37 @@ llvm::Error JSONFormat::summaryDataMapEntryToJSON(
 
 llvm::Expected<
     std::map<SummaryName, std::map<EntityId, std::unique_ptr<EntitySummary>>>>
-JSONFormat::summaryDataMapFromJSON(const Array &SummaryDataArray,
+JSONFormat::summaryDataMapFromJSON(const JSONObjectArray &SummaryDataArray,
                                    EntityIdTable &IdTable) const {
   std::map<SummaryName, std::map<EntityId, std::unique_ptr<EntitySummary>>>
       SummaryDataMap;
 
-  for (const auto &[Index, SummaryDataMapEntryValue] :
-       llvm::enumerate(SummaryDataArray)) {
-    const Object *OptSummaryDataMapEntryObject =
-        SummaryDataMapEntryValue.getAsObject();
-    if (!OptSummaryDataMapEntryObject) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedToReadObjectAtIndex,
-                                  "SummaryData entry", Index, "object")
-          .build();
-    }
+  auto Err = SummaryDataArray.forEach(
+      "SummaryData entry", {"summary_data"},
+      [&](size_t Index, const Object &SummaryDataMapEntryObject,
+          const RawMembers &Raw) -> llvm::Error {
+        auto ExpectedSummaryDataMapEntry = summaryDataMapEntryFromJSON(
+            SummaryDataMapEntryObject, Raw, IdTable);
+        if (!ExpectedSummaryDataMapEntry) {
+          return ErrorBuilder::wrap(ExpectedSummaryDataMapEntry.takeError())
+              .context(ErrorMessages::ReadingFromIndex, "SummaryData entry",
+                       Index)
+              .build();
+        }
 
-    auto ExpectedSummaryDataMapEntry =
-        summaryDataMapEntryFromJSON(*OptSummaryDataMapEntryObject, IdTable);
-    if (!ExpectedSummaryDataMapEntry) {
-      return ErrorBuilder::wrap(ExpectedSummaryDataMapEntry.takeError())
-          .context(ErrorMessages::ReadingFromIndex, "SummaryData entry", Index)
-          .build();
-    }
-
-    auto [SummaryIt, SummaryInserted] =
-        SummaryDataMap.emplace(std::move(*ExpectedSummaryDataMapEntry));
-    if (!SummaryInserted) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedInsertionOnDuplication,
-                                  "SummaryData entry", Index, SummaryIt->first)
-          .build();
-    }
-  }
+        auto [SummaryIt, SummaryInserted] =
+            SummaryDataMap.emplace(std::move(*ExpectedSummaryDataMapEntry));
+        if (!SummaryInserted) {
+          return ErrorBuilder::create(
+                     std::errc::invalid_argument,
+                     ErrorMessages::FailedInsertionOnDuplication,
+                     "SummaryData entry", Index, SummaryIt->first)
+              .build();
+        }
+        return llvm::Error::success();
+      });
+  if (Err)
+    return std::move(Err);
 
   return std::move(SummaryDataMap);
 }

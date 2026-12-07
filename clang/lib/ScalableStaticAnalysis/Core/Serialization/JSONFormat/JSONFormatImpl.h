@@ -24,6 +24,7 @@
 #include "clang/ScalableStaticAnalysis/Core/WholeProgramAnalysis/AnalysisName.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -184,6 +185,60 @@ llvm::Expected<llvm::StringRef> readSummaryType(const Object &RootObject);
 //----------------------------------------------------------------------------
 
 llvm::Expected<Value> readJSON(llvm::StringRef Path);
+
+/// Members of a JSON object that are kept as unparsed JSON text.
+using RawMembers = llvm::StringMap<llvm::StringRef>;
+
+/// Splits \p Text, a JSON object, into its members. The members named in
+/// \p RawKeys are kept as text in \p Raw; the others are parsed into \p Small.
+/// Large documents are read this way so that they are never held as one JSON
+/// value: a JSON value takes many times the memory of its text.
+llvm::Error scanJSONObject(llvm::StringRef Text,
+                           llvm::ArrayRef<llvm::StringRef> RawKeys,
+                           Object &Small, RawMembers &Raw);
+
+/// Reads the JSON object in \p Path as \c readJSON does, but splits it with
+/// \c scanJSONObject. \p Raw points into the returned buffer. Errors when the
+/// file does not hold a JSON object, which \p Desc names.
+llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>>
+readJSONObject(llvm::StringRef Path, llvm::StringRef Desc,
+               llvm::ArrayRef<llvm::StringRef> RawKeys, Object &Root,
+               RawMembers &Raw);
+
+/// A JSON array of objects: either parsed, or JSON text whose elements are
+/// parsed one at a time.
+class JSONObjectArray {
+public:
+  JSONObjectArray(const Array &Parsed) : Parsed(&Parsed) {}
+
+  /// \p Text must be a JSON array; its elements are checked as they are read.
+  static JSONObjectArray fromText(llvm::StringRef Text) {
+    JSONObjectArray A;
+    A.Text = Text;
+    return A;
+  }
+
+  using Callback = llvm::function_ref<llvm::Error(
+      size_t Index, const Object &Element, const RawMembers &Raw)>;
+
+  /// Calls \p F with each element in order. The members named in \p RawKeys
+  /// of an element read from text are kept as text (see \c scanJSONObject).
+  /// \p Desc names an element in errors.
+  llvm::Error forEach(llvm::StringRef Desc,
+                      llvm::ArrayRef<llvm::StringRef> RawKeys,
+                      Callback F) const;
+
+private:
+  JSONObjectArray() = default;
+
+  const Array *Parsed = nullptr;
+  llvm::StringRef Text;
+};
+
+/// The array member \p Key of an object split by \c scanJSONObject, or
+/// std::nullopt if it is missing or not an array.
+std::optional<JSONObjectArray>
+getObjectArray(const Object &Small, const RawMembers &Raw, llvm::StringRef Key);
 
 /// Creates \p Path and writes to it the JSON value that \p Emit streams,
 /// followed by a newline. The output is indented by two spaces per level if
