@@ -203,14 +203,16 @@ private:
                                                     const RawMembers &Raw);
 
   /// Parses a TUSummaryEncoding from an already-validated root JSON
-  /// object. See \c readTUSummaryFromObject for caller responsibilities.
+  /// object. See \c readTUSummaryFromObject for caller responsibilities and
+  /// \p Raw.
   llvm::Expected<TUSummaryEncoding>
-  readTUSummaryEncodingFromObject(const Object &Root);
+  readTUSummaryEncodingFromObject(const Object &Root, const RawMembers &Raw);
 
   /// Parses an LUSummaryEncoding from an already-validated root JSON
-  /// object. See \c readTUSummaryFromObject for caller responsibilities.
+  /// object. See \c readTUSummaryFromObject for caller responsibilities and
+  /// \p Raw.
   llvm::Expected<LUSummaryEncoding>
-  readLUSummaryEncodingFromObject(const Object &Root);
+  readLUSummaryEncodingFromObject(const Object &Root, const RawMembers &Raw);
 
   /// Parses a StaticLibrary from an already-validated root JSON object.
   /// See \c readTUSummaryFromObject for caller responsibilities.
@@ -347,13 +349,14 @@ private:
           &SummaryDataMap) const;
 
   llvm::Expected<std::pair<EntityId, std::unique_ptr<EntitySummaryEncoding>>>
-  encodingDataMapEntryFromJSON(const Object &EntityDataMapEntryObject) const;
+  encodingDataMapEntryFromJSON(const Object &EntityDataMapEntryObject,
+                               const RawMembers &Raw) const;
   void encodingDataMapEntryToJSON(
       OStream &J, EntityId EI,
       const std::unique_ptr<EntitySummaryEncoding> &Encoding) const;
 
   llvm::Expected<std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>>
-  encodingDataMapFromJSON(const Array &EntityDataArray) const;
+  encodingDataMapFromJSON(const LazyArray &EntityDataArray) const;
   void encodingDataMapToJSON(
       OStream &J,
       const std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>
@@ -361,8 +364,8 @@ private:
 
   llvm::Expected<std::pair<
       SummaryName, std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>>>
-  encodingSummaryDataMapEntryFromJSON(
-      const Object &SummaryDataMapEntryObject) const;
+  encodingSummaryDataMapEntryFromJSON(const Object &SummaryDataMapEntryObject,
+                                      const RawMembers &Raw) const;
   void encodingSummaryDataMapEntryToJSON(
       OStream &J, const SummaryName &SN,
       const std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>
@@ -370,7 +373,7 @@ private:
 
   llvm::Expected<std::map<
       SummaryName, std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>>>
-  encodingSummaryDataMapFromJSON(const Array &SummaryDataArray) const;
+  encodingSummaryDataMapFromJSON(const LazyArray &SummaryDataArray) const;
   void encodingSummaryDataMapToJSON(
       OStream &J,
       const std::map<SummaryName,

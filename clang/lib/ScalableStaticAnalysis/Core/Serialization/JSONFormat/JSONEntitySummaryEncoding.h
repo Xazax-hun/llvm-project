@@ -40,6 +40,11 @@ private:
   /// gives.
   explicit JSONEntitySummaryEncoding(const llvm::json::Object &Summary);
 
+  /// Keeps \p CompactText, which must be the compact text that printing its
+  /// JSON value gives (see isCanonicalJSON).
+  explicit JSONEntitySummaryEncoding(std::string CompactText)
+      : Text(std::move(CompactText)) {}
+
   /// Parses the stored text back into a JSON value.
   llvm::Expected<llvm::json::Value> parse() const;
 

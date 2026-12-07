@@ -101,7 +101,8 @@ JSONFormat::readMultiArchSharedLibraryFromObject(const Object &RootObject) {
           .build();
     }
 
-    auto ExpectedMember = readLUSummaryEncodingFromObject(*MemberObject);
+    auto ExpectedMember =
+        readLUSummaryEncodingFromObject(*MemberObject, RawMembers());
     if (!ExpectedMember) {
       return ErrorBuilder::wrap(ExpectedMember.takeError())
           .context(ErrorMessages::ReadingFromIndex,

@@ -225,6 +225,137 @@ llvm::Expected<Value> parseJSONSlice(llvm::StringRef Text, const char *Base) {
   return V;
 }
 
+namespace {
+
+/// Checks whether a text is exactly what printing its JSON value compactly
+/// gives (see llvm::json::OStream::value). It answers no to some texts that
+/// are, which are then parsed and printed: it accepts only the escapes
+/// printing writes for printable characters and white space, and only
+/// integers.
+class CanonicalJSONChecker {
+public:
+  explicit CanonicalJSONChecker(llvm::StringRef Text) : Text(Text) {}
+
+  bool check() { return value() && Pos == Text.size(); }
+
+private:
+  bool eat(char C) {
+    if (Pos == Text.size() || Text[Pos] != C)
+      return false;
+    ++Pos;
+    return true;
+  }
+
+  bool value() {
+    if (Pos == Text.size())
+      return false;
+    switch (Text[Pos]) {
+    case '{': {
+      ++Pos;
+      if (eat('}'))
+        return true;
+      std::optional<llvm::StringRef> Previous;
+      do {
+        llvm::StringRef Key;
+        if (!string(&Key))
+          return false;
+        // Printing sorts the keys; a duplicate is printed once.
+        if (Previous && !(*Previous < Key))
+          return false;
+        Previous = Key;
+        if (!eat(':') || !value())
+          return false;
+      } while (eat(','));
+      return eat('}');
+    }
+    case '[':
+      ++Pos;
+      if (eat(']'))
+        return true;
+      do {
+        if (!value())
+          return false;
+      } while (eat(','));
+      return eat(']');
+    case '"':
+      return string(nullptr);
+    case 't':
+      return literal("true");
+    case 'f':
+      return literal("false");
+    case 'n':
+      return literal("null");
+    default:
+      return number();
+    }
+  }
+
+  bool literal(llvm::StringRef L) {
+    if (!Text.substr(Pos).starts_with(L))
+      return false;
+    Pos += L.size();
+    return true;
+  }
+
+  /// A string; \p Key, if not null, is set to its text, which must have no
+  /// escapes, as it is compared with other keys.
+  bool string(llvm::StringRef *Key) {
+    if (!eat('"'))
+      return false;
+    size_t Begin = Pos;
+    bool ASCII = true;
+    for (; Pos < Text.size(); ++Pos) {
+      unsigned char C = Text[Pos];
+      if (C == '"')
+        break;
+      if (C < 0x20)
+        return false;
+      if (C >= 0x80)
+        ASCII = false;
+      if (C == '\\') {
+        if (Key || ++Pos == Text.size() ||
+            !llvm::StringRef("\"\\tnr").contains(Text[Pos]))
+          return false;
+      }
+    }
+    if (Pos == Text.size())
+      return false;
+    llvm::StringRef Content = Text.slice(Begin, Pos++);
+    if (!ASCII && !llvm::json::isUTF8(Content))
+      return false;
+    if (Key)
+      *Key = Content;
+    return true;
+  }
+
+  /// An integer, written as printing an int64_t or a uint64_t does.
+  bool number() {
+    size_t Begin = Pos;
+    bool Negative = eat('-');
+    size_t Digits = Pos;
+    while (Pos < Text.size() && llvm::isDigit(Text[Pos]))
+      ++Pos;
+    llvm::StringRef Number = Text.slice(Begin, Pos);
+    if (Pos == Digits || (Text[Digits] == '0' && Pos - Digits > 1))
+      return false;
+    if (Negative) {
+      int64_t I;
+      return Number != "-0" && !Number.getAsInteger(10, I);
+    }
+    uint64_t U;
+    return !Number.getAsInteger(10, U);
+  }
+
+  llvm::StringRef Text;
+  size_t Pos = 0;
+};
+
+} // namespace
+
+bool isCanonicalJSON(llvm::StringRef Text) {
+  return CanonicalJSONChecker(Text).check();
+}
+
 llvm::Error scanJSONObject(llvm::StringRef Text,
                            llvm::ArrayRef<llvm::StringRef> RawKeys,
                            Object &Small, RawMembers &Raw, const char *Base) {
@@ -1509,8 +1640,8 @@ llvm::Error JSONFormat::summaryDataMapToJSON(
 //----------------------------------------------------------------------------
 
 llvm::Expected<std::pair<EntityId, std::unique_ptr<EntitySummaryEncoding>>>
-JSONFormat::encodingDataMapEntryFromJSON(
-    const Object &EntityDataMapEntryObject) const {
+JSONFormat::encodingDataMapEntryFromJSON(const Object &EntityDataMapEntryObject,
+                                         const RawMembers &Raw) const {
   const Value *EntityIdIntValue = EntityDataMapEntryObject.get("entity_id");
   if (!EntityIdIntValue) {
     return ErrorBuilder::create(std::errc::invalid_argument,
@@ -1532,17 +1663,36 @@ JSONFormat::encodingDataMapEntryFromJSON(
 
   EntityId EI = entityIdFromJSON(*OptEntityIdInt);
 
-  const Object *OptEntitySummaryObject =
-      EntityDataMapEntryObject.getObject("entity_summary");
-  if (!OptEntitySummaryObject) {
+  auto NotObject = [] {
     return ErrorBuilder::create(std::errc::invalid_argument,
                                 ErrorMessages::FailedToReadObjectAtField,
                                 "EntitySummary", "entity_summary", "object")
         .build();
-  }
+  };
 
-  std::unique_ptr<EntitySummaryEncoding> Encoding(
-      new JSONEntitySummaryEncoding(*OptEntitySummaryObject));
+  // A summary kept as text is kept as it is if it is already the compact
+  // text that printing it gives, as in the files JSONFormat writes.
+  std::unique_ptr<EntitySummaryEncoding> Encoding;
+  auto RawIt = Raw.Members.find("entity_summary");
+  if (RawIt != Raw.Members.end()) {
+    llvm::StringRef Text = RawIt->second;
+    if (!Text.starts_with("{"))
+      return NotObject();
+    if (isCanonicalJSON(Text)) {
+      Encoding.reset(new JSONEntitySummaryEncoding(Text.str()));
+    } else {
+      auto Parsed = parseJSONSlice(Text, Raw.Base);
+      if (!Parsed)
+        return Parsed.takeError();
+      Encoding.reset(new JSONEntitySummaryEncoding(*Parsed->getAsObject()));
+    }
+  } else {
+    const Object *OptEntitySummaryObject =
+        EntityDataMapEntryObject.getObject("entity_summary");
+    if (!OptEntitySummaryObject)
+      return NotObject();
+    Encoding.reset(new JSONEntitySummaryEncoding(*OptEntitySummaryObject));
+  }
 
   return std::make_pair(std::move(EI), std::move(Encoding));
 }
@@ -1574,38 +1724,35 @@ void JSONFormat::encodingDataMapEntryToJSON(
 //----------------------------------------------------------------------------
 
 llvm::Expected<std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>>
-JSONFormat::encodingDataMapFromJSON(const Array &EntityDataArray) const {
+JSONFormat::encodingDataMapFromJSON(const LazyArray &EntityDataArray) const {
   std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>> EncodingDataMap;
 
-  for (const auto &[Index, EntityDataMapEntryValue] :
-       llvm::enumerate(EntityDataArray)) {
-    const Object *OptEntityDataMapEntryObject =
-        EntityDataMapEntryValue.getAsObject();
-    if (!OptEntityDataMapEntryObject) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedToReadObjectAtIndex,
-                                  "EntitySummary entry", Index, "object")
-          .build();
-    }
+  auto Err = EntityDataArray.forEachObject(
+      "EntitySummary entry", {"entity_summary"},
+      [&](size_t Index, const Object &EntityDataMapEntryObject,
+          const RawMembers &Raw) -> llvm::Error {
+        auto ExpectedEntry =
+            encodingDataMapEntryFromJSON(EntityDataMapEntryObject, Raw);
+        if (!ExpectedEntry) {
+          return ErrorBuilder::wrap(ExpectedEntry.takeError())
+              .context(ErrorMessages::ReadingFromIndex, "EntitySummary entry",
+                       Index)
+              .build();
+        }
 
-    auto ExpectedEntry =
-        encodingDataMapEntryFromJSON(*OptEntityDataMapEntryObject);
-    if (!ExpectedEntry) {
-      return ErrorBuilder::wrap(ExpectedEntry.takeError())
-          .context(ErrorMessages::ReadingFromIndex, "EntitySummary entry",
-                   Index)
-          .build();
-    }
-
-    auto [DataIt, DataInserted] =
-        EncodingDataMap.insert(std::move(*ExpectedEntry));
-    if (!DataInserted) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedInsertionOnDuplication,
-                                  "EntitySummary entry", Index, DataIt->first)
-          .build();
-    }
-  }
+        auto [DataIt, DataInserted] =
+            EncodingDataMap.insert(std::move(*ExpectedEntry));
+        if (!DataInserted) {
+          return ErrorBuilder::create(
+                     std::errc::invalid_argument,
+                     ErrorMessages::FailedInsertionOnDuplication,
+                     "EntitySummary entry", Index, DataIt->first)
+              .build();
+        }
+        return llvm::Error::success();
+      });
+  if (Err)
+    return std::move(Err);
 
   return std::move(EncodingDataMap);
 }
@@ -1627,7 +1774,7 @@ void JSONFormat::encodingDataMapToJSON(
 llvm::Expected<std::pair<
     SummaryName, std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>>>
 JSONFormat::encodingSummaryDataMapEntryFromJSON(
-    const Object &SummaryDataMapEntryObject) const {
+    const Object &SummaryDataMapEntryObject, const RawMembers &Raw) const {
   std::optional<llvm::StringRef> OptSummaryNameStr =
       SummaryDataMapEntryObject.getString("summary_name");
   if (!OptSummaryNameStr) {
@@ -1639,8 +1786,8 @@ JSONFormat::encodingSummaryDataMapEntryFromJSON(
 
   SummaryName SN = summaryNameFromJSON(*OptSummaryNameStr);
 
-  const Array *OptEntityDataArray =
-      SummaryDataMapEntryObject.getArray("summary_data");
+  std::optional<LazyArray> OptEntityDataArray =
+      LazyArray::get(SummaryDataMapEntryObject, Raw, "summary_data");
   if (!OptEntityDataArray) {
     return ErrorBuilder::create(std::errc::invalid_argument,
                                 ErrorMessages::FailedToReadObjectAtField,
@@ -1679,39 +1826,37 @@ void JSONFormat::encodingSummaryDataMapEntryToJSON(
 llvm::Expected<std::map<
     SummaryName, std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>>>
 JSONFormat::encodingSummaryDataMapFromJSON(
-    const Array &SummaryDataArray) const {
+    const LazyArray &SummaryDataArray) const {
   std::map<SummaryName,
            std::map<EntityId, std::unique_ptr<EntitySummaryEncoding>>>
       EncodingSummaryDataMap;
 
-  for (const auto &[Index, SummaryDataMapEntryValue] :
-       llvm::enumerate(SummaryDataArray)) {
-    const Object *OptSummaryDataMapEntryObject =
-        SummaryDataMapEntryValue.getAsObject();
-    if (!OptSummaryDataMapEntryObject) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedToReadObjectAtIndex,
-                                  "SummaryData entry", Index, "object")
-          .build();
-    }
+  auto Err = SummaryDataArray.forEachObject(
+      "SummaryData entry", {"summary_data"},
+      [&](size_t Index, const Object &SummaryDataMapEntryObject,
+          const RawMembers &Raw) -> llvm::Error {
+        auto ExpectedEntry =
+            encodingSummaryDataMapEntryFromJSON(SummaryDataMapEntryObject, Raw);
+        if (!ExpectedEntry) {
+          return ErrorBuilder::wrap(ExpectedEntry.takeError())
+              .context(ErrorMessages::ReadingFromIndex, "SummaryData entry",
+                       Index)
+              .build();
+        }
 
-    auto ExpectedEntry =
-        encodingSummaryDataMapEntryFromJSON(*OptSummaryDataMapEntryObject);
-    if (!ExpectedEntry) {
-      return ErrorBuilder::wrap(ExpectedEntry.takeError())
-          .context(ErrorMessages::ReadingFromIndex, "SummaryData entry", Index)
-          .build();
-    }
-
-    auto [SummaryIt, SummaryInserted] =
-        EncodingSummaryDataMap.emplace(std::move(*ExpectedEntry));
-    if (!SummaryInserted) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedInsertionOnDuplication,
-                                  "SummaryData entry", Index, SummaryIt->first)
-          .build();
-    }
-  }
+        auto [SummaryIt, SummaryInserted] =
+            EncodingSummaryDataMap.emplace(std::move(*ExpectedEntry));
+        if (!SummaryInserted) {
+          return ErrorBuilder::create(
+                     std::errc::invalid_argument,
+                     ErrorMessages::FailedInsertionOnDuplication,
+                     "SummaryData entry", Index, SummaryIt->first)
+              .build();
+        }
+        return llvm::Error::success();
+      });
+  if (Err)
+    return std::move(Err);
 
   return std::move(EncodingSummaryDataMap);
 }

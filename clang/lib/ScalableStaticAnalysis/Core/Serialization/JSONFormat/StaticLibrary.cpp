@@ -125,7 +125,8 @@ JSONFormat::readStaticLibraryFromObject(const Object &RootObject) {
           .build();
     }
 
-    auto ExpectedMember = readTUSummaryEncodingFromObject(*MemberObject);
+    auto ExpectedMember =
+        readTUSummaryEncodingFromObject(*MemberObject, RawMembers());
     if (!ExpectedMember) {
       return ErrorBuilder::wrap(ExpectedMember.takeError())
           .context(ErrorMessages::ReadingFromIndex, "StaticLibrary member",
