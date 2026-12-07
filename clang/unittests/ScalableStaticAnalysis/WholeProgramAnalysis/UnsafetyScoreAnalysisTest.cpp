@@ -469,23 +469,25 @@ TEST_F(UnsafetyScoreAnalysisTest, OpaqueExportsAreNotDecided) {
   EXPECT_EQ(unsafe(Lifetime, AtCall), 2u);
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, ImplicitObjectTakesOnlyCastAndUnion) {
+TEST_F(UnsafetyScoreAnalysisTest, ImplicitObjectTakesOnlyCast) {
   constexpr unsigned This = ImplicitObjectParam;
-  // helper(T *p) { p->x; static_cast<D *>(p); }
+  // helper(T *p) { p->x; return p->u.f; }
   exported("helper", Lifetime, 1, 0);
-  exported("helper", Cast, 2, 0);
-  // T::get() { return u.f; }  T::m() { helper(this); return get(); }
-  exported("get", Union, 3, This);
+  exported("helper", Union, 2, 0);
+  // T::get() { return static_cast<D *>(this)->y; }
+  // T::m() { helper(this); return get(); }
+  exported("get", Cast, 3, This);
   call("m", "helper", 10, {forwards(0, This)});
   call("m", "get", 11, {forwards(This, This)});
   // b() { T t; t.m(); }  c() { T t; t.m(); }
   call("b", "m", 20);
   call("c", "m", 30);
-  // The lifetime of `this` is not the callers' of m: it is charged at the
-  // call in m. The cast and the union read are charged at each call of m.
-  EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=1]",
-                                "call@20#4294967295 [cast=1,union=1]",
-                                "call@30#4294967295 [cast=1,union=1]"}));
+  // The lifetime of `this` and which member of a union in it is active are
+  // not the callers' of m: they are charged at the call in m. The downcast
+  // of `this` is charged at each call of m.
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=1,union=1]",
+                                "call@20#4294967295 [cast=1]",
+                                "call@30#4294967295 [cast=1]"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, ForwardingChains) {

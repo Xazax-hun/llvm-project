@@ -1,0 +1,49 @@
+// Of the casts and union reads of a member function about its own object,
+// only a downcast of `this` itself (as a CRTP base does) is up to the code
+// naming the object: it is charged at each call. Casting what is reached
+// through `this` (a field), and reading a union in the object, are charged
+// once, in the member function: no caller can do anything about them, and
+// charging them at every call would multiply them.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   --text -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+
+// The three calls of Crtp::self pay one cast each; Box::get and Box::asF
+// pay theirs once in their bodies, though each is called three times.
+// CHECK:      Total
+// CHECK:          cast {{.*}}4.000  (4 unsafe)
+// CHECK:          union {{.*}}1.000  (1 unsafe)
+// CHECK:      Top functions
+// CHECK-DAG:  use [(unassigned)] {{.*}}3.000  (3 unsafe)
+// CHECK-DAG:  Box::get [(unassigned)] {{.*}}1.000  (1 unsafe)
+// CHECK-DAG:  Box::asF [(unassigned)] {{.*}}1.000  (1 unsafe)
+
+//--- a.cpp
+struct Leaf;
+struct Crtp { Leaf &self(); };
+struct Leaf : Crtp { int y; };
+Leaf &Crtp::self() { return static_cast<Leaf &>(*this); }
+struct Box {
+  void *p;
+  union { int i; float f; };
+  int *get() const { return static_cast<int *>(p); }
+  float asF() const { return f; }
+};
+float use() {
+  Leaf l{};
+  Box b{};
+  l.self(), l.self(), l.self();
+  b.get(), b.get(), b.get();
+  return b.asF() + b.asF() + b.asF();
+}
+
+//--- config.yaml
+version: 1

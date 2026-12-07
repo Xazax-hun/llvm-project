@@ -3657,8 +3657,9 @@ union V { int i; long l; int get() { return i; } };
   EXPECT_THAT(obligationsOf("byValue"), ElementsAre("union@20:29=opaque:0"));
   EXPECT_THAT(obligationsOf("anonymous"), ElementsAre("union@21:36=opaque:0"));
   // Which member of the union a member function is called on is active is
-  // up to the code naming the object.
-  EXPECT_THAT(obligationsOf("get"), ElementsAre("union@22:45=exported:this"));
+  // charged once in the member function: no caller decides it, and each
+  // would pay it.
+  EXPECT_THAT(obligationsOf("get"), ElementsAre("union@22:45"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, UnionMembersAreReadByAnyAccess) {
@@ -3717,7 +3718,7 @@ void write(U &u, int U::*m) { u.*m = 1; }
   EXPECT_THAT(obligationsOf("write"), ElementsAre("null@5:32"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, ObligationsAboutThisAreExported) {
+TEST_F(UnsafetyScoreExtractorTest, ObligationsAboutThis) {
   extract(R"cpp(
 struct V {
   int tag;
@@ -3728,41 +3729,64 @@ struct V {
   ~V() { tag = i; (void)asF(); }
   void lambda() { [this] { tag = i; }(); }
 };
-struct W : V {
-  W() : V() {}
-};
-struct Base { int get(); };
+struct Base { int get(); int twice(); ~Base(); };
 struct Impl : Base { int x; };
 int Base::get() { return static_cast<Impl *>(this)->x; }
-float call(V &v, V *p) { V local; return v.asF() + p->asF() + local.asF(); }
-int down(Impl &i) { return i.get(); }
+int Base::twice() { return get() + this->get(); }
+Base::~Base() { (void)get(); }
+struct Derived : Impl { Derived() { (void)get(); } };
+int call(Impl &i, Impl *p) { Impl local; return i.get() + p->get() + local.get(); }
+struct Leaf;
+struct Crtp { Leaf &ref(); const Leaf *ptr() const; Leaf *cStyle(); };
+struct Leaf : Crtp { int y; };
+Leaf &Crtp::ref() { return static_cast<Leaf &>(*this); }
+const Leaf *Crtp::ptr() const { return static_cast<const Leaf *>((this)); }
+Leaf *Crtp::cStyle() { return (Leaf *)this; }
+struct Holder {
+  void *p; long n; Base *b;
+  int *field() { return static_cast<int *>(this->p); }
+  int *fromInt() { return (int *)n; }
+  Impl *member() { return static_cast<Impl *>(b); }
+  long *self() { return reinterpret_cast<long *>(this); }
+};
 )cpp");
-  // Which member of a union the object a method is called on has active,
-  // or what type it really has, is up to the code naming the object.
-  EXPECT_THAT(obligationsOf("asF"), ElementsAre("union@5:30=exported:this"));
-  EXPECT_THAT(callsOf("twice"),
-              ElementsAre("direct:V::asF@6:32 this:forwards=this",
-                          "direct:V::asF@6:46 this:forwards=this"));
-  EXPECT_THAT(obligationsOf("V::V"), ElementsAre("union@7:24=exported:this"));
-  EXPECT_THAT(callsOf("W::W"),
-              ElementsAre("direct:V::V@12:9 this:forwards=this"));
-  // A destructor is called where no call shows it: what it reads is charged
-  // in its body, and its calls do not forward its object.
+  // Which member of a union in the object a method is called on is active
+  // is charged once in the method: no caller decides it, and each would pay
+  // it again. The calls forwarding `this` carry nothing then.
+  EXPECT_THAT(obligationsOf("asF"), ElementsAre("union@5:30"));
+  EXPECT_THAT(callsOf("V::twice"), IsEmpty());
+  EXPECT_THAT(obligationsOf("V::V"), ElementsAre("union@7:24"));
   EXPECT_THAT(obligationsOf("~V"), ElementsAre("union@8:16"));
-  EXPECT_THAT(callsOf("~V"), ElementsAre("direct:V::asF@8:25"));
   // In a lambda, `this` is a capture.
   EXPECT_THAT(obligationsOf("operator()"),
               ElementsAre("union@9:34=opaque:this"));
-  // The lifetime of `this` is charged where the call names the object.
-  EXPECT_THAT(obligationsOf("get"), ElementsAre("null@16:51", "lifetime@16:51",
-                                                "cast@16:26=exported:this"));
+  // What type the object really has is up to the code naming it: a downcast
+  // of `this` itself is exported. The lifetime of `this` is charged where
+  // the call names the object.
+  EXPECT_THAT(obligationsOf("get"), ElementsAre("null@13:51", "lifetime@13:51",
+                                                "cast@13:26=exported:this"));
+  EXPECT_THAT(callsOf("Base::twice"),
+              ElementsAre("direct:Base::get@14:28 this:forwards=this",
+                          "direct:Base::get@14:42 this:forwards=this"));
+  EXPECT_THAT(callsOf("Derived::Derived"),
+              ElementsAre("direct:Base::get@16:43 this:forwards=this"));
+  // A destructor is called where no call shows it: its calls do not forward
+  // its object.
+  EXPECT_THAT(callsOf("~Base"), ElementsAre("direct:Base::get@15:23"));
   EXPECT_THAT(callsOf("call"),
-              ElementsAre("direct:V::V@17:28",
-                          "direct:V::asF@17:44 this:forwards=0",
-                          "direct:V::asF@17:55 this:forwards=1",
-                          "direct:V::asF@17:69"));
-  EXPECT_THAT(callsOf("down"),
-              ElementsAre("direct:Base::get@18:30 this:forwards=0"));
+              ElementsAre("direct:Base::get@17:51 this:forwards=0",
+                          "direct:Base::get@17:62 this:forwards=1",
+                          "direct:Base::get@17:76"));
+  // So is it in a CRTP base, whatever the cast is spelled like.
+  EXPECT_THAT(obligationsOf("ref"), ElementsAre("cast@21:28=exported:this"));
+  EXPECT_THAT(obligationsOf("ptr"), ElementsAre("cast@22:40=exported:this"));
+  EXPECT_THAT(obligationsOf("cStyle"), ElementsAre("cast@23:31=exported:this"));
+  // Casting what is reached through `this`, or `this` to an unrelated type,
+  // is charged once in the method.
+  EXPECT_THAT(obligationsOf("field"), ElementsAre("cast@26:25"));
+  EXPECT_THAT(obligationsOf("fromInt"), ElementsAre("cast@27:27"));
+  EXPECT_THAT(obligationsOf("member"), ElementsAre("cast@28:27"));
+  EXPECT_THAT(obligationsOf("self"), ElementsAre("cast@29:25"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ArgumentsPassedOnForward) {

@@ -1062,10 +1062,10 @@ void Charger::propagate() {
       {{ExportCounts::EscapeArgument}, &Edge::EscapeDecided, false},
       {{ExportCounts::EscapeInto}, &Edge::IntoDecided, true},
       {{ExportCounts::LifetimeOpaque, ExportCounts::Bounds,
-        ExportCounts::EscapeOpaque},
+        ExportCounts::EscapeOpaque, ExportCounts::Union},
        nullptr,
        false},
-      {{ExportCounts::Cast, ExportCounts::Union}, nullptr, true},
+      {{ExportCounts::Cast}, nullptr, true},
   };
   Rows.assign(Own.size(), ExportCounts());
   Vouched = OwnVouched;
