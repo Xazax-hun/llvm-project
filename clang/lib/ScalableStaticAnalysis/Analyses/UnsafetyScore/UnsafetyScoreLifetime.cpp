@@ -89,14 +89,54 @@ private:
   }
 };
 
-/// Finds, in the body of a function (not of the lambdas and blocks in it),
-/// what the analysis may take to invalidate a borrow: a `delete`, a call of
-/// a mutating member of a standard container, of a destructor or
-/// `std::destroy_at`, or of a function freeing memory (FactsGenerator).
-class InvalidationFinder : public ConstDynamicRecursiveASTVisitor {
+/// Finds, in the body of a function and its member initializers (not in the
+/// lambdas and blocks in it, which are analyzed on their own), what the
+/// analysis could report something about: a temporary; a variable of
+/// automatic storage (a parameter too) used other than by loading its value
+/// or assigning to it (its address taken, a reference bound to it, a member
+/// called on it, an array decaying, a capture by reference); or what the
+/// analysis takes to invalidate a borrow: a `delete`, a call of a mutating
+/// member of a standard container, of a destructor or `std::destroy_at`, or
+/// of a function freeing memory (FactsGenerator). Without any, nothing
+/// borrows storage that could end, so nothing is reported.
+class ReportableFinder : public ConstDynamicRecursiveASTVisitor {
 public:
   bool Found = false;
 
+  void find(const FunctionDecl &FD) {
+    if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(&FD))
+      for (const CXXCtorInitializer *Init : Ctor->inits())
+        if (!TraverseStmt(Init->getInit()))
+          return;
+    TraverseStmt(FD.getBody());
+  }
+
+  bool
+  VisitMaterializeTemporaryExpr(const MaterializeTemporaryExpr *) override {
+    return found();
+  }
+  // Visited before their operands.
+  bool VisitImplicitCastExpr(const ImplicitCastExpr *ICE) override {
+    if (ICE->getCastKind() == CK_LValueToRValue)
+      ValueOnly.insert(ICE->getSubExpr()->IgnoreParens());
+    return true;
+  }
+  bool VisitBinaryOperator(const BinaryOperator *BO) override {
+    if (BO->isAssignmentOp())
+      ValueOnly.insert(BO->getLHS()->IgnoreParens());
+    return true;
+  }
+  bool VisitUnaryOperator(const UnaryOperator *UO) override {
+    if (UO->isIncrementDecrementOp())
+      ValueOnly.insert(UO->getSubExpr()->IgnoreParens());
+    return true;
+  }
+  bool VisitDeclRefExpr(const DeclRefExpr *DRE) override {
+    const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+    if (VD && VD->hasLocalStorage() && !ValueOnly.contains(DRE))
+      return found();
+    return true;
+  }
   bool VisitCXXDeleteExpr(const CXXDeleteExpr *) override { return found(); }
   bool VisitCallExpr(const CallExpr *CE) override {
     const FunctionDecl *Callee = CE->getDirectCallee();
@@ -108,7 +148,22 @@ public:
       return found();
     return true;
   }
-  bool TraverseLambdaExpr(const LambdaExpr *) override { return true; }
+  bool TraverseLambdaExpr(const LambdaExpr *LE) override {
+    for (const LambdaCapture &C : LE->captures())
+      if (C.capturesVariable() && C.getCaptureKind() == LCK_ByRef)
+        return found();
+    // What initializes the captures is evaluated here.
+    for (const Expr *Init : LE->capture_inits())
+      if (Init && !TraverseStmt(Init))
+        return false;
+    return true;
+  }
+  bool VisitBlockExpr(const BlockExpr *BE) override {
+    for (const BlockDecl::Capture &C : BE->getBlockDecl()->captures())
+      if (C.isByRef())
+        return found();
+    return true;
+  }
   bool TraverseBlockDecl(const BlockDecl *) override { return true; }
 
 private:
@@ -116,19 +171,26 @@ private:
     Found = true;
     return false;
   }
+
+  /// The operands whose value only is used: loaded, or assigned to.
+  llvm::DenseSet<const Expr *> ValueOnly;
 };
 
 /// Records what the analysis reports: the uses of dangling and invalidated
-/// borrows, with what invalidated them, and the parameters it reports
-/// escaping despite `noescape`.
+/// borrows, with what invalidated them, and (for the noescape query, which
+/// runs with Sema's options) the parameters it reports escaping despite
+/// `noescape`.
 class ReportRecorder final : public LifetimeSafetySemaHelper {
 public:
   /// A use of a dangling or invalidated borrow: where, for an invalidation
-  /// what invalidated it, and the expression used, if any.
+  /// what invalidated it, and the expression used, if any. A use the
+  /// analysis only suspects (Charged = false) is not charged, and not
+  /// credited either.
   struct Use {
     SourceLocation Loc;
     const Expr *By = nullptr;
     const Expr *E = nullptr;
+    bool Charged = true;
   };
 
   std::vector<Use> Uses;
@@ -149,24 +211,29 @@ public:
     NoEscapeViolations.insert(P);
   }
 
-  void reportUseAfterScope(const Expr *, const UseSite &Use, const Expr *,
+  // A borrow of something moved from may be one of what it was moved into
+  // (the warnings say it "could be a false positive"); and a local of `main`
+  // stored into a global dangles only after `main` returns. Neither is
+  // charged.
+  void reportUseAfterScope(const Expr *, const UseSite &Use, const Expr *Moved,
                            SourceLocation,
                            llvm::ArrayRef<const Expr *>) override {
-    Uses.push_back({Use.getLoc(), nullptr, Use.getExpr()});
+    Uses.push_back({Use.getLoc(), nullptr, Use.getExpr(), !Moved});
   }
-  void reportUseAfterReturn(const Expr *, const Expr *Return, const Expr *,
+  void reportUseAfterReturn(const Expr *, const Expr *Return, const Expr *Moved,
                             llvm::ArrayRef<const Expr *>) override {
-    Uses.push_back({Return->getExprLoc()});
+    Uses.push_back({Return->getExprLoc(), nullptr, nullptr, !Moved});
   }
-  void reportDanglingField(const Expr *Borrow, const FieldDecl *, const Expr *,
-                           bool, SourceLocation,
+  void reportDanglingField(const Expr *Borrow, const FieldDecl *,
+                           const Expr *Moved, bool, SourceLocation,
                            llvm::ArrayRef<const Expr *>) override {
-    Uses.push_back({Borrow->getExprLoc()});
+    Uses.push_back({Borrow->getExprLoc(), nullptr, nullptr, !Moved});
   }
-  void reportDanglingGlobal(const Expr *Borrow, const VarDecl *, const Expr *,
-                            SourceLocation, llvm::ArrayRef<const Expr *>,
-                            bool) override {
-    Uses.push_back({Borrow->getExprLoc()});
+  void reportDanglingGlobal(const Expr *Borrow, const VarDecl *,
+                            const Expr *Moved, SourceLocation,
+                            llvm::ArrayRef<const Expr *>,
+                            bool IsMain) override {
+    Uses.push_back({Borrow->getExprLoc(), nullptr, nullptr, !Moved && !IsMain});
   }
   void reportUseAfterInvalidation(const Expr *, const UseSite &Use,
                                   const Expr *By,
@@ -395,8 +462,7 @@ bool LifetimeSafetyModel::canRun(const FunctionDecl &FD) const {
   const LangOptions &LangOpts = Ctx.getLangOpts();
   return !Ctx.getDiagnostics().hasUncompilableErrorOccurred() &&
          FD.doesThisDeclarationHaveABody() && !FD.isDependentContext() &&
-         !FD.isDefaulted() && !FD.isImplicit() && !LangOpts.ObjC &&
-         (LangOpts.CPlusPlus || LangOpts.EnableLifetimeSafetyInC);
+         !FD.isDefaulted() && !FD.isImplicit() && !LangOpts.ObjC;
 }
 
 bool LifetimeSafetyModel::semaAnalyzes(const FunctionDecl &FD) const {
@@ -406,7 +472,8 @@ bool LifetimeSafetyModel::semaAnalyzes(const FunctionDecl &FD) const {
   // clang/lib/Sema/AnalysisBasedWarnings.cpp: Sema analyzes the functions
   // whose bodies it parses or instantiates without errors (the defaulted ones
   // it synthesizes only for their default member initializers), and, at the
-  // end of the translation unit, those in the call graph.
+  // end of the translation unit, those in the call graph. In C, unless
+  // -fno-lifetime-safety-c (isLifetimeSafetyEnabled).
   if (!canRun(FD) || Diags.getIgnoreAllWarnings() ||
       Diags.getSuppressAllDiagnostics())
     return false;
@@ -445,29 +512,38 @@ LifetimeSafetyModel::findProven(const FunctionDecl &FD,
       Borrows && semaAnalyzes(FD) &&
       !Ctx.getDiagnostics().isIgnored(
           diag::warn_lifetime_safety_use_after_scope, FD.getBeginLoc());
-  // What the analysis reports is used where it is evaluated, dereferenced,
-  // passed or returned, or stored where it is invalidated.
-  if (!Queries) {
-    QualType Ret = FD.getReturnType();
-    if (!Ret->isReferenceType() && !isPointerLikeType(Ret)) {
-      InvalidationFinder Finder;
-      Finder.TraverseStmt(FD.getBody());
-      if (!Finder.Found)
-        return Result;
-    }
+  // Unless it may credit, the analysis only matters where it may report.
+  if (!Credits) {
+    ReportableFinder Finder;
+    Finder.find(FD);
+    if (!Finder.Found)
+      return Result;
   }
   auto Query = [&](const CFG &Cfg, LifetimeSafetyAnalysis &Analysis,
                    const ReportRecorder &Reports) {
+    // Sema skips the functions larger than -lifetime-safety-max-cfg-blocks:
+    // nothing checks them.
+    unsigned SemaMax = Ctx.getLangOpts().LifetimeSafetyMaxCFGBlocks;
+    if (SemaMax && Cfg.getNumBlockIDs() > SemaMax)
+      Credits = false;
     bool Reported = false;
     // The uses reported, even trusted, are not credited.
     llvm::DenseSet<const Expr *> Used;
+    // One obligation per use, however many borrows of it are reported.
+    llvm::DenseMap<SourceLocation, size_t> At;
     for (const ReportRecorder::Use &U : Reports.Uses) {
+      if (U.E)
+        Used.insert(U.E->IgnoreParenImpCasts());
+      if (!U.Charged)
+        continue;
       const FunctionDecl *NoDelete =
           U.By ? getNoDeleteDeclaration(*U.By) : nullptr;
       Reported |= !NoDelete;
-      Result.Reports.push_back({U.Loc, NoDelete});
-      if (U.E)
-        Used.insert(U.E->IgnoreParenImpCasts());
+      auto [It, New] = At.try_emplace(U.Loc, Result.Reports.size());
+      if (New)
+        Result.Reports.push_back({U.Loc, NoDelete});
+      else if (!NoDelete)
+        Result.Reports[It->second].NoDelete = nullptr;
     }
     if (!Borrows || Reported)
       return;
@@ -503,9 +579,11 @@ LifetimeSafetyModel::findProven(const FunctionDecl &FD,
   };
   // The score's own options, not the warnings': it checks dangling and
   // invalidated borrows, not the uses of destructors at the end of a scope,
-  // nor the escapes of fields or the annotations.
+  // nor the escapes of fields or the annotations. Nor does it take
+  // -lifetime-safety-max-cfg-blocks, which would drop charges: its own cap
+  // bounds the cost on huge (often generated) functions.
   LifetimeSafetyOpts Opts;
-  Opts.MaxCFGBlocks = Ctx.getLangOpts().LifetimeSafetyMaxCFGBlocks;
+  Opts.MaxCFGBlocks = LifetimeSafetyModel::MaxCFGBlocks;
   runAnalysis(Ctx, FD, Opts, Query);
   return Result;
 }

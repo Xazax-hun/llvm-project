@@ -292,9 +292,10 @@ annotations it needs. A dereference (or an access through a
 [view](#views)) is credited `lifetime-safety` when:
 
 - Sema runs the analysis on the function too, and
-  `-Wlifetime-safety-use-after-scope` is enabled at the function. The score
-  runs the analysis itself (see [Invalidation](#invalidation)), whatever the
-  warnings; only this credit needs them;
+  `-Wlifetime-safety-use-after-scope` is enabled at the function, which is
+  not larger than `-lifetime-safety-max-cfg-blocks` (Sema skips those). The
+  score runs the analysis itself (see [Invalidation](#invalidation)),
+  whatever the warnings; only this credit needs them;
 - the function has no `try` or `__try`, indirect `goto`, `asm goto`, call to
   a `returns_twice` function such as `setjmp`, and is not a coroutine: the
   CFG does not model their control flow;
@@ -352,24 +353,37 @@ charged in the body (never exported), on top of the obligation of the
 dereference itself, whose credit the report withdraws as any report does (see
 [Lifetime safety](#lifetime-safety)). The analysis reports the first use of
 each dangling or invalidated borrow, so this is one per reported use, not
-one per use.
+one per use, and one per use however many borrows of it are reported
+(`p = c ? &x : &y;` used out of scope costs one). What it only suspects is
+not charged (nor credited): a borrow of something moved from (its warnings
+say it "could be a false positive"), and a local of `main` stored into a
+global (which dangles only after `main` returns).
 
 - The score runs the analysis itself, with options of its own, and reports
-  nothing: whatever the warnings enabled (`-Wlifetime-safety`, `-w`), the
-  same is charged, so enabling the warnings never raises the score, and only
-  the `lifetime-safety` credit needs them. It runs on a function with a body
-  (not dependent, defaulted or implicit) in C++ or C (unless
-  `-fno-lifetime-safety-c`), not Objective-C (which Sema does not analyze),
-  in a translation unit without errors stopping compilation, when the
-  function dereferences a pointer (or accesses a view), passes a pointer or
-  view to a call, returns a pointer, a reference or a view, or contains a
-  `delete`, a call of a mutating member of a standard container, a
-  destructor, `std::destroy_at` or a function freeing memory; elsewhere
-  nothing it reports could be used. It does not check the uses of
-  destructors at the end of a scope, the escapes of fields, nor the
-  annotations, which only some warnings enable. Under
-  `-fexperimental-lifetime-safety-tu-analysis` it builds the CFG with the options of that
-  mode.
+  nothing: whatever the warnings enabled (`-Wlifetime-safety`, `-w`) and the
+  analysis' flags (`-lifetime-safety-max-cfg-blocks`,
+  `-fno-lifetime-safety-c`), the same is charged, so enabling the warnings
+  never raises the score, and only the `lifetime-safety` credit needs them.
+  It runs on a function with a body (not dependent, defaulted or implicit),
+  in C++ or C, not Objective-C (which Sema does not analyze), in a
+  translation unit without errors stopping compilation, where it may credit
+  something, or report something: where the function has a temporary, uses
+  a local variable or a parameter other than by loading or assigning its
+  value (takes its address, binds a reference to it, calls a member of it,
+  lets an array decay, captures it by reference), or contains a `delete`, a
+  call of a mutating member of a standard container, a destructor,
+  `std::destroy_at` or a function freeing memory; elsewhere nothing borrows
+  what could end. It does not check the uses of destructors at the end of a
+  scope, the escapes of fields, nor the annotations, which only some
+  warnings enable. Under `-fexperimental-lifetime-safety-tu-analysis` it
+  builds the CFG with the options of that mode.
+- It does not run on a function whose CFG has more than 5,000 blocks, a cap
+  on its cost on huge (often generated) functions, not an option: such a
+  function is neither charged what it would report nor credited.
+- One exception: `-flifetime-safety-inference` (cc1, experimental) adds
+  implicit `lifetimebound` attributes to what the analysis run by Sema
+  infers them for, before the score extracts, so enabling it with the
+  warnings may raise the score.
 - An invalidation by a call of a function declared WebKit's `NODELETE`
   (`[[clang::annotate("webkit.nodelete")]]`, on it or a method it
   overrides; for `std::destroy_at`, on the destructor it runs) is trusted,
