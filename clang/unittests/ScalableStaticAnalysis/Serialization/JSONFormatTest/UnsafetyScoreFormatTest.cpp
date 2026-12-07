@@ -19,6 +19,7 @@
 #include "llvm/Testing/Support/Error.h"
 #include "gtest/gtest.h"
 #include <memory>
+#include <set>
 
 using namespace clang;
 using namespace ssaf;
@@ -220,6 +221,119 @@ TEST_F(UnsafetyScoreFormatTest, RejectsNonBooleanInternal) {
   auto Bad = writeJSON(Text, "bad.json");
   ASSERT_THAT_EXPECTED(Bad, llvm::Succeeded());
   EXPECT_THAT_EXPECTED(JSONFormat().readWPASuite(*Bad), llvm::Failed());
+}
+
+/// The result of the only analysis in \p File, a WPASuite file, as JSON.
+static const llvm::json::Object *resultOf(const llvm::json::Value &File) {
+  const llvm::json::Array *Results = File.getAsObject()->getArray("results");
+  if (!Results || Results->size() != 1)
+    return nullptr;
+  return (*Results)[0].getAsObject()->getObject("result");
+}
+
+/// Calls \p F with every entity id in \p V.
+static void forEachEntityId(const llvm::json::Value &V,
+                            llvm::function_ref<void(uint64_t)> F) {
+  if (const llvm::json::Object *O = V.getAsObject()) {
+    if (O->size() == 1 && O->get("@")) {
+      F(*O->getInteger("@"));
+      return;
+    }
+    for (const auto &[Key, Member] : *O)
+      forEachEntityId(Member, F);
+  } else if (const llvm::json::Array *A = V.getAsArray()) {
+    for (const llvm::json::Value &E : *A)
+      forEachEntityId(E, F);
+  }
+}
+
+// A result is written by the write hook and read by the read hook of its
+// codec, a piece at a time. Both must agree with the serializer and the
+// deserializer, which are used for a result held as one JSON value.
+TEST_F(UnsafetyScoreFormatTest, StreamingAgreesWithTheCodec) {
+  UnsafetyScoreResult R = sample();
+  CheckedAnnotation Checked{AnnotationKind::NoEscape, 0};
+  EntityIdTable Placeholders;
+  EntityId Placeholder = Placeholders.getId(EntityName("c:@F@x", "", {}));
+  R.Annotations = {{Placeholder, DeclarationLocation{1, 2, 12, 0}, Checked}};
+  SystemRootSet Roots;
+  Roots.Roots.push_back(SystemRoot{"/usr/include"});
+  Roots.TranslationUnits = 3;
+  R.SystemRoots = {Roots};
+  // Written by the write hook, read by the read hook.
+  auto Streamed = roundTrip(R);
+  ASSERT_THAT_EXPECTED(Streamed, llvm::Succeeded());
+  auto File = readJSONFromFile("wpa.json");
+  ASSERT_THAT_EXPECTED(File, llvm::Succeeded());
+  const llvm::json::Object *Written = resultOf(*File);
+  ASSERT_NE(Written, nullptr);
+
+  auto Codec = JSONFormat::AnalysisResultRegistry::instantiate(
+      UnsafetyScoreResult::analysisName());
+  ASSERT_THAT_EXPECTED(Codec, llvm::Succeeded());
+  ASSERT_NE((*Codec)->hooks().Write, nullptr);
+  ASSERT_NE((*Codec)->hooks().Read, nullptr);
+  auto ToJSON = [](EntityId Id) {
+    return llvm::json::Object{{"@", uint64_t(getIndex(Id))}};
+  };
+  auto FromJSON = [](const llvm::json::Object &O) -> llvm::Expected<EntityId> {
+    return makeEntityId(*O.getInteger("@"));
+  };
+
+  // The deserializer reads what the write hook wrote.
+  auto Parsed = (*Codec)->deserialize(*Written, FromJSON);
+  ASSERT_THAT_EXPECTED(Parsed, llvm::Succeeded());
+
+  // The serializer writes the same of both results, and the same as the
+  // write hook.
+  const AnalysisResult &FromHook =
+      *getData(*Streamed).at(UnsafetyScoreResult::analysisName());
+  llvm::json::Value ByHook = (*Codec)->serialize(FromHook, ToJSON);
+  llvm::json::Value ByDeserializer = (*Codec)->serialize(**Parsed, ToJSON);
+  EXPECT_EQ(ByHook, ByDeserializer);
+  EXPECT_EQ(ByHook, llvm::json::Value(llvm::json::Object(*Written)));
+  // Everything written is there.
+  for (llvm::StringRef Key : {"annotations", "charges", "counts", "entities",
+                              "files", "owners", "system_roots"})
+    EXPECT_TRUE(Written->get(Key)) << Key.str();
+}
+
+// A WPASuite file has only the entities its results refer to in its id
+// table, and all of them.
+TEST_F(UnsafetyScoreFormatTest, IdTableHasTheReferencedEntities) {
+  WPASuite Suite = makeWPASuite();
+  EntityIdTable &Table = getIdTable(Suite);
+  EntityId Unused = Table.getId(EntityName("c:@F@unused", "", {}));
+  EntityId F = Table.getId(EntityName("c:@F@f", "", {}));
+  Table.getId(EntityName("c:@F@unused2", "", {}));
+  EntityId G = Table.getId(EntityName("c:@F@g", "", {}));
+  UnsafetyScoreResult R = sample();
+  for (ChargedObligation &C : R.Charges)
+    if (C.Origin != ChargeOrigin::Body)
+      C.Callee = F;
+  R.Owners = {{F}, {F, G}, {G}};
+  R.Entities = {{F, "f", 0, false}, {G, "g", 1, false}};
+  getData(Suite).emplace(UnsafetyScoreResult::analysisName(),
+                         std::make_unique<UnsafetyScoreResult>(std::move(R)));
+  ASSERT_THAT_ERROR(JSONFormat().writeWPASuite(Suite, makePath("wpa.json")),
+                    llvm::Succeeded());
+
+  auto File = readJSONFromFile("wpa.json");
+  ASSERT_THAT_EXPECTED(File, llvm::Succeeded());
+  std::set<uint64_t> InTable;
+  for (const llvm::json::Value &E : *File->getAsObject()->getArray("id_table"))
+    InTable.insert(*E.getAsObject()->getInteger("id"));
+  std::set<uint64_t> Written;
+  forEachEntityId(*File->getAsObject()->get("results"),
+                  [&](uint64_t Id) { Written.insert(Id); });
+  EXPECT_EQ(Written, (std::set<uint64_t>{getIndex(F), getIndex(G)}));
+  EXPECT_EQ(InTable, Written);
+  EXPECT_FALSE(InTable.count(getIndex(Unused)));
+
+  // And it reads back.
+  auto Read = JSONFormat().readWPASuite(makePath("wpa.json"));
+  ASSERT_THAT_EXPECTED(Read, llvm::Succeeded());
+  EXPECT_EQ(getEntities(getIdTable(*Read)).size(), 2u);
 }
 
 } // namespace
