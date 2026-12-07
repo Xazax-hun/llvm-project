@@ -19,6 +19,8 @@ LLVM_DEFINE_REGISTRY_EX(CLANG_ABI_EXPORT,
                         llvm::Registry<JSONFormat::FormatInfo>)
 LLVM_DEFINE_REGISTRY_EX(
     CLANG_ABI_EXPORT, llvm::Registry<JSONFormat::AnalysisResultRegistry::Codec>)
+LLVM_DEFINE_REGISTRY_EX(CLANG_ABI_EXPORT,
+                        llvm::Registry<JSONFormat::AnalysisResultStreamer>)
 
 static SerializationFormatRegistry::Add<JSONFormat>
     RegisterJSONFormat("json", "JSON serialization format");
@@ -257,6 +259,24 @@ llvm::Error JSONObjectArray::forEach(llvm::StringRef Desc,
     return llvm::Error::success();
   }
 
+  return forEachJSONArrayElementText(
+      Text, [&](size_t Index, llvm::StringRef ElementText) -> llvm::Error {
+        if (!ElementText.starts_with("{"))
+          return NotObject(Index);
+        Object Small;
+        RawMembers Raw;
+        if (auto Err = scanJSONObject(ElementText, RawKeys, Small, Raw)) {
+          return ErrorBuilder::wrap(std::move(Err))
+              .context(ErrorMessages::ReadingFromIndex, Desc, Index)
+              .build();
+        }
+        return F(Index, Small, Raw);
+      });
+}
+
+llvm::Error forEachJSONArrayElementText(
+    llvm::StringRef Text,
+    llvm::function_ref<llvm::Error(size_t, llvm::StringRef)> F) {
   JSONScanner S(Text);
   if (!S.consume('['))
     return S.error();
@@ -267,22 +287,30 @@ llvm::Error JSONObjectArray::forEach(llvm::StringRef Desc,
     std::optional<llvm::StringRef> ElementText = S.value();
     if (!ElementText)
       return S.error();
-    if (!ElementText->starts_with("{"))
-      return NotObject(Index);
-    Object Small;
-    RawMembers Raw;
-    if (auto Err = scanJSONObject(*ElementText, RawKeys, Small, Raw)) {
-      return ErrorBuilder::wrap(std::move(Err))
-          .context(ErrorMessages::ReadingFromIndex, Desc, Index)
-          .build();
-    }
-    if (auto Err = F(Index, Small, Raw))
+    if (auto Err = F(Index, *ElementText))
       return Err;
     ++Index;
   } while (S.consume(','));
   if (!S.consume(']') || !S.atEnd())
     return S.error();
   return llvm::Error::success();
+}
+
+llvm::Error JSONFormat::splitObject(llvm::StringRef Text,
+                                    llvm::ArrayRef<llvm::StringRef> RawKeys,
+                                    Object &Small, RawMembers &Raw) {
+  return scanJSONObject(Text, RawKeys, Small, Raw);
+}
+
+llvm::Error JSONFormat::forEachArrayElement(
+    llvm::StringRef Text, llvm::function_ref<llvm::Error(const Value &)> F) {
+  return forEachJSONArrayElementText(
+      Text, [&](size_t, llvm::StringRef ElementText) -> llvm::Error {
+        auto Element = llvm::json::parse(ElementText);
+        if (!Element)
+          return Element.takeError();
+        return F(*Element);
+      });
 }
 
 std::optional<JSONObjectArray> getObjectArray(const Object &Small,

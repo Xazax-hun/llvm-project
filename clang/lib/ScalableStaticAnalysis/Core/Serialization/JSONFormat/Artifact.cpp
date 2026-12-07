@@ -63,7 +63,7 @@ llvm::Expected<Artifact> JSONFormat::readArtifact(llvm::StringRef Path) {
   }
 
   if (*ExpectedType == JSONTypeValueWPASuite) {
-    auto ExpectedWPA = readWPASuiteFromObject(*RootObjectPtr);
+    auto ExpectedWPA = readWPASuiteFromObject(*RootObjectPtr, RawMembers());
     if (!ExpectedWPA) {
       return ErrorBuilder::wrap(ExpectedWPA.takeError())
           .context(ErrorMessages::ReadingFromFile, "Artifact", Path)

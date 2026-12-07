@@ -12,12 +12,24 @@
 
 namespace clang::ssaf {
 
+/// The streaming codec registered for the analysis \p Name, if any.
+static std::unique_ptr<JSONFormat::AnalysisResultStreamer>
+findStreamer(const AnalysisName &Name) {
+  for (const auto &E :
+       llvm::Registry<JSONFormat::AnalysisResultStreamer>::entries()) {
+    if (E.getName() == Name.str())
+      return E.instantiate();
+  }
+  return nullptr;
+}
+
 //----------------------------------------------------------------------------
 // AnalysisResultMapEntry
 //----------------------------------------------------------------------------
 
 llvm::Expected<std::pair<AnalysisName, std::unique_ptr<AnalysisResult>>>
-JSONFormat::analysisResultMapEntryFromJSON(const Object &Entry) const {
+JSONFormat::analysisResultMapEntryFromJSON(const Object &Entry,
+                                           const RawMembers &Raw) const {
   auto OptName = Entry.getString("analysis_name");
   if (!OptName) {
     return ErrorBuilder::create(std::errc::invalid_argument,
@@ -33,13 +45,36 @@ JSONFormat::analysisResultMapEntryFromJSON(const Object &Entry) const {
     return ExpectedCodec.takeError();
   }
 
-  const Object *ResultObj = Entry.getObject("result");
-  if (!ResultObj) {
+  auto NotObject = [] {
     return ErrorBuilder::create(std::errc::invalid_argument,
                                 ErrorMessages::FailedToReadObjectAtField,
                                 "AnalysisResult", "result", "object")
         .build();
+  };
+
+  // A result kept as text is read by its streaming codec, or parsed whole for
+  // the codec of the analysis.
+  std::optional<Value> Parsed;
+  const Object *ResultObj = Entry.getObject("result");
+  auto RawIt = Raw.find("result");
+  if (RawIt != Raw.end()) {
+    if (!RawIt->second.starts_with("{"))
+      return NotObject();
+    if (auto Streamer = findStreamer(Name)) {
+      auto ExpectedResult =
+          Streamer->read(RawIt->second, &entityIdFromJSONObject);
+      if (!ExpectedResult)
+        return ExpectedResult.takeError();
+      return std::make_pair(std::move(Name), std::move(*ExpectedResult));
+    }
+    auto ExpectedValue = llvm::json::parse(RawIt->second);
+    if (!ExpectedValue)
+      return ExpectedValue.takeError();
+    Parsed = std::move(*ExpectedValue);
+    ResultObj = Parsed->getAsObject();
   }
+  if (!ResultObj)
+    return NotObject();
 
   auto ExpectedResult =
       (*ExpectedCodec)->deserialize(*ResultObj, &entityIdFromJSONObject);
@@ -69,36 +104,33 @@ llvm::Expected<Object> JSONFormat::analysisResultMapEntryToJSON(
 //----------------------------------------------------------------------------
 
 llvm::Expected<std::map<AnalysisName, std::unique_ptr<AnalysisResult>>>
-JSONFormat::analysisResultMapFromJSON(const Array &ResultsArray) const {
+JSONFormat::analysisResultMapFromJSON(
+    const JSONObjectArray &ResultsArray) const {
   std::map<AnalysisName, std::unique_ptr<AnalysisResult>> Results;
 
-  auto AsObject = [](const Value &V) { return V.getAsObject(); };
-  auto ObjectsRange = llvm::map_range(ResultsArray, AsObject);
+  auto Err = ResultsArray.forEach(
+      "WPA result entry", {"result"},
+      [&](size_t I, const Object &Entry, const RawMembers &Raw) -> llvm::Error {
+        auto ExpectedPair = analysisResultMapEntryFromJSON(Entry, Raw);
+        if (!ExpectedPair) {
+          return ErrorBuilder::wrap(ExpectedPair.takeError())
+              .context(ErrorMessages::ReadingFromIndex, "WPA result entry", I)
+              .build();
+        }
 
-  for (auto [I, Entry] : enumerate(ObjectsRange)) {
-    if (!Entry) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedToReadObjectAtIndex,
-                                  "WPA result entry", I, "object")
-          .build();
-    }
-
-    auto ExpectedPair = analysisResultMapEntryFromJSON(*Entry);
-    if (!ExpectedPair) {
-      return ErrorBuilder::wrap(ExpectedPair.takeError())
-          .context(ErrorMessages::ReadingFromIndex, "WPA result entry", I)
-          .build();
-    }
-
-    auto [Name, Result] = std::move(*ExpectedPair);
-    bool Inserted = Results.try_emplace(Name, std::move(Result)).second;
-    if (!Inserted) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedInsertionOnDuplication,
-                                  "WPA result", I, Name)
-          .build();
-    }
-  }
+        auto [Name, Result] = std::move(*ExpectedPair);
+        bool Inserted = Results.try_emplace(Name, std::move(Result)).second;
+        if (!Inserted) {
+          return ErrorBuilder::create(
+                     std::errc::invalid_argument,
+                     ErrorMessages::FailedInsertionOnDuplication, "WPA result",
+                     I, Name)
+              .build();
+        }
+        return llvm::Error::success();
+      });
+  if (Err)
+    return std::move(Err);
   return std::move(Results);
 }
 
@@ -107,6 +139,15 @@ llvm::Error JSONFormat::analysisResultMapToJSON(
     const std::map<AnalysisName, std::unique_ptr<AnalysisResult>> &Data) const {
   J.arrayBegin();
   for (const auto &[Name, Result] : Data) {
+    if (auto Streamer = findStreamer(Name)) {
+      J.object([&] {
+        J.attribute("analysis_name", analysisNameToJSON(Name));
+        J.attributeBegin("result");
+        Streamer->write(*Result, J, &entityIdToJSONObject);
+        J.attributeEnd();
+      });
+      continue;
+    }
     auto ExpectedEntry = analysisResultMapEntryToJSON(Name, Result);
     if (!ExpectedEntry) {
       J.arrayEnd();
@@ -123,29 +164,24 @@ llvm::Error JSONFormat::analysisResultMapToJSON(
 //----------------------------------------------------------------------------
 
 llvm::Expected<WPASuite> JSONFormat::readWPASuite(llvm::StringRef Path) {
-  auto ExpectedJSON = readJSON(Path);
-  if (!ExpectedJSON) {
-    return ErrorBuilder::wrap(ExpectedJSON.takeError())
+  // The id table and the results are read one entry at a time from the text.
+  Object RootObject;
+  RawMembers Raw;
+  auto ExpectedBuffer = readJSONObject(
+      Path, "WPASuite", {"id_table", "results"}, RootObject, Raw);
+  if (!ExpectedBuffer) {
+    return ErrorBuilder::wrap(ExpectedBuffer.takeError())
         .context(ErrorMessages::ReadingFromFile, "WPASuite", Path)
         .build();
   }
 
-  Object *RootObjectPtr = ExpectedJSON->getAsObject();
-  if (!RootObjectPtr) {
-    return ErrorBuilder::create(std::errc::invalid_argument,
-                                ErrorMessages::FailedToReadObject, "WPASuite",
-                                "object")
-        .context(ErrorMessages::ReadingFromFile, "WPASuite", Path)
-        .build();
-  }
-
-  if (auto Err = checkSummaryType(*RootObjectPtr, JSONTypeValueWPASuite)) {
+  if (auto Err = checkSummaryType(RootObject, JSONTypeValueWPASuite)) {
     return ErrorBuilder::wrap(std::move(Err))
         .context(ErrorMessages::ReadingFromFile, "WPASuite", Path)
         .build();
   }
 
-  auto ExpectedSuite = readWPASuiteFromObject(*RootObjectPtr);
+  auto ExpectedSuite = readWPASuiteFromObject(RootObject, Raw);
   if (!ExpectedSuite) {
     return ErrorBuilder::wrap(ExpectedSuite.takeError())
         .context(ErrorMessages::ReadingFromFile, "WPASuite", Path)
@@ -156,11 +192,13 @@ llvm::Expected<WPASuite> JSONFormat::readWPASuite(llvm::StringRef Path) {
 }
 
 llvm::Expected<WPASuite>
-JSONFormat::readWPASuiteFromObject(const Object &RootObject) {
+JSONFormat::readWPASuiteFromObject(const Object &RootObject,
+                                   const RawMembers &Raw) {
   WPASuite Suite = makeWPASuite();
 
   {
-    const Array *IdTableArray = RootObject.getArray("id_table");
+    std::optional<JSONObjectArray> IdTableArray =
+        getObjectArray(RootObject, Raw, "id_table");
     if (!IdTableArray) {
       return ErrorBuilder::create(std::errc::invalid_argument,
                                   ErrorMessages::FailedToReadObjectAtField,
@@ -179,7 +217,8 @@ JSONFormat::readWPASuiteFromObject(const Object &RootObject) {
   }
 
   {
-    const Array *ResultsArray = RootObject.getArray("results");
+    std::optional<JSONObjectArray> ResultsArray =
+        getObjectArray(RootObject, Raw, "results");
     if (!ResultsArray) {
       return ErrorBuilder::create(std::errc::invalid_argument,
                                   ErrorMessages::FailedToReadObjectAtField,
