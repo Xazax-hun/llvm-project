@@ -22,18 +22,24 @@
 // RUN: FileCheck %s --input-file=%t/a.txt
 // RUN: FileCheck %s --input-file=%t/b.txt
 
-// Only the cast in `live` is charged: the casts in `release` are dead, and
-// so is what `log_ptr` (only called from dead code) would export; the Null
-// obligation in its body is still charged there.
+// The casts in `release` are dead, and so is what `log_ptr` (only called
+// from dead code) would export; the Null obligation in its body is still
+// charged there. `x && 0` is false whatever `x` is, but `(x && 0) || y`
+// evaluates `y`; the body of `do ... while (0)` runs once; and a label in
+// code a constant condition skips may be jumped to: one cast each in
+// `live`, `chains`, `once` and `jump`.
 // CHECK:      Total
-// CHECK-NEXT:   penalty 2.000 points: 2 of 2 obligations cost, 0 indirect calls
+// CHECK-NEXT:   penalty 5.000 points: 5 of 5 obligations cost, 0 indirect calls
 // CHECK-NEXT:   by category (penalty, and obligations by outcome):
-// CHECK-NEXT:     cast                                            1.000  (1 unsafe)
-// CHECK-NEXT:       unsafe                                  1
+// CHECK-NEXT:     cast                                            4.000  (4 unsafe)
+// CHECK-NEXT:       unsafe                                  4
 // CHECK-NEXT:     null                                            1.000  (1 unsafe)
 // CHECK:      Top functions
-// CHECK-NEXT:   live [(unassigned)]                             1.000  (1 unsafe)
-// CHECK-NEXT:   log_ptr ({{.*}}) [(unassigned)]        1.000  (1 unsafe)
+// CHECK-DAG:    live [(unassigned)]                             1.000  (1 unsafe)
+// CHECK-DAG:    log_ptr ({{.*}}) [(unassigned)]        1.000  (1 unsafe)
+// CHECK-DAG:    chains [(unassigned)]                           1.000  (1 unsafe)
+// CHECK-DAG:    once [(unassigned)]                             1.000  (1 unsafe)
+// CHECK-DAG:    jump [(unassigned)]                             1.000  (1 unsafe)
 
 //--- a.c
 static void log_ptr(long n) { (void)*(int *)n; }
@@ -52,6 +58,23 @@ void free_it(void) { release(g); release(g); }
 void live(int on) {
   if (on)
     (void)(int *)g;
+}
+void chains(int x) {
+  (void)(x && 0 && (int *)g);
+  (void)((x && 0) || (int *)g);
+}
+void once(void) {
+  do
+    (void)(int *)g;
+  while (0);
+}
+void jump(int x) {
+  if (x)
+    goto in;
+  if (0) {
+  in:
+    (void)(int *)g;
+  }
 }
 
 //--- config.yaml

@@ -262,28 +262,35 @@ bool isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx) {
   }
 }
 
-/// \returns whether \p CE converts `this` (or `*this`) itself to a derived
-/// class, as `static_cast<Derived &>(*this)` does in a CRTP base: what type
-/// the object really has is up to the code naming it.
-bool isDowncastOfThis(const CastExpr *CE) {
+/// \returns whether \p CE converts to a derived class, as
+/// `static_cast<Derived &>(*this)` does in a CRTP base. Whether what it
+/// converts is `this` itself is decided by its origin (exportObligations).
+bool isDowncast(const CastExpr *CE) {
   const auto *Explicit = dyn_cast<ExplicitCastExpr>(CE);
   const Expr *Operand =
       Explicit ? Explicit->getSubExprAsWritten() : CE->getSubExpr();
-  bool Downcast = false;
   for (const Expr *E = CE; E != Operand;) {
     const auto *Step = dyn_cast<CastExpr>(E);
     if (!Step)
       break;
-    Downcast = Downcast || Step->getCastKind() == CK_BaseToDerived;
+    if (Step->getCastKind() == CK_BaseToDerived)
+      return true;
     E = Step->getSubExpr();
   }
-  if (!Downcast)
+  return false;
+}
+
+/// \returns whether a jump may reach into \p S: whether it contains a label,
+/// or a case of a switch outside it (as CodeGenFunction::ContainsLabel).
+bool containsLabel(const Stmt *S, bool IgnoreCases = false) {
+  if (!S)
     return false;
-  Operand = Operand->IgnoreParens();
-  if (const auto *UO = dyn_cast<UnaryOperator>(Operand);
-      CE->isGLValue() && UO && UO->getOpcode() == UO_Deref)
-    Operand = UO->getSubExpr();
-  return isThis(Operand);
+  if (isa<LabelStmt>(S) || (isa<SwitchCase>(S) && !IgnoreCases))
+    return true;
+  IgnoreCases = IgnoreCases || isa<SwitchStmt>(S);
+  return llvm::any_of(S->children(), [&](const Stmt *Child) {
+    return containsLabel(Child, IgnoreCases);
+  });
 }
 
 /// \returns \p E without the conversions that only view the object it
@@ -1205,14 +1212,15 @@ public:
   // Only one branch of `if constexpr` and of `if consteval` runs at run time.
   // Neither does code under a condition that is a constant (`if (verbose)`
   // with `static const bool verbose = false;`, `while (0)`): dead code is
-  // not charged.
+  // not charged, unless a label in it may be jumped to.
   bool TraverseIfStmt(const IfStmt *S) override {
     if (S->isConsteval())
       return TraverseStmt(S->isNegatedConsteval() ? S->getThen()
                                                   : S->getElse());
     std::optional<const Stmt *> Taken = S->getNondiscardedCase(Ctx);
     if (!Taken && !S->getConditionVariable())
-      if (std::optional<bool> Value = getConstantCondition(S->getCond()))
+      if (std::optional<bool> Value =
+              getConstantCondition(S->getCond(), S->getElse(), S->getThen()))
         return TraverseStmt(S->getInit()) && TraverseStmt(S->getCond()) &&
                TraverseStmt(*Value ? S->getThen() : S->getElse());
     if (!Taken)
@@ -1220,29 +1228,36 @@ public:
     return TraverseStmt(S->getInit()) && TraverseStmt(*Taken);
   }
   bool TraverseConditionalOperator(const ConditionalOperator *E) override {
-    if (std::optional<bool> Value = getConstantCondition(E->getCond()))
+    if (std::optional<bool> Value = getConstantCondition(
+            E->getCond(), E->getFalseExpr(), E->getTrueExpr()))
       return TraverseStmt(E->getCond()) &&
              TraverseStmt(*Value ? E->getTrueExpr() : E->getFalseExpr());
     return ConstDynamicRecursiveASTVisitor::TraverseConditionalOperator(E);
   }
   bool TraverseBinaryOperator(const BinaryOperator *E) override {
     // `false && x`, `true || x`.
-    if (E->isLogicalOp())
-      if (std::optional<bool> Value = getConstantCondition(E->getLHS());
-          Value && *Value == (E->getOpcode() == BO_LOr))
+    if (E->isLogicalOp()) {
+      bool Or = E->getOpcode() == BO_LOr;
+      if (std::optional<bool> Value =
+              getConstantCondition(E->getLHS(), Or ? E->getRHS() : nullptr,
+                                   Or ? nullptr : E->getRHS());
+          Value && *Value == Or)
         return TraverseStmt(E->getLHS());
+    }
     return ConstDynamicRecursiveASTVisitor::TraverseBinaryOperator(E);
   }
   bool TraverseWhileStmt(const WhileStmt *S) override {
     if (!S->getConditionVariable())
-      if (std::optional<bool> Value = getConstantCondition(S->getCond());
+      if (std::optional<bool> Value =
+              getConstantCondition(S->getCond(), nullptr, S->getBody());
           Value && !*Value)
         return TraverseStmt(S->getCond());
     return ConstDynamicRecursiveASTVisitor::TraverseWhileStmt(S);
   }
   bool TraverseForStmt(const ForStmt *S) override {
     if (!S->getConditionVariable())
-      if (std::optional<bool> Value = getConstantCondition(S->getCond());
+      if (std::optional<bool> Value =
+              getConstantCondition(S->getCond(), nullptr, S->getBody());
           Value && !*Value)
         return TraverseStmt(S->getInit()) && TraverseStmt(S->getCond());
     return ConstDynamicRecursiveASTVisitor::TraverseForStmt(S);
@@ -1666,11 +1681,15 @@ public:
 private:
   /// \returns the value of the condition \p Cond if it folds to a constant,
   /// as `if (0)` or a `static const bool` initialized to a constant does;
-  /// none if it is dependent.
-  std::optional<bool> getConstantCondition(const Expr *Cond) const {
+  /// none if it is dependent, or if what the value skips (\p SkippedIfTrue
+  /// or \p SkippedIfFalse) contains a label, which a jump may reach.
+  std::optional<bool> getConstantCondition(const Expr *Cond,
+                                           const Stmt *SkippedIfTrue,
+                                           const Stmt *SkippedIfFalse) const {
     bool Value;
     if (!Cond || Cond->isValueDependent() ||
-        !Cond->EvaluateAsBooleanCondition(Value, Ctx))
+        !Cond->EvaluateAsBooleanCondition(Value, Ctx) ||
+        containsLabel(Value ? SkippedIfTrue : SkippedIfFalse))
       return std::nullopt;
     return Value;
   }
@@ -1678,17 +1697,18 @@ private:
   void addCast(const CastExpr *CE) {
     const auto *Explicit = dyn_cast<ExplicitCastExpr>(CE);
     addCast(Explicit ? Explicit->getSubExprAsWritten() : CE->getSubExpr(),
-            CE->isGLValue(), CE->getExprLoc(), isDowncastOfThis(CE));
+            CE->isGLValue(), CE->getExprLoc(), isDowncast(CE));
   }
 
   /// Adds a Cast obligation at \p Loc of converting \p Operand: the object it
   /// designates if \p Object, else its value. Only a downcast of `this`
-  /// itself (\p OfThis, isDowncastOfThis) is exported for `this`.
+  /// itself (\p Downcast, isDowncast, of what is exactly `this`) is exported
+  /// for `this`.
   void addCast(const Expr *Operand, bool Object, SourceLocation Loc,
-               bool OfThis = false) {
+               bool Downcast = false) {
     if (add(ObligationCategory::Cast, Loc))
       CastObligations.push_back(
-          {Operand, Object, OfThis, Out.Obligations.size() - 1});
+          {Operand, Object, Downcast, Out.Obligations.size() - 1});
   }
 
   /// Adds the Cast obligation of the call \p Call at \p Loc of a library
@@ -3236,17 +3256,31 @@ private:
     };
     for (auto [Site, Pointer, Index] : LifetimeObligations)
       Export(Index, Origins.trace(Pointer));
-    // Of the casts that depend on `this`, only a downcast of `this` itself
-    // is up to the callers (they know what type the object has); one of
-    // what is reached through it is charged in the body, once.
-    for (auto [Operand, Object, OfThis, Index] : CastObligations) {
+    // Of the casts that depend on `this`, only a downcast of exactly `this`
+    // (`static_cast<D &>(*this)`, or through a copy or reference bound to
+    // it) is up to the callers: they know what type the object has. A cast
+    // or union read of what is reached through it (a field) is charged in
+    // the body, once. So is, in a lambda, one of a capture (the captured
+    // `this`, `*this`, a variable): the captures are the fields of the
+    // closure object.
+    auto KeepObjectInBody = [&](ParameterOrigin &Origin, bool Downcast) {
+      unsigned This = FD.getNumParams();
+      Origin.Closure = false;
+      if (Origin.Params.size() > This &&
+          !(Downcast && Origin.K == ParameterOrigin::Exact &&
+            Origin.getParam() == This))
+        Origin.Params.reset(This);
+    };
+    for (auto [Operand, Object, Downcast, Index] : CastObligations) {
       ParameterOrigin Origin = traceCastOperand(Operand, Object, Origins);
-      if (!OfThis && Origin.Params.size() > FD.getNumParams())
-        Origin.Params.reset(FD.getNumParams());
+      KeepObjectInBody(Origin, Downcast);
       Export(Index, Origin);
     }
-    for (auto [Member, Index] : UnionObligations)
-      Export(Index, traceUnionObject(Member, FD, Origins));
+    for (auto [Member, Index] : UnionObligations) {
+      ParameterOrigin Origin = traceUnionObject(Member, FD, Origins);
+      KeepObjectInBody(Origin, false);
+      Export(Index, Origin);
+    }
     // The parameters some escape depends on (UnsafetyScoreModel.md,
     // Annotations).
     EscapingParams = llvm::SmallBitVector(FD.getNumParams());
@@ -4415,7 +4449,7 @@ private:
   std::vector<std::pair<const Expr *, size_t>> BoundsObligations;
   /// The Cast obligations of the current contributor: what the cast
   /// converts, whether that is the object it designates (traceCastOperand),
-  /// whether it is a downcast of `this` itself (isDowncastOfThis), and the
+  /// whether it is a downcast (isDowncast), and the
   /// index of the obligation.
   std::vector<std::tuple<const Expr *, bool, bool, size_t>> CastObligations;
   /// The casts an explicit cast is made of.

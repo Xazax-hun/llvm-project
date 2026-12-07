@@ -55,16 +55,18 @@ struct ParameterOrigin {
     /// conditional: what the caller knows about the argument (whether a
     /// pointer is null, whether it dangles) holds for the value. For a
     /// reference parameter, which is never rebound, the object it
-    /// designates is the one the caller passed. In a method, the implicit
-    /// object parameter (`this`) is numbered after the others. The value of
-    /// a view (a class annotated `[[gsl::Pointer]]`) is what it views: a
-    /// view parameter that is only copied or given to const member
+    /// designates is the one the caller passed, as for a local reference
+    /// bound to exactly such an object (`Base &self = *this;`). In a method,
+    /// the implicit object parameter (`this`) is numbered after the others.
+    /// The value of a view (a class annotated `[[gsl::Pointer]]`) is what it
+    /// views: a view parameter that is only copied or given to const member
     /// functions (of a class without mutable fields), a copy of it, and a
     /// view of the library constructed from a pointer are that parameter's
     /// (or pointer's). A field of a parameter (`b.p` for `Box b`), or of
-    /// `this`, is Derived. What a call returns, taking it to borrow only
-    /// from its arguments for `lifetimebound` parameters (or its object, for
-    /// a method so declared), is the parameter those arguments all are.
+    /// `this`, is Derived, as is what a reference field designates. What a
+    /// call returns, taking it to borrow only from its arguments for
+    /// `lifetimebound` parameters (or its object, for a method so declared),
+    /// is the parameter those arguments all are.
     Exact,
     /// Some value is computed from parameters (or, in a lambda, from its
     /// captures) in another way, e.g. loaded through them, or chosen among

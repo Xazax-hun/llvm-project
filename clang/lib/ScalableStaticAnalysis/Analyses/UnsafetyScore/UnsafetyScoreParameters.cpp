@@ -243,8 +243,8 @@ public:
       Changed = false;
       for (auto &[V, Info] : Vars) {
         ParameterOrigin O = Info.Entry;
-        for (auto [Source, IsValue] : Info.Sources)
-          O.join(IsValue ? traceValue(Source) : mentions(Source));
+        for (auto [Source, Use] : Info.Sources)
+          O.join(traceSource(Source, Use));
         if (Info.Downgrade)
           O.downgrade();
         if (!(O == Origins[V])) {
@@ -263,13 +263,41 @@ public:
   }
 
 private:
+  /// How a variable depends on an expression.
+  enum class SourceUse : uint8_t {
+    /// It is given the value of the expression.
+    Value,
+    /// It is a reference bound to the object the expression designates.
+    Object,
+    /// It depends on the expression in another way.
+    Mentions,
+  };
+
   struct VarInfo {
     ParameterOrigin Entry;
-    /// The expressions it is given the value of (true), or that it depends
-    /// on otherwise (false).
-    llvm::SmallVector<std::pair<const Expr *, bool>, 2> Sources;
+    /// The expressions it depends on, and how.
+    llvm::SmallVector<std::pair<const Expr *, SourceUse>, 2> Sources;
     bool Downgrade = false;
   };
+
+  /// \returns the origin \p Source gives a variable that uses it as \p Use.
+  /// A reference bound to exactly the object a parameter designates (`T &r
+  /// = *p;`, `Base &self = *this;`) is that parameter's, as a reference
+  /// parameter is; one bound to anything else mentions it.
+  ParameterOrigin traceSource(const Expr *Source, SourceUse Use) const {
+    switch (Use) {
+    case SourceUse::Value:
+      return traceValue(Source);
+    case SourceUse::Object:
+      if (ParameterOrigin O = traceObject(Source);
+          O.K == ParameterOrigin::Exact)
+        return O;
+      return mentions(Source);
+    case SourceUse::Mentions:
+      return mentions(Source);
+    }
+    llvm_unreachable("unknown source use");
+  }
 
   VarInfo &info(const VarDecl *V) {
     auto [It, Inserted] = Vars.try_emplace(V);
@@ -446,9 +474,14 @@ private:
     if (const auto *UO = dyn_cast<UnaryOperator>(E);
         UO && UO->getOpcode() == UO_Deref)
       return traceValue(UO->getSubExpr());
-    if (const auto *ME = dyn_cast<MemberExpr>(E))
+    if (const auto *ME = dyn_cast<MemberExpr>(E)) {
+      // A reference member designates what it is loaded from the object to
+      // refer to, not a part of the object.
+      if (ME->getMemberDecl()->getType()->isReferenceType())
+        return mentions(E);
       return ME->isArrow() ? traceValue(ME->getBase())
                            : traceObject(ME->getBase());
+    }
     if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E))
       return traceValue(ASE->getBase());
     if (const auto *DRE = dyn_cast<DeclRefExpr>(E)) {
@@ -517,8 +550,11 @@ private:
     bool VisitVarDecl(const VarDecl *V) override {
       if (!I.isOwn(V) || isa<ParmVarDecl>(V) || !V->getInit())
         return true;
-      I.info(V).Sources.push_back({V->getInit(), isPointerLike(V->getType()) ||
-                                                     isViewType(V->getType())});
+      QualType T = V->getType();
+      SourceUse Use = isPointerLike(T) || isViewType(T) ? SourceUse::Value
+                      : T->isReferenceType()            ? SourceUse::Object
+                                                        : SourceUse::Mentions;
+      I.info(V).Sources.push_back({V->getInit(), Use});
       // Binding a const reference to a pointer does not let it change.
       if (const auto *Ref = V->getType()->getAs<ReferenceType>();
           Ref && Ref->getPointeeType().isConstQualified())
@@ -561,7 +597,9 @@ private:
           bool Whole = isa<DeclRefExpr>(BO->getLHS()->IgnoreParens());
           if (I.isFollowed(V))
             I.info(V).Sources.push_back(
-                {BO->getRHS(), Whole && isPointerLike(V->getType())});
+                {BO->getRHS(), Whole && isPointerLike(V->getType())
+                                   ? SourceUse::Value
+                                   : SourceUse::Mentions});
           if (resultIsUnaliased(BO))
             allow(BO->getLHS());
         }
@@ -571,7 +609,7 @@ private:
         if (const VarDecl *V = getRootVariable(BO->getLHS());
             V && I.isFollowed(V) &&
             !isa<DeclRefExpr>(BO->getLHS()->IgnoreParens()))
-          I.info(V).Sources.push_back({BO->getRHS(), false});
+          I.info(V).Sources.push_back({BO->getRHS(), SourceUse::Mentions});
         if (resultIsUnaliased(BO))
           allow(BO->getLHS());
         break;
@@ -642,7 +680,7 @@ private:
       if (Pointer)
         Info.Downgrade = true;
       if (FullExpression)
-        Info.Sources.push_back({FullExpression, false});
+        Info.Sources.push_back({FullExpression, SourceUse::Mentions});
       return true;
     }
 

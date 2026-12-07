@@ -867,6 +867,64 @@ void live(long n, int *p, bool b) {
                                    "cast@19:12", "null@20:15"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, DeadCodeOnlyWhereNothingReachesIt) {
+  extract(R"cpp(
+void sink(void *);
+long g;
+int chains(int x) {
+  (void)(x && false && *(int *)g);
+  return (x && false) || *(short *)g;
+}
+void once() { do sink((long *)g); while (0); }
+template <class T> void t1() { if (sizeof(T) != 1) sink((T **)g); }
+void inst() { t1<char>(); t1<long>(); }
+void jump(int x) {
+  if (x) goto in;
+  if (0) {
+  in:
+    sink((unsigned *)g);
+  }
+}
+void cases(int x) {
+  switch (x) {
+    if (0) {
+    case 1:
+      sink((float *)g);
+    }
+  }
+}
+)cpp");
+  auto Casts = [&](const NamedDecl *D) {
+    std::vector<std::string> Casts;
+    for (std::string &O : obligationsOf(D))
+      if (StringRef(O).starts_with("cast@"))
+        Casts.push_back(O);
+    return Casts;
+  };
+  auto Named = [&](StringRef Name) { return Casts(declNamed(Name)); };
+  // `x && false` is false whatever `x` is; `(x && false) || y` evaluates y.
+  EXPECT_THAT(Named("chains"), ElementsAre("cast@6:27"));
+  // The body of `do ... while (0)` runs once.
+  EXPECT_THAT(Named("once"), ElementsAre("cast@8:23"));
+  // A condition is folded in each specialization.
+  auto T1 = [&](StringRef Arg) {
+    using namespace ast_matchers;
+    auto Matches = match(
+        functionDecl(hasName("t1"), isTemplateInstantiation(),
+                     hasTemplateArgument(0, refersToType(asString(Arg.str()))))
+            .bind("d"),
+        AST->getASTContext());
+    EXPECT_EQ(Matches.size(), 1u);
+    return Casts(Matches.empty() ? nullptr
+                                 : Matches[0].getNodeAs<NamedDecl>("d"));
+  };
+  EXPECT_THAT(T1("char"), IsEmpty());
+  EXPECT_THAT(T1("long"), ElementsAre("cast@9:57"));
+  // A jump may reach a label or a case in code a constant condition skips.
+  EXPECT_THAT(Named("jump"), ElementsAre("cast@15:10"));
+  EXPECT_THAT(Named("cases"), ElementsAre("cast@22:12"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, MacroExpansionsCountSeparately) {
   extract(R"cpp(
 #define TWICE(x) (*x + *x)
@@ -3639,8 +3697,9 @@ bool use(void *v) { return as<int>(v) == as<int>(v); }
   // The analysis reports the address of a local returned.
   EXPECT_THAT(obligationsOf("local"),
               ElementsAre("cast@8:26", "lifetime@8:26"));
-  EXPECT_THAT(obligationsOf("operator()"),
-              ElementsAre("cast@9:46=opaque:this"));
+  // The captures of a lambda are the fields of its closure object: a cast
+  // of one is charged once in its body, as a cast of a field is in a method.
+  EXPECT_THAT(obligationsOf("operator()"), ElementsAre("cast@9:46"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NullChecksAreChargedInTheBody) {
@@ -3797,9 +3856,9 @@ struct Holder {
   EXPECT_THAT(callsOf("V::twice"), IsEmpty());
   EXPECT_THAT(obligationsOf("V::V"), ElementsAre("union@7:24"));
   EXPECT_THAT(obligationsOf("~V"), ElementsAre("union@8:16"));
-  // In a lambda, `this` is a capture.
-  EXPECT_THAT(obligationsOf("operator()"),
-              ElementsAre("union@9:34=opaque:this"));
+  // In a lambda, `this` is a capture, which is charged as a field of the
+  // closure object: once, in its body.
+  EXPECT_THAT(obligationsOf("operator()"), ElementsAre("union@9:34"));
   // What type the object really has is up to the code naming it: a downcast
   // of `this` itself is exported. The lifetime of `this` is charged where
   // the call names the object.
@@ -3827,6 +3886,36 @@ struct Holder {
   EXPECT_THAT(obligationsOf("fromInt"), ElementsAre("cast@27:27"));
   EXPECT_THAT(obligationsOf("member"), ElementsAre("cast@28:27"));
   EXPECT_THAT(obligationsOf("self"), ElementsAre("cast@29:25"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, DowncastOfThisByOrigin) {
+  extract(R"cpp(
+struct Leaf;
+struct Crtp {
+  Crtp *m; Crtp &r;
+  Leaf &viaRef(); Leaf *viaPtr(); Leaf *viaAddr();
+  Leaf *viaField(); Leaf &viaRefField(); Leaf &viaOther(Crtp &o);
+};
+struct Leaf : Crtp { int y; };
+Leaf &Crtp::viaRef() { Crtp &self = *this; return static_cast<Leaf &>(self); }
+Leaf *Crtp::viaPtr() { Crtp *p = this; return static_cast<Leaf *>(p); }
+Leaf *Crtp::viaAddr() { return static_cast<Leaf *>(&*this); }
+Leaf *Crtp::viaField() { return static_cast<Leaf *>(m); }
+Leaf &Crtp::viaRefField() { return static_cast<Leaf &>(r); }
+Leaf &Crtp::viaOther(Crtp &o) { Crtp &x = o; return static_cast<Leaf &>(x); }
+)cpp");
+  // Whether a downcast is of `this` itself is decided by what the operand
+  // is: a copy of `this`, a reference bound to `*this`, `&*this`.
+  EXPECT_THAT(obligationsOf("viaRef"), ElementsAre("cast@9:51=exported:this"));
+  EXPECT_THAT(obligationsOf("viaPtr"), ElementsAre("cast@10:47=exported:this"));
+  EXPECT_THAT(obligationsOf("viaAddr"),
+              ElementsAre("cast@11:32=exported:this"));
+  // A field (a pointer or a reference) is read from the object: charged once
+  // in the method.
+  EXPECT_THAT(obligationsOf("viaField"), ElementsAre("cast@12:33"));
+  EXPECT_THAT(obligationsOf("viaRefField"), ElementsAre("cast@13:36"));
+  // A reference bound to a parameter is that parameter's.
+  EXPECT_THAT(obligationsOf("viaOther"), ElementsAre("cast@14:53=exported:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ArgumentsPassedOnForward) {
