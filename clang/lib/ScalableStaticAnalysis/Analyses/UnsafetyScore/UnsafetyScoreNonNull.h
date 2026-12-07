@@ -7,7 +7,8 @@
 //===----------------------------------------------------------------------===//
 //
 // Finds the dereferences whose pointer is known to be non-null, so their Null
-// obligation is discharged, and the values (call arguments) that are.
+// obligation is discharged, and the values (call arguments) that are; and the
+// divisions whose divisor is known to be nonzero.
 //
 //===----------------------------------------------------------------------===//
 
@@ -65,6 +66,17 @@ NonNullResults
 analyzeNonNull(const FunctionDecl *FD, const DereferenceSites &Sites,
                llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx,
                llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull);
+
+/// Analyzes the body of \p FD, which may be null, to find the divisions and
+/// remainders among \p Sites (each mapped to its divisor) whose divisor is a
+/// local variable or parameter nonzero on every path reaching them: it was
+/// compared against zero (`b`, `b != 0`, `b == 0`, `b > 0`, `b < 0`), assigned
+/// a nonzero constant or a variable known to be nonzero, or divided by at an
+/// earlier site, and nothing since assigned it. Only variables that are only
+/// read or assigned are tracked, as for analyzeNonNull.
+llvm::DenseSet<const Expr *> analyzeNonZero(const FunctionDecl *FD,
+                                            const DereferenceSites &Sites,
+                                            ASTContext &Ctx);
 
 /// \returns whether \p T (or \p RD) is a standard smart pointer whose null
 /// checks the analysis follows: a `std::shared_ptr`, or a `std::unique_ptr`

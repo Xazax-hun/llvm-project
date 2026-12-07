@@ -546,6 +546,103 @@ void div(int i, int j, unsigned u, double d) {
                                    "shift@11:9"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, DivisorsCheckedAgainstZero) {
+  extract(R"cpp(
+int checks(int a, int b, unsigned u) {
+  int r = 0;
+  if (b != 0) r += a / b;
+  if (!b) return r;
+  r += a % b;
+  r += u > 0 ? a / u : 0;
+  return r;
+}
+int others(int a, int b, int c) {
+  int r = b == 0 ? 0 : a / b;
+  if (0 > c || c < 0) r += a / c;
+  if (__builtin_expect(c, 1)) r += a / c;
+  return r;
+}
+int divided(int a, int b) { return a / b + a % b; }
+int assigned(int a, int b) {
+  int d = 4;
+  int r = a / d;
+  d = b;
+  r += a / d;
+  if (b) { d = b; r += a / d; }
+  return r;
+}
+int changed(int a, int b, int *p) {
+  int r = 0;
+  if (b) {
+    b = *p;
+    r += a / b;
+  }
+  if (b >= 1) r += a / b;
+  if (b) r /= b;
+  return r;
+}
+int untracked(int a, int b, int c, int *s) {
+  int r = 0;
+  if (b) r += a / b;
+  int *q = &b;
+  if (c) r += a / c;
+  ++c;
+  if (s[0]) r += a / s[0];
+  return r;
+}
+void block(int a, int b) {
+  if (b) ^{ (void)(a / b); }();
+}
+int minimum(int a, int b) {
+  if (b) return a / b;
+  return 0;
+}
+)cpp",
+          {"-fblocks"});
+  auto DivByZero = [&](StringRef Fn) {
+    std::vector<std::string> Out;
+    for (const std::string &O : obligationsOf(Fn))
+      if (StringRef(O).starts_with("div-by-zero"))
+        Out.push_back(O);
+    return Out;
+  };
+  // Checked on every path before the division, and nothing changes the
+  // divisor in between: `if (b != 0)`, `if (!b) return`, `u > 0 ?`,
+  // `b == 0 ?`, `c < 0` either way round, `__builtin_expect`.
+  EXPECT_THAT(DivByZero("checks"),
+              ElementsAre("div-by-zero@4:22=known-nonzero",
+                          "div-by-zero@6:10=known-nonzero",
+                          "div-by-zero@7:18=known-nonzero"));
+  EXPECT_THAT(DivByZero("others"),
+              ElementsAre("div-by-zero@11:26=known-nonzero",
+                          "div-by-zero@12:30=known-nonzero",
+                          "div-by-zero@13:38=known-nonzero"));
+  // A division by b proves b nonzero after it.
+  EXPECT_THAT(
+      DivByZero("divided"),
+      ElementsAre("div-by-zero@16:38", "div-by-zero@16:46=known-nonzero"));
+  // A nonzero constant, or a variable known to be nonzero, assigned.
+  EXPECT_THAT(DivByZero("assigned"),
+              ElementsAre("div-by-zero@19:13=known-nonzero",
+                          "div-by-zero@21:10",
+                          "div-by-zero@22:26=known-nonzero"));
+  // An assignment in between, or a test the analysis does not read
+  // (`b >= 1`); a compound division is credited.
+  EXPECT_THAT(DivByZero("changed"),
+              ElementsAre("div-by-zero@29:12", "div-by-zero@31:22",
+                          "div-by-zero@32:12=known-nonzero"));
+  // A variable whose address is taken or that is incremented, an element of
+  // an array, and a block are not followed.
+  EXPECT_THAT(DivByZero("untracked"),
+              ElementsAre("div-by-zero@37:17", "div-by-zero@39:17",
+                          "div-by-zero@41:20"));
+  EXPECT_THAT(DivByZero("block"), ElementsAre("div-by-zero@45:22"));
+  // INT_MIN / -1 stays an overflow obligation.
+  EXPECT_THAT(obligationsOf("minimum"),
+              UnorderedElementsAre("div-by-zero@48:19=known-nonzero",
+                                   "overflow@48:19"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, SignedLeftShiftBeforeCXX20) {
   extract(R"cpp(
 int shl(int i) { return i << 3; }
