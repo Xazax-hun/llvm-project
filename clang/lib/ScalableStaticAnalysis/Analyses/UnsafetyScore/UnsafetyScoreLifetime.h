@@ -9,10 +9,10 @@
 // Finds the dereferences whose Lifetime obligation clang's lifetime safety
 // analysis (-Wlifetime-safety) vouches for, so it is discharged, and the call
 // arguments it vouches for, which discharge the Lifetime obligations the
-// callee exports for them. It also finds the uses of invalidated borrows the
-// analysis reports, which are charged, and what a `WTF::Borrow` keeps valid.
-// It tells whether the analysis checks the `noescape` annotations of a
-// definition, which the score only trusts if it does.
+// callee exports for them. It also finds the uses of dangling and invalidated
+// borrows the analysis reports, which are charged, and what a `WTF::Borrow`
+// keeps valid. It tells whether the analysis checks the `noescape`
+// annotations of a definition, which the score only trusts if it does.
 //
 //===----------------------------------------------------------------------===//
 
@@ -38,26 +38,45 @@ class ParmVarDecl;
 
 namespace ssaf {
 
-/// What the analysis vouches for in a function.
+/// What the analysis reports and vouches for in a function.
 ///
 /// The score does not prove anything about lifetimes itself: it asks the
 /// analysis what it already computed, and credits what it would warn about
 /// if it were wrong. That is an estimate, meant to reward enabling the
 /// analysis, fixing what it reports and annotating what it needs, not a
-/// proof. A dereference (or an access through a view, see getAccessedView in
+/// proof.
+///
+/// The score runs the analysis itself, privately (it reports nothing), with
+/// options of its own, whatever the warnings enabled, so that enabling
+/// -Wlifetime-safety cannot raise the score (canRun). It runs it on a
+/// function that dereferences a pointer (or accesses a view), passes a
+/// pointer or view to a call, returns a pointer, a reference or a view, or
+/// contains what the analysis takes to invalidate (a `delete`, a mutating
+/// member of a standard container, a destructor call, `std::destroy_at`, a
+/// call freeing memory, see mayInvalidate); not on one where nothing it
+/// reports could be used.
+///
+/// Every use of a dangling or invalidated borrow the analysis reports is one
+/// more Lifetime obligation of the function (Reports): a pointer, a
+/// reference, a view or an iterator used once what it borrows is out of
+/// scope or returned, or into an owner used after a call that may reallocate
+/// or clear it, or after it is reset or destroyed. The analysis reports the
+/// first use of each, and a borrow stored into a field or a global once (at
+/// the borrow or the invalidation).
+///
+/// A dereference (or an access through a view, see getAccessedView in
 /// UnsafetyScoreLibrary.h) is credited when:
-///  - Sema runs the analysis on the function, the analysis ran (it skips
-///    large CFGs), and -Wlifetime-safety-use-after-scope is enabled at the
-///    function;
+///  - Sema runs the analysis on the function too (semaAnalyzes), and
+///    -Wlifetime-safety-use-after-scope is enabled at the function;
 ///  - the function has no control flow the CFG does not model: no `try`
 ///    (including function-try-blocks) or `__try`, no indirect `goto` or `asm
 ///    goto`, no call to a `returns_twice` function such as `setjmp`, and it
 ///    is not a coroutine;
 ///  - the analysis reports no dangling or invalidated borrow anywhere in the
-///    function. Any such report withdraws every lifetime credit of the
-///    function, even if its warning is ignored (as the invalidation warnings
-///    are unless enabled on their own): that is simpler than finding what it
-///    is about, and rewards fixing it;
+///    function, but those a call of a function declared `NODELETE`
+///    invalidates (which are trusted, Report::NoDelete). Any other report
+///    withdraws every lifetime credit of the function: that is simpler than
+///    finding what it is about, and rewards fixing it;
 ///  - the origin of the pointer (or of what the view views) where the
 ///    dereference evaluates it holds at least one loan, and every loan it
 ///    holds is of storage the analysis models the end of: a variable of the
@@ -92,32 +111,25 @@ namespace ssaf {
 /// callers credits of their arguments decides the Lifetime obligations it
 /// exports for them (FunctionDefinition::LifetimeVouched).
 ///
-/// Every use of an invalidated borrow the analysis reports (a pointer, a
-/// reference, a view or an iterator into an owner used after a call that may
-/// reallocate or clear it, or after it is reset or destroyed) is one more
-/// Lifetime obligation of the function (Invalidations), wherever Sema runs
-/// the analysis, whatever else holds: enabling the analysis reveals them, as
-/// it reveals warnings.
-///
-/// A dereference, an argument or a reported use is credited by a Borrow
-/// (Mechanism::WebKitBorrow) when the conditions on the function above hold
-/// but that the analysis may report invalidations (not dangling borrows),
+/// A dereference or an argument is credited by a Borrow
+/// (Mechanism::WebKitBorrow) when the conditions on the function above hold,
+/// but that no warning need be enabled (a Borrow is checked at run time),
 /// and every loan its value holds (and the sources it flows from, as above)
 /// borrows a live `WTF::Borrow` of a class implementing CanBorrow
 /// (isCheckedBorrow): a local variable, or a temporary (`borrow(x)`), its
-/// accessors being `lifetimebound`. The analysis warns if the Borrow ends
-/// before the use; the class crashes rather than being destroyed or ending
-/// what it owns while it is borrowed.
+/// accessors being `lifetimebound`. The analysis reports a use once the
+/// Borrow ends; the class crashes rather than reallocating or freeing what
+/// it owns while it is borrowed.
 struct LifetimeProofs {
-  /// A use of an invalidated borrow the analysis reports.
-  struct Invalidation {
-    /// Where it is used: the use, or (for a borrow invalidated before it is
-    /// stored into a field or a global) the invalidation.
+  /// A use of a dangling or invalidated borrow the analysis reports.
+  struct Report {
+    /// Where it is used: the use, the return, or (for a borrow stored into
+    /// a field or a global) the borrow or the invalidation.
     SourceLocation Loc;
-    /// What invalidated it: a call, or a `delete`.
-    const Expr *By;
-    /// Whether it is credited by a Borrow.
-    bool Borrowed = false;
+    /// For an invalidation by a call of a function declared `NODELETE`
+    /// (getNoDeleteDeclaration), which is trusted: the declaration that
+    /// carries the annotation.
+    const FunctionDecl *NoDelete = nullptr;
   };
 
   llvm::DenseSet<const Expr *> Dereferences;
@@ -125,7 +137,7 @@ struct LifetimeProofs {
   /// The dereferences (by site) and arguments credited by a Borrow.
   llvm::DenseSet<const Expr *> BorrowedDereferences;
   llvm::DenseSet<const Expr *> BorrowedArguments;
-  std::vector<Invalidation> Invalidations;
+  std::vector<Report> Reports;
   bool Vouches = false;
 };
 
@@ -136,9 +148,10 @@ public:
   /// \returns the dereferences among \p Sites (each a site and the pointer,
   /// or view, it dereferences) in the body of \p FD whose Lifetime
   /// obligation is credited, the arguments of calls among \p Arguments that
-  /// are, whether \p FD vouches for its parameters, and the invalidations the
-  /// analysis reports. The analysis runs at most once per function, and not
-  /// at all if Sema does not run it.
+  /// are, whether \p FD vouches for its parameters, and the uses of
+  /// dangling and invalidated borrows the analysis reports. The analysis
+  /// runs at most once per function, whether or not Sema runs it, and not at
+  /// all where nothing it reports could matter.
   const LifetimeProofs &findProven(const FunctionDecl &FD,
                                    const DereferenceSites &Sites,
                                    llvm::ArrayRef<const Expr *> Arguments);
@@ -149,14 +162,22 @@ public:
   /// \p FD (where Sema decides to check) or at \p P (where it warns);
   /// "fired" if the analysis reports \p P; "not analyzed" if it does not run
   /// (no CFG, or too large): nothing checked \p P then. The analysis runs at
-  /// most once per
-  /// function, for this and findProven, if findProven runs it first. The
-  /// warning only sees a parameter escape through a return, into a field, a
-  /// global or the object (`this`).
+  /// most once per function for this, with Sema's options, apart from
+  /// findProven's run. The warning only sees a parameter escape through a
+  /// return, into a field, a global or the object (`this`).
   std::optional<llvm::StringRef> whyNoEscapeUntrusted(const FunctionDecl &FD,
                                                       const ParmVarDecl &P);
 
 private:
+  /// \returns whether the score runs the analysis on \p FD, if anything it
+  /// reports may matter: \p FD has a body that is not dependent, nor
+  /// defaulted or implicit (Sema analyzes those of a defaulted function
+  /// with its class's default member initializers); the translation unit
+  /// has no error that stops compilation; it is C++ or C (unless
+  /// -fno-lifetime-safety-c), not Objective-C, which Sema does not analyze
+  /// either.
+  bool canRun(const FunctionDecl &FD) const;
+
   /// \returns whether Sema runs the analysis on \p FD.
   bool semaAnalyzes(const FunctionDecl &FD) const;
 

@@ -89,21 +89,49 @@ private:
   }
 };
 
-/// Records what the analysis reports: whether it reports any dangling
-/// borrow, the uses of invalidated borrows, and the parameters it reports
+/// Finds, in the body of a function (not of the lambdas and blocks in it),
+/// what the analysis may take to invalidate a borrow: a `delete`, a call of
+/// a mutating member of a standard container, of a destructor or
+/// `std::destroy_at`, or of a function freeing memory (FactsGenerator).
+class InvalidationFinder : public ConstDynamicRecursiveASTVisitor {
+public:
+  bool Found = false;
+
+  bool VisitCXXDeleteExpr(const CXXDeleteExpr *) override { return found(); }
+  bool VisitCallExpr(const CallExpr *CE) override {
+    const FunctionDecl *Callee = CE->getDirectCallee();
+    if (!Callee)
+      return true;
+    const auto *MD = dyn_cast<CXXMethodDecl>(Callee);
+    if ((MD && MD->isInstance() && isInvalidationMethod(*MD)) ||
+        destructsFirstArg(*Callee) || isFreeingFunction(*Callee))
+      return found();
+    return true;
+  }
+  bool TraverseLambdaExpr(const LambdaExpr *) override { return true; }
+  bool TraverseBlockDecl(const BlockDecl *) override { return true; }
+
+private:
+  bool found() {
+    Found = true;
+    return false;
+  }
+};
+
+/// Records what the analysis reports: the uses of dangling and invalidated
+/// borrows, with what invalidated them, and the parameters it reports
 /// escaping despite `noescape`.
 class ReportRecorder final : public LifetimeSafetySemaHelper {
 public:
-  /// A use of an invalidated borrow: where, the use expression if any, and
-  /// what invalidated it.
-  struct Invalidation {
+  /// A use of a dangling or invalidated borrow: where, for an invalidation
+  /// what invalidated it, and the expression used, if any.
+  struct Use {
     SourceLocation Loc;
-    const Expr *Use;
-    const Expr *By;
+    const Expr *By = nullptr;
+    const Expr *E = nullptr;
   };
 
-  bool Dangling = false;
-  std::vector<Invalidation> Invalidations;
+  std::vector<Use> Uses;
   llvm::DenseSet<const ParmVarDecl *> NoEscapeViolations;
 
   void reportNoescapeViolation(const ParmVarDecl *P, const Expr *) override {
@@ -121,52 +149,52 @@ public:
     NoEscapeViolations.insert(P);
   }
 
-  void reportUseAfterScope(const Expr *, const UseSite &, const Expr *,
+  void reportUseAfterScope(const Expr *, const UseSite &Use, const Expr *,
                            SourceLocation,
                            llvm::ArrayRef<const Expr *>) override {
-    Dangling = true;
+    Uses.push_back({Use.getLoc(), nullptr, Use.getExpr()});
   }
-  void reportUseAfterReturn(const Expr *, const Expr *, const Expr *,
+  void reportUseAfterReturn(const Expr *, const Expr *Return, const Expr *,
                             llvm::ArrayRef<const Expr *>) override {
-    Dangling = true;
+    Uses.push_back({Return->getExprLoc()});
   }
-  void reportDanglingField(const Expr *, const FieldDecl *, const Expr *, bool,
-                           SourceLocation,
+  void reportDanglingField(const Expr *Borrow, const FieldDecl *, const Expr *,
+                           bool, SourceLocation,
                            llvm::ArrayRef<const Expr *>) override {
-    Dangling = true;
+    Uses.push_back({Borrow->getExprLoc()});
   }
-  void reportDanglingGlobal(const Expr *, const VarDecl *, const Expr *,
+  void reportDanglingGlobal(const Expr *Borrow, const VarDecl *, const Expr *,
                             SourceLocation, llvm::ArrayRef<const Expr *>,
                             bool) override {
-    Dangling = true;
+    Uses.push_back({Borrow->getExprLoc()});
   }
   void reportUseAfterInvalidation(const Expr *, const UseSite &Use,
                                   const Expr *By,
                                   llvm::ArrayRef<const Expr *>) override {
-    Invalidations.push_back({Use.getLoc(), Use.getExpr(), By});
+    Uses.push_back({Use.getLoc(), By, Use.getExpr()});
   }
   void reportUseAfterInvalidation(const ParmVarDecl *, const UseSite &Use,
                                   const Expr *By,
                                   llvm::ArrayRef<const Expr *>) override {
-    Invalidations.push_back({Use.getLoc(), Use.getExpr(), By});
+    Uses.push_back({Use.getLoc(), By, Use.getExpr()});
   }
   void reportInvalidatedField(const Expr *, const FieldDecl *, const Expr *By,
                               llvm::ArrayRef<const Expr *>) override {
-    Invalidations.push_back({By->getExprLoc(), nullptr, By});
+    Uses.push_back({By->getExprLoc(), By});
   }
   void reportInvalidatedField(const ParmVarDecl *, const FieldDecl *,
                               const Expr *By,
                               llvm::ArrayRef<const Expr *>) override {
-    Invalidations.push_back({By->getExprLoc(), nullptr, By});
+    Uses.push_back({By->getExprLoc(), By});
   }
   void reportInvalidatedGlobal(const Expr *, const VarDecl *, const Expr *By,
                                llvm::ArrayRef<const Expr *>) override {
-    Invalidations.push_back({By->getExprLoc(), nullptr, By});
+    Uses.push_back({By->getExprLoc(), By});
   }
   void reportInvalidatedGlobal(const ParmVarDecl *, const VarDecl *,
                                const Expr *By,
                                llvm::ArrayRef<const Expr *>) override {
-    Invalidations.push_back({By->getExprLoc(), nullptr, By});
+    Uses.push_back({By->getExprLoc(), By});
   }
 };
 
@@ -205,15 +233,18 @@ public:
   /// used, and only loans of a `WTF::Borrow` of the function's own (a local
   /// variable or a temporary) whose class implements CanBorrow.
   bool holdsOnlyBorrows(const Expr *E) {
-    return holdsOnly(E, [&](const Loan &L) {
-      const AccessPath &Path = L.getAccessPath();
-      if (const auto *VD = dyn_cast_or_null<VarDecl>(Path.getAsValueDecl()))
-        return isOwnAutomaticVariable(VD, FD) &&
-               isCheckedBorrow(VD->getType().getNonReferenceType());
-      const MaterializeTemporaryExpr *MTE =
-          Path.getAsMaterializeTemporaryExpr();
-      return MTE && isCheckedBorrow(MTE->getType());
-    });
+    return holdsOnly(E, [&](const Loan &L) { return isBorrow(L, FD); });
+  }
+
+  /// \returns whether \p L borrows a `WTF::Borrow` of \p FD's own whose
+  /// class implements CanBorrow.
+  static bool isBorrow(const Loan &L, const FunctionDecl &FD) {
+    const AccessPath &Path = L.getAccessPath();
+    if (const auto *VD = dyn_cast_or_null<VarDecl>(Path.getAsValueDecl()))
+      return isOwnAutomaticVariable(VD, FD) &&
+             isCheckedBorrow(VD->getType().getNonReferenceType());
+    const MaterializeTemporaryExpr *MTE = Path.getAsMaterializeTemporaryExpr();
+    return MTE && isCheckedBorrow(MTE->getType());
   }
 
 private:
@@ -337,21 +368,21 @@ void setSemaCFGBuildOptions(CFG::BuildOptions &Options, bool TUMode) {
   setLifetimeSafetyCFGBuildOptions(Options);
 }
 
-/// Runs the analysis on \p FD as Sema does, and calls \p Then with what it
-/// computed and reported, unless it does not run (no CFG, or too large).
+/// Runs the analysis on \p FD with \p Opts, building the CFG as Sema does,
+/// and calls \p Then with what it computed and reported, unless it does not
+/// run (no CFG, or too large).
 void runAnalysis(ASTContext &Ctx, const FunctionDecl &FD,
+                 const LifetimeSafetyOpts &Opts,
                  llvm::function_ref<void(const CFG &, LifetimeSafetyAnalysis &,
                                          const ReportRecorder &)>
                      Then) {
-  const LangOptions &LangOpts = Ctx.getLangOpts();
   AnalysisDeclContext AC(/*ADCMgr=*/nullptr, &FD);
   setSemaCFGBuildOptions(AC.getCFGBuildOptions(),
-                         LangOpts.EnableLifetimeSafetyTUAnalysis);
+                         Ctx.getLangOpts().EnableLifetimeSafetyTUAnalysis);
   if (!AC.getCFG())
     return;
   ReportRecorder Reports;
-  LifetimeSafetyAnalysis Analysis(
-      AC, &Reports, getLifetimeSafetyOpts(Ctx.getDiagnostics(), LangOpts, &FD));
+  LifetimeSafetyAnalysis Analysis(AC, &Reports, Opts);
   Analysis.run();
   // It skips functions with large CFGs.
   if (Analysis.hasRun())
@@ -359,6 +390,14 @@ void runAnalysis(ASTContext &Ctx, const FunctionDecl &FD,
 }
 
 } // namespace
+
+bool LifetimeSafetyModel::canRun(const FunctionDecl &FD) const {
+  const LangOptions &LangOpts = Ctx.getLangOpts();
+  return !Ctx.getDiagnostics().hasUncompilableErrorOccurred() &&
+         FD.doesThisDeclarationHaveABody() && !FD.isDependentContext() &&
+         !FD.isDefaulted() && !FD.isImplicit() && !LangOpts.ObjC &&
+         (LangOpts.CPlusPlus || LangOpts.EnableLifetimeSafetyInC);
+}
 
 bool LifetimeSafetyModel::semaAnalyzes(const FunctionDecl &FD) const {
   const LangOptions &LangOpts = Ctx.getLangOpts();
@@ -368,11 +407,8 @@ bool LifetimeSafetyModel::semaAnalyzes(const FunctionDecl &FD) const {
   // whose bodies it parses or instantiates without errors (the defaulted ones
   // it synthesizes only for their default member initializers), and, at the
   // end of the translation unit, those in the call graph.
-  if (Diags.hasUncompilableErrorOccurred() || Diags.getIgnoreAllWarnings() ||
+  if (!canRun(FD) || Diags.getIgnoreAllWarnings() ||
       Diags.getSuppressAllDiagnostics())
-    return false;
-  if (!FD.doesThisDeclarationHaveABody() || FD.isDependentContext() ||
-      FD.isDefaulted() || FD.isImplicit())
     return false;
   if (LangOpts.EnableLifetimeSafetyTUAnalysis) {
     const IdentifierInfo *II = FD.getIdentifier();
@@ -394,51 +430,83 @@ LifetimeSafetyModel::findProven(const FunctionDecl &FD,
                                 llvm::ArrayRef<const Expr *> Arguments) {
   auto [It, Inserted] = Proven.try_emplace(&FD);
   LifetimeProofs &Result = It->second;
-  if (!Inserted || !semaAnalyzes(FD))
+  if (!Inserted || !canRun(FD))
     return Result;
-  // The invalidations it reports are charged whatever else holds.
-  bool Credits = !Ctx.getDiagnostics().isIgnored(
-      diag::warn_lifetime_safety_use_after_scope, FD.getBeginLoc());
-  if (Credits) {
+  // Nothing is credited where the CFG does not model the control flow. A
+  // Borrow is checked at run time, whatever the warnings.
+  bool Queries = !Sites.empty() || !Arguments.empty();
+  bool Borrows = false;
+  if (Queries) {
     UnmodeledFlowFinder Finder;
     Finder.TraverseStmt(FD.getBody());
-    Credits = !Finder.Found;
+    Borrows = !Finder.Found;
+  }
+  bool Credits =
+      Borrows && semaAnalyzes(FD) &&
+      !Ctx.getDiagnostics().isIgnored(
+          diag::warn_lifetime_safety_use_after_scope, FD.getBeginLoc());
+  // What the analysis reports is used where it is evaluated, dereferenced,
+  // passed or returned, or stored where it is invalidated.
+  if (!Queries) {
+    QualType Ret = FD.getReturnType();
+    if (!Ret->isReferenceType() && !isPointerLikeType(Ret)) {
+      InvalidationFinder Finder;
+      Finder.TraverseStmt(FD.getBody());
+      if (!Finder.Found)
+        return Result;
+    }
   }
   auto Query = [&](const CFG &Cfg, LifetimeSafetyAnalysis &Analysis,
                    const ReportRecorder &Reports) {
-    // What the run says about `noescape` is kept for whyNoEscapeUntrusted.
-    NoEscapeViolations[&FD] = Reports.NoEscapeViolations;
-    std::optional<LoanQuery> Lazy;
-    auto Loans = [&]() -> LoanQuery & {
-      if (!Lazy)
-        Lazy.emplace(FD, Cfg, Analysis);
-      return *Lazy;
-    };
-    // What a Borrow keeps valid cannot be invalidated: a report of an
-    // invalidation does not withdraw its credit.
-    bool Borrows = Credits && !Reports.Dangling;
-    for (const ReportRecorder::Invalidation &I : Reports.Invalidations)
-      Result.Invalidations.push_back(
-          {I.Loc, I.By, Borrows && I.Use && Loans().holdsOnlyBorrows(I.Use)});
-    if (!Borrows || (Sites.empty() && Arguments.empty()))
+    bool Reported = false;
+    // The uses reported, even trusted, are not credited.
+    llvm::DenseSet<const Expr *> Used;
+    for (const ReportRecorder::Use &U : Reports.Uses) {
+      const FunctionDecl *NoDelete =
+          U.By ? getNoDeleteDeclaration(*U.By) : nullptr;
+      Reported |= !NoDelete;
+      Result.Reports.push_back({U.Loc, NoDelete});
+      if (U.E)
+        Used.insert(U.E->IgnoreParenImpCasts());
+    }
+    if (!Borrows || Reported)
       return;
-    for (auto [Site, Pointer] : Sites)
-      if (Loans().holdsOnlyBorrows(Pointer))
-        Result.BorrowedDereferences.insert(Site);
-    for (const Expr *Arg : Arguments)
-      if (Loans().holdsOnlyBorrows(Arg))
-        Result.BorrowedArguments.insert(Arg);
-    if (!Reports.Invalidations.empty())
+    // Most functions borrow no Borrow, and most are not credited.
+    bool AnyBorrow = llvm::any_of(
+        Analysis.getFactManager().getLoanMgr().getLoans(),
+        [&](const Loan *L) { return LoanQuery::isBorrow(*L, FD); });
+    if (!AnyBorrow && !Credits)
+      return;
+    auto IsUsed = [&](const Expr *E) {
+      return Used.contains(E->IgnoreParenImpCasts());
+    };
+    LoanQuery Loans(FD, Cfg, Analysis);
+    if (AnyBorrow) {
+      for (auto [Site, Pointer] : Sites)
+        if (!IsUsed(Site) && !IsUsed(Pointer) &&
+            Loans.holdsOnlyBorrows(Pointer))
+          Result.BorrowedDereferences.insert(Site);
+      for (const Expr *Arg : Arguments)
+        if (!IsUsed(Arg) && Loans.holdsOnlyBorrows(Arg))
+          Result.BorrowedArguments.insert(Arg);
+    }
+    if (!Credits)
       return;
     Result.Vouches = true;
     for (auto [Site, Pointer] : Sites)
-      if (Loans().holdsOnlyLocalLoans(Pointer))
+      if (!IsUsed(Site) && !IsUsed(Pointer) &&
+          Loans.holdsOnlyLocalLoans(Pointer))
         Result.Dereferences.insert(Site);
     for (const Expr *Arg : Arguments)
-      if (Loans().holdsOnlyLocalLoans(Arg))
+      if (!IsUsed(Arg) && Loans.holdsOnlyLocalLoans(Arg))
         Result.Arguments.insert(Arg);
   };
-  runAnalysis(Ctx, FD, Query);
+  // The score's own options, not the warnings': it checks dangling and
+  // invalidated borrows, not the uses of destructors at the end of a scope,
+  // nor the escapes of fields or the annotations.
+  LifetimeSafetyOpts Opts;
+  Opts.MaxCFGBlocks = Ctx.getLangOpts().LifetimeSafetyMaxCFGBlocks;
+  runAnalysis(Ctx, FD, Opts, Query);
   return Result;
 }
 
@@ -455,15 +523,16 @@ LifetimeSafetyModel::whyNoEscapeUntrusted(const FunctionDecl &FD,
                       P.getBeginLoc()))
     return llvm::StringRef("disabled");
   auto [It, Inserted] = NoEscapeViolations.try_emplace(&FD);
+  std::optional<llvm::DenseSet<const ParmVarDecl *>> &Violations = It->second;
   if (Inserted)
-    runAnalysis(Ctx, FD,
+    runAnalysis(Ctx, FD, getLifetimeSafetyOpts(Diags, Ctx.getLangOpts(), &FD),
                 [&](const CFG &, LifetimeSafetyAnalysis &,
                     const ReportRecorder &Reports) {
-                  It->second = Reports.NoEscapeViolations;
+                  Violations = Reports.NoEscapeViolations;
                 });
-  if (!It->second)
+  if (!Violations)
     return llvm::StringRef("not analyzed");
-  if (It->second->contains(&P))
+  if (Violations->contains(&P))
     return llvm::StringRef("fired");
   return std::nullopt;
 }

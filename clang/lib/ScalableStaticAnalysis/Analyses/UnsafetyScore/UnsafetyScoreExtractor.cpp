@@ -991,8 +991,8 @@ public:
         Out.Obligations[Index].By = Mechanism::WebKitBorrow;
       else if (Proven.Dereferences.contains(Site))
         Out.Obligations[Index].By = Mechanism::LifetimeSafety;
-    for (const LifetimeProofs::Invalidation &I : Proven.Invalidations)
-      addInvalidation(I);
+    for (const LifetimeProofs::Report &R : Proven.Reports)
+      addReported(R);
 
     // What proves an obligation is preferred to trusting an annotation.
     for (size_t I = FirstObligation; I < Out.Obligations.size(); ++I)
@@ -4029,22 +4029,16 @@ private:
                : Mechanism::None;
   }
 
-  /// Adds the Lifetime obligation of a use of an invalidated borrow the
-  /// lifetime safety analysis reports, charged in the body (model:
+  /// Adds the Lifetime obligation of a use of a dangling or invalidated
+  /// borrow the lifetime safety analysis reports, charged in the body (model:
   /// Invalidation). An invalidation by a call of a function declared
   /// `NODELETE` trusts it, unchecked.
-  void addInvalidation(const LifetimeProofs::Invalidation &I) {
-    const auto *Call = dyn_cast<CallExpr>(I.By);
-    const FunctionDecl *Callee = Call ? Call->getDirectCallee() : nullptr;
-    std::optional<EntityId> NoDelete;
-    if (Callee && isNoDeleteFunction(*Callee))
-      NoDelete = trustUncheckedCallee(*Callee);
-    if (!add(ObligationCategory::Lifetime, I.Loc,
-             NoDelete     ? Mechanism::UncheckedAnnotation
-             : I.Borrowed ? Mechanism::WebKitBorrow
-                          : Mechanism::None))
-      return;
-    Out.Obligations.back().Trusts = NoDelete;
+  void addReported(const LifetimeProofs::Report &R) {
+    std::optional<EntityId> NoDelete =
+        R.NoDelete ? trustUncheckedCallee(*R.NoDelete) : std::nullopt;
+    if (add(ObligationCategory::Lifetime, R.Loc,
+            NoDelete ? Mechanism::UncheckedAnnotation : Mechanism::None))
+      Out.Obligations.back().Trusts = NoDelete;
   }
 
   /// Adds the obligations of \p Site dereferencing \p Pointer. \p Trapped

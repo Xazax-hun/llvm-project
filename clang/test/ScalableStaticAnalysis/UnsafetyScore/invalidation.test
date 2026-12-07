@@ -1,10 +1,13 @@
-// Where Sema runs the lifetime safety analysis, each use of a borrow it
-// reports invalidated (here, after `push_back`) is one more Lifetime
-// obligation; one invalidated by a call of a function declared NODELETE is
-// trusted, unchecked, and listed. What only borrows a live WTF::Borrow of a
-// class implementing CanBorrow is trapped (webkit-borrow): a dereference, and
-// an argument, whatever the callee (`read` is defined without the analysis,
-// so it vouches for nothing). Without the analysis, neither is.
+// The score runs the lifetime safety analysis itself, whatever the warnings:
+// each use of a borrow it reports invalidated (here, after `push_back`, or a
+// destructor call) is one more Lifetime obligation, with or without
+// -Wlifetime-safety; one invalidated by a call of a function declared
+// NODELETE is trusted, unchecked, and listed. What only borrows a live
+// WTF::Borrow of a class implementing CanBorrow is trapped (webkit-borrow),
+// without the warnings too: a dereference, and an argument, whatever the
+// callee (`read` is defined without the analysis, so it vouches for
+// nothing). Only the lifetime-safety credit needs the warning, so enabling
+// it never raises the score.
 
 // DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t \
 // DEFINE:   --ssaf-extract-summaries=UnsafetyScore
@@ -31,32 +34,36 @@
 // RUN: %{report} %t/off.wpa.json --format=text -o %t/off.txt
 // RUN: FileCheck %s --check-prefix=OFF --input-file=%t/off.txt
 
-// `grown` and `cleared` dereference `p` (unsafe: the analysis reports the
-// function), and use it invalidated (unsafe, and trusted NODELETE). `local`
-// dereferences what its Borrow borrows (`v->`, twice, and `*`), and passes
-// it to `read`, whose dereference it exports. (`read`'s export is also
-// charged to its callers outside the link unit, not counted.)
+// `grown` and `destroyed` dereference `p` (unsafe: the analysis reports the
+// function, and the use), and use it invalidated (unsafe, and trusted
+// NODELETE). `fine` dereferences a local (lifetime-safety). `local`
+// dereferences what its Borrow borrows (`v->`, twice, and `*`), and passes it
+// to `read`, whose dereference it exports. (`read`'s export is also charged
+// to its callers outside the link unit, not counted.)
 // ON:      lifetime                                        3.000  (3 unsafe)
+// ON-NEXT:   discharged:lifetime-safety{{ +}}1  credit 1.000
 // ON-NEXT:   discharged:unchecked-annotation{{ +}}1  credit 1.000
 // ON-NEXT:   not-counted{{ +}}1  credit 1.000
 // ON-NEXT:   trapped:webkit-borrow{{ +}}4  credit 4.000
+// ON-NEXT:   unsafe{{ +}}3
 // ON:      Trusted annotations
-// ON-NEXT:   nodelete std::vector::clear at {{.*}}mocks.h:6:47: unchecked (no checker runs), 1.000 points (1 obligation)
+// ON-NEXT:   nodelete Buf::~Buf at {{.*}}mocks.h:10:42: unchecked (no checker runs), 1.000 points (1 obligation)
 
 // JSON:      "check": "not-checked",
-// JSON-NEXT: "column": 47,
+// JSON-NEXT: "column": 42,
 // JSON-NEXT: "credit": "1000",
 // JSON-NEXT: "file": "{{.*}}mocks.h",
 // JSON-NEXT: "kind": "nodelete",
 
-// Without the analysis, nothing is charged for `grown`'s invalidation, and
-// what `local` dereferences comes from its parameter: it is exported, to
-// callers outside the link unit.
-// OFF:      lifetime                                        2.000  (2 unsafe)
-// OFF-NEXT:   not-counted{{ +}}2  credit 2.000
-// OFF-NEXT:   unsafe{{ +}}2
-// OFF-NOT: webkit-borrow
-// OFF-NOT: nodelete
+// Without the warnings, the same is charged, trusted and trapped; only
+// `fine` is not credited.
+// OFF:      lifetime                                        4.000  (4 unsafe)
+// OFF-NEXT:   discharged:unchecked-annotation{{ +}}1  credit 1.000
+// OFF-NEXT:   not-counted{{ +}}1  credit 1.000
+// OFF-NEXT:   trapped:webkit-borrow{{ +}}4  credit 4.000
+// OFF-NEXT:   unsafe{{ +}}4
+// OFF:      Trusted annotations
+// OFF-NEXT:   nodelete Buf::~Buf at {{.*}}mocks.h:10:42: unchecked (no checker runs), 1.000 points (1 obligation)
 
 //--- mocks.h
 namespace std {
@@ -64,9 +71,12 @@ template <class T> struct vector {
   vector(); ~vector();
   T *data();
   void push_back(const T &);
-  [[clang::annotate("webkit.nodelete")]] void clear();
 };
 }
+struct Buf {
+  int *data() [[clang::lifetimebound]];
+  [[clang::annotate("webkit.nodelete")]] ~Buf();
+};
 namespace WTF {
 class CanBorrow {
 public:
@@ -95,7 +105,9 @@ int read(int *p) { return *p; }
 #include "mocks.h"
 int read(int *p);
 int grown() { std::vector<int> v; int *p = v.data(); v.push_back(1); return *p; }
-int cleared() { std::vector<int> v; int *p = v.data(); v.clear(); return *p; }
+Buf::~Buf() {}
+int destroyed() { Buf b; int *p = b.data(); b.~Buf(); return *p; }
+int fine() { int x = 0; int *p = &x; return *p; }
 int local(WTF::Vector &x) { WTF::Borrow v(x); return *v->data() + read(v->data()); }
 
 //--- config.yaml
