@@ -40,7 +40,12 @@ class JSONFormat final : public SerializationFormat {
 
 public:
   /// Members of a JSON object kept as unparsed JSON text.
-  using RawMembers = llvm::StringMap<llvm::StringRef>;
+  struct RawMembers {
+    llvm::StringMap<llvm::StringRef> Members;
+    /// The beginning of the document the members are in, which errors count
+    /// their offsets from.
+    const char *Base = nullptr;
+  };
 
   llvm::Expected<TUSummary> readTUSummary(llvm::StringRef Path) override;
 

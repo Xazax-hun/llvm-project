@@ -82,19 +82,35 @@ llvm::Expected<Value> readJSON(llvm::StringRef Path) {
 
 namespace {
 
+static bool isJSONSpace(char C) {
+  return C == ' ' || C == '\t' || C == '\r' || C == '\n';
+}
+
 /// Finds where the JSON values in a text begin and end, without parsing
 /// them. It checks only what it needs to find the ends; llvm::json::parse
 /// checks the values when they are parsed.
 class JSONScanner {
 public:
-  explicit JSONScanner(llvm::StringRef Text) : Text(Text) {}
+  /// \p Text is part of the document that begins at \p Base, which errors
+  /// count their offsets from.
+  JSONScanner(llvm::StringRef Text, const char *Base)
+      : Text(Text), Base(Base) {}
 
   void skipSpace() {
-    while (Pos < Text.size() && llvm::is_contained(" \t\r\n", Text[Pos]))
+    while (Pos < Text.size() && isJSONSpace(Text[Pos]))
       ++Pos;
   }
 
   bool consume(char C) {
+    skipSpace();
+    if (Pos == Text.size() || Text[Pos] != C)
+      return fail(llvm::formatv("expected '{0}'", C).str());
+    ++Pos;
+    return true;
+  }
+
+  /// Like \c consume, but not an error if the next character is not \p C.
+  bool tryConsume(char C) {
     skipSpace();
     if (Pos == Text.size() || Text[Pos] != C)
       return false;
@@ -104,83 +120,138 @@ public:
 
   bool atEnd() {
     skipSpace();
-    return Pos == Text.size();
+    return Pos == Text.size() || fail("expected the end of the text");
   }
 
-  /// Skips the next value and returns its text, or std::nullopt if the text
-  /// ends first.
+  /// Skips the next value and returns its text, or std::nullopt if it is
+  /// not one: if the text ends first, or brackets do not match.
   std::optional<llvm::StringRef> value() {
     skipSpace();
     size_t Begin = Pos;
-    if (Pos == Text.size())
+    if (Pos == Text.size()) {
+      fail("expected a value");
       return std::nullopt;
+    }
     char C = Text[Pos];
     if (C == '"') {
       if (!skipString())
         return std::nullopt;
     } else if (C == '{' || C == '[') {
-      ++Pos;
-      for (unsigned Depth = 1; Depth != 0;) {
-        if (Pos == Text.size())
-          return std::nullopt;
-        C = Text[Pos];
-        if (C == '"') {
+      llvm::SmallVector<char, 16> Closers;
+      for (;;) {
+        if (C == '{' || C == '[') {
+          Closers.push_back(C == '{' ? '}' : ']');
+        } else if (C == '}' || C == ']') {
+          if (C != Closers.back()) {
+            fail(llvm::formatv("expected '{0}'", Closers.back()).str());
+            return std::nullopt;
+          }
+          Closers.pop_back();
+          if (Closers.empty()) {
+            ++Pos;
+            break;
+          }
+        } else if (C == '"') {
           if (!skipString())
             return std::nullopt;
+          if (Pos == Text.size()) {
+            fail("unterminated array or object");
+            return std::nullopt;
+          }
+          C = Text[Pos];
           continue;
         }
-        if (C == '{' || C == '[')
-          ++Depth;
-        else if (C == '}' || C == ']')
-          --Depth;
-        ++Pos;
+        if (++Pos == Text.size()) {
+          fail("unterminated array or object");
+          return std::nullopt;
+        }
+        C = Text[Pos];
       }
     } else {
-      while (Pos < Text.size() && !llvm::is_contained(",]} \t\r\n", Text[Pos]))
+      while (Pos < Text.size() && !isJSONSpace(Text[Pos]) &&
+             !llvm::StringRef(",:]}").contains(Text[Pos]))
         ++Pos;
-      if (Pos == Begin)
+      if (Pos == Begin) {
+        fail("expected a value");
         return std::nullopt;
+      }
     }
     return Text.slice(Begin, Pos);
   }
 
+  /// The offset in the document of where the scanner is.
+  size_t offset() const { return Text.data() - Base + Pos; }
+
+  /// The error of the last failure.
   llvm::Error error() const {
     return ErrorBuilder::create(std::errc::invalid_argument,
-                                "invalid JSON at byte {0}", Pos)
+                                "invalid JSON at byte {0}: {1}", offset(),
+                                Reason)
         .build();
   }
 
 private:
+  bool fail(std::string Why) {
+    Reason = std::move(Why);
+    return false;
+  }
+
   bool skipString() {
     for (++Pos; Pos < Text.size(); ++Pos) {
       if (Text[Pos] == '\\') {
-        ++Pos;
+        if (++Pos == Text.size())
+          break;
       } else if (Text[Pos] == '"') {
         ++Pos;
         return true;
       }
     }
-    return false;
+    return fail("unterminated string");
   }
 
   llvm::StringRef Text;
+  const char *Base;
   size_t Pos = 0;
+  std::string Reason;
 };
 
 } // namespace
 
+/// Parses \p Text, part of the document that begins at \p Base. A parse
+/// error counts its offsets from \p Text; it is told where \p Text begins.
+static llvm::Expected<Value> parseJSONSlice(llvm::StringRef Text,
+                                            const char *Base) {
+  auto V = llvm::json::parse(Text);
+  if (!V) {
+    return ErrorBuilder::wrap(V.takeError())
+        .context("parsing the JSON value at byte {0}", Text.data() - Base)
+        .build();
+  }
+  return V;
+}
+
 llvm::Error scanJSONObject(llvm::StringRef Text,
                            llvm::ArrayRef<llvm::StringRef> RawKeys,
-                           Object &Small, RawMembers &Raw) {
-  JSONScanner S(Text);
+                           Object &Small, RawMembers &Raw, const char *Base) {
+  if (!Base)
+    Base = Text.data();
+  Raw.Base = Base;
+  JSONScanner S(Text, Base);
   if (!S.consume('{'))
     return S.error();
-  if (!S.consume('}')) {
+  if (!S.tryConsume('}')) {
     do {
       std::optional<llvm::StringRef> KeyText = S.value();
-      if (!KeyText || !KeyText->starts_with("\""))
+      if (!KeyText)
         return S.error();
-      auto Key = llvm::json::parse(*KeyText);
+      if (!KeyText->starts_with("\"")) {
+        return ErrorBuilder::create(std::errc::invalid_argument,
+                                    "invalid JSON at byte {0}: expected an "
+                                    "object key",
+                                    KeyText->data() - Base)
+            .build();
+      }
+      auto Key = parseJSONSlice(*KeyText, Base);
       if (!Key)
         return Key.takeError();
       if (!S.consume(':'))
@@ -188,17 +259,20 @@ llvm::Error scanJSONObject(llvm::StringRef Text,
       std::optional<llvm::StringRef> ValueText = S.value();
       if (!ValueText)
         return S.error();
+      // As llvm::json::parse does, the last of duplicate keys wins.
       llvm::StringRef KeyStr = *Key->getAsString();
       if (llvm::is_contained(RawKeys, KeyStr)) {
-        Raw[KeyStr] = *ValueText;
+        Small.erase(KeyStr);
+        Raw.Members[KeyStr] = *ValueText;
         continue;
       }
-      auto V = llvm::json::parse(*ValueText);
+      auto V = parseJSONSlice(*ValueText, Base);
       if (!V)
         return V.takeError();
+      Raw.Members.erase(KeyStr);
       // An ObjectKey made from a StringRef does not own it.
       Small[KeyStr.str()] = std::move(*V);
-    } while (S.consume(','));
+    } while (S.tryConsume(','));
     if (!S.consume('}'))
       return S.error();
   }
@@ -207,6 +281,10 @@ llvm::Error scanJSONObject(llvm::StringRef Text,
   return llvm::Error::success();
 }
 
+/// The largest file whose errors readJSONObject reports as llvm::json::parse
+/// does. Parsing a larger one whole would take many times its size.
+static constexpr size_t MaxWholeParseSize = 1 << 20;
+
 llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>>
 readJSONObject(llvm::StringRef Path, llvm::StringRef Desc,
                llvm::ArrayRef<llvm::StringRef> RawKeys, Object &Root,
@@ -214,16 +292,29 @@ readJSONObject(llvm::StringRef Path, llvm::StringRef Desc,
   auto Buffer = readJSONBuffer(Path);
   if (!Buffer)
     return Buffer.takeError();
-  llvm::Error ScanErr =
-      scanJSONObject((*Buffer)->getBuffer(), RawKeys, Root, Raw);
+  llvm::StringRef Text = (*Buffer)->getBuffer();
+  llvm::Error ScanErr = scanJSONObject(Text, RawKeys, Root, Raw, Text.data());
   if (!ScanErr)
     return std::move(*Buffer);
+
+  if (Text.size() > MaxWholeParseSize) {
+    if (!Text.ltrim(" \t\r\n").starts_with("{")) {
+      llvm::consumeError(std::move(ScanErr));
+      return ErrorBuilder::create(std::errc::invalid_argument,
+                                  ErrorMessages::FailedToReadObject, Desc,
+                                  "object")
+          .build();
+    }
+    return ErrorBuilder::wrap(std::move(ScanErr))
+        .context("reading {0}", Desc)
+        .build();
+  }
 
   // Not a well-formed object: parse it whole for the error to report.
   llvm::consumeError(std::move(ScanErr));
   Root.clear();
-  Raw.clear();
-  auto Parsed = llvm::json::parse((*Buffer)->getBuffer());
+  Raw = RawMembers();
+  auto Parsed = llvm::json::parse(Text);
   if (!Parsed)
     return Parsed.takeError();
   Object *RootPtr = Parsed->getAsObject();
@@ -260,12 +351,13 @@ llvm::Error JSONObjectArray::forEach(llvm::StringRef Desc,
   }
 
   return forEachJSONArrayElementText(
-      Text, [&](size_t Index, llvm::StringRef ElementText) -> llvm::Error {
+      Text, Base,
+      [&](size_t Index, llvm::StringRef ElementText) -> llvm::Error {
         if (!ElementText.starts_with("{"))
           return NotObject(Index);
         Object Small;
         RawMembers Raw;
-        if (auto Err = scanJSONObject(ElementText, RawKeys, Small, Raw)) {
+        if (auto Err = scanJSONObject(ElementText, RawKeys, Small, Raw, Base)) {
           return ErrorBuilder::wrap(std::move(Err))
               .context(ErrorMessages::ReadingFromIndex, Desc, Index)
               .build();
@@ -275,12 +367,12 @@ llvm::Error JSONObjectArray::forEach(llvm::StringRef Desc,
 }
 
 llvm::Error forEachJSONArrayElementText(
-    llvm::StringRef Text,
+    llvm::StringRef Text, const char *Base,
     llvm::function_ref<llvm::Error(size_t, llvm::StringRef)> F) {
-  JSONScanner S(Text);
+  JSONScanner S(Text, Base ? Base : Text.data());
   if (!S.consume('['))
     return S.error();
-  if (S.consume(']'))
+  if (S.tryConsume(']'))
     return S.atEnd() ? llvm::Error::success() : S.error();
   size_t Index = 0;
   do {
@@ -290,7 +382,7 @@ llvm::Error forEachJSONArrayElementText(
     if (auto Err = F(Index, *ElementText))
       return Err;
     ++Index;
-  } while (S.consume(','));
+  } while (S.tryConsume(','));
   if (!S.consume(']') || !S.atEnd())
     return S.error();
   return llvm::Error::success();
@@ -299,14 +391,15 @@ llvm::Error forEachJSONArrayElementText(
 llvm::Error JSONFormat::splitObject(llvm::StringRef Text,
                                     llvm::ArrayRef<llvm::StringRef> RawKeys,
                                     Object &Small, RawMembers &Raw) {
-  return scanJSONObject(Text, RawKeys, Small, Raw);
+  return scanJSONObject(Text, RawKeys, Small, Raw, Text.data());
 }
 
 llvm::Error JSONFormat::forEachArrayElement(
     llvm::StringRef Text, llvm::function_ref<llvm::Error(const Value &)> F) {
   return forEachJSONArrayElementText(
-      Text, [&](size_t, llvm::StringRef ElementText) -> llvm::Error {
-        auto Element = llvm::json::parse(ElementText);
+      Text, Text.data(),
+      [&](size_t, llvm::StringRef ElementText) -> llvm::Error {
+        auto Element = parseJSONSlice(ElementText, Text.data());
         if (!Element)
           return Element.takeError();
         return F(*Element);
@@ -316,14 +409,14 @@ llvm::Error JSONFormat::forEachArrayElement(
 std::optional<JSONObjectArray> getObjectArray(const Object &Small,
                                               const RawMembers &Raw,
                                               llvm::StringRef Key) {
-  auto It = Raw.find(Key);
-  if (It != Raw.end()) {
+  auto It = Raw.Members.find(Key);
+  if (It != Raw.Members.end()) {
     if (!It->second.starts_with("["))
       return std::nullopt;
-    return JSONObjectArray::fromText(It->second);
+    return JSONObjectArray::fromText(It->second, Raw.Base);
   }
   if (const Array *A = Small.getArray(Key))
-    return JSONObjectArray(*A);
+    return {JSONObjectArray(*A)};
   return std::nullopt;
 }
 

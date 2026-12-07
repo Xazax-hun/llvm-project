@@ -98,7 +98,8 @@ JSONFormat::readTUSummaryFromObject(const Object &RootObject) {
           .build();
     }
 
-    auto ExpectedIdTable = tuEntityIdTableFromJSON(*IdTableArray);
+    auto ExpectedIdTable =
+        tuEntityIdTableFromJSON(JSONObjectArray(*IdTableArray));
     if (!ExpectedIdTable) {
       return ErrorBuilder::wrap(ExpectedIdTable.takeError())
           .context(ErrorMessages::ReadingFromField, "IdTable", "id_table")
@@ -124,8 +125,8 @@ JSONFormat::readTUSummaryFromObject(const Object &RootObject) {
 
     // Move ExpectedIds in since linkageTableFromJSON consumes it to verify
     // that the linkage table contains exactly the ids present in the IdTable.
-    auto ExpectedLinkageTable =
-        linkageTableFromJSON(*LinkageTableArray, std::move(ExpectedIds));
+    auto ExpectedLinkageTable = linkageTableFromJSON(
+        JSONObjectArray(*LinkageTableArray), std::move(ExpectedIds));
     if (!ExpectedLinkageTable) {
       return ErrorBuilder::wrap(ExpectedLinkageTable.takeError())
           .context(ErrorMessages::ReadingFromField, "LinkageTable",
@@ -145,8 +146,8 @@ JSONFormat::readTUSummaryFromObject(const Object &RootObject) {
           .build();
     }
 
-    auto ExpectedSummaryDataMap =
-        summaryDataMapFromJSON(*SummaryDataArray, getIdTable(Summary));
+    auto ExpectedSummaryDataMap = summaryDataMapFromJSON(
+        JSONObjectArray(*SummaryDataArray), getIdTable(Summary));
     if (!ExpectedSummaryDataMap) {
       return ErrorBuilder::wrap(ExpectedSummaryDataMap.takeError())
           .context(ErrorMessages::ReadingFromField, "SummaryData entries",

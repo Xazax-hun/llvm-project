@@ -186,26 +186,30 @@ llvm::Expected<llvm::StringRef> readSummaryType(const Object &RootObject);
 
 llvm::Expected<Value> readJSON(llvm::StringRef Path);
 
-/// Members of a JSON object that are kept as unparsed JSON text.
-using RawMembers = llvm::StringMap<llvm::StringRef>;
+using RawMembers = JSONFormat::RawMembers;
 
 /// Splits \p Text, a JSON object, into its members. The members named in
 /// \p RawKeys are kept as text in \p Raw; the others are parsed into \p Small.
 /// Large documents are read this way so that they are never held as one JSON
-/// value: a JSON value takes many times the memory of its text.
+/// value: a JSON value takes many times the memory of its text. \p Text is
+/// part of the document that begins at \p Base (\p Text itself if null),
+/// which errors count their offsets from. Of duplicate keys, the last wins,
+/// as with llvm::json::parse.
 llvm::Error scanJSONObject(llvm::StringRef Text,
                            llvm::ArrayRef<llvm::StringRef> RawKeys,
-                           Object &Small, RawMembers &Raw);
+                           Object &Small, RawMembers &Raw,
+                           const char *Base = nullptr);
 
 /// Calls \p F with the index and the text of each element of \p Text, a JSON
-/// array, in order.
+/// array, in order. \p Base is as for \c scanJSONObject.
 llvm::Error forEachJSONArrayElementText(
-    llvm::StringRef Text,
+    llvm::StringRef Text, const char *Base,
     llvm::function_ref<llvm::Error(size_t, llvm::StringRef)> F);
 
 /// Reads the JSON object in \p Path as \c readJSON does, but splits it with
 /// \c scanJSONObject. \p Raw points into the returned buffer. Errors when the
-/// file does not hold a JSON object, which \p Desc names.
+/// file does not hold a JSON object, which \p Desc names; for a small file,
+/// the same errors as \c readJSON.
 llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>>
 readJSONObject(llvm::StringRef Path, llvm::StringRef Desc,
                llvm::ArrayRef<llvm::StringRef> RawKeys, Object &Root,
@@ -215,12 +219,15 @@ readJSONObject(llvm::StringRef Path, llvm::StringRef Desc,
 /// parsed one at a time.
 class JSONObjectArray {
 public:
-  JSONObjectArray(const Array &Parsed) : Parsed(&Parsed) {}
+  explicit JSONObjectArray(const Array &Parsed) : Parsed(&Parsed) {}
 
-  /// \p Text must be a JSON array; its elements are checked as they are read.
-  static JSONObjectArray fromText(llvm::StringRef Text) {
+  /// \p Text must be a JSON array, in the document that begins at \p Base;
+  /// its elements are checked as they are read.
+  static JSONObjectArray fromText(llvm::StringRef Text, const char *Base) {
+    assert(Text.starts_with("[") && "not a JSON array");
     JSONObjectArray A;
     A.Text = Text;
+    A.Base = Base;
     return A;
   }
 
@@ -239,6 +246,7 @@ private:
 
   const Array *Parsed = nullptr;
   llvm::StringRef Text;
+  const char *Base = nullptr;
 };
 
 /// The array member \p Key of an object split by \c scanJSONObject, or
