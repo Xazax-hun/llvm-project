@@ -204,9 +204,8 @@ llvm::Error EntityLinker::mergeDuplicates(
     std::vector<Duplicate> &Duplicates,
     const std::map<EntityId, EntityId> &EntityResolutionTable) {
   for (Duplicate &D : Duplicates) {
-    if (auto Err = D.From->patch(EntityResolutionTable))
-      return Err;
-    if (auto Err = D.Into->merge(D.Name, *D.From, Output.IdTable))
+    if (auto Err = D.Into->patchAndMerge(D.Name, *D.From, EntityResolutionTable,
+                                         Output.IdTable))
       return Err;
   }
   return llvm::Error::success();

@@ -108,24 +108,14 @@ llvm::Error JSONEntitySummaryEncoding::patch(
   return llvm::Error::success();
 }
 
-llvm::Error JSONEntitySummaryEncoding::merge(const SummaryName &Name,
-                                             EntitySummaryEncoding &Other,
-                                             EntityIdTable &IdTable) {
-  std::unique_ptr<EntitySummaryMerger> Merger =
-      makeEntitySummaryMerger(Name.str());
-  if (!Merger)
-    return llvm::Error::success();
-
-  // Every encoding a JSONFormat reads is a JSONEntitySummaryEncoding.
-  auto &OtherJSON = static_cast<JSONEntitySummaryEncoding &>(Other);
+llvm::Error JSONEntitySummaryEncoding::mergeValue(
+    const SummaryName &Name, const EntitySummaryMerger &Merger,
+    const llvm::json::Value &FromData, EntityIdTable &IdTable) {
   auto IntoData = parse();
   if (!IntoData)
     return IntoData.takeError();
-  auto FromData = OtherJSON.parse();
-  if (!FromData)
-    return FromData.takeError();
   const llvm::json::Object *IntoObj = IntoData->getAsObject();
-  const llvm::json::Object *FromObj = FromData->getAsObject();
+  const llvm::json::Object *FromObj = FromData.getAsObject();
   if (!IntoObj || !FromObj)
     return ErrorBuilder::create(std::errc::invalid_argument,
                                 "cannot merge '{0}' summaries that are not "
@@ -142,12 +132,46 @@ llvm::Error JSONEntitySummaryEncoding::merge(const SummaryName &Name,
   auto From = Format.entitySummaryFromJSON(Name, *FromObj, IdTable);
   if (!From)
     return From.takeError();
-  Merger->merge(**Into, **From);
+  Merger.merge(**Into, **From);
   auto Merged = Format.entitySummaryToJSON(Name, **Into);
   if (!Merged)
     return Merged.takeError();
   Text = JSONEntitySummaryEncoding(*Merged).Text;
   return llvm::Error::success();
+}
+
+llvm::Error JSONEntitySummaryEncoding::merge(const SummaryName &Name,
+                                             EntitySummaryEncoding &Other,
+                                             EntityIdTable &IdTable) {
+  std::unique_ptr<EntitySummaryMerger> Merger =
+      makeEntitySummaryMerger(Name.str());
+  if (!Merger)
+    return llvm::Error::success();
+
+  // Every encoding a JSONFormat reads is a JSONEntitySummaryEncoding.
+  auto FromData = static_cast<JSONEntitySummaryEncoding &>(Other).parse();
+  if (!FromData)
+    return FromData.takeError();
+  return mergeValue(Name, *Merger, *FromData, IdTable);
+}
+
+llvm::Error JSONEntitySummaryEncoding::patchAndMerge(
+    const SummaryName &Name, EntitySummaryEncoding &Other,
+    const std::map<EntityId, EntityId> &EntityResolutionTable,
+    EntityIdTable &IdTable) {
+  // Other is patched as a JSON value and merged from it: not printed and
+  // parsed again.
+  auto FromData = static_cast<JSONEntitySummaryEncoding &>(Other).parse();
+  if (!FromData)
+    return FromData.takeError();
+  if (auto Err = patchValue(*FromData, EntityResolutionTable))
+    return Err;
+
+  std::unique_ptr<EntitySummaryMerger> Merger =
+      makeEntitySummaryMerger(Name.str());
+  if (!Merger)
+    return llvm::Error::success();
+  return mergeValue(Name, *Merger, *FromData, IdTable);
 }
 
 } // namespace clang::ssaf
