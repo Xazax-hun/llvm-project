@@ -48,6 +48,19 @@ public:
                             EntityIdTable &IdTable) {
     return llvm::Error::success();
   }
+
+  /// Patches \p Other with \p EntityResolutionTable and merges it into this
+  /// encoding, which is patched already, as \c patch and then \c merge do.
+  /// An encoding may do both at once, without writing out the patched
+  /// \p Other; \p Other is not used afterwards.
+  virtual llvm::Error
+  patchAndMerge(const SummaryName &Name, EntitySummaryEncoding &Other,
+                const std::map<EntityId, EntityId> &EntityResolutionTable,
+                EntityIdTable &IdTable) {
+    if (auto Err = Other.patch(EntityResolutionTable))
+      return Err;
+    return merge(Name, Other, IdTable);
+  }
 };
 
 } // namespace clang::ssaf

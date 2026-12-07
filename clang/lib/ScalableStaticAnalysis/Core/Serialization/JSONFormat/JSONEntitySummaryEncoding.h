@@ -25,6 +25,8 @@
 
 namespace clang::ssaf {
 
+class EntitySummaryMerger;
+
 class JSONEntitySummaryEncoding final : public EntitySummaryEncoding {
   friend JSONFormat;
 
@@ -34,6 +36,11 @@ public:
 
   llvm::Error merge(const SummaryName &Name, EntitySummaryEncoding &Other,
                     EntityIdTable &IdTable) override;
+
+  llvm::Error
+  patchAndMerge(const SummaryName &Name, EntitySummaryEncoding &Other,
+                const std::map<EntityId, EntityId> &EntityResolutionTable,
+                EntityIdTable &IdTable) override;
 
 private:
   /// Prints \p Summary as the compact text that writing it as a JSON value
@@ -47,6 +54,13 @@ private:
 
   /// Parses the stored text back into a JSON value.
   llvm::Expected<llvm::json::Value> parse() const;
+
+  /// Merges \p FromData, a summary \p Name as a JSON value, into this one
+  /// with \p Merger.
+  llvm::Error mergeValue(const SummaryName &Name,
+                         const EntitySummaryMerger &Merger,
+                         const llvm::json::Value &FromData,
+                         EntityIdTable &IdTable);
 
   llvm::Error patchEntityIdObject(llvm::json::Object &Obj,
                                   const std::map<EntityId, EntityId> &Table,
