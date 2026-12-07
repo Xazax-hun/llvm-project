@@ -209,6 +209,49 @@ TEST(JSONScannerTest, OffsetsCountFromTheDocument) {
                     .str()));
 }
 
+/// Prints \p Text parsed, compactly.
+std::string printed(StringRef Text) {
+  auto V = json::parse(Text);
+  if (!V) {
+    ADD_FAILURE() << toString(V.takeError());
+    return "";
+  }
+  std::string Out;
+  raw_string_ostream(Out) << *V;
+  return Out;
+}
+
+TEST(JSONScannerTest, CanonicalTextIsWhatPrintingGives) {
+  for (StringRef Text :
+       {R"({})", R"([])", R"({"a":1,"b":[true,false,null],"c":{"@":3}})",
+        R"(["x\"y\\z\tw\nv\rq"])", R"({"k":-9223372036854775808})",
+        R"([18446744073709551615,0,-1])", "[\"\xc3\xa9\"]",
+        R"({"":0,"A":1,"a":2,"b":{"x":[{}]}})"}) {
+    EXPECT_TRUE(isCanonicalJSON(Text)) << Text.str();
+    EXPECT_EQ(printed(Text), Text.str());
+  }
+  // Each of these prints differently, so it is not canonical.
+  for (StringRef Text :
+       {R"({ })", R"({"a": 1})", "[1,\n2]", R"({"b":1,"a":2})",
+        R"({"a":1,"a":2})", R"([1e3])", R"([-0])", R"([01])",
+        R"([18446744073709551616])", R"([-9223372036854775809])",
+        R"(["\u0041"])", R"(["\/"])"}) {
+    EXPECT_FALSE(isCanonicalJSON(Text)) << Text.str();
+    EXPECT_NE(printed(Text), Text.str()) << Text.str();
+  }
+  // A key with an escape and a number not an integer may be canonical, but
+  // are not taken to be: they are parsed and printed, which gives the same
+  // text.
+  for (StringRef Text : {R"({"\"":1})", R"([1.5])"}) {
+    EXPECT_FALSE(isCanonicalJSON(Text)) << Text.str();
+    EXPECT_EQ(printed(Text), Text.str());
+  }
+  // Nor are texts that are not JSON.
+  for (StringRef Text : {"", "{", "[1,]", "{\"a\"}", "[tru]", "[\"\x01\"]",
+                         "[\"\xff\"]", "[1] ", "{}{}"})
+    EXPECT_FALSE(isCanonicalJSON(Text)) << Text.str();
+}
+
 class JSONScannerFileTest : public JSONFormatTest {};
 
 TEST_F(JSONScannerFileTest, LargeTruncatedFileIsNotParsedWhole) {

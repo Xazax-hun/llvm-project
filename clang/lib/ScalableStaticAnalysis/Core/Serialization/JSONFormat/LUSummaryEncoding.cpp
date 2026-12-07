@@ -21,29 +21,26 @@ namespace clang::ssaf {
 
 llvm::Expected<LUSummaryEncoding>
 JSONFormat::readLUSummaryEncoding(llvm::StringRef Path) {
-  auto ExpectedJSON = readJSON(Path);
-  if (!ExpectedJSON) {
-    return ErrorBuilder::wrap(ExpectedJSON.takeError())
+  // The tables and the summaries are read one entry at a time from the text,
+  // and each summary is kept as its text.
+  Object RootObject;
+  RawMembers Raw;
+  auto ExpectedBuffer =
+      readJSONObject(Path, "LUSummary", {"data", "id_table", "linkage_table"},
+                     RootObject, Raw);
+  if (!ExpectedBuffer) {
+    return ErrorBuilder::wrap(ExpectedBuffer.takeError())
         .context(ErrorMessages::ReadingFromFile, "LUSummary", Path)
         .build();
   }
 
-  Object *RootObjectPtr = ExpectedJSON->getAsObject();
-  if (!RootObjectPtr) {
-    return ErrorBuilder::create(std::errc::invalid_argument,
-                                ErrorMessages::FailedToReadObject, "LUSummary",
-                                "object")
-        .context(ErrorMessages::ReadingFromFile, "LUSummary", Path)
-        .build();
-  }
-
-  if (auto Err = checkSummaryType(*RootObjectPtr, JSONTypeValueLUSummary)) {
+  if (auto Err = checkSummaryType(RootObject, JSONTypeValueLUSummary)) {
     return ErrorBuilder::wrap(std::move(Err))
         .context(ErrorMessages::ReadingFromFile, "LUSummary", Path)
         .build();
   }
 
-  auto ExpectedEncoding = readLUSummaryEncodingFromObject(*RootObjectPtr);
+  auto ExpectedEncoding = readLUSummaryEncodingFromObject(RootObject, Raw);
   if (!ExpectedEncoding) {
     return ErrorBuilder::wrap(ExpectedEncoding.takeError())
         .context(ErrorMessages::ReadingFromFile, "LUSummary", Path)
@@ -54,7 +51,8 @@ JSONFormat::readLUSummaryEncoding(llvm::StringRef Path) {
 }
 
 llvm::Expected<LUSummaryEncoding>
-JSONFormat::readLUSummaryEncodingFromObject(const Object &RootObject) {
+JSONFormat::readLUSummaryEncodingFromObject(const Object &RootObject,
+                                            const RawMembers &Raw) {
   auto OptTargetTriple = RootObject.getString("target_triple");
   if (!OptTargetTriple) {
     return ErrorBuilder::create(std::errc::invalid_argument,
@@ -91,7 +89,8 @@ JSONFormat::readLUSummaryEncodingFromObject(const Object &RootObject) {
   LUSummaryEncoding Encoding(std::move(T), std::move(*ExpectedLUNamespace));
 
   {
-    const Array *IdTableArray = RootObject.getArray("id_table");
+    std::optional<LazyArray> IdTableArray =
+        LazyArray::get(RootObject, Raw, "id_table");
     if (!IdTableArray) {
       return ErrorBuilder::create(std::errc::invalid_argument,
                                   ErrorMessages::FailedToReadObjectAtField,
@@ -99,7 +98,7 @@ JSONFormat::readLUSummaryEncodingFromObject(const Object &RootObject) {
           .build();
     }
 
-    auto ExpectedIdTable = luEntityIdTableFromJSON(LazyArray(*IdTableArray));
+    auto ExpectedIdTable = luEntityIdTableFromJSON(*IdTableArray);
     if (!ExpectedIdTable) {
       return ErrorBuilder::wrap(ExpectedIdTable.takeError())
           .context(ErrorMessages::ReadingFromField, "IdTable", "id_table")
@@ -110,7 +109,8 @@ JSONFormat::readLUSummaryEncodingFromObject(const Object &RootObject) {
   }
 
   {
-    const Array *LinkageTableArray = RootObject.getArray("linkage_table");
+    std::optional<LazyArray> LinkageTableArray =
+        LazyArray::get(RootObject, Raw, "linkage_table");
     if (!LinkageTableArray) {
       return ErrorBuilder::create(std::errc::invalid_argument,
                                   ErrorMessages::FailedToReadObjectAtField,
@@ -125,8 +125,8 @@ JSONFormat::readLUSummaryEncodingFromObject(const Object &RootObject) {
 
     // Move ExpectedIds in since linkageTableFromJSON consumes it to verify
     // that the linkage table contains exactly the ids present in the IdTable.
-    auto ExpectedLinkageTable = linkageTableFromJSON(
-        LazyArray(*LinkageTableArray), std::move(ExpectedIds));
+    auto ExpectedLinkageTable =
+        linkageTableFromJSON(*LinkageTableArray, std::move(ExpectedIds));
     if (!ExpectedLinkageTable) {
       return ErrorBuilder::wrap(ExpectedLinkageTable.takeError())
           .context(ErrorMessages::ReadingFromField, "LinkageTable",
@@ -138,7 +138,8 @@ JSONFormat::readLUSummaryEncodingFromObject(const Object &RootObject) {
   }
 
   {
-    const Array *SummaryDataArray = RootObject.getArray("data");
+    std::optional<LazyArray> SummaryDataArray =
+        LazyArray::get(RootObject, Raw, "data");
     if (!SummaryDataArray) {
       return ErrorBuilder::create(std::errc::invalid_argument,
                                   ErrorMessages::FailedToReadObjectAtField,

@@ -221,6 +221,10 @@ using LazyArray = JSONFormat::LazyArray;
 /// error counts its offsets from \p Text; it is told where \p Text begins.
 llvm::Expected<Value> parseJSONSlice(llvm::StringRef Text, const char *Base);
 
+/// Whether \p Text is exactly the compact text that printing its JSON value
+/// gives, as JSONFormat writes it. False for some texts that are.
+bool isCanonicalJSON(llvm::StringRef Text);
+
 /// Creates \p Path and writes to it the JSON value that \p Emit streams,
 /// followed by a newline. The output is indented by two spaces per level if
 /// \p Pretty, and compact otherwise. \p Emit must write exactly one complete
