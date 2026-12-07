@@ -55,11 +55,13 @@
 //
 //   {"translation_unit": {"system_roots": [
 //      {"path": "/path/sdk", "kind": "sysroot"},
-//      {"path": "/path/toolchain/include", "kind": "builtin"}]}}
+//      {"path": "/path/toolchain/include", "kind": "builtin"}],
+//    "wrapv": true}}
 //
 // its system roots (TranslationUnitFacts) sorted by path and unique, each
 // with its kind ("sysroot", "builtin", "toolchain-libcxx", "driver",
-// "given").
+// "given"), and "wrapv": true if signed overflow is defined (omitted
+// otherwise).
 //
 // The summary of the entity of a file (FileEntityUSRPrefix) has nothing but
 //
@@ -609,9 +611,12 @@ static Object serialize(const EntitySummary &S,
   }
   if (Summary.Internal)
     Result["internal"] = true;
-  if (const std::optional<TranslationUnitFacts> &TU = Summary.TranslationUnit)
-    Result["translation_unit"] =
-        Object{{"system_roots", serializeRoots(TU->SystemRoots)}};
+  if (const std::optional<TranslationUnitFacts> &TU = Summary.TranslationUnit) {
+    Object Facts{{"system_roots", serializeRoots(TU->SystemRoots)}};
+    if (TU->SignedOverflowDefined)
+      Facts["wrapv"] = true;
+    Result["translation_unit"] = std::move(Facts);
+  }
   return Result;
 }
 
@@ -1401,6 +1406,15 @@ deserialize(const Object &Data, EntityIdTable &,
     if (llvm::Error Err =
             readRoots(*Roots, Summary->TranslationUnit->SystemRoots))
       return std::move(Err);
+    for (const auto &[Key, Value] : *Obj) {
+      if (Key == "system_roots")
+        continue;
+      if (Key != "wrapv" || Value.getAsBoolean() != true)
+        return makeSawButExpectedError(
+            Value, "only 'system_roots' and 'wrapv': true in "
+                   "'translation_unit'");
+      Summary->TranslationUnit->SignedOverflowDefined = true;
+    }
   }
   return std::move(Summary);
 }
@@ -1485,7 +1499,8 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // (UnsafetyScoreResult::Annotations, omitted when none) lists each as a
 // definition of a summary does, with the function it annotates (one of
 // "entities") as "function", located where the function is defined, sorted
-// by function, kind and parameter. Old
+// by function, kind and parameter. "wrapv_translation_units" counts the
+// translation units that define signed overflow (omitted when none). Old
 // results without "owners", "entities", "system_roots" or
 // "annotations" are read as having none. Keys with their default value are
 // omitted. The rows and the sets of owners are sorted and
@@ -1618,6 +1633,8 @@ static void writeResult(const UnsafetyScoreResult &R, llvm::json::OStream &J,
                          {"translation_units", S.TranslationUnits}});
       });
     }
+    if (R.SignedOverflowDefined)
+      J.attribute("wrapv_translation_units", R.SignedOverflowDefined);
   });
 }
 
@@ -2008,6 +2025,13 @@ deserializeResult(const Object &Obj, const JSONFormat::RawMembers &Raw,
   if (llvm::Error Err =
           forEachElement(Obj, Raw, "annotations", false, Annotations))
     return std::move(Err);
+  if (const Value *Wrapv = Obj.get("wrapv_translation_units")) {
+    std::optional<uint64_t> N = Wrapv->getAsUINT64();
+    if (!N || !*N || *N > std::numeric_limits<unsigned>::max())
+      return makeSawButExpectedError(
+          *Wrapv, "a positive count at key 'wrapv_translation_units'");
+    Result->SignedOverflowDefined = static_cast<unsigned>(*N);
+  }
   return std::move(Result);
 }
 

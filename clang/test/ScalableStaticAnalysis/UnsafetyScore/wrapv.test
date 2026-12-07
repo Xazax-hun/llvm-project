@@ -1,0 +1,44 @@
+// -fwrapv defines signed overflow to wrap: a translation unit compiled with
+// it has no Overflow obligation, records that it defines signed overflow,
+// and the report notes how many translation units do. Nothing else changes.
+
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %{extract} -fwrapv %t/a.cpp --ssaf-compilation-unit-id=a \
+// RUN:   --ssaf-tu-summary-file=%t/a.json
+// RUN: %{extract} %t/b.cpp --ssaf-compilation-unit-id=b \
+// RUN:   --ssaf-tu-summary-file=%t/b.json
+// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.json
+// RUN: FileCheck %s --check-prefix=PLAIN --input-file=%t/b.json
+// RUN: clang-ssaf-linker %t/a.json %t/b.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: FileCheck %s --check-prefix=WPA --input-file=%t/wpa.json
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   --text -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   -o %t/report.json
+// RUN: FileCheck %s --check-prefix=JSON --input-file=%t/report.json
+
+// SUMMARY: "wrapv":true
+// PLAIN-NOT: "wrapv"
+// WPA: "wrapv_translation_units":1
+
+// CHECK:      translation units: 2
+// CHECK:      -fwrapv: signed overflow is defined in 1 of 2 translation units (wrapping arithmetic is not charged)
+// Only b.cpp's addition is an Overflow obligation.
+// CHECK:      overflow {{.*}}1.000  (1 unsafe)
+
+// JSON: "wrapv_translation_units": 1
+
+//--- a.cpp
+int add_a(int x, int y) { return x + y; }
+
+//--- b.cpp
+int add_b(int x, int y) { return x + y; }
+
+//--- config.yaml
+version: 1

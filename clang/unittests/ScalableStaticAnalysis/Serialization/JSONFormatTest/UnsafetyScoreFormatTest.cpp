@@ -261,6 +261,7 @@ TEST_F(UnsafetyScoreFormatTest, StreamingAgreesWithTheCodec) {
   Roots.Roots.push_back(SystemRoot{"/usr/include"});
   Roots.TranslationUnits = 3;
   R.SystemRoots = {Roots};
+  R.SignedOverflowDefined = 2;
   // Written by the write hook, read by the read hook.
   auto Streamed = roundTrip(R);
   ASSERT_THAT_EXPECTED(Streamed, llvm::Succeeded());

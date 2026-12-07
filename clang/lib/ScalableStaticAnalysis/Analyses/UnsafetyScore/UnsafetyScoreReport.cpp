@@ -659,6 +659,7 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
   Out.SystemRoots = R.SystemRoots;
   for (const SystemRootSet &Set : Out.SystemRoots)
     Out.TranslationUnits += Set.TranslationUnits;
+  Out.SignedOverflowDefined = R.SignedOverflowDefined;
   if (R.SystemRoots.size() > 1)
     Out.Warnings.push_back(
         "the translation units trusted " +
@@ -998,6 +999,8 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
       {"translation_units", R.TranslationUnits},
       {"system_roots", rootSetsToJSON(R.SystemRoots)},
       {"warnings", strings(R.Warnings)}};
+  if (R.SignedOverflowDefined)
+    Root["wrapv_translation_units"] = R.SignedOverflowDefined;
 
   if (const std::optional<UnsafetyScoreReport::Delta> &D = R.Compared) {
     auto ChangeToJSON = [](const UnsafetyScoreReport::Change &C) {
@@ -1281,6 +1284,10 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
       OS << LS << Root.Path << " (" << toString(Root.Kind) << ")";
     OS << "\n";
   }
+  if (R.SignedOverflowDefined)
+    OS << "  -fwrapv: signed overflow is defined in " << R.SignedOverflowDefined
+       << " of " << R.TranslationUnits
+       << " translation units (wrapping arithmetic is not charged)\n";
   for (const std::string &W : R.Warnings)
     OS << "warning: " << W << "\n";
   OS << "\nTotal\n";

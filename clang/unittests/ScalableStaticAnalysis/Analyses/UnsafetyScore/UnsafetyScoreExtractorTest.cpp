@@ -7550,6 +7550,17 @@ inline int sys(int *p) { return *p; }
   const TranslationUnitFacts *TU = translationUnitFacts();
   ASSERT_TRUE(TU);
   EXPECT_EQ(TU->SystemRoots.size(), 1u);
+  EXPECT_FALSE(TU->SignedOverflowDefined);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, TranslationUnitsRecordWrapv) {
+  // -fwrapv defines signed overflow: no Overflow obligation, and the
+  // translation unit says so, for reports to note.
+  extract("int add(int a, int b) { return a + b; }", {"-fwrapv"});
+  EXPECT_THAT(obligationsOf("add"), IsEmpty());
+  const TranslationUnitFacts *TU = translationUnitFacts();
+  ASSERT_TRUE(TU);
+  EXPECT_TRUE(TU->SignedOverflowDefined);
 }
 
 TEST_F(UnsafetyScoreExtractorTest,
