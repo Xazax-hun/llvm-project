@@ -26,6 +26,18 @@
 // RUN:   --text -o %t/m-report.txt
 // RUN: FileCheck %s --check-prefix=MACRO --input-file=%t/m-report.txt
 
+// Functions named in braced lists are address-taken, also as template-ids
+// (resolved only in the semantic form of the list), with `&`, behind brace
+// elision or a designator, and in a constexpr initializer.
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/i.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=i --ssaf-tu-summary-file=%t/i.json
+// RUN: clang-ssaf-linker %t/i.json -o %t/i-lu.json
+// RUN: clang-ssaf-analyzer %t/i-lu.json -o %t/i-wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/i-wpa.json --config %t/config.yaml \
+// RUN:   --text -o %t/i-report.txt
+// RUN: FileCheck %s --check-prefix=INIT --input-file=%t/i-report.txt
+
 // read<int> and read<char> export the Lifetime obligation of `*p`,
 // read<long> also the Bounds obligation of `p + 1`: one fallback of read
 // charges one of each. The lambda's three specializations export the
@@ -85,6 +97,38 @@ long (*oi)(int *) = ov;
 long (*os)(short *) = ov;
 long (*ri)(int *) = read_int;
 long (*rs)(short *) = read_short;
+
+// Each of the seven functions is charged one fallback (the Lifetime
+// obligation of `*p`; the Null one is charged in the body), f once for its
+// four specializations.
+// INIT:      by origin:
+// INIT:        body-fallback {{.*}}7.000  (7 obligations)
+// INIT:      Top functions
+// INIT-DAG:  f [(unassigned)] {{.*}}2.000  (2 unsafe)
+// INIT-DAG:  n [(unassigned)] {{.*}}2.000  (2 unsafe)
+// INIT-DAG:  d [(unassigned)] {{.*}}2.000  (2 unsafe)
+// INIT-DAG:  cx [(unassigned)] {{.*}}2.000  (2 unsafe)
+// INIT-DAG:  g [(unassigned)] {{.*}}2.000  (2 unsafe)
+// INIT-DAG:  h [(unassigned)] {{.*}}2.000  (2 unsafe)
+// INIT-DAG:  k [(unassigned)] {{.*}}2.000  (2 unsafe)
+
+//--- i.cpp
+template <int N> long f(int *p) { return *p; }
+template <int N> long n(int *p) { return *p; }
+template <int N> long d(int *p) { return *p; }
+template <int N> long cx(int *p) { return *p; }
+long g(int *p) { return *p; }
+long h(int *p) { return *p; }
+long k(int *p) { return *p; }
+using Fn = long (*)(int *);
+Fn b[] = {f<1>};
+Fn c[] = {&f<2>};
+struct S { Fn x; };
+S e = {f<3>};
+Fn tab[] = {g, f<4>, &h};
+S elided[2] = {n<1>, (&n<2>)};
+S designated = {.x = d<1>};
+constexpr Fn ctab[] = {k, cx<1>};
 
 //--- config.yaml
 version: 1
