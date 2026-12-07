@@ -262,6 +262,30 @@ bool isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx) {
   }
 }
 
+/// \returns whether \p CE converts `this` (or `*this`) itself to a derived
+/// class, as `static_cast<Derived &>(*this)` does in a CRTP base: what type
+/// the object really has is up to the code naming it.
+bool isDowncastOfThis(const CastExpr *CE) {
+  const auto *Explicit = dyn_cast<ExplicitCastExpr>(CE);
+  const Expr *Operand =
+      Explicit ? Explicit->getSubExprAsWritten() : CE->getSubExpr();
+  bool Downcast = false;
+  for (const Expr *E = CE; E != Operand;) {
+    const auto *Step = dyn_cast<CastExpr>(E);
+    if (!Step)
+      break;
+    Downcast = Downcast || Step->getCastKind() == CK_BaseToDerived;
+    E = Step->getSubExpr();
+  }
+  if (!Downcast)
+    return false;
+  Operand = Operand->IgnoreParens();
+  if (const auto *UO = dyn_cast<UnaryOperator>(Operand);
+      CE->isGLValue() && UO && UO->getOpcode() == UO_Deref)
+    Operand = UO->getSubExpr();
+  return isThis(Operand);
+}
+
 /// \returns \p E without the conversions that only view the object it
 /// points to as bytes: to `void *`, `char *`, `unsigned char *` or
 /// `std::byte *` (accessesAnyObject), implicit or explicit, and those that
@@ -1608,14 +1632,17 @@ private:
   void addCast(const CastExpr *CE) {
     const auto *Explicit = dyn_cast<ExplicitCastExpr>(CE);
     addCast(Explicit ? Explicit->getSubExprAsWritten() : CE->getSubExpr(),
-            CE->isGLValue(), CE->getExprLoc());
+            CE->isGLValue(), CE->getExprLoc(), isDowncastOfThis(CE));
   }
 
   /// Adds a Cast obligation at \p Loc of converting \p Operand: the object it
-  /// designates if \p Object, else its value.
-  void addCast(const Expr *Operand, bool Object, SourceLocation Loc) {
+  /// designates if \p Object, else its value. Only a downcast of `this`
+  /// itself (\p OfThis, isDowncastOfThis) is exported for `this`.
+  void addCast(const Expr *Operand, bool Object, SourceLocation Loc,
+               bool OfThis = false) {
     if (add(ObligationCategory::Cast, Loc))
-      CastObligations.push_back({Operand, Object, Out.Obligations.size() - 1});
+      CastObligations.push_back(
+          {Operand, Object, OfThis, Out.Obligations.size() - 1});
   }
 
   /// Adds the Cast obligation of the call \p Call at \p Loc of a library
@@ -3163,8 +3190,15 @@ private:
     };
     for (auto [Site, Pointer, Index] : LifetimeObligations)
       Export(Index, Origins.trace(Pointer));
-    for (auto [Operand, Object, Index] : CastObligations)
-      Export(Index, traceCastOperand(Operand, Object, Origins));
+    // Of the casts that depend on `this`, only a downcast of `this` itself
+    // is up to the callers (they know what type the object has); one of
+    // what is reached through it is charged in the body, once.
+    for (auto [Operand, Object, OfThis, Index] : CastObligations) {
+      ParameterOrigin Origin = traceCastOperand(Operand, Object, Origins);
+      if (!OfThis && Origin.Params.size() > FD.getNumParams())
+        Origin.Params.reset(FD.getNumParams());
+      Export(Index, Origin);
+    }
     for (auto [Member, Index] : UnionObligations)
       Export(Index, traceUnionObject(Member, FD, Origins));
     // The parameters some escape depends on (UnsafetyScoreModel.md,
@@ -4335,8 +4369,9 @@ private:
   std::vector<std::pair<const Expr *, size_t>> BoundsObligations;
   /// The Cast obligations of the current contributor: what the cast
   /// converts, whether that is the object it designates (traceCastOperand),
-  /// and the index of the obligation.
-  std::vector<std::tuple<const Expr *, bool, size_t>> CastObligations;
+  /// whether it is a downcast of `this` itself (isDowncastOfThis), and the
+  /// index of the obligation.
+  std::vector<std::tuple<const Expr *, bool, bool, size_t>> CastObligations;
   /// The casts an explicit cast is made of.
   llvm::DenseSet<const CastExpr *> ExplicitCastSteps;
   /// The Union obligations of the current contributor: the member read (a

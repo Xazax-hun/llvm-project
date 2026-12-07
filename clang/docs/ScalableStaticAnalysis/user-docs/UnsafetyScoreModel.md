@@ -529,7 +529,14 @@ others are charged once in the function's body. A function that casts its
 parameter a hundred times costs 99 in its body and one per call. What a
 function forwards from its calls is still capped at one.
 
-For `this`, only Cast, Union and Into obligations are exported. The lifetime of
+For `this`, only Into obligations and the Cast obligation of a downcast of
+`this` itself are exported: what type the object really has is up to the code
+naming it, so `static_cast<Derived &>(*this)` (or `static_cast<Derived *>(this)`,
+as in a CRTP base) is charged at each call. Other casts and union reads that
+depend on `this` (`static_cast<T *>(m_ptr)`, `reinterpret_cast<long *>(this)`,
+reading a union member of the object) are charged once, in the member
+function's body: no caller can do anything about them, and an accessor called
+from everywhere would otherwise cost one at each of its calls. The lifetime of
 `this` is charged where the call names the object (the dereference in
 `p->f()`). The exception is a view of the scored code: its const member
 functions export the Lifetime obligations of what they dereference through
@@ -1067,6 +1074,15 @@ caller-only categories are:
   through further calls is capped.
 - The lifetime of `this` is charged where the call names the object, not for
   each dereference through `this`.
+- A cast or union read in a member function about its own object (a cast of
+  a field, a read of a union member of `*this`) is charged once in the member
+  function, not at each call: an accessor that casts `m_ptr` called from ten
+  places costs one Cast, while the cast written at the ten places costs ten.
+  This is an under-charge, by design: no caller can discharge it, and charging
+  it at every call made a few accessors dominate the score. A downcast of
+  `this` itself is still charged at each call. A member function passing
+  `this` to a free function (`helper(this)`) forwards the helper's Cast
+  exports to its own callers, as for any parameter.
 - Recursion: a call inside a call-graph SCC is charged in full (except what a
   self-recursive call forwards). It is not propagated around the cycle.
 - An uncalled internal helper is dead and exports nothing. An external helper

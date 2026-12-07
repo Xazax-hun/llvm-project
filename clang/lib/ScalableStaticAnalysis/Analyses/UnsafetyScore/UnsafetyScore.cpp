@@ -91,7 +91,7 @@ bool ssaf::isCallerOnly(ObligationCategory C) {
 }
 
 bool ssaf::isExportedForObject(ObligationCategory C) {
-  return C == ObligationCategory::Cast || C == ObligationCategory::Union;
+  return C == ObligationCategory::Cast;
 }
 
 Verdict ssaf::getVerdict(Mechanism M) {

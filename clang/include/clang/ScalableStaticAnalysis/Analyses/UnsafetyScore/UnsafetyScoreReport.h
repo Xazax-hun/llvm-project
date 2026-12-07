@@ -326,7 +326,9 @@ constexpr unsigned NumObligationCategories =
 /// translation unit records whether it defines signed overflow (-fwrapv);
 /// reports note how many do. The Lifetime obligations of reported uses say
 /// whether the borrow dangles or is invalidated (Obligation::Reported), which
-/// reports show apart.
+/// reports show apart. Of the Cast and Union obligations about `this`, only
+/// a downcast of `this` itself is exported; the others are charged once in
+/// the member function's body.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

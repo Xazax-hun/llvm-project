@@ -27,9 +27,9 @@
 
 // The casts, lifetimes and union reads are charged at the calls in use and
 // more; the Null and Overflow obligations in the bodies. Wrappers forward
-// what they are passed (by reference, a pointer to a function), and a
-// method forwards what it reads through `this` to the code naming the
-// object.
+// what they are passed (by reference, a pointer to a function). (A member
+// function charges what it reads of a union in its own object once, in its
+// body, rather than at each call: see this-object.test.)
 // CHECK:      Total
 // CHECK-NEXT:   penalty 25.100 points: 25 of 25 obligations cost, 1 indirect calls
 // CHECK-NEXT:   by category (penalty, and obligations by outcome):
@@ -57,8 +57,7 @@ static int f(void *p, void *q, U *u) {
   return static_cast<Node *>(p)->x + static_cast<Node *>(q)->x + u->i;
 }
 int use() { return f(unknown(), unknown(), unknownUnion()); }
-// Passed on by reference, or as a pointer to a function; read through
-// `this`.
+// Passed on by reference, or as a pointer to a function.
 struct B { virtual ~B(); };
 struct D : B { int y; };
 struct V { int tag; union { int vi; float vf; }; };
@@ -88,15 +87,11 @@ static int g(void *p, void *q, U *u) {
   return as<Node>(p)->x + as<Node>(q)->x + member(u);
 }
 int use() { return g(unknown(), unknown(), unknownUnion()); }
-// Passed on by reference, or as a pointer to a function; read through
-// `this`.
+// Passed on by reference, or as a pointer to a function.
 struct B { virtual ~B(); };
 struct D : B { int y; };
-struct V {
-  int tag;
-  union { int vi; float vf; };
-  float get() const { return vf; }
-};
+struct V { int tag; union { int vi; float vf; }; };
+static float getV(const V &v) { return v.vf; }
 using F = void (*)(int);
 B *unknownB();
 V *unknownV();
@@ -107,7 +102,7 @@ static F asF(void (*g)()) { return reinterpret_cast<F>(g); }
 static float wrapU(U &u) { return getU(u); }
 static int wrapB(B &b) { return down(b).y; }
 static void wrapF(void (*g)()) { asF(g)(1); }
-static float wrapV(V &v) { return v.get(); }
+static float wrapV(V &v) { return getV(v); }
 void more() {
   U &u = *unknownUnion();
   B &b = *unknownB();

@@ -115,17 +115,19 @@ enum class ObligationCategory : uint8_t {
 bool isCallerOnly(ObligationCategory C);
 
 /// The parameter index (Obligation::Param, CallArgument) of the implicit
-/// object parameter of a method: the object it is called on, `this`. Cast
-/// and Union obligations about it are exported for it
+/// object parameter of a method: the object it is called on, `this`. The
+/// Cast obligations of downcasting it are exported for it
 /// (isExportedForObject), and the stores into it (ExportKind::Into); so are
 /// the Lifetime obligations of the elements a const member function of a
 /// view accesses through it (model: Views), and the Opaque exports that
 /// depend on the captures of a lambda.
 constexpr unsigned ImplicitObjectParam = ~0u;
 
-/// \returns whether obligations of category \p C about `this` are exported
-/// for the implicit object parameter: what type the object really has and
-/// which member of a union in it is active is up to the code naming it. The
+/// \returns whether obligations of category \p C about `this` may be
+/// exported for the implicit object parameter: what type the object really
+/// has is up to the code naming it, so a downcast of `this` itself (as in a
+/// CRTP base) is exported; any other cast of what is reached through `this`
+/// is charged once in the body, as are the reads of a union in it. The
 /// lifetime of `this` is charged where the call names the object, as the
 /// dereference in `p->f()`, and its bounds are those of its type. Storing
 /// `this` where it outlives the function is charged in the body, as storing
@@ -362,10 +364,10 @@ struct Obligation {
   /// The index of the parameter of the function on which an exported
   /// obligation depends; for an Opaque export that depends on several (or on
   /// the captures of a lambda), the lowest of them, ImplicitObjectParam
-  /// standing for `this` and the captures. ImplicitObjectParam for a Cast or
-  /// Union obligation about `this`, for an Into export, and for the Lifetime
-  /// obligation of accessing an element through `this` in a const member
-  /// function of a view.
+  /// standing for `this` and the captures. ImplicitObjectParam for the Cast
+  /// obligation of downcasting `this`, for an Into export, and for the
+  /// Lifetime obligation of accessing an element through `this` in a const
+  /// member function of a view.
   std::optional<unsigned> Param = std::nullopt;
   /// Identifies the chain of macro expansions the operation comes from (see
   /// getExpansionKey), 0 if it is not in a macro. With the location and the
@@ -608,8 +610,8 @@ struct ExportCounts {
   static llvm::StringRef getName(Slot S);
   /// \returns whether the exports in slot \p S that a call forwarding its
   /// caller's `this` brings are the caller's (exported for its implicit
-  /// object parameter): Cast and Union exports (isExportedForObject), and
-  /// escapes into the object. The others are charged at the call.
+  /// object parameter): Cast exports (isExportedForObject), and escapes
+  /// into the object. The others are charged at the call.
   static bool isForObject(Slot S);
 
   uint64_t &operator[](Slot S) { return Counts[S]; }
