@@ -143,10 +143,11 @@ struct LifetimeProofs {
     SourceLocation Loc;
     /// For an invalidation by a call of a function declared `NODELETE`
     /// (getNoDeleteDeclaration), which is trusted: the declaration that
-    /// carries the annotation.
+    /// carries the annotation; only if every borrow reported used there is
+    /// so invalidated.
     const FunctionDecl *NoDelete = nullptr;
-    /// Whether it is an invalidated borrow rather than a dangling one (only
-    /// if every use reported there is).
+    /// Whether every borrow reported used there is invalidated: one that
+    /// dangles makes it a dangling use (ReportedUse orders Dangling last).
     bool Invalidated = false;
   };
 
