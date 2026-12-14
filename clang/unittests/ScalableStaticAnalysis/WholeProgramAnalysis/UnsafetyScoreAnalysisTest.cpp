@@ -241,6 +241,19 @@ protected:
     return Total;
   }
 
+  /// \returns the names of the roots of the slot \p Slot (an index in
+  /// RootedSlots) of the charge \p Charge, sorted, once charges() ran.
+  std::vector<std::string> rootsOf(unsigned Charge, unsigned Slot) const {
+    std::vector<std::string> Names;
+    if (std::optional<unsigned> Set = R.Charges[Charge].Roots[Slot])
+      for (EntityId Id : R.Owners[*Set])
+        for (const auto &[Name, E] : Entities)
+          if (E == Id)
+            Names.push_back(Name);
+    llvm::sort(Names);
+    return Names;
+  }
+
   /// \returns the callee of the only charge described as \p Description.
   std::optional<EntityId> calleeOf(llvm::StringRef Description) const {
     for (const ChargedObligation &C : R.Charges)
@@ -553,29 +566,62 @@ TEST_F(UnsafetyScoreAnalysisTest, ChargesRecordTheRootsOfUndecidedExports) {
                                 "call@12#4294967295 [cast=1]",
                                 "call@13#0 [lifetime=1,bounds=1,escape=1]",
                                 "body-fallback@903#0 [lifetime=1,cast=1]"}));
-  auto RootsOf = [&](unsigned Charge, unsigned Slot) {
-    std::vector<std::string> Names;
-    if (std::optional<unsigned> Set = R.Charges[Charge].Roots[Slot])
-      for (EntityId Id : R.Owners[*Set])
-        for (const auto &[Name, E] : Entities)
-          if (E == Id)
-            Names.push_back(Name);
-    llvm::sort(Names);
-    return Names;
-  };
   constexpr unsigned BoundsRoots = 0, CastRoots = 1, UnionRoots = 2;
   using Names = std::vector<std::string>;
-  EXPECT_EQ(RootsOf(0, CastRoots), Names{"check"});
-  EXPECT_EQ(RootsOf(1, CastRoots), (Names{"check", "mixed"}));
-  EXPECT_EQ(RootsOf(1, UnionRoots), Names{"mixed"});
-  EXPECT_EQ(RootsOf(2, CastRoots), Names{"check"});
+  EXPECT_EQ(rootsOf(0, CastRoots), Names{"check"});
+  EXPECT_EQ(rootsOf(1, CastRoots), (Names{"check", "mixed"}));
+  EXPECT_EQ(rootsOf(1, UnionRoots), Names{"mixed"});
+  EXPECT_EQ(rootsOf(2, CastRoots), Names{"check"});
   EXPECT_EQ(R.Charges[3].Roots[BoundsRoots], std::nullopt);
-  EXPECT_EQ(RootsOf(4, CastRoots), Names{"check"});
+  EXPECT_EQ(rootsOf(4, CastRoots), Names{"check"});
   // The slots without exports, or that a call decides, have no roots.
   EXPECT_EQ(R.Charges[0].Roots[BoundsRoots], std::nullopt);
   EXPECT_EQ(R.Charges[0].Roots[UnionRoots], std::nullopt);
   // Roots are named.
   EXPECT_NE(R.getEntity(entity("check")), nullptr);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, RootsOfCopiesFamiliesAndManyFunctions) {
+  constexpr unsigned CastRoots = 1;
+  using Names = std::vector<std::string>;
+  // Copies of a call at one location (an inline function in two
+  // translation units) whose callees differ: the union of their roots.
+  exported("x.1", Cast, 1, 0);
+  exported("x.2", Cast, 1, 0);
+  call("c.1", "x.1", 10);
+  call("c.2", "x.2", 10);
+  // A virtual call: the union of the roots of the family's methods.
+  virtualMethod("Base::f");
+  virtualMethod("Derived::f", {"Base::f"});
+  exported("Base::f", Cast, 2, 0);
+  exported("Derived::f", Cast, 3, 0);
+  call("v", "Base::f", 20, {}, CallKind::Virtual);
+  // A slot with MaxRoots roots has them; one with more has none.
+  for (unsigned I = 0; I <= MaxRoots; ++I) {
+    std::string Helper = "h" + std::to_string(I);
+    exported(Helper, Cast, 30 + I, 0);
+    if (I < MaxRoots)
+      call("most", Helper, 60 + I, {forwards(0, 0)});
+    call("over", Helper, 80 + I, {forwards(0, 0)});
+  }
+  call("use", "most", 102);
+  call("use", "over", 103);
+  std::vector<std::string> All = charges();
+  auto Index = [&](llvm::StringRef Prefix) -> unsigned {
+    for (auto [I, D] : llvm::enumerate(All))
+      if (llvm::StringRef(D).starts_with(Prefix))
+        return I;
+    ADD_FAILURE() << "no charge " << Prefix.str();
+    return 0;
+  };
+  EXPECT_EQ(rootsOf(Index("call@10#0"), CastRoots), (Names{"x.1", "x.2"}));
+  EXPECT_EQ(rootsOf(Index("call@20#0"), CastRoots),
+            (Names{"Base::f", "Derived::f"}));
+  EXPECT_EQ(rootsOf(Index("call@102#0"), CastRoots).size(), MaxRoots);
+  EXPECT_EQ(R.Charges[Index("call@103#0")].Roots[CastRoots], std::nullopt);
+  // The sets of more are not kept.
+  for (const std::vector<EntityId> &Set : R.Owners)
+    EXPECT_LE(Set.size(), MaxRoots);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, ForwardingArgumentDecidesSome) {

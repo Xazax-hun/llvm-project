@@ -258,7 +258,9 @@ inline constexpr ExportCounts::Slot RootedSlots[] = {
     ExportCounts::Bounds, ExportCounts::Cast, ExportCounts::Union};
 constexpr unsigned NumRootedSlots = std::size(RootedSlots);
 
-/// \returns the index in RootedSlots of the slot of category \p C, if any.
+/// \returns the index in RootedSlots of the slot \p S, or of the slot of
+/// category \p C, if any.
+std::optional<unsigned> getRootedSlot(ExportCounts::Slot S);
 std::optional<unsigned> getRootedSlot(ObligationCategory C);
 
 /// At most how many roots a slot of a charge records: a slot with more is

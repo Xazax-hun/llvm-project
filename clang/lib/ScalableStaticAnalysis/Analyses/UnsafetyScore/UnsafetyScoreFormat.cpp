@@ -1877,10 +1877,9 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
       if (!RootsObj)
         return makeSawButExpectedError(*Roots, "an object at key 'roots'");
       for (const auto &[Key, Value] : *RootsObj) {
-        std::optional<unsigned> I;
-        for (auto [J, S] : llvm::enumerate(RootedSlots))
-          if (ExportCounts::getName(S) == llvm::StringRef(Key))
-            I = J;
+        // The rooted slots are named as their categories.
+        std::optional<ObligationCategory> Cat = categoryFromString(Key);
+        std::optional<unsigned> I = Cat ? getRootedSlot(*Cat) : std::nullopt;
         std::optional<uint64_t> Set = Value.getAsUINT64();
         if (!I || !Set || *Set >= NumOwners)
           return makeSawButExpectedError(

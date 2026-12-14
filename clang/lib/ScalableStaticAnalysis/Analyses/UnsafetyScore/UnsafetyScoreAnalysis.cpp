@@ -63,11 +63,18 @@ std::optional<ChargeOrigin> ssaf::chargeOriginFromString(llvm::StringRef Name) {
       .Default(std::nullopt);
 }
 
+std::optional<unsigned> ssaf::getRootedSlot(ExportCounts::Slot S) {
+  const ExportCounts::Slot *It = llvm::find(RootedSlots, S);
+  if (It == std::end(RootedSlots))
+    return std::nullopt;
+  return unsigned(It - std::begin(RootedSlots));
+}
+
 std::optional<unsigned> ssaf::getRootedSlot(ObligationCategory C) {
-  for (auto [I, S] : llvm::enumerate(RootedSlots))
-    if (ExportCounts::getCategory(S) == C)
-      return I;
-  return std::nullopt;
+  // The rooted slots are those of one category, whatever the export kind.
+  std::optional<ExportCounts::Slot> S =
+      ExportCounts::getSlot(C, ExportKind::Opaque);
+  return S ? getRootedSlot(*S) : std::nullopt;
 }
 
 const ChargedEntity *UnsafetyScoreResult::getEntity(EntityId Id) const {
@@ -243,15 +250,22 @@ public:
   }
 
   /// \returns the index of the union of the sets \p Indices, sorted and
-  /// unique.
-  unsigned unite(llvm::ArrayRef<unsigned> Indices) {
+  /// unique; none, and nothing is interned, if it has more than \p Max
+  /// elements.
+  std::optional<unsigned>
+  unite(llvm::ArrayRef<unsigned> Indices,
+        size_t Max = std::numeric_limits<size_t>::max()) {
     if (Indices.size() == 1)
-      return Indices.front();
+      return (*this)[Indices.front()].size() <= Max
+                 ? std::optional(Indices.front())
+                 : std::nullopt;
     std::vector<EntityId> Union;
     for (unsigned I : Indices)
       llvm::append_range(Union, (*this)[I]);
     llvm::sort(Union);
     Union.erase(llvm::unique(Union), Union.end());
+    if (Union.size() > Max)
+      return std::nullopt;
     return intern(std::move(Union));
   }
 
@@ -327,7 +341,7 @@ void sortAndMerge(std::vector<ChargedObligation> &Charges, EntitySets &Owners,
     llvm::sort(Sets);
     Sets.erase(llvm::unique(Sets), Sets.end());
     if (!Sets.empty())
-      Charges[I].Owners = Owners.unite(Sets);
+      Charges[I].Owners = *Owners.unite(Sets);
     if (Out != I)
       Charges[Out] = std::move(Charges[I]);
     ++Out;
@@ -621,7 +635,7 @@ private:
     Edges.emplace_back();
     OwnVouched.push_back(true);
     IsFamily.push_back(false);
-    NodeFunction.push_back(NoRoots);
+    NodeFunction.emplace_back();
     return Own.size() - 1;
   }
 
@@ -669,11 +683,9 @@ private:
 
   /// Gives \p Charge the roots of the node \p Node, which its counts are.
   void setRoots(ChargedObligation &Charge, unsigned Node) const {
-    for (unsigned I = 0; I < NumRootedSlots; ++I) {
-      Charge.Roots[I].reset();
-      if (Rows[Node][RootedSlots[I]] && NodeRoots[Node][I] != NoRoots)
-        Charge.Roots[I] = NodeRoots[Node][I];
-    }
+    for (auto [I, S] : llvm::enumerate(RootedSlots))
+      Charge.Roots[I] =
+          Rows[Node][S] ? NodeRoots[Node][I] : std::optional<unsigned>();
   }
 
   void mergeCharge(ChargedObligation &Into, const ChargedObligation &From);
@@ -704,14 +716,12 @@ private:
   std::vector<std::vector<Edge>> Edges;
   /// Whether each node is one of FamilyNodes.
   std::vector<bool> IsFamily;
-  /// No set of roots, or no function.
-  static constexpr unsigned NoRoots = ~0u;
-  /// The function of each node of a parameter, NoRoots for the others.
-  std::vector<unsigned> NodeFunction;
+  /// The function of each node of a parameter, none for the others.
+  std::vector<std::optional<unsigned>> NodeFunction;
   /// Once propagated, for each node and each of RootedSlots it brings, the
-  /// set in Owners of its roots (ChargedObligation::Roots), or NoRoots if
-  /// they are not all known or too many.
-  std::vector<std::array<unsigned, NumRootedSlots>> NodeRoots;
+  /// set in Owners of its roots (ChargedObligation::Roots), none if they
+  /// are not all known or too many.
+  std::vector<std::array<std::optional<unsigned>, NumRootedSlots>> NodeRoots;
   /// For each node, whether the lifetime safety analysis vouches for its
   /// function (FunctionDefinition::LifetimeVouched; a callee that is not
   /// known is), and, once propagated, for every function the Lifetime
@@ -816,12 +826,8 @@ void Charger::mergeCharge(ChargedObligation &Into,
       Into.Roots[I].reset();
       continue;
     }
-    if (*Into.Roots[I] == *From.Roots[I])
-      continue;
-    unsigned Set = Owners.unite({*Into.Roots[I], *From.Roots[I]});
-    Into.Roots[I].reset();
-    if (Owners[Set].size() <= MaxRoots)
-      Into.Roots[I] = Set;
+    if (*Into.Roots[I] != *From.Roots[I])
+      Into.Roots[I] = Owners.unite({*Into.Roots[I], *From.Roots[I]}, MaxRoots);
   }
   Into.Counts = addRow(Row);
 }
@@ -1146,8 +1152,6 @@ void Charger::propagate() {
   };
   Rows.assign(Own.size(), ExportCounts());
   NodeRoots.assign(Own.size(), {});
-  for (auto &Sets : NodeRoots)
-    Sets.fill(NoRoots);
   Vouched = OwnVouched;
   std::vector<std::vector<unsigned>> Successors(Own.size());
   std::vector<std::vector<const Edge *>> Taken(Own.size());
@@ -1183,14 +1187,13 @@ void Charger::propagate() {
       // The roots of each of RootedSlots, and whether some are not known.
       std::array<llvm::SmallVector<unsigned, 4>, NumRootedSlots> Roots;
       std::array<bool, NumRootedSlots> Unrooted = {};
-      auto AddRoots = [&](ExportCounts::Slot S, unsigned Set) {
-        for (auto [I, R] : llvm::enumerate(RootedSlots))
-          if (R == S) {
-            if (Set == NoRoots)
-              Unrooted[I] = true;
-            else
-              Roots[I].push_back(Set);
-          }
+      auto AddRoots = [&](ExportCounts::Slot S, std::optional<unsigned> Set) {
+        if (std::optional<unsigned> I = getRootedSlot(S)) {
+          if (Set)
+            Roots[*I].push_back(*Set);
+          else
+            Unrooted[*I] = true;
+        }
       };
       auto Add = [&](ExportCounts::Slot S, uint64_t N) {
         Total[S] = llvm::SaturatingAdd(Total[S], N);
@@ -1246,9 +1249,7 @@ void Charger::propagate() {
           continue;
         llvm::sort(Roots[I]);
         Roots[I].erase(llvm::unique(Roots[I]), Roots[I].end());
-        unsigned Set = Owners.unite(Roots[I]);
-        if (Owners[Set].size() > MaxRoots)
-          continue;
+        std::optional<unsigned> Set = Owners.unite(Roots[I], MaxRoots);
         for (unsigned N : Component)
           NodeRoots[N][I] = Set;
       }
