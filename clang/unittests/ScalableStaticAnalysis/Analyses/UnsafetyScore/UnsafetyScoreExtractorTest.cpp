@@ -7853,21 +7853,34 @@ int checks(N *p) {
   if (!p) return a;
   return a + x->x + lib::protect(p)->x;
 }
+int checkedFirst(lib::Checked<N> c) { if (!c.get()) return 0; return c->x; }
 )cpp");
   llvm::sys::fs::remove(Path);
+  // What the configuration decides names the class trusted, which the
+  // summary locates.
   EXPECT_THAT(nullObligations(obligationsOf("refs")),
-              UnorderedElementsAre("null@16:54=known-non-null",
-                                   "null@16:67=known-non-null",
-                                   "null@16:74=hardening"));
+              UnorderedElementsAre("null@16:54=configured",
+                                   "null@16:67=configured",
+                                   "null@16:74=configured-trap"));
+  const UnsafetyScoreEntitySummary *Refs = summaryOf(declNamed("refs"));
+  ASSERT_TRUE(Refs);
+  std::vector<std::string> Trusted;
+  for (const TrustedDeclaration &D : Refs->TrustedDeclarations)
+    Trusted.push_back(llvm::formatv("{0}@{1}:{2}", readableNameOf(D.Decl),
+                                    D.At.Line, D.At.Column));
+  EXPECT_THAT(Trusted,
+              UnorderedElementsAre("lib::Ref@3:27", "lib::Checked@4:27"));
   EXPECT_THAT(nullObligations(obligationsOf("checks")),
               UnorderedElementsAre("null@20:12=known-non-null", "null@23:15",
                                    "null@23:36=known-non-null"));
+  // A check wins, and then nothing is trusted.
+  EXPECT_THAT(nullObligations(obligationsOf("checkedFirst")),
+              ElementsAre("null@25:71=known-non-null"));
+  EXPECT_THAT(summaryOf(declNamed("checkedFirst"))->TrustedDeclarations,
+              IsEmpty());
   const TranslationUnitFacts *TU = translationUnitFacts();
   ASSERT_TRUE(TU);
   EXPECT_EQ(TU->ExtractionConfig.size(), 16u);
-  EXPECT_THAT(TU->ConfigUsed,
-              ElementsAre("guardian lib::protect", "never_null lib::Ref",
-                          "nullable lib::Ptr", "trapped lib::Checked"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest,

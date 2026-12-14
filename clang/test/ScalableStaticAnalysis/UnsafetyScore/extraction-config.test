@@ -3,7 +3,8 @@
 // dereference through the `operator->` of a trapped one traps, the null
 // checks of a nullable one are followed as a std::shared_ptr's, and a
 // guardian of a pointer is as null as it. Without the configuration, all
-// are charged. Reports list the configuration and what was trusted of it.
+// are charged. Reports list the configuration, and the dereferences each
+// never-null or trapped class decides, apart from those a check proves.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -17,13 +18,19 @@
 // RUN: FileCheck %s --input-file=%t/report.txt
 
 // CHECK:      extraction configuration {{[0-9a-f]+}} (1 of 1 translation units)
-// CHECK-NEXT: trusted from the extraction configuration: guardian lib::protect (1 TUs), never_null lib::Ref (1 TUs), nullable lib::CheckedPtr (1 TUs), nullable lib::RefPtr (1 TUs), trapped lib::CheckedPtr (1 TUs)
+// CHECK-NOT:  warning:
 // Charged: `x->x` after `x = nullptr` in nulled, `protect(p)->` of an
-// unchecked `p` in unguarded.
+// unchecked `p` in unguarded. Trusted: the dereferences of Ref in never and
+// of the anonymous namespace's Own in anon, and `c->` in trapped.
 // CHECK:          null {{.*}}2.000  (2 unsafe)
-// CHECK-NEXT:       discharged:known-non-null               8  credit 8.000
-// CHECK-NEXT:       trapped:hardening                       1  credit 1.000
+// CHECK-NEXT:       discharged:configured                   3  credit 3.000
+// CHECK-NEXT:       discharged:known-non-null               6  credit 6.000
+// CHECK-NEXT:       trapped:configured-trap                 1  credit 1.000
 // CHECK-NEXT:       unsafe                                  2
+// CHECK:      Trusted annotations
+// CHECK-DAG:    never_null (anonymous namespace)::Own ({{.*}}a.cpp) at {{.*}}a.cpp:27:27: unchecked (extraction configuration), 1.000 points (1 obligation)
+// CHECK-DAG:    never_null lib::Ref at {{.*}}a.cpp:2:27: unchecked (extraction configuration), 2.000 points (2 obligations)
+// CHECK-DAG:    trapped lib::CheckedPtr at {{.*}}a.cpp:7:27: unchecked (extraction configuration), 1.000 points (1 obligation)
 
 // Without the configuration, every dereference is charged.
 // RUN: %{extract} --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/b.json
@@ -33,7 +40,7 @@
 // RUN:   -o %t/b-report.txt
 // RUN: FileCheck %s --check-prefix=NONE --input-file=%t/b-report.txt
 // NONE-NOT:   extraction configuration
-// NONE:           null {{.*}}11.000  (11 unsafe)
+// NONE:           null {{.*}}12.000  (12 unsafe)
 
 // Translation units extracted with and without it are warned about, and a
 // baseline extracted otherwise is told apart.
@@ -58,7 +65,7 @@
 
 //--- config.yaml
 version: 1
-never_null_pointers: [ "lib::Ref" ]
+never_null_pointers: [ "lib::Ref", "(anonymous namespace)::Own" ]
 trapped_pointers: [ "lib::CheckedPtr" ]
 nullable_pointers: [ "lib::RefPtr", "lib::CheckedPtr" ]
 guardians: [ "lib::protect" ]
@@ -94,6 +101,9 @@ template <class T> struct RefPtr {
 };
 template <class T> RefPtr<T> protect(T *p) { return RefPtr<T>(p); }
 } // namespace lib
+namespace {
+template <class T> struct Own { T *operator->() const; };
+} // namespace
 struct N { int x; int f(); };
 N *make();
 int never(lib::Ref<N> r) { return r->x + r.ptr()->x; }
@@ -105,3 +115,4 @@ int fromRef(lib::Ref<N> r) { lib::RefPtr<N> x = r; return x->x; }
 int nulled() { lib::RefPtr<N> x = make(); x = nullptr; return x->x; }
 int guard(N *p) { if (!p) return 0; return lib::protect(p)->f(); }
 int unguarded(N *p) { return lib::protect(p)->f(); }
+int anon(Own<N> o) { return o->x; }

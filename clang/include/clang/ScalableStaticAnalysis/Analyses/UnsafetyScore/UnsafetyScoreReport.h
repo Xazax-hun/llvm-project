@@ -343,7 +343,9 @@ constexpr unsigned NumObligationCategories =
 /// variables a lambda only reads. An extraction configuration
 /// (`--ssaf-unsafety-config`) may name the project's never-null, trapped and
 /// nullable smart pointers and its guardian functions; translation units record
-/// its fingerprint and the entries used, which reports list. The member copies
+/// its fingerprint, and the Null obligations its never-null and trapped
+/// pointers decide (Mechanism::Configured, ConfiguredTrap) name the class
+/// trusted, which reports list with what each decides. The member copies
 /// of an implicit copy constructor are given parts of its argument (forwarding
 /// it opaquely), and a temporary of class type bound to a reference forwards
 /// what it is computed from. Under the WebKit rules, the argument of a
@@ -582,8 +584,10 @@ struct UnsafetyScoreReport {
     /// of a function outside the link unit, or of the type of a pointer to a
     /// function or block; one obligation per call relying on it),
     /// "lifetimebound", "nodelete" (WebKit's `NODELETE` on a function whose
-    /// call invalidates a borrow; one obligation per use it invalidates), or
-    /// "owner" for an owner class.
+    /// call invalidates a borrow; one obligation per use it invalidates),
+    /// "owner" for an owner class, or "never_null" and "trapped" for a smart
+    /// pointer of the extraction configuration (one obligation per
+    /// dereference it decides).
     std::string Kind;
     /// The readable name of the function (with its file if it has internal
     /// linkage), of the owner class, or of the declaration outside the link
@@ -607,10 +611,12 @@ struct UnsafetyScoreReport {
     /// not run), "unchecked" for a `lifetimebound` or
     /// an owner class, or, for an annotation of code outside the link unit,
     /// "outside-link-unit" (a function the link unit does not define) or
-    /// "callee-unknown" (the type of a pointer to a function or block), and
-    /// "not-checked" for a `NODELETE`, wherever the function is.
+    /// "callee-unknown" (the type of a pointer to a function or block),
+    /// "not-checked" for a `NODELETE`, wherever the function is, and
+    /// "configured" for an entry of the extraction configuration.
     std::string Check;
-    /// For an annotation outside the link unit, and a `NODELETE`: the
+    /// For an annotation outside the link unit, a `NODELETE` and an entry
+    /// of the extraction configuration: the
     /// obligations outside excluded files it discharges, and what they would
     /// cost otherwise.
     uint64_t Obligations = 0;
@@ -665,14 +671,13 @@ struct UnsafetyScoreReport {
   /// signed overflow (-fwrapv), so that their wrapping arithmetic is not
   /// charged. Noted only when not 0.
   unsigned SignedOverflowDefined = 0;
-  /// UnsafetyScoreResult::ExtractionConfigs and ConfigUsed: the extraction
-  /// configurations of the translation units (by fingerprint), and the
-  /// entries of them that decided obligations (what the extraction trusts of
-  /// the project's library), each with how many translation units. More than
-  /// one configuration, or some translation units without one, is warned
-  /// about.
+  /// UnsafetyScoreResult::ExtractionConfigs: the extraction configurations
+  /// of the translation units (by fingerprint), each with how many
+  /// translation units used it. More than one configuration, or some
+  /// translation units without one, is warned about. What their entries
+  /// decide is listed with the annotations trusted (Annotations, check
+  /// "configured").
   std::map<std::string, unsigned> ExtractionConfigs;
-  std::map<std::string, unsigned> ConfigUsed;
   /// UnsafetyScoreResult::SystemRoots: what the translation units trusted
   /// as system code. More than one set is warned about.
   std::vector<SystemRootSet> SystemRoots;

@@ -162,7 +162,7 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-trusts-without-owner-invariant.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-TRUSTS-WITHOUT-OWNER
-// CHECK-TRUSTS-WITHOUT-OWNER: but expected an entity id at key 'trusts', with 'by' being 'owner-invariant' or 'unchecked-annotation'
+// CHECK-TRUSTS-WITHOUT-OWNER: but expected an entity id at key 'trusts', with 'by' being 'owner-invariant', 'unchecked-annotation', 'configured' or 'configured-trap'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-unchecked-annotation-bounds.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-UNCHECKED-BOUNDS

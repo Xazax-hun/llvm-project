@@ -28,7 +28,6 @@
 // SUMMARY-NOT: "if"
 // SUMMARY-SAME: "c":23,"f":{"@":{{[0-9]+}}},"l":10,"n":1}
 
-// CHECK: trusted from the extraction configuration: guardian lib::protect (1 TUs)
 // CHECK:      lifetime                                        5.000  (5 unsafe)
 // CHECK-NEXT:   discharged:webkit-ref-counted           7  credit 7.000
 // CHECK-NEXT:   trapped:webkit-checked                  2  credit 2.000

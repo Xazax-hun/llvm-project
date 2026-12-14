@@ -564,8 +564,6 @@ private:
         if (std::optional<unsigned> P = placeOf(Site->second)) {
           if (Record) {
             (State.test(*P) ? Result.Dereferences : MaybeNull).insert(E);
-            if (State.test(*P))
-              K.noteUsed(K.entryOf(Site->second, /*Checked=*/true));
           }
           // Had it been null, the dereference would have been undefined.
           State.set(*P);
@@ -628,11 +626,8 @@ private:
         return false;
       const Expr *Arg = Construct->getArg(0);
       // From one of the configuration that is never null (`RefPtr(Ref)`).
-      if (K.kindOf(Arg->getType()->getAsCXXRecordDecl()).NeverNull) {
-        K.noteUsed("never_null " + SmartPointerKnowledge::className(
-                                       Arg->getType()->getAsCXXRecordDecl()));
+      if (K.kindOf(Arg->getType()->getAsCXXRecordDecl()).NeverNull)
         return true;
-      }
       return Arg->getType()->isPointerType() && isNonNull(Arg, State);
     }
     const auto *Call = dyn_cast<CallExpr>(E);

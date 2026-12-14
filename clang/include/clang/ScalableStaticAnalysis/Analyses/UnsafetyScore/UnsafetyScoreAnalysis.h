@@ -466,10 +466,6 @@ struct UnsafetyScoreResult final : AnalysisResult {
   /// units (TranslationUnitFacts::ExtractionConfig), each with how many used
   /// it: those not counted used none.
   std::map<std::string, unsigned> ExtractionConfigs;
-  /// The entries of those configurations that decided obligations
-  /// (TranslationUnitFacts::ConfigUsed), each with how many translation units
-  /// it did so in.
-  std::map<std::string, unsigned> ConfigUsed;
 
   /// The annotations of the function definitions of the link unit that
   /// reports list, trusted or not, each located where its function is
@@ -491,7 +487,7 @@ struct UnsafetyScoreResult final : AnalysisResult {
            SystemRoots == O.SystemRoots &&
            SignedOverflowDefined == O.SignedOverflowDefined &&
            ExtractionConfigs == O.ExtractionConfigs &&
-           ConfigUsed == O.ConfigUsed && Annotations == O.Annotations;
+           Annotations == O.Annotations;
   }
 };
 

@@ -178,8 +178,8 @@ the report fails: the `prefix` is probably wrong.
   force, whether the API is open, the number of translation units, the
   system root sets, and, if any translation unit is compiled with `-fwrapv`,
   how many (their wrapping signed arithmetic is not charged; JSON
-  `wrapv_translation_units`), and the extraction configurations with the
-  entries they trusted (JSON `extraction_configs`, `extraction_config_used`).
+  `wrapv_translation_units`), and the extraction configurations (JSON
+  `extraction_configs`).
 - **Total**: the penalty, the category × outcome matrix (penalty and credit in
   each cell; under `lifetime`, how many of each outcome are uses the lifetime
   safety analysis reports dangling or invalidated), counterfactuals (what a family would save if it
@@ -191,8 +191,9 @@ the report fails: the `prefix` is probably wrong.
   `--top` sets how many files and functions are ranked.
 - **Allowlist**, **Owner invariants (trusted)**, **Trusted annotations** and
   **Untrusted annotations (credit withdrawn)**: the review surface for trust.
-  Annotations of code outside the link unit, trusted unchecked, are listed
-  among the trusted ones with what they discharge.
+  Annotations of code outside the link unit, trusted unchecked, and the
+  never-null and trapped smart pointers of the extraction configuration are
+  listed among the trusted ones with what they discharge.
 - **Excluded**: what `exclude` removed.
 - **Warnings**: configuration patterns that match nothing, differing
   system root sets, files outside the root, and amounts saturated at

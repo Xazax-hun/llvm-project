@@ -37,6 +37,9 @@ static constexpr llvm::StringLiteral CalleeUnknown = "callee-unknown";
 /// Of `NODELETE`, trusted wherever the function is: WebKit's NoDelete checker
 /// does not run when compiling.
 static constexpr llvm::StringLiteral NotChecked = "not-checked";
+/// Of an entry of the extraction configuration (Mechanism::Configured,
+/// ConfiguredTrap), which nothing checks.
+static constexpr llvm::StringLiteral Configured = "configured";
 
 /// \returns how text reports say the check \p Check of an annotation trusted
 /// unchecked, if it is one.
@@ -47,6 +50,8 @@ static std::optional<llvm::StringRef> uncheckedLabel(llvm::StringRef Check) {
     return "unchecked (callee unknown)";
   if (Check == NotChecked)
     return "unchecked (no checker runs)";
+  if (Check == Configured)
+    return "unchecked (extraction configuration)";
   return std::nullopt;
 }
 
@@ -404,9 +409,11 @@ private:
     }
     Key.Trusted = true;
     // `NODELETE` is trusted wherever the function is: no checker runs when
-    // compiling.
+    // compiling. Nothing checks the extraction configuration either.
     if (Kind == "nodelete")
       Key.Check = NotChecked.str();
+    else if (Kind == "never_null" || Kind == "trapped")
+      Key.Check = Configured.str();
     else
       Key.Check =
           (E && E->TrustedHolder ? CalleeUnknown : OutsideLinkUnit).str();
@@ -603,6 +610,11 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
                             ? "nodelete"
                             : "nonnull",
                         P.Count, WeightOf(P.Count));
+      if ((M == Mechanism::Configured || M == Mechanism::ConfiguredTrap) &&
+          Ch.Trusts && !F.Excluded)
+        creditUnchecked(*Ch.Trusts,
+                        M == Mechanism::Configured ? "never_null" : "trapped",
+                        P.Count, WeightOf(P.Count));
       return;
     }
 
@@ -695,7 +707,6 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
     Out.TranslationUnits += Set.TranslationUnits;
   Out.SignedOverflowDefined = R.SignedOverflowDefined;
   Out.ExtractionConfigs = R.ExtractionConfigs;
-  Out.ConfigUsed = R.ConfigUsed;
   unsigned Configured = 0;
   for (const auto &[Fingerprint, Count] : R.ExtractionConfigs)
     Configured += Count;
@@ -1062,14 +1073,11 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
       {"warnings", strings(R.Warnings)}};
   if (R.SignedOverflowDefined)
     Root["wrapv_translation_units"] = R.SignedOverflowDefined;
-  for (auto [Key, Map] : {std::pair{"extraction_configs", &R.ExtractionConfigs},
-                          std::pair{"extraction_config_used", &R.ConfigUsed}}) {
-    if (Map->empty())
-      continue;
+  if (!R.ExtractionConfigs.empty()) {
     Object Counts;
-    for (const auto &[Name, Count] : *Map)
-      Counts[Name] = Count;
-    Root[Key] = std::move(Counts);
+    for (const auto &[Fingerprint, Count] : R.ExtractionConfigs)
+      Counts[Fingerprint] = Count;
+    Root["extraction_configs"] = std::move(Counts);
   }
 
   if (const std::optional<UnsafetyScoreReport::Delta> &D = R.Compared) {
@@ -1378,13 +1386,6 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
   for (const auto &[Fingerprint, Count] : R.ExtractionConfigs)
     OS << "  extraction configuration " << Fingerprint << " (" << Count
        << " of " << R.TranslationUnits << " translation units)\n";
-  if (!R.ConfigUsed.empty()) {
-    OS << "  trusted from the extraction configuration:";
-    llvm::ListSeparator LS(",");
-    for (const auto &[Entry, Count] : R.ConfigUsed)
-      OS << LS << " " << Entry << " (" << Count << " TUs)";
-    OS << "\n";
-  }
   for (const std::string &W : R.Warnings)
     OS << "warning: " << W << "\n";
   OS << "\nTotal\n";

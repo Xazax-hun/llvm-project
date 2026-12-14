@@ -169,6 +169,8 @@ give the conditions.
 | `own-storage` | discharged | `into` exports |
 | `owner-invariant` | discharged | null and lifetime |
 | `unchecked-annotation` | discharged | escape (of an argument), null (of a result declared non-null), lifetime (of an invalidation by a `NODELETE` call) |
+| `configured` | discharged | null (of a never-null smart pointer of the extraction configuration) |
+| `configured-trap` | trapped | null (of a trapped smart pointer of the extraction configuration) |
 | `webkit-ref-counted` | discharged, conditional | lifetime |
 | `webkit-checked` | trapped, conditional | lifetime |
 | `webkit-borrow` | trapped | lifetime |
@@ -293,8 +295,10 @@ give the conditions.
 - `trapv`: `-ftrapv` (not for division).
 - `hardening`: the system library's implementation of the operation contains a
   check that stops the program. This includes libc++ hardening and bounded
-  iterators, and the `operator->` of a smart pointer the
-  [extraction configuration](#the-projects-library) lists as trapped.
+  iterators.
+- `configured`, `configured-trap`: the
+  [extraction configuration](#the-projects-library) says the smart pointer
+  is never null, or that its `operator->` traps on null.
 
 Suppressing a warning (`#pragma clang unsafe_buffer_usage begin/end`,
 `[[clang::suppress]]`) changes nothing: the obligation stays unsafe.
@@ -838,13 +842,16 @@ static_storage_wrappers: [ "WTF::StringLiterals::operator\"\"_s", "WTF::unsafeSp
 ```
 
 Names are qualified class (or class template) and function names, without
-template arguments. For the Null obligation of dereferencing what such a
-smart pointer gives (`r->m`, `r.ptr()->m`):
+template arguments, spelled as clang prints them: `WTF::Ref`,
+`Outer::Inner` for a nested class, `(anonymous namespace)::Ptr` for a class
+of an anonymous namespace. For the Null obligation of dereferencing what
+such a smart pointer gives (`r->m`, `r.ptr()->m`):
 
 - a `never_null_pointers` class gives non-null pointers from `operator->` and
-  its accessors: `known-non-null`;
+  its accessors: `configured` (discharged);
 - the `operator->` of a `trapped_pointers` class checks the pointer and stops
-  the program: `hardening` (trapped), unless a null check discharges it;
+  the program: `configured-trap` (trapped);
+- a null check of the pointer wins over both (`known-non-null`);
 - the null checks of a `nullable_pointers` class (`if (p)`, `if (!p)`,
   `p.get()`, comparisons with `nullptr`) and its assignments are followed as
   those of a `std::shared_ptr` are (`known-non-null`), including one
@@ -862,13 +869,19 @@ without it) only points into what its first argument (the object, for a
 member function; the string literal, for a literal operator) points into:
 given static storage, it is static storage.
 
-Each translation unit records the fingerprint of the file (its SHA-256) and
-the entries that decided an obligation. Reports show the configurations, the
-entries trusted (with how many translation units used each), warn when the
-translation units of a link unit used different ones, and a baseline
-extracted with another tells so ("the extraction configuration changed").
 The entries are trusted unchecked: what they say of a class is the
-configuration's responsibility.
+configuration's responsibility. A `configured` or `configured-trap`
+obligation names the class it trusts, so that reports list each
+never-null and trapped entry among the trusted annotations with the
+obligations it decides (`never_null WTF::Ref at ...: unchecked (extraction
+configuration), N points`); an entry that decides nothing (misspelled, or
+never dereferenced) is not listed. What the other entries decide is shown by
+the mechanism they enable (`known-non-null`, `webkit-ref-counted`,
+`static-storage`). Each translation unit records the fingerprint of the
+file (16 hexadecimal digits of its SHA-256): reports show the
+configurations, warn when the translation units of a link unit used
+different ones (or some none), and a baseline extracted with another tells
+so ("the extraction configuration changed").
 
 ### Annotations
 

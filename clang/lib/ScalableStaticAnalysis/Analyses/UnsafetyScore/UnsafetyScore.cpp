@@ -107,12 +107,14 @@ Verdict ssaf::getVerdict(Mechanism M) {
   case Mechanism::StaticStorage:
   case Mechanism::OwnStorage:
   case Mechanism::UncheckedAnnotation:
+  case Mechanism::Configured:
     return Verdict::Discharged;
   case Mechanism::WebKitChecked:
   case Mechanism::WebKitBorrow:
   case Mechanism::Sanitizer:
   case Mechanism::Trapv:
   case Mechanism::Hardening:
+  case Mechanism::ConfiguredTrap:
     return Verdict::Trapped;
   case Mechanism::Exported:
     return Verdict::Exported;
@@ -121,7 +123,12 @@ Verdict ssaf::getVerdict(Mechanism M) {
 }
 
 bool ssaf::trustsAnnotation(Mechanism M) {
-  return M == Mechanism::OwnerInvariant || M == Mechanism::UncheckedAnnotation;
+  return M == Mechanism::OwnerInvariant || trustsDeclaration(M);
+}
+
+bool ssaf::trustsDeclaration(Mechanism M) {
+  return M == Mechanism::UncheckedAnnotation || M == Mechanism::Configured ||
+         M == Mechanism::ConfiguredTrap;
 }
 
 bool ssaf::isConditional(Mechanism M) {
@@ -207,6 +214,10 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "own-storage";
   case Mechanism::UncheckedAnnotation:
     return "unchecked-annotation";
+  case Mechanism::Configured:
+    return "configured";
+  case Mechanism::ConfiguredTrap:
+    return "configured-trap";
   case Mechanism::Exported:
     return "exported";
   }
@@ -324,6 +335,8 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("static-storage", Mechanism::StaticStorage)
       .Case("own-storage", Mechanism::OwnStorage)
       .Case("unchecked-annotation", Mechanism::UncheckedAnnotation)
+      .Case("configured", Mechanism::Configured)
+      .Case("configured-trap", Mechanism::ConfiguredTrap)
       .Case("exported", Mechanism::Exported)
       .Default(std::nullopt);
 }

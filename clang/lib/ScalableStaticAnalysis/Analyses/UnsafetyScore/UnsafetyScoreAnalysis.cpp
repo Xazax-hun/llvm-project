@@ -287,11 +287,9 @@ struct UnsafetyScoreGraphResult final : AnalysisResult {
   /// The sets of system roots of the translation units, as
   /// UnsafetyScoreResult::SystemRoots.
   std::vector<SystemRootSet> SystemRoots;
-  /// As UnsafetyScoreResult::SignedOverflowDefined, ExtractionConfigs and
-  /// ConfigUsed.
+  /// As UnsafetyScoreResult::SignedOverflowDefined and ExtractionConfigs.
   unsigned SignedOverflowDefined = 0;
   std::map<std::string, unsigned> ExtractionConfigs;
-  std::map<std::string, unsigned> ConfigUsed;
   /// The declarations charges trust unchecked, each the first by path where
   /// a contributor sees it (UnsafetyScoreEntitySummary::TrustedDeclarations),
   /// with At.File an index into Files.
@@ -428,8 +426,6 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
     R.SignedOverflowDefined += TU->SignedOverflowDefined;
     if (!TU->ExtractionConfig.empty())
       ++R.ExtractionConfigs[TU->ExtractionConfig];
-    for (const std::string &Entry : TU->ConfigUsed)
-      ++R.ConfigUsed[Entry];
   }
   for (auto &[Roots, Count] : RootSets)
     R.SystemRoots.push_back({Roots, Count});
@@ -917,7 +913,7 @@ void Charger::run(UnsafetyScoreResult &Out) {
   // function); those trusting them name and locate them.
   llvm::DenseSet<EntityId> TrustedUnchecked;
   for (const ChargedObligation &C : Charges)
-    if (C.Trusts && (C.By == Mechanism::UncheckedAnnotation ||
+    if (C.Trusts && (trustsDeclaration(C.By) ||
                      C.EscapeBy == Mechanism::UncheckedAnnotation))
       TrustedUnchecked.insert(*C.Trusts);
   for (EntityId Id : Referred) {
@@ -950,7 +946,6 @@ void Charger::run(UnsafetyScoreResult &Out) {
   Out.SystemRoots = Graph.SystemRoots;
   Out.SignedOverflowDefined = Graph.SignedOverflowDefined;
   Out.ExtractionConfigs = Graph.ExtractionConfigs;
-  Out.ConfigUsed = Graph.ConfigUsed;
   Out.Counts = std::move(Table);
   Out.Owners = std::move(OwnerTable);
   Out.Charges = std::move(Charges);

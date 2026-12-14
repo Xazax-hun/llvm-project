@@ -233,6 +233,17 @@ enum class Mechanism : uint8_t {
   /// the summary locates (UnsafetyScoreEntitySummary::TrustedDeclarations),
   /// so that reports list what each is credited.
   UncheckedAnnotation,
+  /// The extraction configuration (`--ssaf-unsafety-config`) says the smart
+  /// pointer whose `operator->` (or `operator*`, or accessor) gives the
+  /// pointer dereferenced is never null: the Null obligation of the
+  /// dereference. Nothing checks the configuration, so the charge names the
+  /// class trusted (Obligation::Trusts, located as for UncheckedAnnotation)
+  /// and reports list what each entry decides. A null check of the pointer
+  /// wins (KnownNonNull).
+  Configured,
+  /// Likewise, but the configuration says the `operator->` of the smart
+  /// pointer checks it and stops the program if it is null: trapped.
+  ConfiguredTrap,
   /// The obligation is charged at the calls of the function instead, as its
   /// Obligation::Export says. It is charged in the body instead when the
   /// callers of the function cannot all be known.
@@ -289,10 +300,16 @@ Verdict getVerdict(Mechanism M);
 inline constexpr Mechanism ConditionalMechanisms[] = {
     Mechanism::WebKitRefCounted, Mechanism::WebKitChecked};
 
-/// \returns whether \p M decides by trusting what an annotation says, so that
-/// the obligations it decides name what they trust (Obligation::Trusts):
-/// OwnerInvariant and UncheckedAnnotation.
+/// \returns whether \p M decides by trusting what an annotation (or the
+/// extraction configuration) says, so that the obligations it decides name
+/// what they trust (Obligation::Trusts): OwnerInvariant,
+/// UncheckedAnnotation, Configured and ConfiguredTrap.
 bool trustsAnnotation(Mechanism M);
+
+/// \returns whether \p M trusts a declaration the summary locates
+/// (UnsafetyScoreEntitySummary::TrustedDeclarations): those of
+/// trustsAnnotation but OwnerInvariant, whose class has a summary.
+bool trustsDeclaration(Mechanism M);
 
 /// \returns whether \p M is conditional: whether it is in force cannot be
 /// known when the summary is extracted, e.g. because it is a checker that runs
@@ -376,10 +393,11 @@ struct Obligation {
   /// of a macro (e.g. functions defined by `FOR_EACH(DEFINE)`).
   uint64_t Expansion = 0;
   /// For an obligation decided by trusting what an annotation says (\c By is
-  /// OwnerInvariant or UncheckedAnnotation, trustsAnnotation), the entity
-  /// annotated: the owner class; the function not defined in the link unit,
-  /// or the variable, parameter or field holding the pointer to a function
-  /// or block called; the `NODELETE` function. Reports list what each such
+  /// one of trustsAnnotation), the entity annotated: the owner class; the
+  /// function not defined in the link unit, or the variable, parameter or
+  /// field holding the pointer to a function or block called; the
+  /// `NODELETE` function; the class (template) of the extraction
+  /// configuration. Reports list what each such
   /// entity is credited, for reviewers to audit.
   std::optional<EntityId> Trusts = std::nullopt;
   /// For a Lifetime obligation of a use the lifetime safety analysis
@@ -772,7 +790,7 @@ struct FunctionDefinition {
 };
 
 /// A declaration outside what the link unit can check, whose annotations
-/// obligations of a contributor trust (Mechanism::UncheckedAnnotation,
+/// obligations of a contributor trust (trustsDeclaration,
 /// Obligation::Trusts), as the contributor sees it: for reports to name and
 /// locate what they credit it.
 struct TrustedDeclaration {
@@ -845,14 +863,11 @@ struct TranslationUnitFacts {
   /// used (`--ssaf-unsafety-config`, UnsafetyScoreExtractionConfig.h), empty
   /// if none, so that results of different configurations are told apart.
   std::string ExtractionConfig;
-  /// The entries of that configuration that decided an obligation (as
-  /// "never_null WTF::Ref"), sorted and unique: reports list what they trust.
-  std::vector<std::string> ConfigUsed;
 
   bool operator==(const TranslationUnitFacts &O) const {
     return SystemRoots == O.SystemRoots &&
            SignedOverflowDefined == O.SignedOverflowDefined &&
-           ExtractionConfig == O.ExtractionConfig && ConfigUsed == O.ConfigUsed;
+           ExtractionConfig == O.ExtractionConfig;
   }
 };
 
@@ -964,7 +979,7 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   std::vector<DeclarationLocation> OwnerInvariantElsewhere;
 
   /// The declarations whose annotations its obligations trust unchecked
-  /// (Mechanism::UncheckedAnnotation), each where the contributor sees it.
+  /// (trustsDeclaration), each where the contributor sees it.
   /// Unique, sorted when extracted or merged (linking rewrites the entity
   /// ids in place); the copies of a contributor may see one declaration in
   /// several places, of which the whole-program step takes the first by

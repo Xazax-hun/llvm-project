@@ -61,9 +61,8 @@
 //
 // its system roots (TranslationUnitFacts) sorted by path and unique, each
 // with its kind ("sysroot", "builtin", "toolchain-libcxx", "driver",
-// "given"), "wrapv": true if signed overflow is defined, the fingerprint of
-// its extraction configuration as "config", and the entries of it that
-// decided obligations as "config_used" (sorted; each omitted when none).
+// "given"), "wrapv": true if signed overflow is defined, and the fingerprint
+// of its extraction configuration as "config" (each omitted when none).
 //
 // The summary of the entity of a file (FileEntityUSRPrefix) has nothing but
 //
@@ -94,8 +93,10 @@
 // depends on as its param; its "by": "exported" is omitted, as only an
 // exported obligation has either key. A Null or
 // Lifetime obligation decided by "owner-invariant" names the owner class it
-// trusts as "trusts" (Obligation::Trusts), and a Null obligation decided by
-// "unchecked-annotation" the declaration it trusts; nothing else has it.
+// trusts as "trusts" (Obligation::Trusts), a Null obligation decided by
+// "unchecked-annotation" the declaration it trusts, and one decided by
+// "configured" or "configured-trap" the class of the extraction
+// configuration it trusts; nothing else has it.
 // A Lifetime obligation of a use the lifetime safety analysis reports has
 // which report it is as its reported, "dangling" or "invalidated"
 // (Obligation::Reported; omitted for the others).
@@ -630,12 +631,6 @@ static Object serialize(const EntitySummary &S,
       Facts["wrapv"] = true;
     if (!TU->ExtractionConfig.empty())
       Facts["config"] = TU->ExtractionConfig;
-    if (!TU->ConfigUsed.empty()) {
-      Array Used;
-      for (const std::string &Entry : TU->ConfigUsed)
-        Used.push_back(Entry);
-      Facts["config_used"] = std::move(Used);
-    }
     Result["translation_unit"] = std::move(Facts);
   }
   return Result;
@@ -859,7 +854,8 @@ static llvm::Error readOptionalParam(const Object &Obj, llvm::StringRef Key,
 /// trusts, at key "trusts" of \p Obj, into
 /// \p Out: what trusting an annotation decides (trustsAnnotation) names what
 /// it trusts, and only that: an owner class, Null and Lifetime obligations;
-/// an unchecked annotation, Null, Escape and Lifetime (`NODELETE`) ones.
+/// an unchecked annotation, Null, Escape and Lifetime (`NODELETE`) ones; a
+/// class of the extraction configuration, Null ones.
 static llvm::Error readTrusts(const Object &Obj, ObligationCategory Category,
                               Mechanism By,
                               JSONFormat::EntityIdFromJSONFn FromJSON,
@@ -868,9 +864,13 @@ static llvm::Error readTrusts(const Object &Obj, ObligationCategory Category,
     const Object *IdObj = Trusts->getAsObject();
     if (!IdObj || !trustsAnnotation(By))
       return makeSawButExpectedError(
-          *Trusts, "an entity id at key 'trusts', with 'by' being '%s' or '%s'",
+          *Trusts,
+          "an entity id at key 'trusts', with 'by' being '%s', '%s', '%s' or "
+          "'%s'",
           toString(Mechanism::OwnerInvariant).str().c_str(),
-          toString(Mechanism::UncheckedAnnotation).str().c_str());
+          toString(Mechanism::UncheckedAnnotation).str().c_str(),
+          toString(Mechanism::Configured).str().c_str(),
+          toString(Mechanism::ConfiguredTrap).str().c_str());
     llvm::Expected<EntityId> Id = FromJSON(*IdObj);
     if (!Id)
       return Id.takeError();
@@ -878,15 +878,18 @@ static llvm::Error readTrusts(const Object &Obj, ObligationCategory Category,
   }
   if (!trustsAnnotation(By))
     return llvm::Error::success();
-  // An owner class decides Null and Lifetime obligations; an unchecked
-  // annotation Null, Escape and (`NODELETE`) Lifetime ones.
   bool Unchecked = By == Mechanism::UncheckedAnnotation;
-  if (!Out || !(Category == ObligationCategory::Null ||
-                Category == ObligationCategory::Lifetime ||
-                (Unchecked && Category == ObligationCategory::Escape)))
+  bool Configured =
+      By == Mechanism::Configured || By == Mechanism::ConfiguredTrap;
+  bool Allowed = Category == ObligationCategory::Null ||
+                 (!Configured && Category == ObligationCategory::Lifetime) ||
+                 (Unchecked && Category == ObligationCategory::Escape);
+  if (!Out || !Allowed)
     return makeSawButExpectedError(
         Obj, "a %s obligation with a key 'trusts', with 'by' being '%s'",
-        Unchecked ? "null, lifetime or escape" : "null or lifetime",
+        Unchecked    ? "null, lifetime or escape"
+        : Configured ? "null"
+                     : "null or lifetime",
         toString(By).str().c_str());
   return llvm::Error::success();
 }
@@ -1461,30 +1464,12 @@ deserialize(const Object &Data, EntityIdTable &,
         Facts.ExtractionConfig = FP->str();
         continue;
       }
-      if (Key == "config_used") {
-        const Array *Used = Value.getAsArray();
-        if (!Used)
-          return makeSawButExpectedError(Value,
-                                         "an array at key 'config_used'");
-        for (const llvm::json::Value &E : *Used) {
-          std::optional<llvm::StringRef> Entry = E.getAsString();
-          if (!Entry || Entry->empty() ||
-              (!Facts.ConfigUsed.empty() && Facts.ConfigUsed.back() >= *Entry))
-            return makeSawButExpectedError(
-                E, "non-empty strings sorted and unique in 'config_used'");
-          Facts.ConfigUsed.push_back(Entry->str());
-        }
-        continue;
-      }
       if (Key != "wrapv" || Value.getAsBoolean() != true)
         return makeSawButExpectedError(
-            Value, "only 'system_roots', 'wrapv': true, 'config' and "
-                   "'config_used' in 'translation_unit'");
+            Value, "only 'system_roots', 'wrapv': true and 'config' in "
+                   "'translation_unit'");
       Facts.SignedOverflowDefined = true;
     }
-    if (!Facts.ConfigUsed.empty() && Facts.ExtractionConfig.empty())
-      return makeSawButExpectedError(
-          *TU, "'config_used' only with 'config' in 'translation_unit'");
   }
   return std::move(Summary);
 }
@@ -1580,9 +1565,7 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // by function, kind and parameter. "wrapv_translation_units" counts the
 // translation units that define signed overflow (omitted when none);
 // "extraction_configs" maps the fingerprint of each extraction configuration
-// to the translation units that used it, and "config_used" each of its
-// entries that decided obligations to the translation units it did so in
-// (each omitted when empty). Old
+// to the translation units that used it (omitted when empty). Old
 // results without "owners", "entities", "system_roots" or
 // "annotations" are read as having none. Keys with their default value are
 // omitted. The rows and the sets of owners are sorted and
@@ -1728,16 +1711,11 @@ static void writeResult(const UnsafetyScoreResult &R, llvm::json::OStream &J,
     }
     if (R.SignedOverflowDefined)
       J.attribute("wrapv_translation_units", R.SignedOverflowDefined);
-    for (auto [Key, Map] :
-         {std::pair{"config_used", &R.ConfigUsed},
-          std::pair{"extraction_configs", &R.ExtractionConfigs}}) {
-      if (Map->empty())
-        continue;
-      J.attributeObject(Key, [&] {
-        for (const auto &[Name, Count] : *Map)
-          J.attribute(Name, Count);
+    if (!R.ExtractionConfigs.empty())
+      J.attributeObject("extraction_configs", [&] {
+        for (const auto &[Fingerprint, Count] : R.ExtractionConfigs)
+          J.attribute(Fingerprint, Count);
       });
-    }
   });
 }
 
@@ -2154,21 +2132,18 @@ deserializeResult(const Object &Obj, const JSONFormat::RawMembers &Raw,
   if (llvm::Error Err =
           forEachElement(Obj, Raw, "annotations", false, Annotations))
     return std::move(Err);
-  for (auto [Key, Map] :
-       {std::pair{"config_used", &Result->ConfigUsed},
-        std::pair{"extraction_configs", &Result->ExtractionConfigs}}) {
-    const Value *V = Obj.get(Key);
-    if (!V)
-      continue;
+  if (const Value *V = Obj.get("extraction_configs")) {
     const Object *Counts = V->getAsObject();
     if (!Counts)
-      return makeSawButExpectedError(*V, "an object at key '%s'", Key);
-    for (const auto &[Name, Count] : *Counts) {
+      return makeSawButExpectedError(*V,
+                                     "an object at key 'extraction_configs'");
+    for (const auto &[Fingerprint, Count] : *Counts) {
       std::optional<uint64_t> N = Count.getAsUINT64();
       if (!N || !*N || *N > std::numeric_limits<unsigned>::max())
         return makeSawButExpectedError(
-            Count, "a positive count of translation units in '%s'", Key);
-      (*Map)[Name.str()] = static_cast<unsigned>(*N);
+            Count,
+            "a positive count of translation units in 'extraction_configs'");
+      Result->ExtractionConfigs[Fingerprint.str()] = static_cast<unsigned>(*N);
     }
   }
   if (const Value *Wrapv = Obj.get("wrapv_translation_units")) {

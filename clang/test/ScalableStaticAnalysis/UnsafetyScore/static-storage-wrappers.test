@@ -30,7 +30,6 @@
 // SUMMARY: "a":[{"lt":"static-storage","oq":"static-storage"}],"c":10,"f":{"@":{{[0-9]+}}},"l":22}
 
 // Only what is made of the local `buf` is charged.
-// CHECK: trusted from the extraction configuration: static_storage_wrapper lib::Lit::characters (1 TUs), static_storage_wrapper lib::Lit::fromLiteralUnsafe (1 TUs), static_storage_wrapper lib::operator""_s (1 TUs)
 // CHECK:      escape                                          0.000  (0 unsafe)
 // CHECK-NEXT:   discharged:static-storage               1  credit 1.000
 // CHECK-NEXT:   not-counted                             1  credit 1.000

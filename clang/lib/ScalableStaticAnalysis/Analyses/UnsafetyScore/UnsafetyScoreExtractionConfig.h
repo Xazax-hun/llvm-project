@@ -23,9 +23,13 @@
 //   static_storage_wrappers:                # f(x) points into what x does
 //     [ "WTF::unsafeSpan", "WTF::operator\"\"_s" ]
 //
-// Names are qualified, without template arguments. Each translation unit
-// records the fingerprint of the file and the entries it used to decide an
-// obligation (TranslationUnitFacts), which reports list.
+// Names are qualified, without template arguments, as clang prints them
+// (`WTF::Ref`, `(anonymous namespace)::Ptr` for a class of an anonymous
+// namespace, `Outer::Inner` for a nested class). Each translation unit
+// records the fingerprint of the file (TranslationUnitFacts); the Null
+// obligations a never-null or trapped pointer decides name its class
+// (Mechanism::Configured, ConfiguredTrap), which reports list with what each
+// decides.
 //
 //===----------------------------------------------------------------------===//
 
@@ -35,7 +39,6 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
-#include <set>
 #include <string>
 #include <vector>
 
@@ -68,8 +71,7 @@ struct ExtractionConfig {
 };
 
 /// What known-non-null and the Null obligations of dereferences may use of
-/// an ExtractionConfig (none if it is null), recording which entries decide
-/// something.
+/// an ExtractionConfig (none if it is null).
 class SmartPointerKnowledge {
 public:
   explicit SmartPointerKnowledge(const ExtractionConfig *C = nullptr) : C(C) {}
@@ -82,9 +84,6 @@ public:
     bool any() const { return NeverNull || Trapped || Nullable; }
   };
   Kind kindOf(const CXXRecordDecl *RD) const;
-  /// \returns the qualified name of \p RD, of its template for a
-  /// specialization, as entries name it.
-  static std::string className(const CXXRecordDecl *RD);
 
   /// \returns whether known-non-null follows the null checks of \p T or \p
   /// RD: a nullable pointer of the configuration.
@@ -99,9 +98,13 @@ public:
 
   /// What the configuration tells of the Null obligation of dereferencing
   /// \p Pointer, the result of `->` or of an accessor of a smart pointer:
-  /// never null, trapped, or nothing.
+  /// never null, trapped, or nothing; and the class it says so of.
   enum class Nullness { Unknown, NonNull, Trapped };
-  Nullness nullnessOf(const Expr *Pointer) const;
+  struct PointerNullness {
+    Nullness N = Nullness::Unknown;
+    const CXXRecordDecl *Class = nullptr;
+  };
+  PointerNullness nullnessOf(const Expr *Pointer) const;
 
   /// \returns the argument of \p E, the temporaries holding its result looked
   /// through, if it calls a guardian of the configuration with a pointer
@@ -111,26 +114,12 @@ public:
   const FunctionDecl *getGuardian(const Expr *E,
                                   const Expr **Arg = nullptr) const;
 
-  /// \returns the entry of the configuration naming \p FD a static storage
-  /// wrapper (as "static_storage_wrapper name"), if it does; empty otherwise.
-  std::string staticStorageWrapperEntry(const FunctionDecl *FD) const;
+  /// \returns whether the configuration names \p FD a static storage
+  /// wrapper.
+  bool isStaticStorageWrapper(const FunctionDecl *FD) const;
 
-  /// \returns the entry of the configuration naming \p FD a guardian (as
-  /// "guardian name"), if it does; empty otherwise.
-  std::string guardianEntry(const FunctionDecl *FD) const;
-
-  /// \returns the entry of the configuration (as "kind name") that tells
-  /// what the dereference of \p Pointer is (never_null, trapped), or, if \p
-  /// Checked, that lets a null check decide it (nullable, guardian); empty if
-  /// none.
-  std::string entryOf(const Expr *Pointer, bool Checked = false) const;
-
-  /// Notes that the entry \p Entry decided an obligation.
-  void noteUsed(std::string Entry) const {
-    if (!Entry.empty())
-      Used.insert(std::move(Entry));
-  }
-  const std::set<std::string> &used() const { return Used; }
+  /// \returns whether the configuration names \p FD a guardian.
+  bool isGuardian(const FunctionDecl *FD) const;
 
 private:
   /// \returns the class \p Pointer is got from by an observer, with it.
@@ -139,7 +128,6 @@ private:
 
   const ExtractionConfig *C;
   mutable llvm::DenseMap<const CXXRecordDecl *, Kind> Kinds;
-  mutable std::set<std::string> Used;
 };
 
 } // namespace ssaf

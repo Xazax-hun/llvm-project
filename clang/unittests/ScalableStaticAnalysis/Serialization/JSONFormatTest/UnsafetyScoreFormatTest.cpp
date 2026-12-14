@@ -274,7 +274,6 @@ TEST_F(UnsafetyScoreFormatTest, StreamingAgreesWithTheCodec) {
   R.SystemRoots = {Roots};
   R.SignedOverflowDefined = 2;
   R.ExtractionConfigs = {{"0123456789abcdef", 2}};
-  R.ConfigUsed = {{"never_null lib::Ref", 1}, {"trapped lib::Checked", 2}};
   // Written by the write hook, read by the read hook.
   auto Streamed = roundTrip(R);
   ASSERT_THAT_EXPECTED(Streamed, llvm::Succeeded());
@@ -309,12 +308,11 @@ TEST_F(UnsafetyScoreFormatTest, StreamingAgreesWithTheCodec) {
   EXPECT_EQ(ByHook, llvm::json::Value(llvm::json::Object(*Written)));
   // Everything written is there.
   for (llvm::StringRef Key :
-       {"annotations", "charges", "counts", "config_used", "entities",
-        "extraction_configs", "files", "owners", "system_roots"})
+       {"annotations", "charges", "counts", "entities", "extraction_configs",
+        "files", "owners", "system_roots"})
     EXPECT_TRUE(Written->get(Key)) << Key.str();
   const auto &Read = static_cast<const UnsafetyScoreResult &>(**Parsed);
   EXPECT_EQ(Read.ExtractionConfigs, R.ExtractionConfigs);
-  EXPECT_EQ(Read.ConfigUsed, R.ConfigUsed);
 }
 
 // A WPASuite file has only the entities its results refer to in its id

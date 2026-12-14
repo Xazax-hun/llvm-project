@@ -1033,7 +1033,7 @@ public:
     // The declarations some obligation still trusts.
     llvm::DenseSet<EntityId> Trusted;
     auto Note = [&](const Obligation &O) {
-      if (O.By == Mechanism::UncheckedAnnotation && O.Trusts)
+      if (trustsDeclaration(O.By) && O.Trusts)
         Trusted.insert(*O.Trusts);
     };
     llvm::for_each(Out.Obligations, Note);
@@ -2708,6 +2708,18 @@ private:
     return Id;
   }
 
+  /// \returns the entity of the class \p RD of the extraction configuration
+  /// whose dereferences are trusted (of its template, for a specialization:
+  /// the configuration names templates), located where it is defined; none
+  /// if it has no entity or no location, and then nothing is trusted.
+  std::optional<EntityId> trustConfigured(const CXXRecordDecl *RD) {
+    if (const auto *Spec = dyn_cast<ClassTemplateSpecializationDecl>(RD))
+      RD = Spec->getSpecializedTemplate()->getTemplatedDecl();
+    if (const CXXRecordDecl *Def = RD->getDefinition())
+      RD = Def;
+    return trustUnchecked(RD, /*Holder=*/false);
+  }
+
   /// \returns the entity standing for the callee of the indirect call at
   /// \p Loc that names no declaration holding the pointer
   /// (getUnknownCalleeUSR), whose type's annotations are trusted unchecked,
@@ -4375,13 +4387,9 @@ private:
     if (!FD || Call.EmittedElsewhere)
       return;
     const auto *CE = dyn_cast<CallExpr>(Call.Call);
-    std::string Guardian =
-        CE ? Pointers.guardianEntry(CE->getDirectCallee()) : "";
-    size_t Before = A.Conditional.size();
     SaferCpp.decideArgument(*FD, Call.Call, Arg.Arg, Arg.ParamType, A,
-                            /*Guardian=*/!Guardian.empty());
-    if (A.Conditional.size() != Before)
-      Pointers.noteUsed(std::move(Guardian));
+                            /*Guardian=*/CE &&
+                                Pointers.isGuardian(CE->getDirectCallee()));
   }
 
   /// How much of what a value holds is static storage (StaticStorage).
@@ -4443,17 +4451,12 @@ private:
       return Pointee(AT->getElementType());
     // What a wrapper makes of the static storage \p Source points into.
     auto Wrapped = [&](const FunctionDecl *Wrapper, const Expr *Source) {
-      std::string Entry = Pointers.staticStorageWrapperEntry(Wrapper);
-      if (Entry.empty())
+      if (!Pointers.isStaticStorageWrapper(Wrapper))
         return StaticReach::None;
       // A literal operator is given a string literal (or nothing, for a
       // template).
-      StaticReach R = isa<UserDefinedLiteral>(E)
-                          ? StaticReach::All
-                          : staticReach(Source, Depth + 1);
-      if (R != StaticReach::None)
-        Pointers.noteUsed(std::move(Entry));
-      return R;
+      return isa<UserDefinedLiteral>(E) ? StaticReach::All
+                                        : staticReach(Source, Depth + 1);
     };
     if (const auto *UDL = dyn_cast<UserDefinedLiteral>(E)) {
       if (UDL->getLiteralOperatorKind() != UserDefinedLiteral::LOK_String &&
@@ -4579,25 +4582,27 @@ private:
     bool Owned = !isa<ArraySubscriptExpr>(Site) && isOwnedPointer(Pointer);
     // What a smart pointer of the extraction configuration gives: never null,
     // or checked by it (a check that traps, as the hardened library's).
+    // The obligation names the class it trusts.
     Mechanism Configured = Mechanism::None;
-    SmartPointerKnowledge::Nullness N = Pointers.nullnessOf(Pointer);
+    auto [N, Class] = Pointers.nullnessOf(Pointer);
     if (N == SmartPointerKnowledge::Nullness::NonNull)
-      Configured = Mechanism::KnownNonNull;
+      Configured = Mechanism::Configured;
     else if (N == SmartPointerKnowledge::Nullness::Trapped)
-      Configured = Mechanism::Hardening;
-    if (!Trapped && Configured != Mechanism::None) {
+      Configured = Mechanism::ConfiguredTrap;
+    if (!Trapped && Configured != Mechanism::None)
       Owned = false;
-      if (!isDeclaredNonNull(Pointer))
-        Pointers.noteUsed(Pointers.entryOf(Pointer));
-    }
     if (!isDeclaredNonNull(Pointer) &&
         add(ObligationCategory::Null, Loc,
             Trapped                         ? Mechanism::Sanitizer
             : Configured != Mechanism::None ? Configured
             : Owned                         ? Mechanism::OwnerInvariant
                                             : Mechanism::None)) {
+      Obligation &O = Out.Obligations.back();
       if (Owned && !Trapped)
-        Out.Obligations.back().Trusts = OwnerId;
+        O.Trusts = OwnerId;
+      else if (!Trapped && Configured != Mechanism::None &&
+               !(O.Trusts = trustConfigured(Class)))
+        O.By = Mechanism::None;
       NullObligations.push_back({Site, Pointer, Out.Obligations.size() - 1});
     }
     if (add(ObligationCategory::Lifetime, Loc,
@@ -5178,10 +5183,8 @@ private:
     llvm::append_range(Marker->TranslationUnit->SystemRoots, Roots.roots());
     Marker->TranslationUnit->SignedOverflowDefined =
         Ctx.getLangOpts().isSignedOverflowDefined();
-    if (Config) {
+    if (Config)
       Marker->TranslationUnit->ExtractionConfig = Config->Fingerprint;
-      llvm::append_range(Marker->TranslationUnit->ConfigUsed, Pointers.used());
-    }
     SummaryBuilder.addSummary(
         SummaryBuilder.addEntity(EntityName(TranslationUnitMarkerUSR, "", {}),
                                  EntityLinkageType::Internal),

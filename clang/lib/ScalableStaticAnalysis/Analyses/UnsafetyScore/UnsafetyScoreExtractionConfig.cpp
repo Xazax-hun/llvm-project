@@ -79,7 +79,9 @@ llvm::Expected<ExtractionConfig> ExtractionConfig::load(llvm::StringRef Path) {
   return parse((*Buffer)->getBuffer(), Path);
 }
 
-std::string SmartPointerKnowledge::className(const CXXRecordDecl *RD) {
+/// \returns the qualified name of \p RD, of its template for a
+/// specialization, as entries name it.
+static std::string className(const CXXRecordDecl *RD) {
   if (const auto *Spec = dyn_cast<ClassTemplateSpecializationDecl>(RD))
     return Spec->getSpecializedTemplate()->getQualifiedNameAsString();
   return RD->getQualifiedNameAsString();
@@ -135,18 +137,18 @@ SmartPointerKnowledge::observedClass(const Expr *Pointer,
   return MD->getParent();
 }
 
-SmartPointerKnowledge::Nullness
+SmartPointerKnowledge::PointerNullness
 SmartPointerKnowledge::nullnessOf(const Expr *Pointer) const {
   const CXXMethodDecl *MD = nullptr;
   const CXXRecordDecl *RD = observedClass(Pointer, &MD);
   if (!RD)
-    return Nullness::Unknown;
+    return {};
   Kind K = kindOf(RD);
   if (K.NeverNull)
-    return Nullness::NonNull;
+    return {Nullness::NonNull, RD};
   if (K.Trapped && MD->getOverloadedOperator() == OO_Arrow)
-    return Nullness::Trapped;
-  return Nullness::Unknown;
+    return {Nullness::Trapped, RD};
+  return {};
 }
 
 const FunctionDecl *SmartPointerKnowledge::getGuardian(const Expr *E,
@@ -161,56 +163,27 @@ const FunctionDecl *SmartPointerKnowledge::getGuardian(const Expr *E,
   const auto *Call = dyn_cast<CallExpr>(E);
   const FunctionDecl *Callee = Call ? Call->getDirectCallee() : nullptr;
   if (!Callee || Call->getNumArgs() != 1 ||
-      !Call->getArg(0)->getType()->isPointerType() ||
-      !llvm::is_contained(C->Guardians, Callee->getQualifiedNameAsString()))
+      !Call->getArg(0)->getType()->isPointerType() || !isGuardian(Callee))
     return nullptr;
   if (Arg)
     *Arg = Call->getArg(0);
   return Callee;
 }
 
-std::string
-SmartPointerKnowledge::staticStorageWrapperEntry(const FunctionDecl *FD) const {
-  if (!C || !FD || C->StaticStorageWrappers.empty())
-    return "";
-  std::string Name = FD->getQualifiedNameAsString();
-  return llvm::is_contained(C->StaticStorageWrappers, Name)
-             ? "static_storage_wrapper " + Name
-             : "";
+bool SmartPointerKnowledge::isStaticStorageWrapper(
+    const FunctionDecl *FD) const {
+  return C && FD && !C->StaticStorageWrappers.empty() &&
+         llvm::is_contained(C->StaticStorageWrappers,
+                            FD->getQualifiedNameAsString());
 }
 
-std::string SmartPointerKnowledge::guardianEntry(const FunctionDecl *FD) const {
-  if (!C || !FD || C->Guardians.empty())
-    return "";
-  std::string Name = FD->getQualifiedNameAsString();
-  return llvm::is_contained(C->Guardians, Name) ? "guardian " + Name : "";
+bool SmartPointerKnowledge::isGuardian(const FunctionDecl *FD) const {
+  return C && FD && !C->Guardians.empty() &&
+         llvm::is_contained(C->Guardians, FD->getQualifiedNameAsString());
 }
 
 const Expr *SmartPointerKnowledge::getGuarded(const Expr *E) const {
   const Expr *Arg = nullptr;
   getGuardian(E, &Arg);
   return Arg;
-}
-
-std::string SmartPointerKnowledge::entryOf(const Expr *Pointer,
-                                           bool Checked) const {
-  const CXXMethodDecl *MD = nullptr;
-  const CXXRecordDecl *RD = observedClass(Pointer, &MD);
-  if (!RD)
-    return "";
-  Kind K = kindOf(RD);
-  std::string Name = className(RD);
-  if (!Checked) {
-    if (K.NeverNull)
-      return "never_null " + Name;
-    if (K.Trapped && MD->getOverloadedOperator() == OO_Arrow)
-      return "trapped " + Name;
-    return "";
-  }
-  if (const auto *Op =
-          dyn_cast<CXXOperatorCallExpr>(Pointer->IgnoreParenImpCasts());
-      Op && Op->getNumArgs() == 1)
-    if (const FunctionDecl *G = getGuardian(Op->getArg(0)))
-      return "guardian " + G->getQualifiedNameAsString();
-  return K.Nullable ? "nullable " + Name : "";
 }
