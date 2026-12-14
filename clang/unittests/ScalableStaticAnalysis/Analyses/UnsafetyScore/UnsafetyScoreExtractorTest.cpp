@@ -1746,6 +1746,44 @@ int writes(T *p) {
               UnorderedElementsAre("null@19:12", "null@21:17"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, NullChecksAndTemporaries) {
+  extract(R"cpp(
+struct Tmp { ~Tmp(); int st(); };
+Tmp mk();
+struct H { int *f; };
+int stmt(H *h) {
+  int a = mk().st() + *h->f;
+  return a + *h->f;
+}
+int plain(H *h) {
+  int a = *h->f;
+  return a + *h->f;
+}
+int cond(H *h) {
+  if (__builtin_expect(h->f != nullptr, mk().st()))
+    return *h->f;
+  return 0;
+}
+int orFalse(int *p, int *q) {
+  if (!(!p || *q == 0))
+    return *p + *q;
+  return 0;
+}
+)cpp");
+  // The destructor of a temporary runs at the end of its full expression,
+  // and may change what is in memory: `h->f` after it is not known, nor
+  // after a condition with one, unlike after a full expression without.
+  EXPECT_THAT(nullObligations(obligationsOf("stmt")), Contains("null@7:14"));
+  EXPECT_THAT(nullObligations(obligationsOf("plain")),
+              Contains("null@11:14=known-non-null"));
+  EXPECT_THAT(nullObligations(obligationsOf("cond")), Contains("null@15:12"));
+  // Where `a || b` is false, both operands were evaluated: what each tests
+  // and dereferences holds.
+  EXPECT_THAT(nullObligations(obligationsOf("orFalse")),
+              UnorderedElementsAre("null@19:15", "null@20:12=known-non-null",
+                                   "null@20:17=known-non-null"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, NullChecksForgetStoresToFields) {
   extract(R"cpp(
 struct S { int *p; };

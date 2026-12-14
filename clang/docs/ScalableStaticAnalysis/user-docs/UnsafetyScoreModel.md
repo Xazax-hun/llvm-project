@@ -212,15 +212,17 @@ give the conditions.
   The member initializers of a constructor are analyzed before its body,
   in order (`A(T *p) : b(p->x), c(p->y)` charges one Null obligation). What
   each operand of `a && b` shows holds where the whole condition is true
-  (and of `a || b` where it is false), also where the condition has
-  temporaries to destroy, for local variables and parameters. A temporary
-  with a destructor forgets values in memory where it is created (its
-  destructor runs at the end of the full expression). Code in lambdas,
-  blocks, and default arguments is analyzed separately or
-  not at all. Exceptions reset what is known. A check discharges the Null
-  obligation of a smart pointer's dereference even where `hardening` would
-  also trap it, and that of an owner's field, which `owner-invariant` would
-  otherwise discharge.
+  (and of `a || b` where it is false), also where the CFG joins the
+  operands before the branch (`if (!(p && p->f()))`, a condition with
+  temporaries to destroy), for local variables and parameters. The
+  destructors of temporaries (but those of standard smart pointers, mostly
+  moved from) forget values in memory at the end of their full expression;
+  for a condition, before the branch, which then only tells about local
+  variables and parameters. Code in lambdas, blocks, and default arguments
+  is analyzed separately or not at all. Exceptions reset what is known. A
+  check discharges the Null obligation of a smart pointer's dereference
+  even where `hardening` would also trap it, and that of an owner's field,
+  which `owner-invariant` would otherwise discharge.
 - `known-nonzero`: the divisor of `a / b` or `a % b` (or `/=`, `%=`) is a
   local variable or parameter whose address is never taken, and which is
   only read or assigned (not incremented, not compound-assigned), and it is

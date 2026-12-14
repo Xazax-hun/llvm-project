@@ -240,14 +240,7 @@ const Expr *getBranchCondition(const CFGBlock &B) {
                        AbstractConditionalOperator, BinaryOperator>(
           B.getTerminatorStmt()))
     return nullptr;
-  if (const Expr *Cond = B.getLastCondition())
-    return Cond;
-  // The block ends with the cleanups of the condition's temporaries.
-  if (B.succ_size() == 2 && !B.empty() && !B.rbegin()->getAs<CFGStmt>())
-    if (const auto *Cond =
-            dyn_cast_or_null<Expr>(B.getTerminatorCondition(false)))
-      return Cond;
-  return nullptr;
+  return B.getLastCondition();
 }
 
 /// A pointer or smart pointer the analysis tracks: a variable (Root, no
@@ -343,11 +336,32 @@ private:
       if (isa<DeclRefExpr, MemberExpr>(S))
         if (std::optional<Place> P = describe(cast<Expr>(S)); P && !P->Private)
           ++Named.try_emplace(P->key(), *P, 0).first->second.second;
+      if (const auto *Cleanups = dyn_cast<ExprWithCleanups>(S);
+          Cleanups && destroysTemporaries(Cleanups))
+        DestroysTemporaries.insert(Cleanups->getSubExpr()->IgnoreParens());
       llvm::append_range(Worklist, S->children());
     }
     for (auto &[Key, Entry] : Named)
       if (Entry.second > 1)
         addPlace(Entry.first);
+  }
+
+  /// \returns whether destructors that may write memory run at the end of
+  /// the full expression \p E: those of its temporaries, but those of the
+  /// standard smart pointers, which are mostly moved from (that of `u =
+  /// std::make_unique<T>()`) and then do nothing.
+  static bool destroysTemporaries(const ExprWithCleanups *E) {
+    llvm::SmallVector<const Stmt *, 8> Worklist{E->getSubExpr()};
+    while (!Worklist.empty()) {
+      const Stmt *S = Worklist.pop_back_val();
+      if (!S || isa<LambdaExpr, BlockExpr>(S))
+        continue;
+      if (const auto *Bind = dyn_cast<CXXBindTemporaryExpr>(S);
+          Bind && !isTrackedSmartPointer(Bind->getType()))
+        return true;
+      llvm::append_range(Worklist, S->children());
+    }
+    return false;
   }
 
   void analyzeBody() {
@@ -378,8 +392,9 @@ private:
     // Destructors may write memory. Those of temporaries are not added: the
     // branches on whether a temporary of a short-circuit condition was
     // constructed would join what each operand showed before the branch on
-    // the condition, losing what `p && p->f()` shows; a temporary forgets
-    // what is in memory where it is created instead (forgetWritten).
+    // the condition, losing what `p && p->f()` shows; what is in memory is
+    // forgotten at the end of the full expression instead (transfer, and
+    // refine for a condition).
     if (Memory.any())
       Options.AddImplicitDtors = true;
     std::unique_ptr<CFG> Graph =
@@ -608,6 +623,8 @@ private:
     forgetWritten(State, S);
     for (auto [P, NonNull] : Assigned)
       State[P] = NonNull;
+    if (DestroysTemporaries.contains(S))
+      State.reset(Memory);
   }
 
   /// \returns whether the standard smart pointer \p E, initializing or
@@ -655,15 +672,6 @@ private:
     }
     if (const auto *Construct = dyn_cast<CXXConstructExpr>(S)) {
       if (!Construct->getConstructor()->isTrivial())
-        State.reset(Memory);
-      return;
-    }
-    // A temporary to destroy, whose destructor runs at the end of the full
-    // expression (not in the CFG, see analyzeBody); but a temporary smart
-    // pointer is mostly one moved from (that of `u = std::make_unique<T>()`),
-    // whose destructor does nothing.
-    if (const auto *Bind = dyn_cast<CXXBindTemporaryExpr>(S)) {
-      if (!isTrackedSmartPointer(Bind->getType()))
         State.reset(Memory);
       return;
     }
@@ -724,16 +732,36 @@ private:
   /// Applies what taking the true or false branch of \p B tells about the
   /// pointer tested by its condition.
   void refine(llvm::BitVector &State, const CFGBlock &B, bool TrueBranch) {
-    if (const Expr *Cond = getBranchCondition(B))
-      refineCondition(State, Cond, TrueBranch, /*OnlyPrivate=*/false);
+    const Expr *Cond = getBranchCondition(B);
+    if (!Cond)
+      return;
+    // The temporaries of the condition of a statement are destroyed before
+    // it branches: what the condition shows only holds for the variables
+    // only their assignments change.
+    const Stmt *Term = B.getTerminatorStmt();
+    const Expr *Full = nullptr;
+    if (const auto *If = dyn_cast<IfStmt>(Term))
+      Full = If->getCond();
+    else if (const auto *While = dyn_cast<WhileStmt>(Term))
+      Full = While->getCond();
+    else if (const auto *Do = dyn_cast<DoStmt>(Term))
+      Full = Do->getCond();
+    else if (const auto *For = dyn_cast<ForStmt>(Term))
+      Full = For->getCond();
+    const auto *Cleanups = dyn_cast_or_null<ExprWithCleanups>(Full);
+    bool Destroys = Cleanups && DestroysTemporaries.contains(
+                                    Cleanups->getSubExpr()->IgnoreParens());
+    if (Destroys)
+      State.reset(Memory);
+    refineCondition(State, Cond, TrueBranch, /*OnlyPrivate=*/Destroys);
   }
 
-  /// Applies what \p Cond being \p Truth tells. Where the operands of
+  /// Applies what \p Cond being \p Truth tells, only to the variables only
+  /// their assignments change if \p OnlyPrivate. Where the operands of
   /// `a && b` (or of `a || b`, false) were evaluated in blocks that join
-  /// before the branch on the whole condition (as they do where the
-  /// condition has temporaries to destroy), what each tests and dereferences
-  /// is applied too, but only to the variables only their assignments
-  /// change (\p OnlyPrivate): what is in memory, a later operand may change.
+  /// before the branch on the whole condition (`if (!(p && p->f()))`), what
+  /// each tests and dereferences is applied too, but only to those
+  /// variables: what is in memory, a later operand may change.
   void refineCondition(llvm::BitVector &State, const Expr *Cond, bool Truth,
                        bool OnlyPrivate) {
     // The branch on which the tested pointer is non-null.
@@ -824,6 +852,9 @@ private:
   llvm::DenseSet<const Expr *> MaybeNullValues;
   /// The values evaluated in the body analyzed.
   llvm::DenseSet<const Expr *> Evaluated;
+  /// The full expressions at whose end destructors of temporaries may write
+  /// memory (destroysTemporaries), without parentheses, as the CFG has them.
+  llvm::DenseSet<const Stmt *> DestroysTemporaries;
 };
 
 /// A forward must-analysis over the CFG of one function: which integer
