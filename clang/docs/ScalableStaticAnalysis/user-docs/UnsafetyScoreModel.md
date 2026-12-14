@@ -195,19 +195,19 @@ give the conditions.
   - Values in memory: fields (`m` and `this->m` in a member function,
     `p->a`, `r.a` through a reference, `s.a` of a parameter passed by value;
     one field, not `p->a->b`), global and static variables, and other local
-    variables. The
-    check is forgotten at any call (except target-independent builtins that
-    write no memory and return a value, and the observers of standard smart
-    pointers listed above), destructor (a temporary's where it is created,
-    but for a smart pointer), `new` or `delete`, inline assembly or atomic operation, and at
-    any store but one to a local variable (which forgets what is rooted at
-    it): a store to a field, a global, or through a pointer or a reference
-    forgets every value in memory, whatever its type. That is coarse but
-    simple: checking a pointer right before using it is credited. Volatile
-    and atomic pointers, union members, and a `std::unique_ptr` whose
-    deleter names another `pointer` type are not followed. Neither are
-    values in memory in Objective-C functions where automatic reference
-    counting releases objects.
+    variables. The check is forgotten at any call (except
+    target-independent builtins that write no memory and return a value,
+    and the observers of standard smart pointers listed above), destructor
+    (a temporary's at the end of its full expression, but for a standard
+    smart pointer), `new` or `delete`, inline assembly or atomic operation,
+    and at any store but one to a local variable (which forgets what is
+    rooted at it): a store to a field, a global, or through a pointer or a
+    reference forgets every value in memory, whatever its type. That is
+    coarse but simple: checking a pointer right before using it is
+    credited. Volatile and atomic pointers, union members, and a
+    `std::unique_ptr` whose deleter names another `pointer` type are not
+    followed. Neither are values in memory in Objective-C functions where
+    automatic reference counting releases objects.
 
   The member initializers of a constructor are analyzed before its body,
   in order (`A(T *p) : b(p->x), c(p->y)` charges one Null obligation). What
@@ -274,7 +274,8 @@ give the conditions.
   constructor of the family's smart pointers as the checkers know them
   (`RefPtr(T *)`, `Ref(T &)`, `adoptRef`; `CheckedPtr(T *)`,
   `CheckedRef(T &)`), or a `guardians` function of the extraction
-  configuration (`protect(p)`, see [The project's library](#the-projects-library)).
+  configuration (`protect(p)`, see
+  [The project's library](#the-projects-library)).
   `RefPtr e = dynamicDowncast<E>(p);` is charged the lifetime of `p` once, at
   the downcast. A dereference whose Lifetime obligation is exported (its pointer
   comes from a parameter) is not decided in the body: the checkers accept a
@@ -628,10 +629,12 @@ each parameter, with the per-slot maximum of what each would be charged.
   F(p); }`, generated bindings' `IDLAttribute<...>::set<setter>`) is not
   address-taken there: the specializations call it directly, which charges
   its exports to their callers, and only one that stores or passes on the
-  parameter takes its address. As an argument of a system template (or of
-  an alias template), it is address-taken. A captureless lambda converted
-  to a function pointer (`call<+[](int *p) { ... }>(q)`) is its call
-  operator: calling or naming the pointer calls or names the call operator.
+  parameter takes its address. As an argument of a system template, of an
+  alias template or of a variable template (`v<f>`), it is address-taken; a
+  concept-id (`C<f>`, `requires C<f>`) is not evaluated, and does not take
+  it. A captureless lambda converted to a function pointer
+  (`call<+[](int *p) { ... }>(q)`) is its call operator: calling or naming
+  the pointer calls or names the call operator.
 - A function is dead when it is internal or discardable (an implicit
   instantiation, or an inline function of the main file, hidden or local to
   a function: an inline function of a header is `External`, as code outside
