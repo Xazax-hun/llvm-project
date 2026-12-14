@@ -4001,6 +4001,7 @@ template <void (*F)(int *)> struct Attr {
   static void set(int *p) { F(p); }
 };
 template <void (*F)(int *)> using Alias = Attr<F>;
+template <void (*F)(int *)> void callLambda(int *p) { F(p); }
 void setter(int *p) { *p = 1; }
 void other(int *p) { *p = 2; }
 void use(int *p) {
@@ -4008,11 +4009,16 @@ void use(int *p) {
   call<&other>(p);
   Attr<setter>::set(p);
   Alias<other>::set(p);
+  callLambda<+[](int *q) { *q = 3; }>(p);
 }
 )cpp");
   // The specializations call them: a call the specializations record, not
   // an address taken. (An alias template is not looked through.)
   EXPECT_THAT(addressTakenOf("use"), UnorderedElementsAre("other"));
+  // The lambda's static invoker stands for its call operator.
+  EXPECT_THAT(callsOf("callLambda"),
+              ElementsAre("direct:use(int *)::(lambda)::operator()@7:55 "
+                          "0:forwards=0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ImplicitCallsMayCallAnywhere) {

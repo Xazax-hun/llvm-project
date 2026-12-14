@@ -696,6 +696,19 @@ bool isLambdaCallOperator(const FunctionDecl *FD) {
          MD->getOverloadedOperator() == OO_Call;
 }
 
+/// \returns the call operator that \p FD, if it is the static invoker of a
+/// non-generic lambda (the function a captureless lambda converts to a
+/// function pointer of), forwards to; otherwise \p FD. The invoker has no
+/// code of its own: a call through it, or its address, is the call
+/// operator's (`call<+[](int *p) { ... }>(q)`).
+const FunctionDecl *getInvokedFunction(const FunctionDecl *FD) {
+  const auto *MD = dyn_cast<CXXMethodDecl>(FD);
+  if (!MD || !MD->isLambdaStaticInvoker())
+    return FD;
+  const CXXMethodDecl *CallOp = MD->getParent()->getLambdaCallOperator();
+  return CallOp && !CallOp->getDescribedFunctionTemplate() ? CallOp : FD;
+}
+
 /// \returns whether a parameter of type \p T may carry what a caller-only
 /// obligation of the function depends on (see isCallerOnly): a pointer (to an
 /// object, to a function, or a block pointer, which a cast may reinterpret),
@@ -3817,6 +3830,7 @@ private:
 
   /// Notes that \p Fn may be called where no call shows it.
   void addAddressTaken(const FunctionDecl *Fn) {
+    Fn = getInvokedFunction(Fn);
     if (!mayExport(Fn))
       return;
     if (std::optional<EntityId> Id = AddEntity(Fn))
@@ -3939,6 +3953,7 @@ private:
         addSystemCall(llvm::ArrayRef(Call->getArgs(), Call->getNumArgs()));
         return;
       }
+      Callee = getInvokedFunction(Callee);
       // Functions without code of their own are not summarized: what they
       // call is called where no call shows it.
       if (Callee->isImplicit()) {

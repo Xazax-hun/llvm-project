@@ -3,7 +3,8 @@
 // direct call of it, which brings its exports to the callers of the
 // specialization, and it is not address-taken (no body-fallback). It is if
 // a specialization stores or passes it on, or if the template is one of a
-// system header, whose code is not looked into.
+// system header, whose code is not looked into. A captureless lambda
+// converted to a function pointer is its call operator.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -16,22 +17,24 @@
 // RUN: clang-ssaf-unsafety-report %t/wpa.json --text -o %t/report.txt
 // RUN: FileCheck %s --input-file=%t/report.txt
 
-// The calls of call<setter> and Attr<setter2>::set charge setter's and
-// setter2's lifetime exports at use, which passes a local; setter and
-// setter2 are charged only their own null dereferences. stored and sys are
-// address-taken: each is charged a body-fallback.
+// The calls of call<setter>, Attr<setter2>::set and call<+[](int *p) {...}>
+// charge the setters' and the lambda's lifetime exports at use, which passes
+// a local; setter, setter2 and the lambda are charged only their own null
+// dereferences. stored and sys are address-taken: each is charged a
+// body-fallback.
 // CHECK:      Total
-// CHECK:          lifetime {{.*}}4.000  (4 unsafe)
+// CHECK:          lifetime {{.*}}5.000  (5 unsafe)
 // CHECK:        by origin:
 // CHECK-NEXT:     body {{.*}}
 // CHECK-NEXT:     body-fallback {{.*}}2.000  (2 obligations)
-// CHECK-NEXT:     call {{.*}}2.000  (2 obligations)
+// CHECK-NEXT:     call {{.*}}3.000  (3 obligations)
 // CHECK:      Top functions
 // CHECK-DAG:  stored ({{.*}}a.cpp) [(unassigned)] {{.*}}2.000  (2 unsafe)
 // CHECK-DAG:  sys ({{.*}}a.cpp) [(unassigned)] {{.*}}2.000  (2 unsafe)
-// CHECK-DAG:  use [(unassigned)] {{.*}}2.000  (2 unsafe)
+// CHECK-DAG:  use [(unassigned)] {{.*}}3.000  (3 unsafe)
 // CHECK-DAG:  setter ({{.*}}a.cpp) [(unassigned)] {{.*}}1.000  (1 unsafe)
 // CHECK-DAG:  setter2 ({{.*}}a.cpp) [(unassigned)] {{.*}}1.000  (1 unsafe)
+// CHECK-DAG:  use::(lambda)::operator() [(unassigned)] {{.*}}1.000  (1 unsafe)
 
 //--- sys/sys.h
 template <void (*F)(int *)> struct SystemAttr {
@@ -53,4 +56,5 @@ void use() {
   Attr<setter2>::set(&x);
   keep<stored>();
   SystemAttr<sys>::set(&x);
+  call<+[](int *p) { *p = 5; }>(&x);
 }

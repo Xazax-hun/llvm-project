@@ -616,7 +616,9 @@ each parameter, with the per-slot maximum of what each would be charged.
   address-taken there: the specializations call it directly, which charges
   its exports to their callers, and only one that stores or passes on the
   parameter takes its address. As an argument of a system template (or of
-  an alias template), it is address-taken.
+  an alias template), it is address-taken. A captureless lambda converted
+  to a function pointer (`call<+[](int *p) { ... }>(q)`) is its call
+  operator: calling or naming the pointer calls or names the call operator.
 - A function is dead when it is internal or discardable (an implicit
   instantiation, or an inline function of the main file, hidden or local to
   a function: an inline function of a header is `External`, as code outside
