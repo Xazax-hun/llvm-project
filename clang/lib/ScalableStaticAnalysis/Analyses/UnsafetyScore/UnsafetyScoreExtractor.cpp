@@ -1453,6 +1453,46 @@ public:
         return TraverseStmt(S->getInit()) && TraverseStmt(S->getCond());
     return ConstDynamicRecursiveASTVisitor::TraverseForStmt(S);
   }
+  // What follows, in the same block, a statement that always jumps away
+  // (`break;`, `return;`, or `if (!0) break;` under a constant condition,
+  // as libpas' assertions expand to when disabled) is dead too, unless a
+  // label in it may be jumped to.
+  bool TraverseCompoundStmt(const CompoundStmt *S) override {
+    if (!WalkUpFromCompoundStmt(S))
+      return false;
+    llvm::ArrayRef<const Stmt *> Body(S->body_begin(), S->size());
+    for (auto [I, Child] : llvm::enumerate(Body)) {
+      if (!TraverseStmt(Child))
+        return false;
+      if (alwaysJumps(Child) &&
+          llvm::none_of(Body.drop_front(I + 1),
+                        [](const Stmt *Rest) { return containsLabel(Rest); }))
+        return true;
+    }
+    return true;
+  }
+
+  /// \returns whether the statement \p S never completes normally: it is a
+  /// jump, `throw`, an `if` whose condition is a constant (or that is
+  /// `constexpr`) taking a branch that always jumps, or a block whose last
+  /// statement does.
+  bool alwaysJumps(const Stmt *S) const {
+    if (const auto *Attributed = dyn_cast_or_null<AttributedStmt>(S))
+      S = Attributed->getSubStmt();
+    if (isa_and_nonnull<BreakStmt, ContinueStmt, ReturnStmt, GotoStmt,
+                        CXXThrowExpr>(S))
+      return true;
+    if (const auto *Block = dyn_cast_or_null<CompoundStmt>(S))
+      return !Block->body_empty() && alwaysJumps(Block->body_back());
+    const auto *If = dyn_cast_or_null<IfStmt>(S);
+    if (!If || If->isConsteval() || If->getConditionVariable())
+      return false;
+    if (std::optional<const Stmt *> Taken = If->getNondiscardedCase(Ctx))
+      return alwaysJumps(*Taken);
+    std::optional<bool> Value =
+        getConstantCondition(If->getCond(), If->getElse(), If->getThen());
+    return Value && alwaysJumps(*Value ? If->getThen() : If->getElse());
+  }
 
   bool VisitUnaryOperator(const UnaryOperator *UO) override {
     const Expr *Sub = UO->getSubExpr();

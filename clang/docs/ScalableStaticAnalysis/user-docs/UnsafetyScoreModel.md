@@ -1399,8 +1399,12 @@ Notes:
   the `else` of a constant true condition, `?:`, `while (0)` and
   `for (; false;)` bodies, the right operand of `false && x`), as the
   discarded branch of `if constexpr` and unevaluated operands (`sizeof`,
-  `decltype`) are not. Neither are its calls, so a helper only called from it
-  exports nothing. The condition is folded in each translation unit and
+  `decltype`) are not. So is what follows, in the same block, a statement
+  that always jumps away: `break`, `continue`, `return`, `goto`, `throw`, or
+  an `if` whose constant condition takes such a branch (libpas'
+  `do { if (!PAS_ENABLE_ASSERT) break; ... } while (0)`). Neither are its
+  calls, so a helper only called from it exports nothing. The condition is
+  folded in each translation unit and
   specialization as it is compiled there (a configuration macro, `sizeof(T)`
   in a specialization), not in a template's pattern. Code that only a debug
   configuration enables is therefore charged only in that configuration.

@@ -330,20 +330,20 @@ constexpr unsigned NumObligationCategories =
 /// a downcast of `this` itself is exported; the others are charged once in
 /// the member function's body, as are a lambda's of its captures. Code under a
 /// condition that folds to a constant (`if (verbose)`, `while (0)`) is dead and
-/// not charged. The charges of calls and fallbacks record the roots of their
-/// Bounds, Cast and Union exports (ChargedObligation::Roots), so that an
-/// allowlist covers what the functions it matches export at every level of
-/// forwarding calls. A call passing `this` (or `*this`) to a parameter is
-/// not charged the lifetime of the object, which is charged where the
-/// callers name it. A function named as a template argument of a template
-/// of the scored code is not address-taken there: the specializations call
-/// it (or take its address) themselves. Known-non-null analyzes the member
-/// initializers of constructors, keeps what the operands of `&&` show where
-/// the condition has temporaries, and follows variables a lambda only
-/// reads. An extraction configuration (`--ssaf-unsafety-config`) may name
-/// the project's never-null, trapped and nullable smart pointers and its
-/// guardian functions; translation units record its fingerprint and the
-/// entries used, which reports list.
+/// not charged, and so is what follows a jump in its block (`if (!0) break;`).
+/// The charges of calls and fallbacks record the roots of their Bounds, Cast
+/// and Union exports (ChargedObligation::Roots), so that an allowlist covers
+/// what the functions it matches export at every level of forwarding calls. A
+/// call passing `this` (or `*this`) to a parameter is not charged the lifetime
+/// of the object, which is charged where the callers name it. A function named
+/// as a template argument of a template of the scored code is not address-taken
+/// there: the specializations call it (or take its address) themselves.
+/// Known-non-null analyzes the member initializers of constructors, keeps what
+/// the operands of `&&` show where the condition has temporaries, and follows
+/// variables a lambda only reads. An extraction configuration
+/// (`--ssaf-unsafety-config`) may name the project's never-null, trapped and
+/// nullable smart pointers and its guardian functions; translation units record
+/// its fingerprint and the entries used, which reports list.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
