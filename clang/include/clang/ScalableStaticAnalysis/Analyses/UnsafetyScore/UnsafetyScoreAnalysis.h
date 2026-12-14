@@ -61,7 +61,9 @@
 // the object is storage of the caller's own (CallArgument::Into). The implicit
 // object parameter of a method (ImplicitObjectParam) only takes Cast, Union and
 // Into exports (ExportCounts::isForObject): an argument forwarding `this`
-// (`helper(this)`) is charged the others at the call.
+// (`helper(this)`) is charged the others at the call, but for the Lifetime
+// Argument exports of a parameter it initializes (the lifetime of `this`
+// itself, charged where the callers name the object).
 //
 // The callers of a function may not all be known. Then the known calls are
 // charged as usual and, for the unknown callers, a copy of what a call with

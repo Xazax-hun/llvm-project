@@ -1282,11 +1282,15 @@ void Charger::chargeCalls() {
     if (Charge.Forwards == ImplicitObjectParam) {
       // The caller's `this` only takes the exports that
       // ExportCounts::isForObject (see propagate): the others are charged
-      // here.
+      // here, but for the lifetime of `this` itself passed to a parameter
+      // (`helper(this)`, `helper(*this)`), which is charged where the
+      // callers name the object, as a dereference of `this` is not charged.
       ExportCounts Row = Rows[Node];
       for (unsigned I = 0; I < ExportCounts::NumSlots; ++I)
         if (ExportCounts::isForObject(ExportCounts::Slot(I)))
           Row.Counts[I] = 0;
+      if (!Opaque && Charge.Param != ImplicitObjectParam)
+        Row[ExportCounts::LifetimeArgument] = 0;
       if (Row.empty())
         return;
       Charge.Counts = addRow(Row);

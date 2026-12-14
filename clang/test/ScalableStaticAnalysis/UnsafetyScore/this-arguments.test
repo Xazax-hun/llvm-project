@@ -1,0 +1,42 @@
+// Passing `this` (or `*this`, or a copy of `this`) to a function, a static
+// member function among them, does not charge the lifetime of the object at
+// the call: it is charged where the callers name the object, as a
+// dereference of `this` is not charged in the member function. What the
+// object holds (`s->p`) is charged at the call, as `*p` is in the body.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --text --top=0 \
+// RUN:   -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+
+// S::m pays what helper and helperRef do with what the object holds (2),
+// and nothing for S::stat; S::viaCopy and S::field likewise (1 each),
+// S::field also its own `*p`; useHelper both levels of its local (2).
+// (Charging the lifetime of `this` at the calls would make 11.)
+// CHECK:      Total
+// CHECK:          lifetime {{.*}}7.000  (7 unsafe)
+// CHECK-NEXT:       not-counted                             3  credit 3.000
+// CHECK-NEXT:       unsafe                                  7
+
+//--- a.cpp
+struct S;
+int helper(S *s);
+int helperRef(S &s);
+struct S {
+  int x;
+  int *p;
+  int m() { return helper(this) + helperRef(*this) + stat(this); }
+  static int stat(S *s) { return s->x; }
+  int viaCopy() { S *self = this; return helper(self); }
+  int field() { return helper(this) + *p; }
+};
+int helper(S *s) { return s->x + *s->p; }
+int helperRef(S &s) { return *s.p; }
+int use() { S s{}; return s.m() + s.viaCopy(); }
+int useHelper() { S s{}; return helper(&s); }

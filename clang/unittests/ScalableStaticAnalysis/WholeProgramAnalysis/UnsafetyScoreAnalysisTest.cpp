@@ -482,12 +482,37 @@ TEST_F(UnsafetyScoreAnalysisTest, ImplicitObjectTakesOnlyCast) {
   // b() { T t; t.m(); }  c() { T t; t.m(); }
   call("b", "m", 20);
   call("c", "m", 30);
-  // The lifetime of `this` and which member of a union in it is active are
-  // not the callers' of m: they are charged at the call in m. The downcast
-  // of `this` is charged at each call of m.
-  EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=1,union=1]",
-                                "call@20#4294967295 [cast=1]",
-                                "call@30#4294967295 [cast=1]"}));
+  // Which member of a union in `this` is active is not the callers' of m:
+  // it is charged at the call in m. The lifetime of `this` is charged where
+  // the callers of m name the object, not at the call in m. The downcast of
+  // `this` is charged at each call of m.
+  EXPECT_EQ(charges(),
+            (Charges{"call@10#0 [union=1]", "call@20#4294967295 [cast=1]",
+                     "call@30#4294967295 [cast=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, ThisPassedAsAnArgument) {
+  constexpr unsigned This = ImplicitObjectParam;
+  // helper(T *p) { return p->x + *p->q; } (a static member or not)
+  exported("helper", Lifetime, 1, 0);
+  exported("helper", Lifetime, 1, 0, ExportKind::Opaque);
+  exported("helper", Escape, 2, 0);
+  // View::elem() const { return *begin; } (an element through `this`)
+  exported("elem", Lifetime, 3, This);
+  // T::m() { helper(this); helper(*this); helper(this->r); elem(); }
+  call("m", "helper", 10, {forwards(0, This)});
+  CallArgument Field = forwards(0, This);
+  Field.ForwardsOpaque = true;
+  call("m", "helper", 11, {Field});
+  call("m", "elem", 12, {forwards(This, This)});
+  call("use", "m", 20);
+  // The lifetime of `this` itself is charged where the callers of m name
+  // the object; what it holds, what escapes, the lifetime of a field and
+  // that of the elements of a view are charged at the calls.
+  EXPECT_EQ(charges(),
+            (Charges{"call@10#0 [lifetime-opaque=1,escape=1]",
+                     "call@11#0 [lifetime=1,lifetime-opaque=1,escape=1]",
+                     "call@12#4294967295 [lifetime=1]"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, ForwardingChains) {
@@ -523,13 +548,11 @@ TEST_F(UnsafetyScoreAnalysisTest, ChargesRecordTheRootsOfUndecidedExports) {
   call("use", "m", 12);
   call("use", "ext", 13);
   addressTaken("use", "top");
-  // The lifetime of `this` is charged in m.
-  EXPECT_EQ(charges(),
-            (Charges{"call@6#0 [lifetime=1]", "call@10#0 [lifetime=1,cast=1]",
-                     "call@11#0 [lifetime=1,cast=1,union=1]",
-                     "call@12#4294967295 [cast=1]",
-                     "call@13#0 [lifetime=1,bounds=1,escape=1]",
-                     "body-fallback@903#0 [lifetime=1,cast=1]"}));
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=1,cast=1]",
+                                "call@11#0 [lifetime=1,cast=1,union=1]",
+                                "call@12#4294967295 [cast=1]",
+                                "call@13#0 [lifetime=1,bounds=1,escape=1]",
+                                "body-fallback@903#0 [lifetime=1,cast=1]"}));
   auto RootsOf = [&](unsigned Charge, unsigned Slot) {
     std::vector<std::string> Names;
     if (std::optional<unsigned> Set = R.Charges[Charge].Roots[Slot])
@@ -542,15 +565,15 @@ TEST_F(UnsafetyScoreAnalysisTest, ChargesRecordTheRootsOfUndecidedExports) {
   };
   constexpr unsigned BoundsRoots = 0, CastRoots = 1, UnionRoots = 2;
   using Names = std::vector<std::string>;
-  EXPECT_EQ(RootsOf(1, CastRoots), Names{"check"});
-  EXPECT_EQ(RootsOf(2, CastRoots), (Names{"check", "mixed"}));
-  EXPECT_EQ(RootsOf(2, UnionRoots), Names{"mixed"});
-  EXPECT_EQ(RootsOf(3, CastRoots), Names{"check"});
-  EXPECT_EQ(R.Charges[4].Roots[BoundsRoots], std::nullopt);
-  EXPECT_EQ(RootsOf(5, CastRoots), Names{"check"});
+  EXPECT_EQ(RootsOf(0, CastRoots), Names{"check"});
+  EXPECT_EQ(RootsOf(1, CastRoots), (Names{"check", "mixed"}));
+  EXPECT_EQ(RootsOf(1, UnionRoots), Names{"mixed"});
+  EXPECT_EQ(RootsOf(2, CastRoots), Names{"check"});
+  EXPECT_EQ(R.Charges[3].Roots[BoundsRoots], std::nullopt);
+  EXPECT_EQ(RootsOf(4, CastRoots), Names{"check"});
   // The slots without exports, or that a call decides, have no roots.
-  EXPECT_EQ(R.Charges[1].Roots[BoundsRoots], std::nullopt);
-  EXPECT_EQ(R.Charges[1].Roots[UnionRoots], std::nullopt);
+  EXPECT_EQ(R.Charges[0].Roots[BoundsRoots], std::nullopt);
+  EXPECT_EQ(R.Charges[0].Roots[UnionRoots], std::nullopt);
   // Roots are named.
   EXPECT_NE(R.getEntity(entity("check")), nullptr);
 }

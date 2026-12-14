@@ -333,7 +333,9 @@ constexpr unsigned NumObligationCategories =
 /// not charged. The charges of calls and fallbacks record the roots of their
 /// Bounds, Cast and Union exports (ChargedObligation::Roots), so that an
 /// allowlist covers what the functions it matches export at every level of
-/// forwarding calls.
+/// forwarding calls. A call passing `this` (or `*this`) to a parameter is
+/// not charged the lifetime of the object, which is charged where the
+/// callers name it.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

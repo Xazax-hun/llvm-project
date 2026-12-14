@@ -546,7 +546,10 @@ of its closure object: a cast or union read of the captured `this` or
 charged once in the lambda's body, however many times it is called; one of a
 parameter of the lambda is exported, as for any function. The lifetime of
 `this` is charged where the call names the object (the dereference in
-`p->f()`). The exception is a view of the scored code: its const member
+`p->f()`), also when the member function passes `this` (or `*this`) to a
+function (`helper(this)`, a static member function, a free function): what
+the helper exports for the lifetime of its argument itself is not charged at
+that call, while what it exports for what the object holds is. The exception is a view of the scored code: its const member
 functions export the Lifetime obligations of what they dereference through
 the view's pointer fields, as `opaque` exports (see [Views](#views)).
 
@@ -1081,7 +1084,8 @@ caller-only categories are:
   for one call (one in the body, one at the call); only what is forwarded
   through further calls is capped.
 - The lifetime of `this` is charged where the call names the object, not for
-  each dereference through `this`.
+  each dereference through `this`, nor at each call passing `this` to a
+  helper.
 - A cast or union read in a member function about its own object (a cast of
   a field, a read of a union member of `*this`) is charged once in the member
   function, not at each call: an accessor that casts `m_ptr` called from ten
