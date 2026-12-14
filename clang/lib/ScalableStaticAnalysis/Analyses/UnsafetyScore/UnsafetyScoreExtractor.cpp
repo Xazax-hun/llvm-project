@@ -663,17 +663,13 @@ bool collectsNothing(llvm::ArrayRef<const NamedDecl *> Decls) {
     const auto *FD = dyn_cast<FunctionDecl>(D);
     if (!FD || FD->doesThisDeclarationHaveABody())
       return false;
-  }
-  if (const auto *MD = dyn_cast<CXXMethodDecl>(Decls[0]);
-      MD && MD->isInstance() && isOwnerClass(MD->getParent()))
-    return false;
-  for (const NamedDecl *D : Decls) {
     DeclarationContentFinder Finder;
     Finder.TraverseDecl(D);
     if (Finder.Found)
       return false;
   }
-  return true;
+  const auto *MD = dyn_cast<CXXMethodDecl>(Decls[0]);
+  return !MD || !MD->isInstance() || !isOwnerClass(MD->getParent());
 }
 
 /// \returns whether \p FD is the call operator of a type-erased callable,
@@ -5115,8 +5111,29 @@ private:
         continue;
       // Nor are the declarations of a function without a body here that
       // would record nothing (most contributors).
-      if (collectsNothing(Decls))
+      if (collectsNothing(Decls)) {
+#ifndef NDEBUG
+        UnsafetyScoreEntitySummary Skipped;
+        bool Added = false;
+        auto NoEntity = [&](const NamedDecl *) -> std::optional<EntityId> {
+          Added = true;
+          return std::nullopt;
+        };
+        auto NoUnknownCallee = [&](llvm::StringRef USR) {
+          Added = true;
+          return AddUnknownCallee(USR);
+        };
+        ObligationCollector Check(Ctx, Traps, Library, SafeBuffers, Lifetimes,
+                                  SaferCpp, Pointers, System, Holders, Paths,
+                                  NoEntity, NoUnknownCallee, Skipped);
+        for (const NamedDecl *D : Decls)
+          Check.collect(D);
+        Check.finish();
+        assert(!Added && Skipped.empty() &&
+               "collectsNothing skipped a contributor that records something");
+#endif
         continue;
+      }
       auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
       ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers, Lifetimes,
                                     SaferCpp, Pointers, System, Holders, Paths,
