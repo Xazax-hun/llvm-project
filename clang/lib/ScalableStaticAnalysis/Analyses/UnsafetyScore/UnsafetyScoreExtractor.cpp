@@ -54,6 +54,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/xxhash.h"
 #include <algorithm>
@@ -1319,7 +1320,16 @@ public:
         return false;
     return TraverseTypeLoc(TL.getReturnLoc());
   }
+  // A function named as a template argument of a function or class
+  // template of the scored code is used where its specializations use the
+  // parameter (`template <void (*F)(int *)> void call(int *p) { F(p); }`):
+  // a call through the parameter is a direct call of it, and any other use
+  // (storing it, passing it on) names it there, which those specializations
+  // record. The code of system templates is not looked into: a function
+  // named as an argument of one may be called where no call shows it.
   bool TraverseTemplateArgumentLoc(const TemplateArgumentLoc &TAL) override {
+    if (ArgsOfScoredTemplate)
+      return true;
     if (TAL.getArgument().getKind() == TemplateArgument::Expression)
       return findFunctionReferences(TAL.getSourceExpression());
     if (TAL.getArgument().getKind() == TemplateArgument::Declaration)
@@ -1327,6 +1337,34 @@ public:
               dyn_cast<FunctionDecl>(TAL.getArgument().getAsDecl()))
         addAddressTaken(Fn);
     return true;
+  }
+  /// \returns whether the template arguments of a reference to \p D are
+  /// those of a template of the scored code whose specializations are
+  /// looked into: a function or class template outside system headers.
+  bool isScoredTemplate(const Decl *D) const {
+    if (const auto *FD = dyn_cast_or_null<FunctionDecl>(D))
+      D = FD->getPrimaryTemplate();
+    return isa_and_nonnull<FunctionTemplateDecl, ClassTemplateDecl>(D) &&
+           !System.isSystem(D);
+  }
+  bool TraverseDeclRefExpr(const DeclRefExpr *E) override {
+    llvm::SaveAndRestore Scored(ArgsOfScoredTemplate,
+                                isScoredTemplate(E->getDecl()));
+    return ConstDynamicRecursiveASTVisitor::TraverseDeclRefExpr(E);
+  }
+  bool TraverseMemberExpr(const MemberExpr *E) override {
+    llvm::SaveAndRestore Scored(ArgsOfScoredTemplate,
+                                isScoredTemplate(E->getMemberDecl()));
+    return ConstDynamicRecursiveASTVisitor::TraverseMemberExpr(E);
+  }
+  bool TraverseTemplateSpecializationTypeLoc(TemplateSpecializationTypeLoc TL,
+                                             bool TraverseQualifier) override {
+    llvm::SaveAndRestore Scored(
+        ArgsOfScoredTemplate,
+        isScoredTemplate(
+            TL.getTypePtr()->getTemplateName().getAsTemplateDecl()));
+    return ConstDynamicRecursiveASTVisitor::
+        TraverseTemplateSpecializationTypeLoc(TL, TraverseQualifier);
   }
   bool TraverseStaticAssertDecl(const StaticAssertDecl *) override {
     return true;
@@ -4576,6 +4614,9 @@ private:
   std::vector<PendingCall> PendingCalls;
   /// The expressions naming the callee of a call.
   llvm::DenseSet<const Expr *> CalleeReferences;
+  /// Whether the template arguments being traversed are those of a template
+  /// of the scored code (see TraverseTemplateArgumentLoc).
+  bool ArgsOfScoredTemplate = false;
   /// The lambdas that are called where they are created.
   llvm::DenseSet<const LambdaExpr *> CalledAtOnce;
   std::set<EntityId> AddressTaken;

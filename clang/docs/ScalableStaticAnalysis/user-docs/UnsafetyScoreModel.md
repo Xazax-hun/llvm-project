@@ -575,7 +575,14 @@ each parameter, with the per-slot maximum of what each would be charged.
   with a member pointer to it. The code of system functions is not looked
   into: what they call without being given it (a specialization of
   `std::hash`, a function found by argument-dependent lookup) is not seen,
-  nor is what an implicit assignment or destructor calls.
+  nor is what an implicit assignment or destructor calls. A function named
+  as a template argument of a function or class template of the scored code
+  (`call<setter>(p)` with `template <void (*F)(int *)> void call(int *p) {
+  F(p); }`, generated bindings' `IDLAttribute<...>::set<setter>`) is not
+  address-taken there: the specializations call it directly, which charges
+  its exports to their callers, and only one that stores or passes on the
+  parameter takes its address. As an argument of a system template (or of
+  an alias template), it is address-taken.
 - A function is dead when it is internal or discardable (an implicit
   instantiation, or an inline function of the main file, hidden or local to
   a function: an inline function of a header is `External`, as code outside

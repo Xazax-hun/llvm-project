@@ -3947,6 +3947,27 @@ long wrapInt(long n) { return *fromInt(n); }
               ElementsAre("direct:fromInt@15:32 0:forwards=0"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, TemplateArgumentsAreUsedBySpecializations) {
+  extract(R"cpp(
+template <void (*F)(int *)> void call(int *p) { F(p); }
+template <void (*F)(int *)> struct Attr {
+  static void set(int *p) { F(p); }
+};
+template <void (*F)(int *)> using Alias = Attr<F>;
+void setter(int *p) { *p = 1; }
+void other(int *p) { *p = 2; }
+void use(int *p) {
+  call<setter>(p);
+  call<&other>(p);
+  Attr<setter>::set(p);
+  Alias<other>::set(p);
+}
+)cpp");
+  // The specializations call them: a call the specializations record, not
+  // an address taken. (An alias template is not looked through.)
+  EXPECT_THAT(addressTakenOf("use"), UnorderedElementsAre("other"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, ImplicitCallsMayCallAnywhere) {
   extract(R"cpp(
 struct C {

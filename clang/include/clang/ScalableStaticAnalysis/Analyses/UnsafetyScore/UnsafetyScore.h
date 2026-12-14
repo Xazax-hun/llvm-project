@@ -923,7 +923,9 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// The functions that may export obligations and that may be called where
   /// no call of the contributor shows it, so that their callers cannot all
   /// be known:
-  ///  - those it names other than to call them, e.g. to take their address;
+  ///  - those it names other than to call them, e.g. to take their address
+  ///    (but as a template argument of a template of the scored code, whose
+  ///    specializations record what they do with it);
   ///  - the call operators of the lambdas it creates other than to call them
   ///    at once, and those of the objects (of classes outside system headers)
   ///    it passes to code in system headers, as `std::sort` calls a

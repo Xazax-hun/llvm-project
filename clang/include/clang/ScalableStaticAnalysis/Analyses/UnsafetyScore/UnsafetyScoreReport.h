@@ -335,7 +335,9 @@ constexpr unsigned NumObligationCategories =
 /// allowlist covers what the functions it matches export at every level of
 /// forwarding calls. A call passing `this` (or `*this`) to a parameter is
 /// not charged the lifetime of the object, which is charged where the
-/// callers name it.
+/// callers name it. A function named as a template argument of a template
+/// of the scored code is not address-taken there: the specializations call
+/// it (or take its address) themselves.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
