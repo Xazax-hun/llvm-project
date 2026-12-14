@@ -17,7 +17,8 @@
 //                                           # return is never null
 //   trapped_pointers: [ "WTF::CheckedPtr" ] # operator-> traps on null
 //   nullable_pointers: [ "WTF::RefPtr" ]    # followed like std::shared_ptr
-//   guardians: [ "WTF::protect" ]           # f(p) is as null as p
+//   guardians: [ "WTF::protect" ]           # f(p) is as null as p, and
+//                                           # guards p (WebKit's rules)
 //   pointer_accessors: [ "get", "ptr" ]     # default: [ "get" ]
 //
 // Names are qualified, without template arguments. Each translation unit
@@ -103,6 +104,10 @@ public:
   /// \returns the guardian \p E calls, and its argument in \p Arg.
   const FunctionDecl *getGuardian(const Expr *E,
                                   const Expr **Arg = nullptr) const;
+
+  /// \returns the entry of the configuration naming \p FD a guardian (as
+  /// "guardian name"), if it does; empty otherwise.
+  std::string guardianEntry(const FunctionDecl *FD) const;
 
   /// \returns the entry of the configuration (as "kind name") that tells
   /// what the dereference of \p Pointer is (never_null, trapped), or, if \p

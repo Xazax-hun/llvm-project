@@ -168,6 +168,13 @@ const FunctionDecl *SmartPointerKnowledge::getGuardian(const Expr *E,
   return Callee;
 }
 
+std::string SmartPointerKnowledge::guardianEntry(const FunctionDecl *FD) const {
+  if (!C || !FD || C->Guardians.empty())
+    return "";
+  std::string Name = FD->getQualifiedNameAsString();
+  return llvm::is_contained(C->Guardians, Name) ? "guardian " + Name : "";
+}
+
 const Expr *SmartPointerKnowledge::getGuarded(const Expr *E) const {
   const Expr *Arg = nullptr;
   getGuardian(E, &Arg);

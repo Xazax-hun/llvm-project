@@ -1,0 +1,119 @@
+// Under WebKit's rules, wrapping a raw pointer in a guardian is the
+// protection the checkers require, so they do not check the argument of the
+// guardian: the argument of a constructor of the family's smart pointers
+// (`RefPtr(T *)`, `Ref(T &)`, `CheckedPtr(T *)`, as the checkers know them)
+// is decided by the family, and so is the argument of a guardian function of
+// the extraction configuration (`protect(p)`). The guardian of a downcast
+// (`RefPtr e = dynamicDowncast<E>(p)`) is decided too, so its pointer is
+// charged once, at the downcast.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t/src \
+// DEFINE:   %t/src/a.cpp --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+// RUN: %{extract} --ssaf-unsafety-config=%t/config.yaml \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/webkit.yaml \
+// RUN:   --text --top=0 -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+
+// SUMMARY: "a":[{"if":{"webkit-ref-counted":"discharged"}}],"c":20,"f":{"@":{{[0-9]+}}},"l":3,
+// SUMMARY: "a":[{"if":{"webkit-ref-counted":"discharged"}}],"c":17,"f":{"@":{{[0-9]+}}},"l":4,
+// SUMMARY: "a":[{"if":{"webkit-checked":"trapped"}}],"c":23,"f":{"@":{{[0-9]+}}},"l":5,
+// SUMMARY: "a":[{"if":{"webkit-ref-counted":"discharged"}}],"c":25,"f":{"@":{{[0-9]+}}},"l":8}
+// SUMMARY: "a":[{"if":{"webkit-ref-counted":"discharged"}}],"c":23,"f":{"@":{{[0-9]+}}},"l":10,
+// SUMMARY-NOT: "if"
+// SUMMARY-SAME: "c":23,"f":{"@":{{[0-9]+}}},"l":10,"n":1}
+
+// CHECK: trusted from the extraction configuration: guardian lib::protect (1 TUs)
+// CHECK:      lifetime                                        5.000  (5 unsafe)
+// CHECK-NEXT:   discharged:webkit-ref-counted           7  credit 7.000
+// CHECK-NEXT:   trapped:webkit-checked                  2  credit 2.000
+// CHECK-NEXT:   unsafe                                  5
+
+// Without the configuration, the argument of `protect` is checked as any
+// other: a raw call result, which the checkers do not accept.
+// RUN: %{extract} --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/b.json
+// RUN: FileCheck %s --check-prefix=NONE --input-file=%t/b.json
+// NONE: "x":[{"c":25,"f":{"@":{{[0-9]+}}},"l":8}]
+
+//--- config.yaml
+version: 1
+guardians: [ "lib::protect" ]
+
+//--- webkit.yaml
+version: 1
+root: src
+conditional:
+  - family: webkit-ref-counted
+  - family: webkit-checked
+
+//--- src/Lib.h
+struct Node {
+  void ref() const;
+  void deref() const;
+  int x;
+};
+struct Element : Node {
+  int y;
+};
+struct Box {
+  void incrementCheckedPtrCount() const;
+  void decrementCheckedPtrCount() const;
+  int z;
+};
+template <class T> struct RefPtr {
+  RefPtr(T *p) : m(p) {
+    if (p)
+      p->ref();
+  }
+  ~RefPtr() {
+    if (m)
+      m->deref();
+  }
+  T *operator->() const { return m; }
+  T *m;
+};
+template <class T> struct Ref {
+  Ref(T &o) : m(&o) { o.ref(); }
+  ~Ref() { m->deref(); }
+  T *operator->() const { return m; }
+  T *m;
+};
+template <class T> struct CheckedPtr {
+  CheckedPtr(T *p) : m(p) {
+    if (p)
+      p->incrementCheckedPtrCount();
+  }
+  ~CheckedPtr() {
+    if (m)
+      m->decrementCheckedPtrCount();
+  }
+  T *operator->() const { return m; }
+  T *m;
+};
+namespace lib {
+template <class T> RefPtr<T> protect(T *p) { return RefPtr<T>(p); }
+} // namespace lib
+template <class T> T *dynamicDowncast(Node *n) {
+  return n->x ? static_cast<T *>(n) : nullptr;
+}
+Node *getNode();
+Box *getBox();
+
+//--- src/a.cpp
+#include "Lib.h"
+int guarded() {
+  RefPtr<Node> r = getNode();
+  Ref<Node> s = *getNode();
+  CheckedPtr<Box> c = getBox();
+  return r->x + s->x + c->z;
+}
+int guardian() { return lib::protect(getNode())->x; }
+int downcast() {
+  RefPtr<Element> e = dynamicDowncast<Element>(getNode());
+  return e->y;
+}

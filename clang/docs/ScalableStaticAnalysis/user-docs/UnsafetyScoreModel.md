@@ -255,8 +255,15 @@ give the conditions.
   where the configuration puts the family in force. A dereference is decided
   where the checkers would report it (the object of a call they check) or
   where every origin of its pointer is one their rules accept; an argument of
-  a call they check is decided for the Lifetime obligations its callee
-  exports. A dereference whose Lifetime obligation is exported (its pointer
+  a call they check (for a pointer or reference parameter) is decided for the
+  Lifetime obligations its callee exports. So is the argument of a guardian,
+  which they do not check, as wrapping it is the protection they require: a
+  constructor of the family's smart pointers as the checkers know them
+  (`RefPtr(T *)`, `Ref(T &)`, `adoptRef`; `CheckedPtr(T *)`,
+  `CheckedRef(T &)`), or a `guardians` function of the extraction
+  configuration (`protect(p)`, see [The project's library](#the-projects-library)).
+  `RefPtr e = dynamicDowncast<E>(p);` is charged the lifetime of `p` once, at
+  the downcast. A dereference whose Lifetime obligation is exported (its pointer
   comes from a parameter) is not decided in the body: the checkers accept a
   parameter because they check the callers' arguments. What the checkers
   accept is trusted to keep the object alive, and
@@ -832,7 +839,9 @@ smart pointer gives (`r->m`, `r.ptr()->m`):
   constructed from a never-null pointer;
 - a `guardians` function given a pointer (`protect(p)`) returns a smart
   pointer as null as `p`: `protect(p)->m` is non-null where `p` is, and
-  makes `p` known to be non-null after it.
+  makes `p` known to be non-null after it. Where a WebKit family is in force,
+  its argument is decided for the Lifetime obligations as a guardian
+  constructor's is (see `webkit-ref-counted`).
 
 Each translation unit records the fingerprint of the file (its SHA-256) and
 the entries that decided an obligation. Reports show the configurations, the

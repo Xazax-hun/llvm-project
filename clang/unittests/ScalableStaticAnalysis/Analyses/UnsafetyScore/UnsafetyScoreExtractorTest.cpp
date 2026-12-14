@@ -4891,13 +4891,17 @@ void plainArg(Plain *p) { plain(p); }
 )cpp");
   // The CallArgs checker protects arguments as it protects the object of a
   // member call, a parameter included (the callers protect it). The calls
-  // of `get`, which carries nothing, are not recorded.
-  EXPECT_THAT(callsOf("protectedArg"),
-              ElementsAre("direct:RefPtr<Node>::RefPtr@45:23 this:own",
-                          "direct:callee@46:3 0:if:webkit-ref-counted"));
+  // of `get`, which carries nothing, are not recorded. The argument of the
+  // guardian, which the checker does not check, is decided by the family.
+  EXPECT_THAT(
+      callsOf("protectedArg"),
+      ElementsAre(
+          "direct:RefPtr<Node>::RefPtr@45:23 0:if:webkit-ref-counted this:own",
+          "direct:callee@46:3 0:if:webkit-ref-counted"));
   EXPECT_THAT(callsOf("temporaryArg"),
               ElementsAre("direct:callee@48:23 0:if:webkit-ref-counted",
-                          "direct:RefPtr<Node>::RefPtr@48:30 this:own"));
+                          "direct:RefPtr<Node>::RefPtr@48:30 "
+                          "0:if:webkit-ref-counted this:own"));
   // If the checker would report it, it is in an excluded file.
   EXPECT_THAT(callsOf("reportedArg"),
               ElementsAre("direct:callee@49:22 0:if:webkit-ref-counted"));

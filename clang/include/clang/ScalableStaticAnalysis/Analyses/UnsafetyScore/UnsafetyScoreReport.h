@@ -346,7 +346,10 @@ constexpr unsigned NumObligationCategories =
 /// its fingerprint and the entries used, which reports list. The member copies
 /// of an implicit copy constructor are given parts of its argument (forwarding
 /// it opaquely), and a temporary of class type bound to a reference forwards
-/// what it is computed from.
+/// what it is computed from. Under the WebKit rules, the argument of a
+/// guardian (a constructor of the family's smart pointers, `adoptRef`, or a
+/// guardian function of the extraction configuration) is decided, as is that
+/// of a reference parameter the checkers check.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

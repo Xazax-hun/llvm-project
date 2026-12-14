@@ -73,7 +73,7 @@ public:
   }
 
   void decideArgument(const FunctionDecl &FD, const Expr *Call, const Expr *Arg,
-                      QualType ParamType, CallArgument &A) {
+                      QualType ParamType, CallArgument &A, bool Guardian) {
     // The checker checks the default argument where it is written, in the
     // declaration of the callee.
     if (isa<CXXDefaultArgExpr>(Arg))
@@ -98,12 +98,23 @@ public:
     if (fileOf(Arg->getBeginLoc()) != fileOf(Call->getExprLoc()))
       return;
     for (const Family *F : Applicable)
-      if (!shouldSkipCallArgs(Call, argumentsOf(Call).size(), Callee, *F->Model,
+      if (Guardian || guards(Callee, *F) ||
+          !shouldSkipCallArgs(Call, argumentsOf(Call).size(), Callee, *F->Model,
                               TFA, SM))
         A.addConditional(F->By);
   }
 
 private:
+  /// \returns whether \p Callee constructs a smart pointer of the family
+  /// \p F (or adopts into one, `adoptRef`), which the checkers do not check
+  /// the argument of: the smart pointer is what keeps the object alive.
+  static bool guards(const FunctionDecl *Callee, const Family &F) {
+    if (!Callee)
+      return false;
+    return F.By == Mechanism::WebKitRefCounted ? isCtorOfRefCounted(Callee)
+                                               : isCtorOfCheckedPtr(Callee);
+  }
+
   static llvm::ArrayRef<const Expr *> argumentsOf(const Expr *Call) {
     if (const auto *CE = dyn_cast<CallExpr>(Call))
       return {CE->getArgs(), CE->getNumArgs()};
@@ -179,8 +190,8 @@ void SaferCppModel::decide(const FunctionDecl &FD, const Dereference &D,
 
 void SaferCppModel::decideArgument(const FunctionDecl &FD, const Expr *Call,
                                    const Expr *Arg, QualType ParamType,
-                                   CallArgument &A) {
-  I->decideArgument(FD, Call, Arg, ParamType, A);
+                                   CallArgument &A, bool Guardian) {
+  I->decideArgument(FD, Call, Arg, ParamType, A, Guardian);
 }
 
 /// \returns whether \p D is declared in the namespace `WTF` at the top level.

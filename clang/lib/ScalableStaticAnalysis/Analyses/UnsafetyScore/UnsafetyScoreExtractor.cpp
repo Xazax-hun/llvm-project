@@ -4248,11 +4248,13 @@ private:
             // WebKit's checkers decide even where the callee's analysis does
             // not vouch for it (FunctionDefinition::LifetimeVouched), which
             // the lifetime safety credit needs.
-            if (FD && !Call.EmittedElsewhere &&
-                Arg.ParamType->isObjectPointerType())
-              SaferCpp.decideArgument(*FD, Call.Call, Arg.Arg, Arg.ParamType,
-                                      A);
+            if (Arg.ParamType->isObjectPointerType())
+              decideByWebKit(FD, Call, Arg, A);
           }
+        } else if (Arg.ParamType->isReferenceType() &&
+                   !isViewType(Arg.ParamType.getNonReferenceType())) {
+          // An object a reference designates, as a pointer (`Ref(T &)`).
+          decideByWebKit(FD, Call, Arg, A);
         } else if (isViewType(Arg.ParamType)) {
           // What a view of static storage views is alive and outlives
           // anything.
@@ -4340,6 +4342,24 @@ private:
         Site.Arguments.push_back(std::move(A));
       }
     }
+  }
+
+  /// Records in \p A what WebKit's rules decide about the argument \p Arg of
+  /// \p Call in the body of \p FD: what the checkers would accept, and the
+  /// argument of a guardian function of the extraction configuration
+  /// (`protect(p)`), which the guardian it returns protects.
+  void decideByWebKit(const FunctionDecl *FD, const PendingCall &Call,
+                      const PendingArgument &Arg, CallArgument &A) {
+    if (!FD || Call.EmittedElsewhere)
+      return;
+    const auto *CE = dyn_cast<CallExpr>(Call.Call);
+    std::string Guardian =
+        CE ? Pointers.guardianEntry(CE->getDirectCallee()) : "";
+    size_t Before = A.Conditional.size();
+    SaferCpp.decideArgument(*FD, Call.Call, Arg.Arg, Arg.ParamType, A,
+                            /*Guardian=*/!Guardian.empty());
+    if (A.Conditional.size() != Before)
+      Pointers.noteUsed(std::move(Guardian));
   }
 
   /// \returns whether the view \p E only views static storage: a view of the
