@@ -588,10 +588,17 @@ parameter of the lambda is exported, as for any function. The lifetime of
 `this` is charged where the call names the object (the dereference in
 `p->f()`), also when the member function passes `this` (or `*this`) to a
 function (`helper(this)`, a static member function, a free function): what
-the helper exports for the lifetime of its argument itself is not charged at
-that call, while what it exports for what the object holds is. The exception is a view of the scored code: its const member
-functions export the Lifetime obligations of what they dereference through
-the view's pointer fields, as `opaque` exports (see [Views](#views)).
+the helper exports for the lifetime of its argument itself is not charged
+at that call, while what it exports for what the object holds is. A lambda
+is not such a member function: its call operator's `this` is the closure,
+and the captured `this` one of its captures, so `helper(this)` in a lambda
+is charged the lifetime of its argument at the call, as any argument
+computed from the captures is, while `this->x` in it is not charged (an
+approximation: telling the captured `this` apart would need a fact of its
+own in the summaries). The exception is a view of the scored code: its
+const member functions export the Lifetime obligations of what they
+dereference through the view's pointer fields, as `opaque` exports (see
+[Views](#views)).
 
 ### Calls whose callers are not all known (fallbacks)
 
