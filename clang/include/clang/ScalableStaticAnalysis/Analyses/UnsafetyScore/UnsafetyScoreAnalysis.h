@@ -458,6 +458,15 @@ struct UnsafetyScoreResult final : AnalysisResult {
   /// marker entities: they have no Overflow obligation.
   unsigned SignedOverflowDefined = 0;
 
+  /// The fingerprints of the extraction configurations of the translation
+  /// units (TranslationUnitFacts::ExtractionConfig), each with how many used
+  /// it: those not counted used none.
+  std::map<std::string, unsigned> ExtractionConfigs;
+  /// The entries of those configurations that decided obligations
+  /// (TranslationUnitFacts::ConfigUsed), each with how many translation units
+  /// it did so in.
+  std::map<std::string, unsigned> ConfigUsed;
+
   /// The annotations of the function definitions of the link unit that
   /// reports list, trusted or not, each located where its function is
   /// defined, sorted by function, then by key. What an untrusted one would
@@ -477,7 +486,8 @@ struct UnsafetyScoreResult final : AnalysisResult {
            Entities == O.Entities && Charges == O.Charges &&
            SystemRoots == O.SystemRoots &&
            SignedOverflowDefined == O.SignedOverflowDefined &&
-           Annotations == O.Annotations;
+           ExtractionConfigs == O.ExtractionConfigs &&
+           ConfigUsed == O.ConfigUsed && Annotations == O.Annotations;
   }
 };
 

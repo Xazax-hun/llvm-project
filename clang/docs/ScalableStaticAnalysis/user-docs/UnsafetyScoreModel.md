@@ -277,7 +277,8 @@ give the conditions.
 - `trapv`: `-ftrapv` (not for division).
 - `hardening`: the system library's implementation of the operation contains a
   check that stops the program. This includes libc++ hardening and bounded
-  iterators.
+  iterators, and the `operator->` of a smart pointer the
+  [extraction configuration](#the-projects-library) lists as trapped.
 
 Suppressing a warning (`#pragma clang unsafe_buffer_usage begin/end`,
 `[[clang::suppress]]`) changes nothing: the obligation stays unsafe.
@@ -793,6 +794,45 @@ definition is, when the translation unit has it: a function that a system
 header declares and the translation unit defines is project code. One that the translation unit does
 not define gets the library model, even if the link unit defines it.
 Baselines compare roots by kind and path.
+
+### The project's library
+
+What the analysis knows of a library beyond the standard one comes from the
+project: `--ssaf-unsafety-config=<file>` gives the extractor a YAML file
+(nothing about a project's library is built in):
+
+```yaml
+version: 1
+never_null_pointers: [ "WTF::Ref", "WTF::UniqueRef" ]
+trapped_pointers: [ "WTF::CheckedPtr", "WTF::WeakPtr" ]
+nullable_pointers: [ "WTF::RefPtr", "WTF::CheckedPtr" ]
+guardians: [ "WTF::protect" ]
+pointer_accessors: [ get, ptr ]   # the default is [ get ]
+```
+
+Names are qualified class (or class template) and function names, without
+template arguments. For the Null obligation of dereferencing what such a
+smart pointer gives (`r->m`, `r.ptr()->m`):
+
+- a `never_null_pointers` class gives non-null pointers from `operator->` and
+  its accessors: `known-non-null`;
+- the `operator->` of a `trapped_pointers` class checks the pointer and stops
+  the program: `hardening` (trapped), unless a null check discharges it;
+- the null checks of a `nullable_pointers` class (`if (p)`, `if (!p)`,
+  `p.get()`, comparisons with `nullptr`) and its assignments are followed as
+  those of a `std::shared_ptr` are (`known-non-null`), including one
+  constructed from a never-null pointer;
+- a `guardians` function given a pointer (`protect(p)`) returns a smart
+  pointer as null as `p`: `protect(p)->m` is non-null where `p` is, and
+  makes `p` known to be non-null after it.
+
+Each translation unit records the fingerprint of the file (its SHA-256) and
+the entries that decided an obligation. Reports show the configurations, the
+entries trusted (with how many translation units used each), warn when the
+translation units of a link unit used different ones, and a baseline
+extracted with another tells so ("the extraction configuration changed").
+The entries are trusted unchecked: what they say of a class is the
+configuration's responsibility.
 
 ### Annotations
 

@@ -834,10 +834,18 @@ struct TranslationUnitFacts {
   /// LangOptions::isSignedOverflowDefined), so that the translation unit has
   /// no Overflow obligation. Reports note how many translation units did.
   bool SignedOverflowDefined = false;
+  /// The fingerprint of the extraction configuration the translation unit
+  /// used (`--ssaf-unsafety-config`, UnsafetyScoreExtractionConfig.h), empty
+  /// if none, so that results of different configurations are told apart.
+  std::string ExtractionConfig;
+  /// The entries of that configuration that decided an obligation (as
+  /// "never_null WTF::Ref"), sorted and unique: reports list what they trust.
+  std::vector<std::string> ConfigUsed;
 
   bool operator==(const TranslationUnitFacts &O) const {
     return SystemRoots == O.SystemRoots &&
-           SignedOverflowDefined == O.SignedOverflowDefined;
+           SignedOverflowDefined == O.SignedOverflowDefined &&
+           ExtractionConfig == O.ExtractionConfig && ConfigUsed == O.ConfigUsed;
   }
 };
 

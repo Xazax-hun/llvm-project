@@ -61,8 +61,9 @@
 //
 // its system roots (TranslationUnitFacts) sorted by path and unique, each
 // with its kind ("sysroot", "builtin", "toolchain-libcxx", "driver",
-// "given"), and "wrapv": true if signed overflow is defined (omitted
-// otherwise).
+// "given"), "wrapv": true if signed overflow is defined, the fingerprint of
+// its extraction configuration as "config", and the entries of it that
+// decided obligations as "config_used" (sorted; each omitted when none).
 //
 // The summary of the entity of a file (FileEntityUSRPrefix) has nothing but
 //
@@ -622,6 +623,14 @@ static Object serialize(const EntitySummary &S,
     Object Facts{{"system_roots", serializeRoots(TU->SystemRoots)}};
     if (TU->SignedOverflowDefined)
       Facts["wrapv"] = true;
+    if (!TU->ExtractionConfig.empty())
+      Facts["config"] = TU->ExtractionConfig;
+    if (!TU->ConfigUsed.empty()) {
+      Array Used;
+      for (const std::string &Entry : TU->ConfigUsed)
+        Used.push_back(Entry);
+      Facts["config_used"] = std::move(Used);
+    }
     Result["translation_unit"] = std::move(Facts);
   }
   return Result;
@@ -1432,15 +1441,42 @@ deserialize(const Object &Data, EntityIdTable &,
     if (llvm::Error Err =
             readRoots(*Roots, Summary->TranslationUnit->SystemRoots))
       return std::move(Err);
+    TranslationUnitFacts &Facts = *Summary->TranslationUnit;
     for (const auto &[Key, Value] : *Obj) {
       if (Key == "system_roots")
         continue;
+      if (Key == "config") {
+        std::optional<llvm::StringRef> FP = Value.getAsString();
+        if (!FP || FP->empty())
+          return makeSawButExpectedError(Value,
+                                         "a non-empty string at key 'config'");
+        Facts.ExtractionConfig = FP->str();
+        continue;
+      }
+      if (Key == "config_used") {
+        const Array *Used = Value.getAsArray();
+        if (!Used)
+          return makeSawButExpectedError(Value,
+                                         "an array at key 'config_used'");
+        for (const llvm::json::Value &E : *Used) {
+          std::optional<llvm::StringRef> Entry = E.getAsString();
+          if (!Entry || Entry->empty() ||
+              (!Facts.ConfigUsed.empty() && Facts.ConfigUsed.back() >= *Entry))
+            return makeSawButExpectedError(
+                E, "non-empty strings sorted and unique in 'config_used'");
+          Facts.ConfigUsed.push_back(Entry->str());
+        }
+        continue;
+      }
       if (Key != "wrapv" || Value.getAsBoolean() != true)
         return makeSawButExpectedError(
-            Value, "only 'system_roots' and 'wrapv': true in "
-                   "'translation_unit'");
-      Summary->TranslationUnit->SignedOverflowDefined = true;
+            Value, "only 'system_roots', 'wrapv': true, 'config' and "
+                   "'config_used' in 'translation_unit'");
+      Facts.SignedOverflowDefined = true;
     }
+    if (!Facts.ConfigUsed.empty() && Facts.ExtractionConfig.empty())
+      return makeSawButExpectedError(
+          *TU, "'config_used' only with 'config' in 'translation_unit'");
   }
   return std::move(Summary);
 }
@@ -1534,7 +1570,11 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // definition of a summary does, with the function it annotates (one of
 // "entities") as "function", located where the function is defined, sorted
 // by function, kind and parameter. "wrapv_translation_units" counts the
-// translation units that define signed overflow (omitted when none). Old
+// translation units that define signed overflow (omitted when none);
+// "extraction_configs" maps the fingerprint of each extraction configuration
+// to the translation units that used it, and "config_used" each of its
+// entries that decided obligations to the translation units it did so in
+// (each omitted when empty). Old
 // results without "owners", "entities", "system_roots" or
 // "annotations" are read as having none. Keys with their default value are
 // omitted. The rows and the sets of owners are sorted and
@@ -1678,6 +1718,16 @@ static void writeResult(const UnsafetyScoreResult &R, llvm::json::OStream &J,
     }
     if (R.SignedOverflowDefined)
       J.attribute("wrapv_translation_units", R.SignedOverflowDefined);
+    for (auto [Key, Map] :
+         {std::pair{"config_used", &R.ConfigUsed},
+          std::pair{"extraction_configs", &R.ExtractionConfigs}}) {
+      if (Map->empty())
+        continue;
+      J.attributeObject(Key, [&] {
+        for (const auto &[Name, Count] : *Map)
+          J.attribute(Name, Count);
+      });
+    }
   });
 }
 
@@ -2090,6 +2140,23 @@ deserializeResult(const Object &Obj, const JSONFormat::RawMembers &Raw,
   if (llvm::Error Err =
           forEachElement(Obj, Raw, "annotations", false, Annotations))
     return std::move(Err);
+  for (auto [Key, Map] :
+       {std::pair{"config_used", &Result->ConfigUsed},
+        std::pair{"extraction_configs", &Result->ExtractionConfigs}}) {
+    const Value *V = Obj.get(Key);
+    if (!V)
+      continue;
+    const Object *Counts = V->getAsObject();
+    if (!Counts)
+      return makeSawButExpectedError(*V, "an object at key '%s'", Key);
+    for (const auto &[Name, Count] : *Counts) {
+      std::optional<uint64_t> N = Count.getAsUINT64();
+      if (!N || !*N || *N > std::numeric_limits<unsigned>::max())
+        return makeSawButExpectedError(
+            Count, "a positive count of translation units in '%s'", Key);
+      (*Map)[Name.str()] = static_cast<unsigned>(*N);
+    }
+  }
   if (const Value *Wrapv = Obj.get("wrapv_translation_units")) {
     std::optional<uint64_t> N = Wrapv->getAsUINT64();
     if (!N || !*N || *N > std::numeric_limits<unsigned>::max())

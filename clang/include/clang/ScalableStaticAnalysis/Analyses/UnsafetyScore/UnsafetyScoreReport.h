@@ -340,7 +340,10 @@ constexpr unsigned NumObligationCategories =
 /// it (or take its address) themselves. Known-non-null analyzes the member
 /// initializers of constructors, keeps what the operands of `&&` show where
 /// the condition has temporaries, and follows variables a lambda only
-/// reads.
+/// reads. An extraction configuration (`--ssaf-unsafety-config`) may name
+/// the project's never-null, trapped and nullable smart pointers and its
+/// guardian functions; translation units record its fingerprint and the
+/// entries used, which reports list.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
@@ -616,6 +619,9 @@ struct UnsafetyScoreReport {
     /// The version of the analysis of the baseline, if it is not
     /// UnsafetyScoreAnalysisVersion: the change is then also the analysis'.
     std::optional<unsigned> BaselineAnalysisVersion;
+    /// Whether the translation units of the baseline used other extraction
+    /// configurations (ExtractionConfigs): the change is then also theirs.
+    bool ExtractionConfigChanged = false;
     Change Penalty;
     Change ExcludedPenalty;
     Change AllowlistCredit;
@@ -648,6 +654,14 @@ struct UnsafetyScoreReport {
   /// signed overflow (-fwrapv), so that their wrapping arithmetic is not
   /// charged. Noted only when not 0.
   unsigned SignedOverflowDefined = 0;
+  /// UnsafetyScoreResult::ExtractionConfigs and ConfigUsed: the extraction
+  /// configurations of the translation units (by fingerprint), and the
+  /// entries of them that decided obligations (what the extraction trusts of
+  /// the project's library), each with how many translation units. More than
+  /// one configuration, or some translation units without one, is warned
+  /// about.
+  std::map<std::string, unsigned> ExtractionConfigs;
+  std::map<std::string, unsigned> ConfigUsed;
   /// UnsafetyScoreResult::SystemRoots: what the translation units trusted
   /// as system code. More than one set is warned about.
   std::vector<SystemRootSet> SystemRoots;

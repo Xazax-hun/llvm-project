@@ -51,6 +51,14 @@ clang-ssaf-unsafety-report wpa.json --config=score.yaml --text \
 Always extract `VirtualMethod` together with `UnsafetyScore`: the
 whole-program step uses it to resolve virtual calls.
 
+`--ssaf-unsafety-config=<file>` tells the extractor what it may know of the
+project's own library: smart pointers that are never null, that trap on a
+null dereference or whose null checks are followed, and functions returning
+a guardian of their argument (see
+[The project's library](UnsafetyScoreModel.md#the-projects-library)). Use the
+same file for every translation unit: the report shows its fingerprint and
+the entries it trusted, and warns if the translation units differ.
+
 The options of `clang-ssaf-unsafety-report` are:
 
 | Option | Effect |
@@ -169,7 +177,8 @@ the report fails: the `prefix` is probably wrong.
   force, whether the API is open, the number of translation units, the
   system root sets, and, if any translation unit is compiled with `-fwrapv`,
   how many (their wrapping signed arithmetic is not charged; JSON
-  `wrapv_translation_units`).
+  `wrapv_translation_units`), and the extraction configurations with the
+  entries they trusted (JSON `extraction_configs`, `extraction_config_used`).
 - **Total**: the penalty, the category × outcome matrix (penalty and credit in
   each cell; under `lifetime`, how many of each outcome are uses the lifetime
   safety analysis reports dangling or invalidated), counterfactuals (what a family would save if it

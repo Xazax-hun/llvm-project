@@ -28,6 +28,7 @@ class FunctionDecl;
 class QualType;
 
 namespace ssaf {
+class SmartPointerKnowledge;
 
 /// Maps each dereference charged a Null obligation (`*p`, `p->m`, `p[i]`,
 /// `p->*m`, and `*p`, `p->m`, `p[i]`, `p.operator*()` of a standard smart
@@ -62,10 +63,15 @@ struct NonNullResults {
 /// A site that converts a variable to a pointer declared non-null makes it
 /// non-null after it, as a dereference does: had it been null, that
 /// obligation would have been violated.
+/// The smart pointers the extraction configuration \p Pointers says are
+/// nullable are followed as the standard ones are, and so are the pointers
+/// its guardians are given (`protect(p)->m` is as null as `p`); it records
+/// the entries that decide something.
 NonNullResults
 analyzeNonNull(const FunctionDecl *FD, const DereferenceSites &Sites,
                llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx,
-               llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull);
+               llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull,
+               const SmartPointerKnowledge &Pointers);
 
 /// Analyzes the body of \p FD, which may be null, to find the divisions and
 /// remainders among \p Sites (each mapped to its divisor) whose divisor is a

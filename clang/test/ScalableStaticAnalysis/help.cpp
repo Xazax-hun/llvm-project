@@ -25,6 +25,8 @@
 // HELP-NEXT:    Output file for the transformation report produced by the source transformation. The output is a SARIF JSON document.
 // HELP-NEXT:  --ssaf-tu-summary-file=<path>.<format>
 // HELP-NEXT:    The output file for the extracted summaries. The extension selects which file format to use.
+// HELP-NEXT:  --ssaf-unsafety-config=<file>
+// HELP-NEXT:    Read what the UnsafetyScore extractor may know of the project's own library (smart pointers that are never null, trap on null or whose null checks are followed, guardian functions) from the YAML <file>.
 // HELP-NEXT:  --ssaf-unsafety-system-root=<dir>
 // HELP-NEXT:    Trust the files under <dir> as system code in the UnsafetyScore summaries, in addition to the sysroot and the compiler's own headers. May be repeated.
 

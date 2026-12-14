@@ -1014,6 +1014,16 @@ def _ssaf_unsafety_system_root :
     "summaries, in addition to the sysroot and the compiler's own headers. "
     "May be repeated.">,
   MarshallingInfoStringVector<SSAFOpts<"UnsafetySystemRoots">>;
+def _ssaf_unsafety_config :
+  Joined<["--"], "ssaf-unsafety-config=">,
+  MetaVarName<"<file>">,
+  Group<SSAF_Group>,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<
+    "Read what the UnsafetyScore extractor may know of the project's own "
+    "library (smart pointers that are never null, trap on null or whose "
+    "null checks are followed, guardian functions) from the YAML <file>.">,
+  MarshallingInfoString<SSAFOpts<"UnsafetyConfig">>;
 def _ssaf_source_transformation :
   Joined<["--"], "ssaf-source-transformation=">,
   MetaVarName<"<name>">,

@@ -694,6 +694,24 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
   for (const SystemRootSet &Set : Out.SystemRoots)
     Out.TranslationUnits += Set.TranslationUnits;
   Out.SignedOverflowDefined = R.SignedOverflowDefined;
+  Out.ExtractionConfigs = R.ExtractionConfigs;
+  Out.ConfigUsed = R.ConfigUsed;
+  unsigned Configured = 0;
+  for (const auto &[Fingerprint, Count] : R.ExtractionConfigs)
+    Configured += Count;
+  if (R.ExtractionConfigs.size() > 1)
+    Out.Warnings.push_back(
+        "the translation units were extracted with " +
+        std::to_string(R.ExtractionConfigs.size()) +
+        " different extraction configurations: what one trusts of the "
+        "project's library, another may charge");
+  if (Configured && Configured < Out.TranslationUnits)
+    Out.Warnings.push_back(
+        std::to_string(Out.TranslationUnits - Configured) + " of " +
+        std::to_string(Out.TranslationUnits) +
+        " translation units were extracted without an extraction "
+        "configuration: what the others trust of the project's library, "
+        "they charge");
   if (R.SystemRoots.size() > 1)
     Out.Warnings.push_back(
         "the translation units trusted " +
@@ -1044,6 +1062,15 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
       {"warnings", strings(R.Warnings)}};
   if (R.SignedOverflowDefined)
     Root["wrapv_translation_units"] = R.SignedOverflowDefined;
+  for (auto [Key, Map] : {std::pair{"extraction_configs", &R.ExtractionConfigs},
+                          std::pair{"extraction_config_used", &R.ConfigUsed}}) {
+    if (Map->empty())
+      continue;
+    Object Counts;
+    for (const auto &[Name, Count] : *Map)
+      Counts[Name] = Count;
+    Root[Key] = std::move(Counts);
+  }
 
   if (const std::optional<UnsafetyScoreReport::Delta> &D = R.Compared) {
     auto ChangeToJSON = [](const UnsafetyScoreReport::Change &C) {
@@ -1064,6 +1091,7 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
                {"config_changed", D->ConfigChanged},
                {"changed_sections", strings(D->ChangedSections)},
                {"analysis_changed", D->BaselineAnalysisVersion.has_value()},
+               {"extraction_config_changed", D->ExtractionConfigChanged},
                {"penalty", ChangeToJSON(D->Penalty)},
                {"excluded_penalty", ChangeToJSON(D->ExcludedPenalty)},
                {"allowlist_credit", ChangeToJSON(D->AllowlistCredit)},
@@ -1120,6 +1148,13 @@ llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
   for (const auto &[K, V] : R.SectionTexts)
     if (!Sections || Sections->getString(K) != llvm::StringRef(V))
       D.ChangedSections.push_back(K);
+  {
+    std::map<std::string, unsigned> Configs;
+    if (const Object *C = Root->getObject("extraction_configs"))
+      for (const auto &[Name, Count] : *C)
+        Configs[Name.str()] = Count.getAsUINT64().value_or(0);
+    D.ExtractionConfigChanged = Configs != R.ExtractionConfigs;
+  }
   std::optional<int64_t> AnalysisVersion = Root->getInteger("analysis_version");
   if (!AnalysisVersion)
     return llvm::createStringError("baseline report: missing sections");
@@ -1340,6 +1375,16 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
     OS << "  -fwrapv: signed overflow is defined in " << R.SignedOverflowDefined
        << " of " << R.TranslationUnits
        << " translation units (wrapping arithmetic is not charged)\n";
+  for (const auto &[Fingerprint, Count] : R.ExtractionConfigs)
+    OS << "  extraction configuration " << Fingerprint << " (" << Count
+       << " of " << R.TranslationUnits << " translation units)\n";
+  if (!R.ConfigUsed.empty()) {
+    OS << "  trusted from the extraction configuration:";
+    llvm::ListSeparator LS(",");
+    for (const auto &[Entry, Count] : R.ConfigUsed)
+      OS << LS << " " << Entry << " (" << Count << " TUs)";
+    OS << "\n";
+  }
   for (const std::string &W : R.Warnings)
     OS << "warning: " << W << "\n";
   OS << "\nTotal\n";
@@ -1437,6 +1482,8 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
     if (D->BaselineAnalysisVersion)
       OS << "  the analysis changed (version " << *D->BaselineAnalysisVersion
          << " -> " << UnsafetyScoreAnalysisVersion << ")\n";
+    if (D->ExtractionConfigChanged)
+      OS << "  the extraction configuration changed\n";
     OS << "  excluded penalty: " << SignedPoints{D->ExcludedPenalty.delta()}
        << "\n";
     OS << "  allowlist credit: " << SignedPoints{D->AllowlistCredit.delta()}

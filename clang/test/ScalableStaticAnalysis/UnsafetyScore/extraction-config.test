@@ -1,0 +1,107 @@
+// What the project tells the extractor of its own smart pointers
+// (--ssaf-unsafety-config): what a never-null one gives is non-null, a
+// dereference through the `operator->` of a trapped one traps, the null
+// checks of a nullable one are followed as a std::shared_ptr's, and a
+// guardian of a pointer is as null as it. Without the configuration, all
+// are charged. Reports list the configuration and what was trusted of it.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+// RUN: %{extract} --ssaf-unsafety-config=%t/config.yaml \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --text --top=0 -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+
+// CHECK:      extraction configuration {{[0-9a-f]+}} (1 of 1 translation units)
+// CHECK-NEXT: trusted from the extraction configuration: guardian lib::protect (1 TUs), never_null lib::Ref (1 TUs), nullable lib::CheckedPtr (1 TUs), nullable lib::RefPtr (1 TUs), trapped lib::CheckedPtr (1 TUs)
+// Charged: `x->x` after `x = nullptr` in nulled, `protect(p)->` of an
+// unchecked `p` in unguarded.
+// CHECK:          null {{.*}}2.000  (2 unsafe)
+// CHECK-NEXT:       discharged:known-non-null               8  credit 8.000
+// CHECK-NEXT:       trapped:hardening                       1  credit 1.000
+// CHECK-NEXT:       unsafe                                  2
+
+// Without the configuration, every dereference is charged.
+// RUN: %{extract} --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/b.json
+// RUN: clang-ssaf-linker %t/b.json -o %t/b-lu.json
+// RUN: clang-ssaf-analyzer %t/b-lu.json -o %t/b-wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/b-wpa.json --text --top=0 \
+// RUN:   -o %t/b-report.txt
+// RUN: FileCheck %s --check-prefix=NONE --input-file=%t/b-report.txt
+// NONE-NOT:   extraction configuration
+// NONE:           null {{.*}}11.000  (11 unsafe)
+
+// Translation units extracted with and without it are warned about, and a
+// baseline extracted otherwise is told apart.
+// RUN: clang-ssaf-linker %t/a.json %t/b.json -o %t/ab-lu.json
+// RUN: clang-ssaf-analyzer %t/ab-lu.json -o %t/ab-wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/ab-wpa.json --text --top=0 \
+// RUN:   -o %t/ab-report.txt
+// RUN: FileCheck %s --check-prefix=MIXED --input-file=%t/ab-report.txt
+// MIXED: extraction configuration {{[0-9a-f]+}} (1 of 2 translation units)
+// MIXED: warning: 1 of 2 translation units were extracted without an extraction configuration
+// RUN: clang-ssaf-unsafety-report %t/b-wpa.json -o %t/b-report.json
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --baseline %t/b-report.json \
+// RUN:   --text 2>/dev/null | FileCheck %s --check-prefix=DELTA
+// DELTA: the extraction configuration changed
+
+// A configuration that cannot be read stops the extraction.
+// RUN: not %{extract} --ssaf-unsafety-config=%t/bad.yaml \
+// RUN:   --ssaf-compilation-unit-id=c --ssaf-tu-summary-file=%t/c.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=BAD
+// BAD: error: invalid unsafety score extraction configuration
+// BAD: unknown key 'smart_pointers'
+
+//--- config.yaml
+version: 1
+never_null_pointers: [ "lib::Ref" ]
+trapped_pointers: [ "lib::CheckedPtr" ]
+nullable_pointers: [ "lib::RefPtr", "lib::CheckedPtr" ]
+guardians: [ "lib::protect" ]
+pointer_accessors: [ "get", "ptr" ]
+
+//--- bad.yaml
+version: 1
+smart_pointers: [ "lib::Ref" ]
+
+//--- a.cpp
+namespace lib {
+template <class T> struct Ref {
+  T *operator->() const { return p; }
+  T *ptr() const { return p; }
+  T *p;
+};
+template <class T> struct CheckedPtr {
+  T *operator->() const;
+  T *get() const { return p; }
+  explicit operator bool() const { return p; }
+  bool operator!() const { return !p; }
+  T *p;
+};
+template <class T> struct RefPtr {
+  RefPtr(T *q = nullptr) : p(q) {}
+  RefPtr(const Ref<T> &r) : p(r.p) {}
+  RefPtr &operator=(decltype(nullptr)) { p = nullptr; return *this; }
+  T *operator->() const { return p; }
+  T *get() const { return p; }
+  explicit operator bool() const { return p; }
+  bool operator!() const { return !p; }
+  T *p;
+};
+template <class T> RefPtr<T> protect(T *p) { return RefPtr<T>(p); }
+} // namespace lib
+struct N { int x; int f(); };
+N *make();
+int never(lib::Ref<N> r) { return r->x + r.ptr()->x; }
+int trapped(lib::CheckedPtr<N> c) { return c->x + c.get()->x; }
+int checked(lib::CheckedPtr<N> c) { if (!c) return 0; return c.get()->x; }
+int early(N *p) { lib::RefPtr<N> x = make(); if (!x) return 0; return x->x; }
+int cond(lib::RefPtr<N> x) { if (x) return x->f(); return 0; }
+int fromRef(lib::Ref<N> r) { lib::RefPtr<N> x = r; return x->x; }
+int nulled() { lib::RefPtr<N> x = make(); x = nullptr; return x->x; }
+int guard(N *p) { if (!p) return 0; return lib::protect(p)->f(); }
+int unguarded(N *p) { return lib::protect(p)->f(); }

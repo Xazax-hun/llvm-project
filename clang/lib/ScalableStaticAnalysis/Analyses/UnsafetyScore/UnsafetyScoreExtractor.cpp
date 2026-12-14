@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "SSAFAnalysesCommon.h"
+#include "UnsafetyScoreExtractionConfig.h"
 #include "UnsafetyScoreLibrary.h"
 #include "UnsafetyScoreLifetime.h"
 #include "UnsafetyScoreNonNull.h"
@@ -995,15 +996,15 @@ public:
   ObligationCollector(
       ASTContext &Ctx, TrapOracle &Traps, LibraryChecks &Library,
       SafeBuffersModel &SafeBuffers, LifetimeSafetyModel &Lifetimes,
-      SaferCppModel &SaferCpp, const SystemRoots &System,
-      PointerHolders &Holders, SourcePaths &Paths,
+      SaferCppModel &SaferCpp, const SmartPointerKnowledge &Pointers,
+      const SystemRoots &System, PointerHolders &Holders, SourcePaths &Paths,
       llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity,
       llvm::function_ref<EntityId(llvm::StringRef)> AddUnknownCallee,
       UnsafetyScoreEntitySummary &Out)
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
         SafeBuffers(SafeBuffers), Lifetimes(Lifetimes), SaferCpp(SaferCpp),
-        System(System), Holders(Holders), Paths(Paths), AddEntity(AddEntity),
-        AddUnknownCallee(AddUnknownCallee), Out(Out) {
+        Pointers(Pointers), System(System), Holders(Holders), Paths(Paths),
+        AddEntity(AddEntity), AddUnknownCallee(AddUnknownCallee), Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
   }
@@ -1140,7 +1141,7 @@ public:
     for (auto [Site, Pointer, Index] : NullObligations)
       Values.push_back(Pointer);
     NonNullResults NonNull =
-        analyzeNonNull(FD, Sites, Values, Ctx, isDeclaredNonNull);
+        analyzeNonNull(FD, Sites, Values, Ctx, isDeclaredNonNull, Pointers);
     for (auto [Site, Pointer, Index] : NullObligations) {
       Obligation &O = Out.Obligations[Index];
       if (NonNull.Dereferences.contains(Site) ||
@@ -4358,10 +4359,25 @@ private:
   void addDereference(const Expr *Site, const Expr *Pointer, SourceLocation Loc,
                       bool Trapped) {
     bool Owned = !isa<ArraySubscriptExpr>(Site) && isOwnedPointer(Pointer);
-    if (!isDeclaredNonNull(Pointer) && add(ObligationCategory::Null, Loc,
-                                           Trapped ? Mechanism::Sanitizer
-                                           : Owned ? Mechanism::OwnerInvariant
-                                                   : Mechanism::None)) {
+    // What a smart pointer of the extraction configuration gives: never null,
+    // or checked by it (a check that traps, as the hardened library's).
+    Mechanism Configured = Mechanism::None;
+    SmartPointerKnowledge::Nullness N = Pointers.nullnessOf(Pointer);
+    if (N == SmartPointerKnowledge::Nullness::NonNull)
+      Configured = Mechanism::KnownNonNull;
+    else if (N == SmartPointerKnowledge::Nullness::Trapped)
+      Configured = Mechanism::Hardening;
+    if (!Trapped && Configured != Mechanism::None) {
+      Owned = false;
+      if (!isDeclaredNonNull(Pointer))
+        Pointers.noteUsed(Pointers.entryOf(Pointer));
+    }
+    if (!isDeclaredNonNull(Pointer) &&
+        add(ObligationCategory::Null, Loc,
+            Trapped                         ? Mechanism::Sanitizer
+            : Configured != Mechanism::None ? Configured
+            : Owned                         ? Mechanism::OwnerInvariant
+                                            : Mechanism::None)) {
       if (Owned && !Trapped)
         Out.Obligations.back().Trusts = OwnerId;
       NullObligations.push_back({Site, Pointer, Out.Obligations.size() - 1});
@@ -4543,6 +4559,8 @@ private:
   SafeBuffersModel &SafeBuffers;
   LifetimeSafetyModel &Lifetimes;
   SaferCppModel &SaferCpp;
+  /// What the extraction configuration says of the project's smart pointers.
+  const SmartPointerKnowledge &Pointers;
   /// What is system code, which is not scored but modeled where it is used.
   /// Every "system header" and "system function" of the extractor means
   /// this.
@@ -4812,6 +4830,19 @@ private:
                              "the main file is under a system root of the "
                              "unsafety score; its code is not scored"));
     }
+    // What the project says of its own library.
+    std::optional<ExtractionConfig> Config;
+    if (llvm::StringRef Path = getOptions().UnsafetyConfig; !Path.empty()) {
+      llvm::Expected<ExtractionConfig> Loaded = ExtractionConfig::load(Path);
+      if (!Loaded) {
+        DiagnosticsEngine &Diags = Ctx.getDiagnostics();
+        Diags.Report(Diags.getCustomDiagID(DiagnosticsEngine::Error, "%0"))
+            << llvm::toString(Loaded.takeError());
+        return;
+      }
+      Config = std::move(*Loaded);
+    }
+    SmartPointerKnowledge Pointers(Config ? &*Config : nullptr);
     TrapOracle Traps(Ctx, SummaryBuilder.getCodeGenOptions());
     LibraryChecks Library(Ctx, Roots);
     SafeBuffersModel SafeBuffers;
@@ -4862,8 +4893,8 @@ private:
         continue;
       auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
       ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers, Lifetimes,
-                                    SaferCpp, System, Holders, Paths, AddEntity,
-                                    AddUnknownCallee, *Summary);
+                                    SaferCpp, Pointers, System, Holders, Paths,
+                                    AddEntity, AddUnknownCallee, *Summary);
       for (const NamedDecl *D : Decls)
         Collector.collect(D);
       Collector.finish();
@@ -4926,6 +4957,10 @@ private:
     llvm::append_range(Marker->TranslationUnit->SystemRoots, Roots.roots());
     Marker->TranslationUnit->SignedOverflowDefined =
         Ctx.getLangOpts().isSignedOverflowDefined();
+    if (Config) {
+      Marker->TranslationUnit->ExtractionConfig = Config->Fingerprint;
+      llvm::append_range(Marker->TranslationUnit->ConfigUsed, Pointers.used());
+    }
     SummaryBuilder.addSummary(
         SummaryBuilder.addEntity(EntityName(TranslationUnitMarkerUSR, "", {}),
                                  EntityLinkageType::Internal),

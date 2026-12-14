@@ -1,0 +1,198 @@
+//===- UnsafetyScoreExtractionConfig.cpp ----------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "UnsafetyScoreExtractionConfig.h"
+#include "clang/AST/DeclCXX.h"
+#include "clang/AST/DeclTemplate.h"
+#include "clang/AST/ExprCXX.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SHA256.h"
+#include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/YAMLTraits.h"
+
+using namespace clang;
+using namespace ssaf;
+
+namespace {
+struct RawExtractionConfig {
+  unsigned Version = 0;
+  ExtractionConfig C;
+};
+} // namespace
+
+namespace llvm::yaml {
+template <> struct MappingTraits<RawExtractionConfig> {
+  static void mapping(IO &IO, RawExtractionConfig &R) {
+    IO.mapRequired("version", R.Version);
+    IO.mapOptional("never_null_pointers", R.C.NeverNull);
+    IO.mapOptional("trapped_pointers", R.C.Trapped);
+    IO.mapOptional("nullable_pointers", R.C.Nullable);
+    IO.mapOptional("guardians", R.C.Guardians);
+    IO.mapOptional("pointer_accessors", R.C.PointerAccessors);
+  }
+};
+} // namespace llvm::yaml
+
+llvm::Expected<ExtractionConfig> ExtractionConfig::parse(llvm::StringRef Text,
+                                                         llvm::StringRef Path) {
+  std::string Errors;
+  auto Handler = [](const llvm::SMDiagnostic &D, void *Context) {
+    llvm::raw_string_ostream OS(*static_cast<std::string *>(Context));
+    D.print(nullptr, OS, /*ShowColors=*/false);
+  };
+  RawExtractionConfig Raw;
+  llvm::yaml::Input In(llvm::MemoryBufferRef(Text, Path), nullptr, Handler,
+                       &Errors);
+  In >> Raw;
+  if (In.error())
+    return llvm::createStringError(
+        "invalid unsafety score extraction configuration:\n%s",
+        llvm::StringRef(Errors).rtrim().str().c_str());
+  if (Raw.Version != 1)
+    return llvm::createStringError(
+        "%s: unsupported unsafety score extraction configuration version %u "
+        "(expected 1)",
+        Path.str().c_str(), Raw.Version);
+  ExtractionConfig C = std::move(Raw.C);
+  C.Fingerprint =
+      llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(Text)),
+                  /*LowerCase=*/true)
+          .substr(0, 16);
+  return C;
+}
+
+llvm::Expected<ExtractionConfig> ExtractionConfig::load(llvm::StringRef Path) {
+  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> Buffer =
+      llvm::MemoryBuffer::getFile(Path);
+  if (!Buffer)
+    return llvm::createStringError(Buffer.getError(), "cannot read '%s': %s",
+                                   Path.str().c_str(),
+                                   Buffer.getError().message().c_str());
+  return parse((*Buffer)->getBuffer(), Path);
+}
+
+std::string SmartPointerKnowledge::className(const CXXRecordDecl *RD) {
+  if (const auto *Spec = dyn_cast<ClassTemplateSpecializationDecl>(RD))
+    return Spec->getSpecializedTemplate()->getQualifiedNameAsString();
+  return RD->getQualifiedNameAsString();
+}
+
+SmartPointerKnowledge::Kind
+SmartPointerKnowledge::kindOf(const CXXRecordDecl *RD) const {
+  if (!C || !RD)
+    return {};
+  auto [It, Inserted] = Kinds.try_emplace(RD);
+  if (Inserted) {
+    std::string Name = className(RD);
+    It->second.NeverNull = llvm::is_contained(C->NeverNull, Name);
+    It->second.Trapped = llvm::is_contained(C->Trapped, Name);
+    It->second.Nullable = llvm::is_contained(C->Nullable, Name);
+  }
+  return It->second;
+}
+
+bool SmartPointerKnowledge::isFollowed(QualType T) const {
+  return isFollowed(T->getAsCXXRecordDecl());
+}
+
+bool SmartPointerKnowledge::isObserver(const CXXMethodDecl *MD) const {
+  if (!MD || !kindOf(MD->getParent()).any())
+    return false;
+  if (const auto *Conversion = dyn_cast<CXXConversionDecl>(MD))
+    return Conversion->getConversionType()->isBooleanType();
+  if (MD->getNumParams() != 0)
+    return false;
+  if (MD->getIdentifier())
+    return llvm::is_contained(C->PointerAccessors, MD->getName());
+  return llvm::is_contained({OO_Star, OO_Arrow, OO_Exclaim},
+                            MD->getOverloadedOperator());
+}
+
+const CXXRecordDecl *
+SmartPointerKnowledge::observedClass(const Expr *Pointer,
+                                     const CXXMethodDecl **Method) const {
+  if (!C)
+    return nullptr;
+  Pointer = Pointer->IgnoreParenImpCasts();
+  const CXXMethodDecl *MD = nullptr;
+  if (const auto *Call = dyn_cast<CXXMemberCallExpr>(Pointer))
+    MD = Call->getMethodDecl();
+  else if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(Pointer);
+           Op && Op->getNumArgs() == 1)
+    MD = dyn_cast_or_null<CXXMethodDecl>(Op->getDirectCallee());
+  if (!isObserver(MD) || !MD->getReturnType()->isPointerType())
+    return nullptr;
+  if (Method)
+    *Method = MD;
+  return MD->getParent();
+}
+
+SmartPointerKnowledge::Nullness
+SmartPointerKnowledge::nullnessOf(const Expr *Pointer) const {
+  const CXXMethodDecl *MD = nullptr;
+  const CXXRecordDecl *RD = observedClass(Pointer, &MD);
+  if (!RD)
+    return Nullness::Unknown;
+  Kind K = kindOf(RD);
+  if (K.NeverNull)
+    return Nullness::NonNull;
+  if (K.Trapped && MD->getOverloadedOperator() == OO_Arrow)
+    return Nullness::Trapped;
+  return Nullness::Unknown;
+}
+
+const FunctionDecl *SmartPointerKnowledge::getGuardian(const Expr *E,
+                                                       const Expr **Arg) const {
+  if (!C || C->Guardians.empty())
+    return nullptr;
+  E = E->IgnoreImplicit();
+  if (const auto *Construct = dyn_cast<CXXConstructExpr>(E);
+      Construct && Construct->getNumArgs() == 1 &&
+      Construct->getConstructor()->isCopyOrMoveConstructor())
+    E = Construct->getArg(0)->IgnoreImplicit();
+  const auto *Call = dyn_cast<CallExpr>(E);
+  const FunctionDecl *Callee = Call ? Call->getDirectCallee() : nullptr;
+  if (!Callee || Call->getNumArgs() != 1 ||
+      !Call->getArg(0)->getType()->isPointerType() ||
+      !llvm::is_contained(C->Guardians, Callee->getQualifiedNameAsString()))
+    return nullptr;
+  if (Arg)
+    *Arg = Call->getArg(0);
+  return Callee;
+}
+
+const Expr *SmartPointerKnowledge::getGuarded(const Expr *E) const {
+  const Expr *Arg = nullptr;
+  getGuardian(E, &Arg);
+  return Arg;
+}
+
+std::string SmartPointerKnowledge::entryOf(const Expr *Pointer,
+                                           bool Checked) const {
+  const CXXMethodDecl *MD = nullptr;
+  const CXXRecordDecl *RD = observedClass(Pointer, &MD);
+  if (!RD)
+    return "";
+  Kind K = kindOf(RD);
+  std::string Name = className(RD);
+  if (!Checked) {
+    if (K.NeverNull)
+      return "never_null " + Name;
+    if (K.Trapped && MD->getOverloadedOperator() == OO_Arrow)
+      return "trapped " + Name;
+    return "";
+  }
+  if (const auto *Op =
+          dyn_cast<CXXOperatorCallExpr>(Pointer->IgnoreParenImpCasts());
+      Op && Op->getNumArgs() == 1)
+    if (const FunctionDecl *G = getGuardian(Op->getArg(0)))
+      return "guardian " + G->getQualifiedNameAsString();
+  return K.Nullable ? "nullable " + Name : "";
+}

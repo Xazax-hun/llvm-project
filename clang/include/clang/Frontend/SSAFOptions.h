@@ -62,6 +62,11 @@ public:
   /// Controlled by: --ssaf-unsafety-system-root
   std::vector<std::string> UnsafetySystemRoots;
 
+  /// A YAML file telling the UnsafetyScore extractor what it may know of the
+  /// project's own library (UnsafetyScoreExtractionConfig.h).
+  /// Controlled by: --ssaf-unsafety-config
+  std::string UnsafetyConfig;
+
   /// Show the list of available SSAF summary extractors and exit.
   /// Controlled by: --ssaf-list-extractors
   LLVM_PREFERRED_TYPE(bool)

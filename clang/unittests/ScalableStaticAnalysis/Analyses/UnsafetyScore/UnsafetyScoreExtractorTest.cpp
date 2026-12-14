@@ -7805,6 +7805,61 @@ TEST_F(UnsafetyScoreExtractorTest, TranslationUnitsRecordWrapv) {
   EXPECT_TRUE(TU->SignedOverflowDefined);
 }
 
+TEST_F(UnsafetyScoreExtractorTest, SmartPointersOfTheExtractionConfig) {
+  llvm::SmallString<128> Path;
+  int FD;
+  ASSERT_FALSE(
+      llvm::sys::fs::createTemporaryFile("unsafety-config", "yaml", FD, Path));
+  {
+    llvm::raw_fd_ostream OS(FD, /*shouldClose=*/true);
+    OS << "version: 1\n"
+          "never_null_pointers: [ \"lib::Ref\" ]\n"
+          "trapped_pointers: [ \"lib::Checked\" ]\n"
+          "nullable_pointers: [ \"lib::Ptr\", \"lib::Checked\" ]\n"
+          "guardians: [ \"lib::protect\" ]\n";
+  }
+  Opts.UnsafetyConfig = std::string(Path);
+  extract(R"cpp(
+namespace lib {
+template <class T> struct Ref { T *operator->() const; T *get() const; };
+template <class T> struct Checked { T *operator->() const; T *get() const; };
+template <class T> struct Ptr {
+  Ptr(T *);
+  Ptr &operator=(decltype(nullptr));
+  T *operator->() const;
+  explicit operator bool() const;
+  bool operator!() const;
+};
+template <class T> Ptr<T> protect(T *);
+} // namespace lib
+struct N { int x; };
+N *make();
+int refs(lib::Ref<N> r, lib::Checked<N> c) { return r->x + r.get()->x + c->x; }
+int checks(N *p) {
+  lib::Ptr<N> x = make();
+  if (!x) return 0;
+  int a = x->x;
+  x = nullptr;
+  if (!p) return a;
+  return a + x->x + lib::protect(p)->x;
+}
+)cpp");
+  llvm::sys::fs::remove(Path);
+  EXPECT_THAT(nullObligations(obligationsOf("refs")),
+              UnorderedElementsAre("null@16:54=known-non-null",
+                                   "null@16:67=known-non-null",
+                                   "null@16:74=hardening"));
+  EXPECT_THAT(nullObligations(obligationsOf("checks")),
+              UnorderedElementsAre("null@20:12=known-non-null", "null@23:15",
+                                   "null@23:36=known-non-null"));
+  const TranslationUnitFacts *TU = translationUnitFacts();
+  ASSERT_TRUE(TU);
+  EXPECT_EQ(TU->ExtractionConfig.size(), 16u);
+  EXPECT_THAT(TU->ConfigUsed,
+              ElementsAre("guardian lib::protect", "never_null lib::Ref",
+                          "nullable lib::Ptr", "trapped lib::Checked"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest,
        FunctionsSystemCodeDeclaresAndTheProjectDefines) {
   // `/sys/lib.h` declares `libfn`, which the project defines: it is the

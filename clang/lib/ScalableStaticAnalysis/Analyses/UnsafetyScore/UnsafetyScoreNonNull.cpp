@@ -34,6 +34,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "UnsafetyScoreNonNull.h"
+#include "UnsafetyScoreExtractionConfig.h"
 #include "UnsafetyScoreLibrary.h"
 #include "UnsafetyScoreUtils.h"
 #include "clang/AST/ASTContext.h"
@@ -61,8 +62,12 @@ namespace {
 
 /// \returns whether \p MD, a member function of a standard smart pointer,
 /// tells whether it is null or dereferences it, without changing anything:
-/// `get`, `operator bool`, `operator*`, `operator->`, `operator[]`.
-bool isSmartPointerObserver(const CXXMethodDecl *MD) {
+/// `get`, `operator bool`, `operator*`, `operator->`, `operator[]`; or is
+/// one of a smart pointer of the extraction configuration \p K.
+bool isSmartPointerObserver(const CXXMethodDecl *MD,
+                            const SmartPointerKnowledge *K) {
+  if (K && K->isObserver(MD))
+    return true;
   if (!MD || !isTrackedSmartPointer(MD->getParent()))
     return false;
   if (const auto *Conversion = dyn_cast<CXXConversionDecl>(MD))
@@ -74,15 +79,24 @@ bool isSmartPointerObserver(const CXXMethodDecl *MD) {
 }
 
 /// \returns whether \p Call is a comparison of standard smart pointers (or of
-/// one with `nullptr`) by the library.
-bool isSmartPointerComparison(const CXXOperatorCallExpr *Call) {
+/// one with `nullptr`) by the library, or of smart pointers the extraction
+/// configuration \p K says are nullable.
+bool isSmartPointerComparison(const CXXOperatorCallExpr *Call,
+                              const SmartPointerKnowledge *K) {
   const FunctionDecl *FD = Call->getDirectCallee();
-  return FD && FD->isInStdNamespace() &&
-         llvm::is_contained({OO_EqualEqual, OO_ExclaimEqual},
-                            Call->getOperator()) &&
-         llvm::any_of(Call->arguments(), [](const Expr *Arg) {
-           return isTrackedSmartPointer(Arg->getType());
-         });
+  if (!FD || !llvm::is_contained({OO_EqualEqual, OO_ExclaimEqual},
+                                 Call->getOperator()))
+    return false;
+  return llvm::any_of(Call->arguments(), [&](const Expr *Arg) {
+    return (FD->isInStdNamespace() && isTrackedSmartPointer(Arg->getType())) ||
+           (K && K->isFollowed(Arg->getType()));
+  });
+}
+
+/// \returns whether \p T is a smart pointer whose null checks are followed:
+/// a standard one, or one \p K says is nullable.
+bool isFollowedSmartPointer(QualType T, const SmartPointerKnowledge *K) {
+  return isTrackedSmartPointer(T) || (K && K->isFollowed(T));
 }
 
 /// Finds the automatic variables of the types \p IsCandidate accepts (object
@@ -93,8 +107,9 @@ bool isSmartPointerComparison(const CXXOperatorCallExpr *Call) {
 /// lambda or block, disqualifies the variable.
 class TrackableVariableFinder : public ConstDynamicRecursiveASTVisitor {
 public:
-  explicit TrackableVariableFinder(bool (*IsCandidate)(QualType))
-      : IsCandidate(IsCandidate) {}
+  TrackableVariableFinder(llvm::function_ref<bool(QualType)> IsCandidate,
+                          const SmartPointerKnowledge *K)
+      : IsCandidate(IsCandidate), K(K) {}
 
   /// The candidate variables, mapped to whether they can be tracked.
   llvm::MapVector<const VarDecl *, bool> Variables;
@@ -127,7 +142,7 @@ public:
   }
 
   bool VisitCXXMemberCallExpr(const CXXMemberCallExpr *Call) override {
-    if (isSmartPointerObserver(Call->getMethodDecl()))
+    if (isSmartPointerObserver(Call->getMethodDecl(), K))
       allowObject(Call->getImplicitObjectArgument());
     return true;
   }
@@ -136,12 +151,13 @@ public:
     const auto *MD = dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee());
     if (Call->getNumArgs() == 0)
       return true;
-    if (isSmartPointerObserver(MD))
+    if (isSmartPointerObserver(MD, K))
       allowObject(Call->getArg(0));
     else if (Call->getOperator() == OO_Equal && MD &&
-             isTrackedSmartPointer(MD->getParent()))
+             (isTrackedSmartPointer(MD->getParent()) ||
+              (K && K->isFollowed(MD->getParent()))))
       allowObject(Call->getArg(0), /*Assigns=*/true);
-    else if (isSmartPointerComparison(Call))
+    else if (isSmartPointerComparison(Call, K))
       llvm::for_each(Call->arguments(),
                      [this](const Expr *Arg) { allowObject(Arg); });
     return true;
@@ -168,15 +184,12 @@ private:
     allow(ignoreParenNoOpCasts(E), Assigns);
   }
 
-  bool (*IsCandidate)(QualType);
+  llvm::function_ref<bool(QualType)> IsCandidate;
+  const SmartPointerKnowledge *K;
   llvm::DenseSet<const DeclRefExpr *> Allowed;
   /// Those of Allowed that assign the variable.
   llvm::DenseSet<const DeclRefExpr *> Assigned;
 };
-
-bool isPointerCandidate(QualType T) {
-  return T->isObjectPointerType() || isTrackedSmartPointer(T);
-}
 
 bool isIntegerCandidate(QualType T) {
   return T->isIntegerType() && !T->isBooleanType();
@@ -186,13 +199,23 @@ bool isIntegerCandidate(QualType T) {
 /// which branch is taken on what it tests is stripped (parentheses, implicit
 /// casts, `__builtin_expect`, the rewriting of `a != b` in C++20); \p Negated
 /// is flipped for each `!` stripped.
-const Expr *peelCondition(const Expr *Cond, bool &Negated) {
+const Expr *peelCondition(const Expr *Cond, bool &Negated,
+                          const SmartPointerKnowledge *K = nullptr) {
   while (true) {
     Cond = Cond->IgnoreParenImpCasts();
     if (const auto *UO = dyn_cast<UnaryOperator>(Cond);
         UO && UO->getOpcode() == UO_LNot) {
       Negated = !Negated;
       Cond = UO->getSubExpr();
+      continue;
+    }
+    // `!p` of a smart pointer with an `operator!`.
+    if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(Cond);
+        Op && Op->getOperator() == OO_Exclaim && Op->getNumArgs() == 1 &&
+        isSmartPointerObserver(
+            dyn_cast_or_null<CXXMethodDecl>(Op->getDirectCallee()), K)) {
+      Negated = !Negated;
+      Cond = Op->getArg(0);
       continue;
     }
     if (const auto *Call = dyn_cast<CallExpr>(Cond);
@@ -245,13 +268,17 @@ class NonNullAnalysis {
 public:
   NonNullAnalysis(const FunctionDecl *FD, const DereferenceSites &Sites,
                   llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx,
-                  llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull)
+                  llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull,
+                  const SmartPointerKnowledge &K)
       : FD(FD), Sites(Sites), Values(Values.begin(), Values.end()), Ctx(Ctx),
-        IsDeclaredNonNull(IsDeclaredNonNull) {}
+        IsDeclaredNonNull(IsDeclaredNonNull), K(K) {}
 
   NonNullResults run() {
     if (FD && FD->doesThisDeclarationHaveABody()) {
-      TrackableVariableFinder Finder(isPointerCandidate);
+      auto IsCandidate = [this](QualType T) {
+        return T->isObjectPointerType() || isFollowedSmartPointer(T, &K);
+      };
+      TrackableVariableFinder Finder(IsCandidate, &K);
       Finder.TraverseDecl(FD);
       for (auto [VD, Trackable] : Finder.Variables)
         if (Trackable)
@@ -420,11 +447,21 @@ private:
   std::optional<Place> describe(const Expr *E) const {
     E = E->IgnoreParenImpCasts();
     if (const auto *Call = dyn_cast<CXXMemberCallExpr>(E);
-        Call && isSmartPointerObserver(Call->getMethodDecl()) &&
+        Call && isSmartPointerObserver(Call->getMethodDecl(), &K) &&
         (Call->getType()->isPointerType() || Call->getType()->isBooleanType()))
       E = Call->getImplicitObjectArgument()->IgnoreParenImpCasts();
+    // `p->m` of a smart pointer of the configuration: the builtin `->` of
+    // what its `operator->` returns.
+    else if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(E);
+             Op && Op->getNumArgs() == 1 && Op->getType()->isPointerType() &&
+             K.isObserver(
+                 dyn_cast_or_null<CXXMethodDecl>(Op->getDirectCallee())))
+      E = Op->getArg(0)->IgnoreParenImpCasts();
+    // A guardian of a pointer (`protect(p)`) is as null as it.
+    if (const Expr *Guarded = K.getGuarded(E))
+      E = Guarded->IgnoreParenImpCasts();
     QualType T = E->getType();
-    if (!(T->isObjectPointerType() || isTrackedSmartPointer(T)) ||
+    if (!(T->isObjectPointerType() || isFollowedSmartPointer(T, &K)) ||
         T.isVolatileQualified())
       return std::nullopt;
     Place P;
@@ -525,8 +562,11 @@ private:
       auto Site = Sites.find(E);
       if (Site != Sites.end())
         if (std::optional<unsigned> P = placeOf(Site->second)) {
-          if (Record)
+          if (Record) {
             (State.test(*P) ? Result.Dereferences : MaybeNull).insert(E);
+            if (State.test(*P))
+              K.noteUsed(K.entryOf(Site->second, /*Checked=*/true));
+          }
           // Had it been null, the dereference would have been undefined.
           State.set(*P);
         }
@@ -544,7 +584,7 @@ private:
     if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(S);
         Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2)
       if (std::optional<unsigned> P = placeOf(Op->getArg(0));
-          P && isTrackedSmartPointer(Op->getArg(0)->getType()))
+          P && isFollowedSmartPointer(Op->getArg(0)->getType(), &K))
         Assigned.push_back({*P, isNonNullSmartPointer(Op->getArg(1), State)});
     if (const auto *Call = dyn_cast<CXXMemberCallExpr>(S)) {
       const CXXMethodDecl *MD = Call->getMethodDecl();
@@ -582,11 +622,19 @@ private:
     if (const auto *Cast = dyn_cast<CXXFunctionalCastExpr>(E))
       E = Cast->getSubExpr()->IgnoreImplicit();
     // `std::shared_ptr<T>(p, deleter)` holds `p`.
-    if (const auto *Construct = dyn_cast<CXXConstructExpr>(E))
-      return isTrackedSmartPointer(Construct->getType()) &&
-             Construct->getNumArgs() > 0 &&
-             Construct->getArg(0)->getType()->isPointerType() &&
-             isNonNull(Construct->getArg(0), State);
+    if (const auto *Construct = dyn_cast<CXXConstructExpr>(E)) {
+      if (!isFollowedSmartPointer(Construct->getType(), &K) ||
+          Construct->getNumArgs() == 0)
+        return false;
+      const Expr *Arg = Construct->getArg(0);
+      // From one of the configuration that is never null (`RefPtr(Ref)`).
+      if (K.kindOf(Arg->getType()->getAsCXXRecordDecl()).NeverNull) {
+        K.noteUsed("never_null " + SmartPointerKnowledge::className(
+                                       Arg->getType()->getAsCXXRecordDecl()));
+        return true;
+      }
+      return Arg->getType()->isPointerType() && isNonNull(Arg, State);
+    }
     const auto *Call = dyn_cast<CallExpr>(E);
     const FunctionDecl *Callee = Call ? Call->getDirectCallee() : nullptr;
     return Callee && Callee->isInStdNamespace() && Callee->getIdentifier() &&
@@ -674,8 +722,8 @@ private:
              (Ctx.BuiltinInfo.isConst(ID) || Ctx.BuiltinInfo.isPure(ID));
     const auto *Op = dyn_cast<CXXOperatorCallExpr>(Call);
     return isSmartPointerObserver(
-               dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee())) ||
-           (Op && isSmartPointerComparison(Op));
+               dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee()), &K) ||
+           (Op && isSmartPointerComparison(Op, &K));
   }
 
   /// Applies what taking the true or false branch of \p B tells about the
@@ -695,7 +743,7 @@ private:
                        bool OnlyPrivate) {
     // The branch on which the tested pointer is non-null.
     bool NonNullBranch = true;
-    Cond = peelCondition(Cond, NonNullBranch);
+    Cond = peelCondition(Cond, NonNullBranch, &K);
     // A comparison, built-in or of smart pointers, with null.
     std::optional<BinaryOperatorKind> Opcode;
     const Expr *LHS = nullptr, *RHS = nullptr;
@@ -704,7 +752,8 @@ private:
       LHS = BO->getLHS();
       RHS = BO->getRHS();
     } else if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(Cond);
-               Op && Op->getNumArgs() == 2 && isSmartPointerComparison(Op)) {
+               Op && Op->getNumArgs() == 2 &&
+               isSmartPointerComparison(Op, &K)) {
       Opcode = Op->getOperator() == OO_EqualEqual ? BO_EQ : BO_NE;
       LHS = Op->getArg(0);
       RHS = Op->getArg(1);
@@ -768,6 +817,7 @@ private:
   llvm::SmallSetVector<const Expr *, 8> Values;
   ASTContext &Ctx;
   llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull;
+  const SmartPointerKnowledge &K;
   llvm::DenseSet<const VarDecl *> PrivateVariables;
   std::vector<Place> Places;
   std::map<std::pair<const void *, const void *>, unsigned> Index;
@@ -795,7 +845,7 @@ public:
   llvm::DenseSet<const Expr *> run() {
     if (!FD || !FD->doesThisDeclarationHaveABody() || Sites.empty())
       return {};
-    TrackableVariableFinder Finder(isIntegerCandidate);
+    TrackableVariableFinder Finder(isIntegerCandidate, nullptr);
     Finder.TraverseDecl(FD);
     for (auto [VD, Trackable] : Finder.Variables)
       if (Trackable)
@@ -1000,8 +1050,10 @@ bool ssaf::refersToWeak(const Expr *E) {
 NonNullResults
 ssaf::analyzeNonNull(const FunctionDecl *FD, const DereferenceSites &Sites,
                      llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx,
-                     llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull) {
-  return NonNullAnalysis(FD, Sites, Values, Ctx, IsDeclaredNonNull).run();
+                     llvm::function_ref<bool(const Expr *)> IsDeclaredNonNull,
+                     const SmartPointerKnowledge &Pointers) {
+  return NonNullAnalysis(FD, Sites, Values, Ctx, IsDeclaredNonNull, Pointers)
+      .run();
 }
 
 llvm::DenseSet<const Expr *> ssaf::analyzeNonZero(const FunctionDecl *FD,
