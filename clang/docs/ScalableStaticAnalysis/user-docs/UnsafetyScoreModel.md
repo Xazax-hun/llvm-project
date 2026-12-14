@@ -184,7 +184,9 @@ give the conditions.
   `p != nullptr`, or, for a `std::unique_ptr` or `std::shared_ptr`, `if (p)`
   or `if (p.get())`. These pointers are followed:
   - Local variables and parameters (raw or standard smart pointers) whose
-    address is never taken. Only assignments change them; a call does not. A smart pointer
+    address is never taken, and that a lambda or block captures only to
+    read them (by copy, or by reference without assigning them). Only
+    assignments change them; a call does not. A smart pointer
     must also only be observed (`*`, `->`, `[]`, `get`, `bool`, comparisons).
     Calling `reset`, moving it, or passing it by reference makes it follow
     the next rule instead.
@@ -194,8 +196,8 @@ give the conditions.
     variables. The
     check is forgotten at any call (except target-independent builtins that
     write no memory and return a value, and the observers of standard smart
-    pointers listed above), destructor (but that of a temporary smart
-    pointer), `new` or `delete`, inline assembly or atomic operation, and at
+    pointers listed above), destructor (a temporary's where it is created,
+    but for a smart pointer), `new` or `delete`, inline assembly or atomic operation, and at
     any store but one to a local variable (which forgets what is rooted at
     it): a store to a field, a global, or through a pointer or a reference
     forgets every value in memory, whatever its type. That is coarse but
@@ -205,7 +207,14 @@ give the conditions.
     values in memory in Objective-C functions where automatic reference
     counting releases objects.
 
-  Code in lambdas, blocks, and default arguments is analyzed separately or
+  The member initializers of a constructor are analyzed before its body,
+  in order (`A(T *p) : b(p->x), c(p->y)` charges one Null obligation). What
+  each operand of `a && b` shows holds where the whole condition is true
+  (and of `a || b` where it is false), also where the condition has
+  temporaries to destroy, for local variables and parameters. A temporary
+  with a destructor forgets values in memory where it is created (its
+  destructor runs at the end of the full expression). Code in lambdas,
+  blocks, and default arguments is analyzed separately or
   not at all. Exceptions reset what is known. A check discharges the Null
   obligation of a smart pointer's dereference even where `hardening` would
   also trap it, and that of an owner's field, which `owner-invariant` would

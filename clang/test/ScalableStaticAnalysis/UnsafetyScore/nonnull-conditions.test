@@ -1,0 +1,45 @@
+// Known-non-null follows what the member initializers of a constructor
+// dereference, what the operands of a condition show where the condition
+// has temporaries to destroy (the CFG joins the operands before the branch),
+// and variables a lambda captures by reference but only reads.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --text -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+
+// Discharged: `p->y` in A's initializers, `g->q()` and the second `g->` of
+// the condition in cond, `p->f()` in reads; not `p->f()` in writes, whose
+// lambda assigns `p`, nor the first dereferences, nor those in the lambdas.
+// CHECK:      Total
+// CHECK:          null {{.*}}8.000  (8 unsafe)
+// CHECK-NEXT:       discharged:known-non-null               4  credit 4.000
+// CHECK-NEXT:       unsafe                                  8
+
+//--- a.cpp
+struct T { int x, y; T *n; int f(); };
+struct Tmp { ~Tmp(); int st(); };
+struct S { int id(); Tmp ws(); void q(); S *m; };
+struct A {
+  int b, c;
+  A(T *p) : b(p->x), c(p->y) {}
+};
+void cond(S *g, S *o) {
+  if (o->m && g->id() == 1 && g->ws().st() == 1)
+    g->q();
+}
+int reads(T *p) {
+  int r = p->x;
+  auto l = [&] { return r + p->y; };
+  return l() + p->f();
+}
+int writes(T *p) {
+  int r = p->x;
+  auto l = [&] { p = p->n; return r; };
+  return l() + p->f();
+}

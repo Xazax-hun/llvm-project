@@ -337,7 +337,10 @@ constexpr unsigned NumObligationCategories =
 /// not charged the lifetime of the object, which is charged where the
 /// callers name it. A function named as a template argument of a template
 /// of the scored code is not address-taken there: the specializations call
-/// it (or take its address) themselves.
+/// it (or take its address) themselves. Known-non-null analyzes the member
+/// initializers of constructors, keeps what the operands of `&&` show where
+/// the condition has temporaries, and follows variables a lambda only
+/// reads.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

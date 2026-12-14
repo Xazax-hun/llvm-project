@@ -1695,8 +1695,55 @@ int lambda(Node *pp) {
                   "null@15:9=known-non-null", "null@15:34=known-non-null",
                   "null@16:9=known-non-null", "null@16:35=known-non-null",
                   "null@17:9=known-non-null", "null@17:35=known-non-null"));
+  // The lambda only reads `pp` itself, which stays known to be non-null; it
+  // may store to `pp->next`.
+  Credited.clear();
   for (const std::string &O : nullObligations(obligationsOf("lambda")))
-    EXPECT_THAT(O, testing::Not(testing::HasSubstr("known-non-null")));
+    if (StringRef(O).ends_with("=known-non-null"))
+      Credited.push_back(O);
+  EXPECT_THAT(Credited, UnorderedElementsAre("null@21:59=known-non-null"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, NullChecksAcrossInitializersAndConditions) {
+  extract(R"cpp(
+struct T { int x, y; T *n; int f(); };
+struct Tmp { ~Tmp(); int st(); };
+struct S { int id(); Tmp ws(); void q(); S *m; };
+struct A {
+  int b, c;
+  A(T *p) : b(p->x), c(p->y) {}
+};
+void cond(S *g, S *o) {
+  if (o->m && g->id() == 1 && g->ws().st() == 1)
+    g->q();
+}
+int reads(T *p) {
+  int r = p->x;
+  auto l = [&] { return r + p->y; };
+  return l() + p->f();
+}
+int writes(T *p) {
+  int r = p->x;
+  auto l = [&] { p = p->n; return r; };
+  return l() + p->f();
+}
+)cpp");
+  // The member initializers run before the body, in order: `p` is
+  // dereferenced by the first.
+  EXPECT_THAT(nullObligations(obligationsOf("A::A")),
+              UnorderedElementsAre("null@7:16", "null@7:25=known-non-null"));
+  // What the operands of a condition with temporaries to destroy show
+  // reaches the branch, for a parameter (not for what is in memory).
+  EXPECT_THAT(nullObligations(obligationsOf("cond")),
+              UnorderedElementsAre("null@10:8", "null@10:16",
+                                   "null@10:32=known-non-null",
+                                   "null@11:6=known-non-null"));
+  // A lambda that only reads a variable it captures by reference does not
+  // change it; one that assigns it may, whenever it is called.
+  EXPECT_THAT(nullObligations(obligationsOf("reads")),
+              UnorderedElementsAre("null@14:12", "null@16:17=known-non-null"));
+  EXPECT_THAT(nullObligations(obligationsOf("writes")),
+              UnorderedElementsAre("null@19:12", "null@21:17"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NullChecksForgetStoresToFields) {

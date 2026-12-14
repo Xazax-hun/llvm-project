@@ -10,8 +10,8 @@
 // standard smart pointers) are non-null at each point. It tracks places:
 //
 //  - Automatic variables that are only read or assigned (smart pointers:
-//    only observed or assigned), so aliasing does not have to be
-//    considered. Only assignments change them.
+//    only observed or assigned), and only read in lambdas and blocks, so
+//    aliasing does not have to be considered. Only assignments change them.
 //
 //  - Values in memory: a variable whose address may be known elsewhere (a
 //    global, a static, an aliased local, what a reference designates), or a
@@ -26,7 +26,8 @@
 //    it known to be non-null. They are not tracked where automatic reference
 //    counting releases objects where the CFG does not show it.
 //
-// The CFG has no exception edges: catch handlers are not reachable from the
+// The CFG has the member initializers of a constructor, and no exception
+// edges: catch handlers are not reachable from the
 // entry, so they are analyzed as if reached in any state, and what follows a
 // try block is joined with them.
 //
@@ -88,8 +89,8 @@ bool isSmartPointerComparison(const CXXOperatorCallExpr *Call) {
 /// pointers and standard smart pointers, or integers) whose every reference
 /// reads them or is the left-hand side of an assignment; for a standard smart
 /// pointer, observes or assigns it. Any other reference (taking the address,
-/// binding a reference, capturing, incrementing, calling `reset`)
-/// disqualifies the variable.
+/// binding a reference, incrementing, calling `reset`), or assigning it in a
+/// lambda or block, disqualifies the variable.
 class TrackableVariableFinder : public ConstDynamicRecursiveASTVisitor {
 public:
   explicit TrackableVariableFinder(bool (*IsCandidate)(QualType))
@@ -104,8 +105,11 @@ public:
         VD->getType().isVolatileQualified())
       return true;
     bool &Trackable = Variables.try_emplace(VD, true).first->second;
-    // A lambda or block body may change the variable behind our back.
-    if (DRE->refersToEnclosingVariableOrCapture() || !Allowed.contains(DRE))
+    // A lambda or block body may run whenever it is called: one that only
+    // reads the variable (it captured by reference) does not change it, any
+    // other use may, behind our back.
+    if (!Allowed.contains(DRE) ||
+        (DRE->refersToEnclosingVariableOrCapture() && Assigned.contains(DRE)))
       Trackable = false;
     return true;
   }
@@ -118,7 +122,7 @@ public:
 
   bool VisitBinaryOperator(const BinaryOperator *BO) override {
     if (BO->getOpcode() == BO_Assign)
-      allow(BO->getLHS());
+      allow(BO->getLHS(), /*Assigns=*/true);
     return true;
   }
 
@@ -132,9 +136,11 @@ public:
     const auto *MD = dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee());
     if (Call->getNumArgs() == 0)
       return true;
-    if (isSmartPointerObserver(MD) || (Call->getOperator() == OO_Equal && MD &&
-                                       isTrackedSmartPointer(MD->getParent())))
+    if (isSmartPointerObserver(MD))
       allowObject(Call->getArg(0));
+    else if (Call->getOperator() == OO_Equal && MD &&
+             isTrackedSmartPointer(MD->getParent()))
+      allowObject(Call->getArg(0), /*Assigns=*/true);
     else if (isSmartPointerComparison(Call))
       llvm::for_each(Call->arguments(),
                      [this](const Expr *Arg) { allowObject(Arg); });
@@ -150,15 +156,22 @@ public:
   }
 
 private:
-  void allow(const Expr *E) {
-    if (const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParens()))
+  void allow(const Expr *E, bool Assigns = false) {
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParens())) {
       Allowed.insert(DRE);
+      if (Assigns)
+        Assigned.insert(DRE);
+    }
   }
 
-  void allowObject(const Expr *E) { allow(ignoreParenNoOpCasts(E)); }
+  void allowObject(const Expr *E, bool Assigns = false) {
+    allow(ignoreParenNoOpCasts(E), Assigns);
+  }
 
   bool (*IsCandidate)(QualType);
   llvm::DenseSet<const DeclRefExpr *> Allowed;
+  /// Those of Allowed that assign the variable.
+  llvm::DenseSet<const DeclRefExpr *> Assigned;
 };
 
 bool isPointerCandidate(QualType T) {
@@ -204,7 +217,14 @@ const Expr *getBranchCondition(const CFGBlock &B) {
                        AbstractConditionalOperator, BinaryOperator>(
           B.getTerminatorStmt()))
     return nullptr;
-  return B.getLastCondition();
+  if (const Expr *Cond = B.getLastCondition())
+    return Cond;
+  // The block ends with the cleanups of the condition's temporaries.
+  if (B.succ_size() == 2 && !B.empty() && !B.rbegin()->getAs<CFGStmt>())
+    if (const auto *Cond =
+            dyn_cast_or_null<Expr>(B.getTerminatorCondition(false)))
+      return Cond;
+  return nullptr;
 }
 
 /// A pointer or smart pointer the analysis tracks: a variable (Root, no
@@ -326,9 +346,15 @@ private:
 
     CFG::BuildOptions Options;
     Options.setAllAlwaysAdd();
-    // Destructors may write memory.
+    // The member initializers of a constructor run before its body.
+    Options.AddInitializers = true;
+    // Destructors may write memory. Those of temporaries are not added: the
+    // branches on whether a temporary of a short-circuit condition was
+    // constructed would join what each operand showed before the branch on
+    // the condition, losing what `p && p->f()` shows; a temporary forgets
+    // what is in memory where it is created instead (forgetWritten).
     if (Memory.any())
-      Options.AddImplicitDtors = Options.AddTemporaryDtors = true;
+      Options.AddImplicitDtors = true;
     std::unique_ptr<CFG> Graph =
         CFG::buildCFG(FD, FD->getBody(), &Ctx, Options);
     if (!Graph)
@@ -484,14 +510,10 @@ private:
 
   void transfer(llvm::BitVector &State, const CFGElement &Elem, bool Record) {
     std::optional<CFGStmt> CS = Elem.getAs<CFGStmt>();
-    // The other elements the CFG has (destructors, cleanup functions) run
-    // code; but a temporary smart pointer is mostly one moved from (that of
-    // `u = std::make_unique<T>()`), whose destructor does nothing.
+    // The other elements the CFG has (destructors, cleanup functions, member
+    // initializers) run code or store into the object.
     if (!CS) {
-      if (std::optional<CFGTemporaryDtor> Dtor = Elem.getAs<CFGTemporaryDtor>();
-          !Dtor ||
-          !isTrackedSmartPointer(Dtor->getBindTemporaryExpr()->getType()))
-        State.reset(Memory);
+      State.reset(Memory);
       return;
     }
     const Stmt *S = CS->getStmt();
@@ -593,6 +615,15 @@ private:
         State.reset(Memory);
       return;
     }
+    // A temporary to destroy, whose destructor runs at the end of the full
+    // expression (not in the CFG, see analyzeBody); but a temporary smart
+    // pointer is mostly one moved from (that of `u = std::make_unique<T>()`),
+    // whose destructor does nothing.
+    if (const auto *Bind = dyn_cast<CXXBindTemporaryExpr>(S)) {
+      if (!isTrackedSmartPointer(Bind->getType()))
+        State.reset(Memory);
+      return;
+    }
     // A default argument or member initializer is not in the CFG; nor is
     // what copying the variables a block captures calls.
     if (isa<CXXNewExpr, CXXDeleteExpr, CXXInheritedCtorInitExpr,
@@ -650,9 +681,18 @@ private:
   /// Applies what taking the true or false branch of \p B tells about the
   /// pointer tested by its condition.
   void refine(llvm::BitVector &State, const CFGBlock &B, bool TrueBranch) {
-    const Expr *Cond = getBranchCondition(B);
-    if (!Cond)
-      return;
+    if (const Expr *Cond = getBranchCondition(B))
+      refineCondition(State, Cond, TrueBranch, /*OnlyPrivate=*/false);
+  }
+
+  /// Applies what \p Cond being \p Truth tells. Where the operands of
+  /// `a && b` (or of `a || b`, false) were evaluated in blocks that join
+  /// before the branch on the whole condition (as they do where the
+  /// condition has temporaries to destroy), what each tests and dereferences
+  /// is applied too, but only to the variables only their assignments
+  /// change (\p OnlyPrivate): what is in memory, a later operand may change.
+  void refineCondition(llvm::BitVector &State, const Expr *Cond, bool Truth,
+                       bool OnlyPrivate) {
     // The branch on which the tested pointer is non-null.
     bool NonNullBranch = true;
     Cond = peelCondition(Cond, NonNullBranch);
@@ -669,6 +709,15 @@ private:
       LHS = Op->getArg(0);
       RHS = Op->getArg(1);
     }
+    bool IsTrue = Truth == NonNullBranch;
+    if (Opcode &&
+        ((*Opcode == BO_LAnd && IsTrue) || (*Opcode == BO_LOr && !IsTrue))) {
+      for (const Expr *Operand : {LHS, RHS}) {
+        markDereferenced(State, Operand);
+        refineCondition(State, Operand, IsTrue, /*OnlyPrivate=*/true);
+      }
+      return;
+    }
     std::optional<unsigned> P;
     if (Opcode && BinaryOperator::isEqualityOp(*Opcode)) {
       auto IsNull = [this](const Expr *E) {
@@ -683,8 +732,35 @@ private:
     } else if (!Opcode) {
       P = placeOf(Cond);
     }
-    if (P && TrueBranch == NonNullBranch)
+    if (P && Truth == NonNullBranch && (!OnlyPrivate || Places[*P].Private))
       State.set(*P);
+  }
+
+  /// Marks the variables only their assignments change that \p E certainly
+  /// dereferences as non-null: not in what it may not evaluate (the right
+  /// operand of `&&` and `||`, the arms of `?:`), nor in a lambda.
+  void markDereferenced(llvm::BitVector &State, const Expr *E) {
+    llvm::SmallVector<const Stmt *, 8> Worklist{E};
+    while (!Worklist.empty()) {
+      const Stmt *S = Worklist.pop_back_val();
+      if (!S || isa<LambdaExpr, BlockExpr>(S))
+        continue;
+      if (const auto *Sub = dyn_cast<Expr>(S))
+        if (auto Site = Sites.find(Sub); Site != Sites.end())
+          if (std::optional<unsigned> P = placeOf(Site->second);
+              P && Places[*P].Private)
+            State.set(*P);
+      if (const auto *BO = dyn_cast<BinaryOperator>(S);
+          BO && BO->isLogicalOp()) {
+        Worklist.push_back(BO->getLHS());
+        continue;
+      }
+      if (const auto *CO = dyn_cast<AbstractConditionalOperator>(S)) {
+        Worklist.push_back(CO->getCond());
+        continue;
+      }
+      llvm::append_range(Worklist, S->children());
+    }
   }
 
   const FunctionDecl *FD;
@@ -731,6 +807,7 @@ public:
 
     CFG::BuildOptions Options;
     Options.setAllAlwaysAdd();
+    Options.AddInitializers = true;
     std::unique_ptr<CFG> Graph =
         CFG::buildCFG(FD, FD->getBody(), &Ctx, Options);
     if (!Graph)
