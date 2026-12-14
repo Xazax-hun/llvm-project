@@ -1514,13 +1514,14 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // call has what its argument knows as an argument of a summary does (its escape
 // may also be "unchecked-annotation", for a callee that is not known, with the
 // declaration trusted as "trusts"). The charges in code, and the fallbacks,
-// have the index of the set of their owners in "owners". "entities" names the
-// entities with a summary
-// that the charges refer to, sorted by id (file and "internal" omitted when
-// unknown and false; the file is that of the definition of a function or
-// class, none without one; no "name", which reports decode from the USR of
-// the entity, but for a declaration trusted unchecked that is not a
-// contributor; an owner class that charges trust has where it is
+// have the index of the set of their owners in "owners"; the calls and the
+// fallbacks, the sets of the roots of their bounds, cast and union slots in
+// "roots" ({"cast": 2}, omitted when none), also sets of "owners". "entities"
+// names the entities with a summary that the charges refer to, sorted by id
+// (file and "internal" omitted when unknown and false; the file is that of the
+// definition of a function or class, none without one; no "name", which reports
+// decode from the USR of the entity, but for a declaration trusted unchecked
+// that is not a contributor; an owner class that charges trust has where it is
 // defined as "owner_invariant", and a declaration they trust unchecked where
 // it is declared as "trusted_at", located as declarations, with
 // "trusted_holder": true if it holds the pointer to a function or block
@@ -1583,6 +1584,13 @@ static Object serializeCharge(const ChargedObligation &C,
     if (C.Param)
       Obj[keys::Param] = *C.Param;
     Obj["counts"] = C.Counts;
+    if (llvm::any_of(C.Roots, [](std::optional<unsigned> S) { return S; })) {
+      Object Roots;
+      for (auto [I, S] : llvm::enumerate(RootedSlots))
+        if (C.Roots[I])
+          Roots[ExportCounts::getName(S)] = *C.Roots[I];
+      Obj["roots"] = std::move(Roots);
+    }
     break;
   case ChargeOrigin::IndirectCall:
     break;
@@ -1812,7 +1820,7 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
   }
   case ChargeOrigin::BodyFallback:
   case ChargeOrigin::ApiFallback: {
-    Allowed.append({keys::Param, "counts", "owners"});
+    Allowed.append({keys::Param, "counts", "owners", "roots"});
     if (llvm::Error Err = readOptionalUnsigned(*Obj, keys::Param, C.Param))
       return std::move(Err);
     llvm::Expected<unsigned> Row = readUnsigned(*Obj, "counts");
@@ -1822,6 +1830,25 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
       return makeSawButExpectedError(*Obj->get("counts"),
                                      "a row of counts less than %zu", NumRows);
     C.Counts = *Row;
+    if (const llvm::json::Value *Roots = Obj->get("roots")) {
+      const Object *RootsObj = Roots->getAsObject();
+      if (!RootsObj)
+        return makeSawButExpectedError(*Roots, "an object at key 'roots'");
+      for (const auto &[Key, Value] : *RootsObj) {
+        std::optional<unsigned> I;
+        for (auto [J, S] : llvm::enumerate(RootedSlots))
+          if (ExportCounts::getName(S) == llvm::StringRef(Key))
+            I = J;
+        std::optional<uint64_t> Set = Value.getAsUINT64();
+        if (!I || !Set || *Set >= NumOwners)
+          return makeSawButExpectedError(
+              *Roots,
+              "a set of owners less than %zu for each of 'bounds', 'cast' "
+              "and 'union'",
+              NumOwners);
+        C.Roots[*I] = static_cast<unsigned>(*Set);
+      }
+    }
     break;
   }
   case ChargeOrigin::IndirectCall:

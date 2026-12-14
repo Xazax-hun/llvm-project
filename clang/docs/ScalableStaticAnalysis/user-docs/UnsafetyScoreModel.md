@@ -1210,7 +1210,11 @@ Notes:
 - **Allowlist.** The section lists the entities each entry matches and the
   credit for each entry. An entry for a function covers its calls entirely,
   including what it forwards to other functions, so allowlisting a wrapper
-  also trusts what it wraps. Prefer a narrow name and a `file`.
+  also trusts what it wraps. A function's Bounds, Cast and Union exports
+  are also covered at the calls of the helpers forwarding a parameter to it
+  (and at their fallbacks), when every function the export comes from is
+  covered: the charges record those roots. Prefer a narrow name and a
+  `file`.
 - **Conditional families.** The credit assumes that the WebKit checkers run
   and stay silent on those files.
 - **Owner annotations** (`[[gsl::Owner]]`, `SWIFT_SELF_CONTAINED`) appear in

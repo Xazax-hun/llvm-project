@@ -167,7 +167,11 @@
 //    the union over the copies merged; the fallbacks, the functions defined
 //    where they are charged. The charges of calls record their callee: a
 //    report trusting it trusts all they charge, what it forwards to other
-//    functions included.
+//    functions included. The charges of calls and the fallbacks also record,
+//    for their Bounds, Cast and Union exports, the functions whose own
+//    exports they are (Roots), so that trusting those covers them at every
+//    level of forwarding calls, not only at the call of the trusted
+//    function.
 //  - The readable names (and files) the summaries give for those entities
 //    (Entities), for reports to match allowlists against.
 //  - The owner class whose annotation a body charge decided by
@@ -245,6 +249,20 @@ enum class ChargeOrigin : uint8_t {
 llvm::StringRef toString(ChargeOrigin O);
 std::optional<ChargeOrigin> chargeOriginFromString(llvm::StringRef Name);
 
+/// The slots of ExportCounts whose charges record their roots
+/// (ChargedObligation::Roots): those no call decides, so that an export
+/// comes unchanged from the functions whose own obligations it is.
+inline constexpr ExportCounts::Slot RootedSlots[] = {
+    ExportCounts::Bounds, ExportCounts::Cast, ExportCounts::Union};
+constexpr unsigned NumRootedSlots = std::size(RootedSlots);
+
+/// \returns the index in RootedSlots of the slot of category \p C, if any.
+std::optional<unsigned> getRootedSlot(ObligationCategory C);
+
+/// At most how many roots a slot of a charge records: a slot with more is
+/// recorded with none, and no allowlist covers it by its roots.
+constexpr unsigned MaxRoots = 16;
+
 /// One charge of the link unit.
 struct ChargedObligation {
   ChargeOrigin Origin = ChargeOrigin::Body;
@@ -298,6 +316,16 @@ struct ChargedObligation {
   /// template, or each copy of a lambda in a header.
   std::optional<unsigned> Owners;
 
+  /// Call and the fallbacks: for each of RootedSlots that the charge pays,
+  /// the index in UnsafetyScoreResult::Owners of its roots: the functions
+  /// whose own exported obligations (not what their calls bring) the slot
+  /// comes from, through the forwarding calls; none if they are more than
+  /// MaxRoots, or include what a callee that is not known may do. A report
+  /// allowlisting every root of a slot allowlists the slot, wherever it is
+  /// charged: an allowlisted `dynamicDowncast` inside a helper covers the
+  /// calls of the helper.
+  std::array<std::optional<unsigned>, NumRootedSlots> Roots = {};
+
   /// What identifies a charge. A fallback is that of its definition: the
   /// specializations of a template, say, share their definition's location,
   /// and are charged once. A function without a definition has no location:
@@ -312,10 +340,10 @@ struct ChargedObligation {
   bool operator==(const ChargedObligation &O) const {
     return std::tie(Origin, At, Category, By, Reported, Conditional, Trusts,
                     Callee, Param, Counts, LifetimeBy, EscapeBy, IntoBy,
-                    Forwards, Owners) ==
+                    Forwards, Owners, Roots) ==
            std::tie(O.Origin, O.At, O.Category, O.By, O.Reported, O.Conditional,
                     O.Trusts, O.Callee, O.Param, O.Counts, O.LifetimeBy,
-                    O.EscapeBy, O.IntoBy, O.Forwards, O.Owners);
+                    O.EscapeBy, O.IntoBy, O.Forwards, O.Owners, O.Roots);
   }
 };
 
@@ -405,8 +433,8 @@ struct UnsafetyScoreResult final : AnalysisResult {
   /// The counts the charges share, sorted and unique.
   std::vector<ExportCounts> Counts;
 
-  /// The sets of contributors the charges share (ChargedObligation::Owners),
-  /// each sorted, sorted and unique.
+  /// The sets of contributors the charges share (ChargedObligation::Owners,
+  /// ChargedObligation::Roots), each sorted, sorted and unique.
   std::vector<std::vector<EntityId>> Owners;
 
   /// The entities that own charges, are their callees, are trusted by them

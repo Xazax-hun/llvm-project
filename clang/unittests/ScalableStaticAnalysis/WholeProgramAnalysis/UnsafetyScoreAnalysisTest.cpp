@@ -501,6 +501,60 @@ TEST_F(UnsafetyScoreAnalysisTest, ForwardingChains) {
   EXPECT_EQ(calleeOf("call@4#0 [lifetime=1,cast=1]"), entity("top"));
 }
 
+TEST_F(UnsafetyScoreAnalysisTest, ChargesRecordTheRootsOfUndecidedExports) {
+  // check(p) { return static_cast<D *>(p); }, a checked downcast;
+  // mid(p) { return check(p); } top(p) { return mid(p); }
+  exported("check", Cast, 1, 0);
+  exported("check", Lifetime, 1, 0);
+  call("mid", "check", 2, {forwards(0, 0)});
+  call("top", "mid", 3, {forwards(0, 0)});
+  // mixed(p) { (void)static_cast<E *>(p)->u.f; return check(p); }
+  exported("mixed", Cast, 4, 0);
+  exported("mixed", Union, 4, 0);
+  call("mixed", "check", 5, {forwards(0, 0)});
+  // Through `this`: T::m() { return check(this); }, and what a callee not
+  // known may do with a pointer (its bounds) has no root.
+  call("m", "check", 6, {forwards(0, ImplicitObjectParam)});
+  CallArgument Unknown = forwards(0, 0);
+  Unknown.IfUnknown = UnknownArgument::Pointer;
+  call("ext", "undefined", 7, {Unknown});
+  call("use", "top", 10);
+  call("use", "mixed", 11);
+  call("use", "m", 12);
+  call("use", "ext", 13);
+  addressTaken("use", "top");
+  // The lifetime of `this` is charged in m.
+  EXPECT_EQ(charges(),
+            (Charges{"call@6#0 [lifetime=1]", "call@10#0 [lifetime=1,cast=1]",
+                     "call@11#0 [lifetime=1,cast=1,union=1]",
+                     "call@12#4294967295 [cast=1]",
+                     "call@13#0 [lifetime=1,bounds=1,escape=1]",
+                     "body-fallback@903#0 [lifetime=1,cast=1]"}));
+  auto RootsOf = [&](unsigned Charge, unsigned Slot) {
+    std::vector<std::string> Names;
+    if (std::optional<unsigned> Set = R.Charges[Charge].Roots[Slot])
+      for (EntityId Id : R.Owners[*Set])
+        for (const auto &[Name, E] : Entities)
+          if (E == Id)
+            Names.push_back(Name);
+    llvm::sort(Names);
+    return Names;
+  };
+  constexpr unsigned BoundsRoots = 0, CastRoots = 1, UnionRoots = 2;
+  using Names = std::vector<std::string>;
+  EXPECT_EQ(RootsOf(1, CastRoots), Names{"check"});
+  EXPECT_EQ(RootsOf(2, CastRoots), (Names{"check", "mixed"}));
+  EXPECT_EQ(RootsOf(2, UnionRoots), Names{"mixed"});
+  EXPECT_EQ(RootsOf(3, CastRoots), Names{"check"});
+  EXPECT_EQ(R.Charges[4].Roots[BoundsRoots], std::nullopt);
+  EXPECT_EQ(RootsOf(5, CastRoots), Names{"check"});
+  // The slots without exports, or that a call decides, have no roots.
+  EXPECT_EQ(R.Charges[1].Roots[BoundsRoots], std::nullopt);
+  EXPECT_EQ(R.Charges[1].Roots[UnionRoots], std::nullopt);
+  // Roots are named.
+  EXPECT_NE(R.getEntity(entity("check")), nullptr);
+}
+
 TEST_F(UnsafetyScoreAnalysisTest, ForwardingArgumentDecidesSome) {
   exported("deref", Cast, 1, 0);
   exported("deref", Lifetime, 1, 0);

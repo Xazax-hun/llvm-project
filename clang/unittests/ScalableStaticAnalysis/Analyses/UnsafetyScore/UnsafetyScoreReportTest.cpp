@@ -703,6 +703,49 @@ allowlist:
   EXPECT_EQ(cell(Rep.Total, "cast", "unsafe").Obligations, 2u);
 }
 
+TEST_F(UnsafetyScoreReportFixture, AllowlistByRoots) {
+  EntityId Down = entity("WTF::dynamicDowncast", "/p/TypeCasts.h");
+  EntityId Is = entity("WTF::is", "/p/TypeCasts.h");
+  EntityId Raw = entity("WebCore::rawCast");
+  EntityId Helper = entity("WebCore::Node::hasTagName");
+  EntityId Use = entity("use");
+  ExportCounts Row;
+  Row[ExportCounts::Cast] = 1;
+  Row[ExportCounts::Bounds] = 1;
+  // The cast of a call of a helper comes from trusted functions only:
+  // allowlisted, whoever the callee is; its bounds have no known roots.
+  ChargedObligation &Trusted =
+      charge(ChargeOrigin::Call, "/p/a.cpp", Helper, Row);
+  Trusted.Owners = set({Use});
+  Trusted.Roots[1] = set({Down, Is});
+  // A fallback likewise.
+  ChargedObligation &Fallback =
+      charge(ChargeOrigin::BodyFallback, "/p/a.cpp", Helper, Row);
+  Fallback.Roots[1] = set({Down});
+  // One root not trusted: charged.
+  ChargedObligation &Mixed =
+      charge(ChargeOrigin::Call, "/p/a.cpp", Helper, Row);
+  Mixed.Owners = set({Use});
+  Mixed.Roots[1] = set({Down, Raw});
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+allowlist:
+  - name: WTF::dynamicDowncast
+    discharges: [ cast ]
+    justification: Checks the type.
+    owner: me
+  - name: WTF::is
+    discharges: [ cast, null ]
+    justification: Checks the type.
+    owner: me
+)");
+  // Credited to the entry of the first root.
+  EXPECT_EQ(Rep.Allowlist[0].Obligations, 2u);
+  EXPECT_EQ(Rep.Allowlist[1].Obligations, 0u);
+  EXPECT_EQ(cell(Rep.Total, "cast", "unsafe").Obligations, 1u);
+  EXPECT_EQ(cell(Rep.Total, "bounds", "unsafe").Obligations, 3u);
+}
+
 TEST_F(UnsafetyScoreReportFixture, AllowlistOfInternalEntities) {
   EntityId Trusted = entity("WebCore::(anonymous namespace)::helper",
                             "/p/WebCore/trusted.cpp", /*Internal=*/true);

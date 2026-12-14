@@ -63,6 +63,13 @@ std::optional<ChargeOrigin> ssaf::chargeOriginFromString(llvm::StringRef Name) {
       .Default(std::nullopt);
 }
 
+std::optional<unsigned> ssaf::getRootedSlot(ObligationCategory C) {
+  for (auto [I, S] : llvm::enumerate(RootedSlots))
+    if (ExportCounts::getCategory(S) == C)
+      return I;
+  return std::nullopt;
+}
+
 const ChargedEntity *UnsafetyScoreResult::getEntity(EntityId Id) const {
   auto It =
       llvm::lower_bound(Entities, Id, [](const ChargedEntity &E, EntityId Id) {
@@ -603,6 +610,7 @@ private:
     Edges.emplace_back();
     OwnVouched.push_back(true);
     IsFamily.push_back(false);
+    NodeFunction.push_back(NoRoots);
     return Own.size() - 1;
   }
 
@@ -610,6 +618,7 @@ private:
     auto [It, Inserted] = ParamNodes.try_emplace({Fn, Param}, 0);
     if (Inserted) {
       It->second = newNode();
+      NodeFunction[It->second] = Fn;
       const std::optional<FunctionDefinition> &D =
           Graph.Functions[Fn].Definition;
       OwnVouched[It->second] = D && D->LifetimeVouched;
@@ -647,6 +656,15 @@ private:
     return Rows.size() - 1;
   }
 
+  /// Gives \p Charge the roots of the node \p Node, which its counts are.
+  void setRoots(ChargedObligation &Charge, unsigned Node) const {
+    for (unsigned I = 0; I < NumRootedSlots; ++I) {
+      Charge.Roots[I].reset();
+      if (Rows[Node][RootedSlots[I]] && NodeRoots[Node][I] != NoRoots)
+        Charge.Roots[I] = NodeRoots[Node][I];
+    }
+  }
+
   void mergeCharge(ChargedObligation &Into, const ChargedObligation &From);
 
   const UnsafetyScoreGraphResult &Graph;
@@ -675,6 +693,14 @@ private:
   std::vector<std::vector<Edge>> Edges;
   /// Whether each node is one of FamilyNodes.
   std::vector<bool> IsFamily;
+  /// No set of roots, or no function.
+  static constexpr unsigned NoRoots = ~0u;
+  /// The function of each node of a parameter, NoRoots for the others.
+  std::vector<unsigned> NodeFunction;
+  /// Once propagated, for each node and each of RootedSlots it brings, the
+  /// set in Owners of its roots (ChargedObligation::Roots), or NoRoots if
+  /// they are not all known or too many.
+  std::vector<std::array<unsigned, NumRootedSlots>> NodeRoots;
   /// For each node, whether the lifetime safety analysis vouches for its
   /// function (FunctionDefinition::LifetimeVouched; a callee that is not
   /// known is), and, once propagated, for every function the Lifetime
@@ -762,6 +788,25 @@ void Charger::mergeCharge(ChargedObligation &Into,
          getMergeRank(From.IntoBy, None));
     mergeVerdict(Into.IntoBy, None, From.IntoBy, None);
   }
+  // The roots of both copies of a slot, if both are known.
+  for (auto [I, S] : llvm::enumerate(RootedSlots)) {
+    if (!Theirs[S])
+      continue;
+    if (!Mine[S]) {
+      Into.Roots[I] = From.Roots[I];
+      continue;
+    }
+    if (!Into.Roots[I] || !From.Roots[I]) {
+      Into.Roots[I].reset();
+      continue;
+    }
+    if (*Into.Roots[I] == *From.Roots[I])
+      continue;
+    unsigned Set = Owners.unite({*Into.Roots[I], *From.Roots[I]});
+    Into.Roots[I].reset();
+    if (Owners[Set].size() <= MaxRoots)
+      Into.Roots[I] = Set;
+  }
   Into.Counts = addRow(Row);
 }
 
@@ -785,6 +830,12 @@ void Charger::run(UnsafetyScoreResult &Out) {
     return C.Origin != ChargeOrigin::Body &&
            C.Origin != ChargeOrigin::IndirectCall;
   };
+  // Only the slots a charge pays have roots.
+  for (ChargedObligation &C : Charges)
+    if (HasCounts(C))
+      for (auto [I, S] : llvm::enumerate(RootedSlots))
+        if (!Rows[C.Counts][S] || !paysSlot(C, S))
+          C.Roots[I].reset();
   std::vector<ExportCounts> Table;
   for (const ChargedObligation &C : Charges)
     if (HasCounts(C))
@@ -796,11 +847,15 @@ void Charger::run(UnsafetyScoreResult &Out) {
       C.Counts =
           unsigned(llvm::lower_bound(Table, Rows[C.Counts]) - Table.begin());
 
-  // Likewise, the sets of owners, each copied once.
+  // Likewise, the sets of owners and roots, each copied once.
   std::vector<unsigned> Used;
-  for (const ChargedObligation &C : Charges)
+  for (const ChargedObligation &C : Charges) {
     if (C.Owners)
       Used.push_back(*C.Owners);
+    for (std::optional<unsigned> Set : C.Roots)
+      if (Set)
+        Used.push_back(*Set);
+  }
   llvm::sort(Used);
   Used.erase(llvm::unique(Used), Used.end());
   llvm::stable_sort(
@@ -812,9 +867,13 @@ void Charger::run(UnsafetyScoreResult &Out) {
       OwnerTable.push_back(Owners[I]);
     NewIndex[I] = OwnerTable.size() - 1;
   }
-  for (ChargedObligation &C : Charges)
+  for (ChargedObligation &C : Charges) {
     if (C.Owners)
       C.Owners = NewIndex.lookup(*C.Owners);
+    for (std::optional<unsigned> &Set : C.Roots)
+      if (Set)
+        Set = NewIndex.lookup(*Set);
+  }
 
   // The names of the entities the charges refer to.
   llvm::DenseSet<EntityId> Referred;
@@ -965,6 +1024,7 @@ void Charger::computeExports() {
   Edges.clear();
   OwnVouched.clear();
   IsFamily.clear();
+  NodeFunction.clear();
   ParamNodes.clear();
   FamilyNodes.clear();
   buildParameterGraph();
@@ -1068,6 +1128,9 @@ void Charger::propagate() {
       {{ExportCounts::Cast}, nullptr, true},
   };
   Rows.assign(Own.size(), ExportCounts());
+  NodeRoots.assign(Own.size(), {});
+  for (auto &Sets : NodeRoots)
+    Sets.fill(NoRoots);
   Vouched = OwnVouched;
   std::vector<std::vector<unsigned>> Successors(Own.size());
   std::vector<std::vector<const Edge *>> Taken(Own.size());
@@ -1100,19 +1163,38 @@ void Charger::propagate() {
     auto Sum = [&](llvm::ArrayRef<unsigned> Component) {
       ExportCounts Total;
       bool AllVouched = true;
+      // The roots of each of RootedSlots, and whether some are not known.
+      std::array<llvm::SmallVector<unsigned, 4>, NumRootedSlots> Roots;
+      std::array<bool, NumRootedSlots> Unrooted = {};
+      auto AddRoots = [&](ExportCounts::Slot S, unsigned Set) {
+        for (auto [I, R] : llvm::enumerate(RootedSlots))
+          if (R == S) {
+            if (Set == NoRoots)
+              Unrooted[I] = true;
+            else
+              Roots[I].push_back(Set);
+          }
+      };
       auto Add = [&](ExportCounts::Slot S, uint64_t N) {
         Total[S] = llvm::SaturatingAdd(Total[S], N);
       };
       unsigned C = Of[Component.front()];
       for (unsigned N : Component) {
-        for (ExportCounts::Slot S : K.Slots)
+        for (ExportCounts::Slot S : K.Slots) {
           Add(S, Own[N][S]);
+          // The set of a function alone has its index (Graph.Owners).
+          if (Own[N][S])
+            AddRoots(S, NodeFunction[N]);
+        }
         AllVouched &= OwnVouched[N];
         ExportCounts Max;
         for (const Edge *E : Taken[N]) {
           if (Of[E->To] == C || (LifetimeClass && LifetimeDecidedBy(*E)))
             continue;
           const ExportCounts &To = Rows[E->To];
+          for (auto [I, S] : llvm::enumerate(RootedSlots))
+            if (To[S] && llvm::is_contained(K.Slots, S))
+              AddRoots(S, NodeRoots[E->To][I]);
           // A callee that brings no Lifetime Argument export needs nothing.
           AllVouched &= Vouched[E->To] || !To[ExportCounts::LifetimeArgument];
           if (IsFamily[N]) {
@@ -1142,6 +1224,17 @@ void Charger::propagate() {
         if (LifetimeClass)
           Vouched[N] = AllVouched || !Total[ExportCounts::LifetimeArgument];
       }
+      for (auto [I, S] : llvm::enumerate(RootedSlots)) {
+        if (!Total[S] || Unrooted[I] || Roots[I].empty())
+          continue;
+        llvm::sort(Roots[I]);
+        Roots[I].erase(llvm::unique(Roots[I]), Roots[I].end());
+        unsigned Set = Owners.unite(Roots[I]);
+        if (Owners[Set].size() > MaxRoots)
+          continue;
+        for (unsigned N : Component)
+          NodeRoots[N][I] = Set;
+      }
     };
     // Callees first, so every edge leaving a component reaches a component
     // that is done. A component is one inlined body; one through a virtual
@@ -1164,6 +1257,7 @@ void Charger::chargeCalls() {
     if (Rows[Node].empty())
       return;
     Charge.Counts = Node;
+    setRoots(Charge, Node);
     // What lifetime safety credits of the argument decides nothing for a
     // callee it does not vouch for (or that brings exports of one); the
     // conditional mechanisms then may. Otherwise they are not consulted.
@@ -1321,6 +1415,7 @@ void Charger::chargeFallbacks() {
       ChargedObligation ParamCharge = Charge;
       ParamCharge.Param = It->first.second;
       ParamCharge.Counts = It->second;
+      setRoots(ParamCharge, It->second);
       Charges.push_back(std::move(ParamCharge));
     }
   }

@@ -95,6 +95,7 @@ protected:
     Call.IntoBy = Mechanism::OwnStorage;
     Call.Forwards = 2;
     Call.Owners = 2;
+    Call.Roots[1] = 1;
     ChargedObligation Second = Call;
     Second.At.Line = 5;
     ChargedObligation Fallback;
@@ -139,9 +140,13 @@ TEST_F(UnsafetyScoreFormatTest, RoundTrips) {
     EXPECT_EQ(Got->Charges[I].EscapeBy, R.Charges[I].EscapeBy);
     EXPECT_EQ(Got->Charges[I].IntoBy, R.Charges[I].IntoBy);
     EXPECT_EQ(Got->Charges[I].Owners, R.Charges[I].Owners);
+    EXPECT_EQ(Got->Charges[I].Roots, R.Charges[I].Roots);
     EXPECT_EQ(Got->Charges[I].Callee.has_value(),
               R.Charges[I].Origin != ChargeOrigin::Body);
   }
+  // A set of roots must be one of the sets of owners.
+  R.Charges[2].Roots[0] = 3;
+  EXPECT_THAT_EXPECTED(roundTrip(R), llvm::Failed());
 }
 
 TEST_F(UnsafetyScoreFormatTest, RoundTripsAnnotations) {

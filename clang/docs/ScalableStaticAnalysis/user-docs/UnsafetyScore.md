@@ -131,6 +131,13 @@ specializations of a template, or the copies of a lambda in a header), or
 the callee of a call (the function the call names). Matching
 the callee covers all of the charge, including what the callee forwards its
 parameters to: allowlisting a wrapper also trusts what it passes on.
+A Bounds, Cast or Union export is also covered wherever it is charged when
+the entry matches every function it comes from (its roots, the functions
+whose own obligation it is, through any number of forwarding calls; at most
+16): allowlisting `WTF::dynamicDowncast` covers the calls of a helper that
+downcasts its parameter with it, and of the helpers calling that one, but
+not if the export also comes from a cast the entry does not match. (A
+trusted function in the middle of such a chain covers only its own calls.)
 Entities with internal linkage need `file`, which an entity matches by the
 file of its definition (a function or class without a definition in the
 link unit has no file).

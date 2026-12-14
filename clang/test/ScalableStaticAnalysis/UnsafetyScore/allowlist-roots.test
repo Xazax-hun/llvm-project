@@ -1,0 +1,74 @@
+// An allowlist entry covers the Bounds, Cast and Union exports that come
+// from the functions it matches wherever they are charged, not only at the
+// calls of those functions: a checked downcast inside a helper, forwarded
+// through other helpers (as `this`, too), is allowlisted at the calls of
+// every one of them, and at their fallbacks. An export that also comes from
+// a cast the allowlist does not cover is still charged.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   --text --top=0 -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/none.yaml \
+// RUN:   --text --top=0 -o %t/none.txt
+// RUN: FileCheck %s --check-prefix=NONE --input-file=%t/none.txt
+
+// The calls of helper2 (through helper1), of wrap (through Node::asDerived,
+// which passes `*this`) and the fallback of helper2, whose address is
+// taken, are allowlisted; the call of mixed, which also casts itself, is not.
+// CHECK:      Total
+// CHECK:          cast {{.*}}1.000  (1 unsafe)
+// CHECK-NEXT:       allowlisted                             3  credit 3.000
+// CHECK-NEXT:       not-counted                             3  credit 3.000
+// CHECK-NEXT:       unsafe                                  1
+// CHECK:      Allowlist
+// CHECK-NEXT:   WTF::dynamicDowncast [test] {{.*}}3.000  (3 discharged)
+
+// NONE:          cast {{.*}}4.000  (4 unsafe)
+
+//--- a.cpp
+namespace WTF {
+template <typename T, typename S> T *dynamicDowncast(S &s) {
+  return s.kind ? static_cast<T *>(&s) : nullptr;
+}
+template <typename T, typename S> T *dynamicDowncast(S *s) {
+  return s->kind ? static_cast<T *>(s) : nullptr;
+}
+} // namespace WTF
+struct Derived;
+struct Base { int kind; };
+struct Node : Base {
+  Derived *asDerived() { return WTF::dynamicDowncast<Derived>(*this); }
+};
+struct Derived : Node { int x; };
+
+Derived *helper1(Base *b) { return WTF::dynamicDowncast<Derived>(b); }
+Derived *helper2(Base *b) { return helper1(b); }
+Derived *wrap(Node &n) { return n.asDerived(); }
+Derived *mixed(Base *b) {
+  if (b->kind > 1)
+    return static_cast<Derived *>(b);
+  return helper1(b);
+}
+Derived *(*taken)(Base *) = &helper2;
+
+int use1() { Derived d{}; return helper2(&d)->x; }
+int use2() { Derived d{}; return wrap(d)->x; }
+int use3() { Derived d{}; return mixed(&d)->x; }
+
+//--- config.yaml
+version: 1
+allowlist:
+  - name: WTF::dynamicDowncast
+    discharges: [ cast ]
+    justification: Checks the type first.
+    owner: test
+
+//--- none.yaml
+version: 1

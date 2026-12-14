@@ -330,7 +330,10 @@ constexpr unsigned NumObligationCategories =
 /// a downcast of `this` itself is exported; the others are charged once in
 /// the member function's body, as are a lambda's of its captures. Code under a
 /// condition that folds to a constant (`if (verbose)`, `while (0)`) is dead and
-/// not charged.
+/// not charged. The charges of calls and fallbacks record the roots of their
+/// Bounds, Cast and Union exports (ChargedObligation::Roots), so that an
+/// allowlist covers what the functions it matches export at every level of
+/// forwarding calls.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

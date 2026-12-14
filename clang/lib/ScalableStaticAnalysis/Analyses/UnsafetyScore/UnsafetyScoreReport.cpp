@@ -298,6 +298,27 @@ private:
     return std::nullopt;
   }
 
+  /// \returns the entry that covers the first root of the slot of category
+  /// \p Cat of \p Ch, if every root of it is matched by an entry that covers.
+  std::optional<unsigned> rootsEntry(const ChargedObligation &Ch,
+                                     ObligationCategory Cat,
+                                     Covers Cover) const {
+    std::optional<unsigned> Slot = getRootedSlot(Cat);
+    if (!Slot || !Ch.Roots[*Slot])
+      return std::nullopt;
+    std::optional<unsigned> First;
+    for (EntityId Id : R.Owners[*Ch.Roots[*Slot]]) {
+      llvm::ArrayRef<unsigned> Entries = entriesOf(Id);
+      const unsigned *E = llvm::find_if(
+          Entries, [&](unsigned E) { return Cover(C.Allowlist[E]); });
+      if (E == Entries.end())
+        return std::nullopt;
+      if (!First)
+        First = *E;
+    }
+    return First;
+  }
+
   bool apiIsOpen(const ChargedObligation &Ch, const FileInfo &F) const {
     if (C.Api.All)
       return true;
@@ -586,7 +607,9 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
     }
 
     // Allowlisted: all of it, if its code is in trusted functions or its
-    // callee is trusted (what the callee forwards to included).
+    // callee is trusted (what the callee forwards to included); an export
+    // that no call decides, if every function it comes from (its roots) is
+    // trusted, however many calls forwarded it.
     auto Cover = [&](const UnsafetyScoreConfig::AllowlistEntry &E) {
       return E.Categories[static_cast<unsigned>(P.Category)];
     };
@@ -597,6 +620,8 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
           Entry = E;
           break;
         }
+    if (!Entry)
+      Entry = rootsEntry(Ch, P.Category, Cover);
     if (Entry) {
       Add("allowlisted", {P.Count, 0, WeightOf(P.Count)});
       credit(*Entry, F, P.Count, WeightOf(P.Count));
