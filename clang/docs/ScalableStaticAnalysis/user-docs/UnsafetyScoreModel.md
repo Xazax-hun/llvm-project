@@ -238,7 +238,16 @@ give the conditions.
   disabled, this mechanism gives no credit.
 - `static-storage`: the pointer only points to static storage, or is null;
   or the view, passed to a call, views only static storage (a string literal,
-  a global array).
+  a global array). So does the result of an immediate invocation (a
+  `consteval` function or literal operator: a constant expression points to
+  nothing else), and what a `static_storage_wrappers` function of the
+  extraction configuration makes of static storage (see
+  [The project's library](#the-projects-library)): `f("abc"_s)`,
+  `g(unsafeSpan("abc"))`. When what the argument points to holds no pointers
+  either (`nullptr`, a string literal), it also decides the `opaque`
+  Lifetime and Escape exports of the argument (what the callee loads through
+  it, or through the fields of an object passed by value): nothing reached
+  through it ends.
 - `own-storage`: the object of a call is a local variable or a temporary of
   the caller.
 - `owner-invariant`: the pointer (or standard smart pointer) is a field of
@@ -823,6 +832,7 @@ trapped_pointers: [ "WTF::CheckedPtr", "WTF::WeakPtr" ]
 nullable_pointers: [ "WTF::RefPtr", "WTF::CheckedPtr" ]
 guardians: [ "WTF::protect" ]
 pointer_accessors: [ get, ptr ]   # the default is [ get ]
+static_storage_wrappers: [ "WTF::StringLiterals::operator\"\"_s", "WTF::unsafeSpan" ]
 ```
 
 Names are qualified class (or class template) and function names, without
@@ -842,6 +852,13 @@ smart pointer gives (`r->m`, `r.ptr()->m`):
   makes `p` known to be non-null after it. Where a WebKit family is in force,
   its argument is decided for the Lifetime obligations as a guardian
   constructor's is (see `webkit-ref-counted`).
+
+For `static-storage`, the result of a `static_storage_wrappers` function
+(a literal operator, a function, or a member function, as clang prints its
+qualified name: an inline namespace is kept where the name would be ambiguous
+without it) only points into what its first argument (the object, for a
+member function; the string literal, for a literal operator) points into:
+given static storage, it is static storage.
 
 Each translation unit records the fingerprint of the file (its SHA-256) and
 the entries that decided an obligation. Reports show the configurations, the

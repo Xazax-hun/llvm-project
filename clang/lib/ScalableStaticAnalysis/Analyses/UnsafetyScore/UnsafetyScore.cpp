@@ -669,6 +669,7 @@ void mergeArgument(CallArgument &Into, const CallArgument *From) {
   mergeVerdict(Into.Lifetime, Into.Conditional, Other.Lifetime,
                Other.Conditional);
   mergeVerdict(Into.Escape, None, Other.Escape, {});
+  mergeVerdict(Into.Opaque, None, Other.Opaque, {});
   mergeVerdict(Into.Into, None, Other.Into, {});
   if (Into.Forwards != Other.Forwards)
     Into.Forwards = std::nullopt;
@@ -687,8 +688,8 @@ void mergeArgument(CallArgument &Into, const CallArgument *From) {
 
 bool knowsNothing(const CallArgument &A) {
   return A.Lifetime == Mechanism::None && A.Conditional.empty() &&
-         A.Escape == Mechanism::None && A.Into == Mechanism::None &&
-         !A.Forwards && !A.IfUnknown;
+         A.Escape == Mechanism::None && A.Opaque == Mechanism::None &&
+         A.Into == Mechanism::None && !A.Forwards && !A.IfUnknown;
 }
 
 void mergeCall(CallSite &Into, const CallSite &From) {

@@ -93,6 +93,7 @@ protected:
     Call.Conditional = {{Mechanism::WebKitChecked}};
     Call.EscapeBy = Mechanism::StaticStorage;
     Call.IntoBy = Mechanism::OwnStorage;
+    Call.OpaqueBy = Mechanism::StaticStorage;
     Call.Forwards = 2;
     Call.Owners = 2;
     Call.Roots[1] = 1;

@@ -72,6 +72,7 @@
                   {
                     "in": "own-storage",
                     "lt": "static-storage",
+                    "oq": "static-storage",
                     "p": 3
                   }
                 ],

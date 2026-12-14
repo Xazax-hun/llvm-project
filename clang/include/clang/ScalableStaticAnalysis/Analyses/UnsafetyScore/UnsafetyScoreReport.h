@@ -349,7 +349,12 @@ constexpr unsigned NumObligationCategories =
 /// what it is computed from. Under the WebKit rules, the argument of a
 /// guardian (a constructor of the family's smart pointers, `adoptRef`, or a
 /// guardian function of the extraction configuration) is decided, as is that
-/// of a reference parameter the checkers check.
+/// of a reference parameter the checkers check. The result of an immediate
+/// invocation, and of a static storage wrapper of the extraction
+/// configuration given static storage, is static storage; static storage
+/// holding no pointers (a string literal, `nullptr`) also decides the Opaque
+/// Lifetime and Escape exports of an argument (CallArgument::Opaque,
+/// ChargedObligation::OpaqueBy).
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

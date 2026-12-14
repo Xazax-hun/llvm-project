@@ -305,6 +305,9 @@ struct ChargedObligation {
   Mechanism EscapeBy = Mechanism::None;
   /// Call: what decides the Escape Into exports.
   Mechanism IntoBy = Mechanism::None;
+  /// Call: what decides the Lifetime and Escape Opaque exports
+  /// (CallArgument::Opaque).
+  Mechanism OpaqueBy = Mechanism::None;
   /// Call: the parameter of the caller the argument forwards. Only what the
   /// argument decides is charged at the call; the rest is the caller's.
   std::optional<unsigned> Forwards;
@@ -342,10 +345,11 @@ struct ChargedObligation {
   bool operator==(const ChargedObligation &O) const {
     return std::tie(Origin, At, Category, By, Reported, Conditional, Trusts,
                     Callee, Param, Counts, LifetimeBy, EscapeBy, IntoBy,
-                    Forwards, Owners, Roots) ==
+                    OpaqueBy, Forwards, Owners, Roots) ==
            std::tie(O.Origin, O.At, O.Category, O.By, O.Reported, O.Conditional,
                     O.Trusts, O.Callee, O.Param, O.Counts, O.LifetimeBy,
-                    O.EscapeBy, O.IntoBy, O.Forwards, O.Owners, O.Roots);
+                    O.EscapeBy, O.IntoBy, O.OpaqueBy, O.Forwards, O.Owners,
+                    O.Roots);
   }
 };
 

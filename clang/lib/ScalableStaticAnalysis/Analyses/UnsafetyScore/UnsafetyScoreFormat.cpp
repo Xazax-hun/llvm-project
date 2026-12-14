@@ -165,7 +165,9 @@
 // the callee for an indirect call, and the args, and in an argument every
 // key that has its default value. A call only records the arguments it
 // knows something about, so an argument has at least one of lifetime,
-// "if", escape, into, forwards (with opaque: true if it is only computed
+// "if", escape, "oq" (what decides its Opaque exports, CallArgument::Opaque;
+// a charge of a call has it too, ChargedObligation::OpaqueBy), into,
+// forwards (with opaque: true if it is only computed
 // from the parameter) and unknown (CallArgument::IfUnknown, what
 // it passes a callee that may not be known: "pointer" or "reference"; with
 // it, noescape names the declaration whose `noescape` is
@@ -233,6 +235,7 @@ constexpr llvm::StringLiteral Unknown = "u";
 constexpr llvm::StringLiteral Lifetime = "lt";
 constexpr llvm::StringLiteral Escape = "es";
 constexpr llvm::StringLiteral Into = "in";
+constexpr llvm::StringLiteral OpaqueBy = "oq";
 constexpr llvm::StringLiteral NoEscape = "ne";
 constexpr llvm::StringLiteral ExportCounts = "ec";
 constexpr llvm::StringLiteral LifetimeVouched = "lv";
@@ -443,6 +446,8 @@ static Object serializeArgument(const CallArgument &A,
   serializeConditional(Arg, A.Conditional);
   if (A.Escape != Mechanism::None)
     Arg[keys::Escape] = toString(A.Escape);
+  if (A.Opaque != Mechanism::None)
+    Arg[keys::OpaqueBy] = toString(A.Opaque);
   if (A.Into != Mechanism::None)
     Arg[keys::Into] = toString(A.Into);
   if (A.Forwards)
@@ -1057,6 +1062,9 @@ readArgument(const llvm::json::Value &V, unsigned Position,
   if (llvm::Error Err = readMechanism(*Obj, keys::Escape,
                                       {Mechanism::StaticStorage}, A.Escape))
     return std::move(Err);
+  if (llvm::Error Err = readMechanism(*Obj, keys::OpaqueBy,
+                                      {Mechanism::StaticStorage}, A.Opaque))
+    return std::move(Err);
   if (llvm::Error Err =
           readMechanism(*Obj, keys::Into, {Mechanism::OwnStorage}, A.Into))
     return std::move(Err);
@@ -1092,10 +1100,10 @@ readArgument(const llvm::json::Value &V, unsigned Position,
         V, "the code of an argument that only has a key 'fw' or 'in'");
   // A call records only the arguments it knows something about.
   if (A.Lifetime == Mechanism::None && A.Conditional.empty() &&
-      A.Escape == Mechanism::None && A.Into == Mechanism::None && !A.Forwards &&
-      !A.IfUnknown)
+      A.Escape == Mechanism::None && A.Opaque == Mechanism::None &&
+      A.Into == Mechanism::None && !A.Forwards && !A.IfUnknown)
     return makeSawButExpectedError(
-        V, "an argument with a key 'lt', 'if', 'es', 'in', "
+        V, "an argument with a key 'lt', 'if', 'es', 'oq', 'in', "
            "'fw' or 'u'");
   return A;
 }
@@ -1616,6 +1624,8 @@ static Object serializeCharge(const ChargedObligation &C,
       Obj["trusts"] = ToJSON(*C.Trusts);
     if (C.IntoBy != Mechanism::None)
       Obj[keys::Into] = toString(C.IntoBy);
+    if (C.OpaqueBy != Mechanism::None)
+      Obj[keys::OpaqueBy] = toString(C.OpaqueBy);
     if (C.Forwards)
       Obj[keys::Forwards] = *C.Forwards;
     [[fallthrough]];
@@ -1823,7 +1833,7 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
   }
   case ChargeOrigin::Call: {
     Allowed.append({keys::Lifetime, "if", keys::Escape, "trusts", keys::Into,
-                    keys::Forwards, "owners"});
+                    keys::OpaqueBy, keys::Forwards, "owners"});
     CallArgument A{0};
     if (llvm::Error Err =
             readMechanism(*Obj, keys::Lifetime,
@@ -1841,6 +1851,9 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
       return std::move(Err);
     if (llvm::Error Err =
             readMechanism(*Obj, keys::Into, {Mechanism::OwnStorage}, A.Into))
+      return std::move(Err);
+    if (llvm::Error Err = readMechanism(*Obj, keys::OpaqueBy,
+                                        {Mechanism::StaticStorage}, A.Opaque))
       return std::move(Err);
     if (llvm::Error Err =
             readOptionalUnsigned(*Obj, keys::Forwards, A.Forwards))
@@ -1864,6 +1877,7 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     C.LifetimeBy = A.Lifetime;
     C.EscapeBy = A.Escape;
     C.IntoBy = A.Into;
+    C.OpaqueBy = A.Opaque;
     C.Conditional = std::move(A.Conditional);
     C.Forwards = A.Forwards;
     [[fallthrough]];

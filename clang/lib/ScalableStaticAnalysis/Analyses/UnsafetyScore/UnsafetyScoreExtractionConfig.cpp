@@ -36,6 +36,7 @@ template <> struct MappingTraits<RawExtractionConfig> {
     IO.mapOptional("nullable_pointers", R.C.Nullable);
     IO.mapOptional("guardians", R.C.Guardians);
     IO.mapOptional("pointer_accessors", R.C.PointerAccessors);
+    IO.mapOptional("static_storage_wrappers", R.C.StaticStorageWrappers);
   }
 };
 } // namespace llvm::yaml
@@ -166,6 +167,16 @@ const FunctionDecl *SmartPointerKnowledge::getGuardian(const Expr *E,
   if (Arg)
     *Arg = Call->getArg(0);
   return Callee;
+}
+
+std::string
+SmartPointerKnowledge::staticStorageWrapperEntry(const FunctionDecl *FD) const {
+  if (!C || !FD || C->StaticStorageWrappers.empty())
+    return "";
+  std::string Name = FD->getQualifiedNameAsString();
+  return llvm::is_contained(C->StaticStorageWrappers, Name)
+             ? "static_storage_wrapper " + Name
+             : "";
 }
 
 std::string SmartPointerKnowledge::guardianEntry(const FunctionDecl *FD) const {

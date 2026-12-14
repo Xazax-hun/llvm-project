@@ -53,8 +53,9 @@ whole-program step uses it to resolve virtual calls.
 
 `--ssaf-unsafety-config=<file>` tells the extractor what it may know of the
 project's own library: smart pointers that are never null, that trap on a
-null dereference or whose null checks are followed, and functions returning
-a guardian of their argument (see
+null dereference or whose null checks are followed, functions returning
+a guardian of their argument, and functions (literal operators among them)
+whose result points into what their argument does (see
 [The project's library](UnsafetyScoreModel.md#the-projects-library)). Use the
 same file for every translation unit: the report shows its fingerprint and
 the entries it trusted, and warns if the translation units differ.

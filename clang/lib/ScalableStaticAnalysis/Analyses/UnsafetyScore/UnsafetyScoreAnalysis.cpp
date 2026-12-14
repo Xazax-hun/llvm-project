@@ -78,6 +78,11 @@ const ChargedEntity *UnsafetyScoreResult::getEntity(EntityId Id) const {
   return It != Entities.end() && It->Id == Id ? &*It : nullptr;
 }
 
+/// Whether CallArgument::Opaque decides the slot \p S.
+static bool isOpaqueSlot(ExportCounts::Slot S) {
+  return S == ExportCounts::LifetimeOpaque || S == ExportCounts::EscapeOpaque;
+}
+
 /// Whether the call or fallback \p C charges the slot \p S of its counts.
 static bool paysSlot(const ChargedObligation &C, ExportCounts::Slot S) {
   if (C.Origin != ChargeOrigin::Call)
@@ -87,7 +92,8 @@ static bool paysSlot(const ChargedObligation &C, ExportCounts::Slot S) {
          (S == ExportCounts::LifetimeArgument &&
           C.LifetimeBy != Mechanism::None) ||
          (S == ExportCounts::EscapeArgument && C.EscapeBy != Mechanism::None) ||
-         (S == ExportCounts::EscapeInto && C.IntoBy != Mechanism::None);
+         (S == ExportCounts::EscapeInto && C.IntoBy != Mechanism::None) ||
+         (isOpaqueSlot(S) && C.OpaqueBy != Mechanism::None);
 }
 
 void UnsafetyScoreResult::forEachPart(
@@ -121,6 +127,8 @@ void UnsafetyScoreResult::forEachPart(
       By = C.EscapeBy;
     if (AtCall && S == ExportCounts::EscapeInto)
       By = C.IntoBy;
+    if (AtCall && isOpaqueSlot(S))
+      By = C.OpaqueBy;
     Fn({Row[S], ExportCounts::getCategory(S), By, Conditional});
   }
 }
@@ -794,6 +802,11 @@ void Charger::mergeCharge(ChargedObligation &Into,
     Pick(ExportCounts::EscapeInto, getMergeRank(Into.IntoBy, None),
          getMergeRank(From.IntoBy, None));
     mergeVerdict(Into.IntoBy, None, From.IntoBy, None);
+    for (ExportCounts::Slot S :
+         {ExportCounts::LifetimeOpaque, ExportCounts::EscapeOpaque})
+      Pick(S, getMergeRank(Into.OpaqueBy, None),
+           getMergeRank(From.OpaqueBy, None));
+    mergeVerdict(Into.OpaqueBy, None, From.OpaqueBy, None);
   }
   // The roots of both copies of a slot, if both are known.
   for (auto [I, S] : llvm::enumerate(RootedSlots)) {
@@ -1280,6 +1293,9 @@ void Charger::chargeCalls() {
     // which the extractor drops (dropCallsCarryingNothing).
     if (!Rows[Node][ExportCounts::EscapeInto])
       Charge.IntoBy = Mechanism::None;
+    if (!Rows[Node][ExportCounts::LifetimeOpaque] &&
+        !Rows[Node][ExportCounts::EscapeOpaque])
+      Charge.OpaqueBy = Mechanism::None;
     if (!Charge.Forwards && !Rows[Node][ExportCounts::LifetimeArgument]) {
       Charge.LifetimeBy = Mechanism::None;
       Charge.Conditional.clear();
@@ -1322,7 +1338,8 @@ void Charger::chargeCalls() {
       Charge.Forwards = std::nullopt;
     } else if (Charge.Forwards && Charge.LifetimeBy == Mechanism::None &&
                Charge.EscapeBy == Mechanism::None &&
-               Charge.IntoBy == Mechanism::None) {
+               Charge.IntoBy == Mechanism::None &&
+               Charge.OpaqueBy == Mechanism::None) {
       // What a forwarding argument does not decide is its caller's.
       return;
     }
@@ -1333,6 +1350,7 @@ void Charger::chargeCalls() {
     Charge.Conditional = A.Conditional;
     Charge.EscapeBy = A.Escape;
     Charge.IntoBy = A.Into;
+    Charge.OpaqueBy = A.Opaque;
     Charge.Forwards = A.Forwards;
   };
   for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {

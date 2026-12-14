@@ -20,6 +20,8 @@
 //   guardians: [ "WTF::protect" ]           # f(p) is as null as p, and
 //                                           # guards p (WebKit's rules)
 //   pointer_accessors: [ "get", "ptr" ]     # default: [ "get" ]
+//   static_storage_wrappers:                # f(x) points into what x does
+//     [ "WTF::unsafeSpan", "WTF::operator\"\"_s" ]
 //
 // Names are qualified, without template arguments. Each translation unit
 // records the fingerprint of the file and the entries it used to decide an
@@ -52,6 +54,10 @@ struct ExtractionConfig {
   std::vector<std::string> Nullable;
   std::vector<std::string> Guardians;
   std::vector<std::string> PointerAccessors = {"get"};
+  /// Functions (literal operators among them) whose result only points into
+  /// what their first argument points into, or designates: given a string
+  /// literal, they give static storage.
+  std::vector<std::string> StaticStorageWrappers;
   /// The first 16 hexadecimal digits of the SHA-256 of the file.
   std::string Fingerprint;
 
@@ -104,6 +110,10 @@ public:
   /// \returns the guardian \p E calls, and its argument in \p Arg.
   const FunctionDecl *getGuardian(const Expr *E,
                                   const Expr **Arg = nullptr) const;
+
+  /// \returns the entry of the configuration naming \p FD a static storage
+  /// wrapper (as "static_storage_wrapper name"), if it does; empty otherwise.
+  std::string staticStorageWrapperEntry(const FunctionDecl *FD) const;
 
   /// \returns the entry of the configuration naming \p FD a guardian (as
   /// "guardian name"), if it does; empty otherwise.

@@ -4236,9 +4236,10 @@ private:
       CallSite &Site = Out.Calls[Call.Index];
       for (const PendingArgument &Arg : Call.Args) {
         CallArgument A{Arg.Param};
+        StaticReach Reach = staticReach(Arg.Arg);
         if (isPointerLike(Arg.ParamType)) {
           if (Arg.ParamType->isObjectPointerType() &&
-              pointsToStaticStorage(Arg.Arg)) {
+              (Reach != StaticReach::None || pointsToStaticStorage(Arg.Arg))) {
             A.Lifetime = Mechanism::StaticStorage;
           } else if (Proven && Proven->BorrowedArguments.contains(Arg.Arg)) {
             A.Lifetime = Mechanism::WebKitBorrow;
@@ -4258,7 +4259,7 @@ private:
         } else if (isViewType(Arg.ParamType)) {
           // What a view of static storage views is alive and outlives
           // anything.
-          if (viewsStaticStorage(Arg.Arg))
+          if (Reach != StaticReach::None || viewsStaticStorage(Arg.Arg))
             A.Lifetime = A.Escape = Mechanism::StaticStorage;
           else if (Proven && Proven->BorrowedArguments.contains(Arg.Arg))
             A.Lifetime = Mechanism::WebKitBorrow;
@@ -4269,11 +4270,17 @@ private:
         // that outlives any storage decides the callee's escapes of it; a
         // pointer a reference designates may change.
         if (Arg.ParamType->isObjectPointerType()
-                ? outlivesAnyStorage(Arg.Arg, ValueLevel::Pointer)
+                ? Reach != StaticReach::None ||
+                      outlivesAnyStorage(Arg.Arg, ValueLevel::Pointer)
                 : Arg.ParamType->isReferenceType() &&
                       !Arg.ParamType.getNonReferenceType()->isPointerType() &&
                       outlivesAnyStorage(Arg.Arg, ValueLevel::Object))
           A.Escape = Mechanism::StaticStorage;
+        // Nothing reached through it, at any level, ends or is freed: what
+        // the callee exports opaquely about it (what it loads through it, or
+        // through the fields of an object of class type) is decided too.
+        if (Reach == StaticReach::All)
+          A.Opaque = Mechanism::StaticStorage;
         // An object of the caller's own that the callee may store into
         // through a reference or a pointer to it (by calling a method that
         // stores into its `this`) decides the Into exports for it.
@@ -4298,8 +4305,8 @@ private:
               A.Escape == Mechanism::None)
             A.NoEscape = Arg.NoEscape;
         if (A.Lifetime != Mechanism::None || !A.Conditional.empty() ||
-            A.Escape != Mechanism::None || A.Into != Mechanism::None ||
-            A.Forwards || A.IfUnknown)
+            A.Escape != Mechanism::None || A.Opaque != Mechanism::None ||
+            A.Into != Mechanism::None || A.Forwards || A.IfUnknown)
           Site.Arguments.push_back(std::move(A));
       }
       // The object a method is called on, or a constructor constructs, is
@@ -4360,6 +4367,120 @@ private:
                             /*Guardian=*/!Guardian.empty());
     if (A.Conditional.size() != Before)
       Pointers.noteUsed(std::move(Guardian));
+  }
+
+  /// How much of what a value holds is static storage (StaticStorage).
+  enum class StaticReach {
+    None,
+    /// Every pointer it holds is null or points to static storage.
+    Pointers,
+    /// And what they point to holds no pointers (a string literal): nothing
+    /// reached through it, at any level, ends.
+    All,
+  };
+
+  /// \returns how much of what the value (or, for a glvalue, the object) of
+  /// \p E holds is static storage: null, a pointer to (or array of) static
+  /// storage, a view of one (viewsStaticStorage), the result of an immediate
+  /// invocation (a `consteval` function or literal operator, whose result can
+  /// only point to static storage), or what a static storage wrapper of the
+  /// extraction configuration (a literal operator, `unsafeSpan`) makes of
+  /// what its first argument (or object) points into; seen through copies.
+  StaticReach staticReach(const Expr *E, unsigned Depth = 0) const {
+    if (!E || Depth > 8)
+      return StaticReach::None;
+    while (true) {
+      E = E->IgnoreParens();
+      if (const auto *CE = dyn_cast<ConstantExpr>(E);
+          CE && CE->isImmediateInvocation())
+        return immediateReach(CE->getSubExpr(), Depth);
+      if (const auto *Default = dyn_cast<CXXDefaultArgExpr>(E))
+        E = Default->getExpr();
+      else if (const auto *FE = dyn_cast<FullExpr>(E))
+        E = FE->getSubExpr();
+      else if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
+        E = MTE->getSubExpr();
+      else if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E))
+        E = BTE->getSubExpr();
+      else if (const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
+               ICE && (ICE->getCastKind() == CK_NoOp ||
+                       ICE->getCastKind() == CK_ConstructorConversion ||
+                       ICE->getCastKind() == CK_UserDefinedConversion))
+        E = ICE->getSubExpr();
+      else if (const auto *Copy = dyn_cast<CXXConstructExpr>(E);
+               Copy && Copy->getNumArgs() >= 1 &&
+               Copy->getConstructor()->isCopyOrMoveConstructor())
+        E = Copy->getArg(0);
+      else
+        break;
+    }
+    // What it points to, if it points to static storage.
+    auto Pointee = [&](QualType T) {
+      return Holders.holds(T) ? StaticReach::Pointers : StaticReach::All;
+    };
+    QualType T = E->getType();
+    if (E->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull))
+      return StaticReach::All;
+    if (T->isObjectPointerType() && pointsToStaticStorage(E))
+      return Pointee(T->getPointeeType());
+    if (const ArrayType *AT = Ctx.getAsArrayType(T);
+        AT && E->isGLValue() && designatesStaticStorage(E))
+      return Pointee(AT->getElementType());
+    // What a wrapper makes of the static storage \p Source points into.
+    auto Wrapped = [&](const FunctionDecl *Wrapper, const Expr *Source) {
+      std::string Entry = Pointers.staticStorageWrapperEntry(Wrapper);
+      if (Entry.empty())
+        return StaticReach::None;
+      // A literal operator is given a string literal (or nothing, for a
+      // template).
+      StaticReach R = isa<UserDefinedLiteral>(E)
+                          ? StaticReach::All
+                          : staticReach(Source, Depth + 1);
+      if (R != StaticReach::None)
+        Pointers.noteUsed(std::move(Entry));
+      return R;
+    };
+    if (const auto *UDL = dyn_cast<UserDefinedLiteral>(E)) {
+      if (UDL->getLiteralOperatorKind() != UserDefinedLiteral::LOK_String &&
+          UDL->getLiteralOperatorKind() != UserDefinedLiteral::LOK_Template)
+        return StaticReach::None;
+      const FunctionDecl *Op = UDL->getDirectCallee();
+      if (Op && Op->isConsteval())
+        return StaticReach::All;
+      return Wrapped(Op, nullptr);
+    }
+    if (const auto *Member = dyn_cast<CXXMemberCallExpr>(E))
+      return Wrapped(Member->getDirectCallee(),
+                     Member->getImplicitObjectArgument());
+    if (const auto *Call = dyn_cast<CallExpr>(E); Call && Call->getNumArgs())
+      return Wrapped(Call->getDirectCallee(), Call->getArg(0));
+    if (const auto *Construct = dyn_cast<CXXConstructExpr>(E);
+        Construct && Construct->getNumArgs() &&
+        !isViewType(Construct->getType()))
+      return Wrapped(Construct->getConstructor(), Construct->getArg(0));
+    if (isViewType(T) && viewsStaticStorage(E)) {
+      StaticReach R = staticReach(
+          cast<CXXConstructExpr>(ignoreTemporaries(E))->getArg(0), Depth + 1);
+      return R == StaticReach::None ? StaticReach::Pointers : R;
+    }
+    return StaticReach::None;
+  }
+
+  /// \returns how much of what the immediate invocation \p E gives is static
+  /// storage: at least its pointers (a constant expression points to nothing
+  /// else), all if what it is given holds nothing else either.
+  StaticReach immediateReach(const Expr *E, unsigned Depth) const {
+    E = E->IgnoreImplicit();
+    llvm::ArrayRef<const Expr *> Args;
+    if (const auto *Call = dyn_cast<CallExpr>(E))
+      Args = {Call->getArgs(), Call->getNumArgs()};
+    else if (const auto *Construct = dyn_cast<CXXConstructExpr>(E))
+      Args = {Construct->getArgs(), Construct->getNumArgs()};
+    for (const Expr *Arg : Args)
+      if (staticReach(Arg, Depth + 1) != StaticReach::All &&
+          (Arg->isGLValue() || Holders.holds(Arg->getType())))
+        return StaticReach::Pointers;
+    return StaticReach::All;
   }
 
   /// \returns whether the view \p E only views static storage: a view of the
@@ -4882,8 +5003,11 @@ void dropCallsCarryingNothing(
         }
         if (!S[ExportCounts::EscapeArgument])
           A.Escape = Mechanism::None;
+        if (!S[ExportCounts::LifetimeOpaque] && !S[ExportCounts::EscapeOpaque])
+          A.Opaque = Mechanism::None;
         return A.Lifetime == Mechanism::None && A.Conditional.empty() &&
-               A.Escape == Mechanism::None && A.Into == Mechanism::None;
+               A.Escape == Mechanism::None && A.Opaque == Mechanism::None &&
+               A.Into == Mechanism::None;
       });
       return false;
     });

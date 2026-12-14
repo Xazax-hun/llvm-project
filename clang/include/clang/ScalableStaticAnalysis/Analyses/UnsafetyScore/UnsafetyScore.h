@@ -516,6 +516,13 @@ struct CallArgument {
   /// Lifetime obligations: a local object may be alive during the call, yet
   /// not outlive where the callee stores its address.
   Mechanism Escape = Mechanism::None;
+  /// What decides the Lifetime and Escape obligations of the Opaque exports:
+  /// StaticStorage when every pointer the argument holds, at every level, is
+  /// null or points to static storage that holds no pointers (`nullptr`, a
+  /// string literal, what a literal operator or a static storage wrapper of
+  /// the extraction configuration makes of one), so that nothing reached
+  /// through it ends or is freed.
+  Mechanism Opaque = Mechanism::None;
   /// What decides the Into exports (ExportKind::Into): OwnStorage when the
   /// object the argument designates (or, for a pointer, points to) is
   /// storage of the caller's own, so that what the callee stores in it does
@@ -542,10 +549,10 @@ struct CallArgument {
   void addConditional(Mechanism M);
 
   bool operator==(const CallArgument &Other) const {
-    return std::tie(Param, Lifetime, Conditional, Escape, Into, Forwards,
-                    ForwardsOpaque, IfUnknown, NoEscape) ==
+    return std::tie(Param, Lifetime, Conditional, Escape, Opaque, Into,
+                    Forwards, ForwardsOpaque, IfUnknown, NoEscape) ==
            std::tie(Other.Param, Other.Lifetime, Other.Conditional,
-                    Other.Escape, Other.Into, Other.Forwards,
+                    Other.Escape, Other.Opaque, Other.Into, Other.Forwards,
                     Other.ForwardsOpaque, Other.IfUnknown, Other.NoEscape);
   }
 };

@@ -357,7 +357,7 @@
 // RUN:   | FileCheck %s --check-prefix=CHECK-KNOWS-NOTHING
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-this-knows-nothing.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-KNOWS-NOTHING
-// CHECK-KNOWS-NOTHING: saw {} but expected an argument with a key 'lt', 'if', 'es', 'in', 'fw' or 'u'
+// CHECK-KNOWS-NOTHING: saw {} but expected an argument with a key 'lt', 'if', 'es', 'oq', 'in', 'fw' or 'u'
 
 // Where merged copies of an entity are defined, declare an annotated
 // parameter or define an owner class in other files: the candidates the
