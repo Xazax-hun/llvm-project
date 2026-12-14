@@ -2139,8 +2139,11 @@ private:
                                const FieldDecl *UnionField) {
     if (T->isDependentType())
       return;
-    // The element \p Init of type \p Target.
+    // The element \p Init of type \p Target. A list that an error left
+    // incomplete may have no expression for an element.
     auto Element = [&](const Expr *Init, QualType Target) {
+      if (!Init)
+        return;
       if (const auto *Nested = dyn_cast<InitListExpr>(Init))
         addAggregateConversions(Nested);
       else if (!isa<ImplicitValueInitExpr, CXXConstructExpr, CXXDefaultInitExpr,
