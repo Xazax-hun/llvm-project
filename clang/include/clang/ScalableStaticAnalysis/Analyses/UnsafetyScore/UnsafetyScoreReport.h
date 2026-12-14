@@ -343,7 +343,10 @@ constexpr unsigned NumObligationCategories =
 /// variables a lambda only reads. An extraction configuration
 /// (`--ssaf-unsafety-config`) may name the project's never-null, trapped and
 /// nullable smart pointers and its guardian functions; translation units record
-/// its fingerprint and the entries used, which reports list.
+/// its fingerprint and the entries used, which reports list. The member copies
+/// of an implicit copy constructor are given parts of its argument (forwarding
+/// it opaquely), and a temporary of class type bound to a reference forwards
+/// what it is computed from.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

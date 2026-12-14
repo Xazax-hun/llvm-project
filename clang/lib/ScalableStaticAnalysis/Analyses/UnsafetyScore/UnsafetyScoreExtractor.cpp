@@ -939,6 +939,10 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
     /// `noescape` on the parameter is trusted unchecked, if any
     /// (CallArgument::NoEscape).
     std::optional<EntityId> NoEscape = std::nullopt;
+    /// Whether the parameter is given a part of what Arg designates (a base
+    /// or member an implicit copy constructor copies): an argument only
+    /// computed from it (CallArgument::ForwardsOpaque).
+    bool Part = false;
   };
   /// A call recorded in Out.Calls, whose arguments are yet to be decided.
   struct PendingCall {
@@ -4112,7 +4116,9 @@ private:
     if (Ctor->isImplicit()) {
       // An implicit constructor has no summary: its calls are made here.
       if (!Ctor->isTrivial())
-        addImplicitConstructorCalls(Ctor, Construct, 0);
+        addImplicitConstructorCalls(
+            Ctor, Construct, 0,
+            Construct->getNumArgs() ? Construct->getArg(0) : nullptr);
       return;
     }
     if (Ctor->isTrivial())
@@ -4137,12 +4143,16 @@ private:
   /// of the implicit constructor \p Ctor make (of the bases and members of
   /// the object \p Outer constructs), but not those of default member
   /// initializers, which are the class's. What they are given is not known
-  /// here.
+  /// here, but for a copy (or move) constructor copying the bases and members
+  /// of \p Source with theirs: each is given a part of \p Source.
   void addImplicitConstructorCalls(const CXXConstructorDecl *Ctor,
                                    const CXXConstructExpr *Outer,
-                                   unsigned Depth) {
+                                   unsigned Depth,
+                                   const Expr *Source = nullptr) {
     if (Depth > 8)
       return;
+    if (!Ctor->isCopyOrMoveConstructor())
+      Source = nullptr;
     SourceLocation Loc = Outer->getExprLoc();
     for (const CXXCtorInitializer *Init : Ctor->inits()) {
       llvm::SmallVector<const Stmt *, 4> Worklist{Init->getInit()};
@@ -4153,16 +4163,22 @@ private:
         if (const auto *Construct = dyn_cast<CXXConstructExpr>(S)) {
           // A system constructor is modeled as a system function only.
           const CXXConstructorDecl *Inner = Construct->getConstructor();
+          bool Copies = Source && Inner && Inner->isCopyOrMoveConstructor();
           if (!Inner || System.isSystem(Inner)) {
             // Nothing is recorded.
           } else if (Inner->isImplicit()) {
             if (!Inner->isTrivial())
-              addImplicitConstructorCalls(Inner, Outer, Depth + 1);
+              addImplicitConstructorCalls(Inner, Outer, Depth + 1,
+                                          Copies ? Source : nullptr);
           } else if (mayExport(Inner)) {
             PendingCall Pending;
             Pending.Call = Construct;
             Pending.ConstructsThis = ThisConstructions.contains(Outer);
             Pending.Constructs = Outer;
+            if (Copies)
+              Pending.Args.push_back({Source, 0,
+                                      Inner->getParamDecl(0)->getType(),
+                                      std::nullopt, /*Part=*/true});
             addCallSite(CallKind::Direct, Inner, Loc, std::move(Pending));
           }
         }
@@ -4268,9 +4284,12 @@ private:
                  ? classifyStorage(Arg.Arg)
                  : classifyPointee(Arg.Arg)) == StoreTarget::Own)
           A.Into = Mechanism::OwnStorage;
-        if (mayCarry(Arg.ParamType, Ctx))
-          std::tie(A.Forwards, A.ForwardsOpaque) =
-              ForwardedOpaquely(traceArgument(Arg, Origins));
+        if (mayCarry(Arg.ParamType, Ctx)) {
+          ParameterOrigin From = traceArgument(Arg, Origins);
+          if (Arg.Part)
+            From.downgrade();
+          std::tie(A.Forwards, A.ForwardsOpaque) = ForwardedOpaquely(From);
+        }
         // What proves an escape harmless is preferred to an annotation.
         if (Call.Unknown)
           if ((A.IfUnknown = getUnknownArgument(Arg.Arg, Arg.ParamType)) &&

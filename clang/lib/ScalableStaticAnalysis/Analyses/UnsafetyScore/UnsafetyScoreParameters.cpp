@@ -468,9 +468,12 @@ private:
 
   ParameterOrigin traceObject(const Expr *E) const {
     E = stripValuePreserving(E);
-    // A temporary is an object of its own.
+    // A temporary is an object of its own, computed from what it mentions
+    // when it is of class type: a copy of a parameter, or a conversion of
+    // one (`JSValue::decode(param)`).
     if (E->isPRValue())
-      return ParameterOrigin::independent();
+      return E->getType()->isRecordType() ? mentions(E)
+                                          : ParameterOrigin::independent();
     if (const auto *UO = dyn_cast<UnaryOperator>(E);
         UO && UO->getOpcode() == UO_Deref)
       return traceValue(UO->getSubExpr());

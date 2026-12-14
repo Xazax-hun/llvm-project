@@ -514,7 +514,15 @@ What a call can decide about each kind:
 - `into`: `own-storage`, when the call's object is a local or a temporary.
 
 When the argument of a call *forwards* a parameter of the caller, whatever the
-call does not decide is exported by the caller in turn.
+call does not decide is exported by the caller in turn. A copy forwards what
+it copies: an argument constructed by placement `new`
+(`new (p) T(std::forward<U>(v))`) forwards `v`; a temporary of class type
+computed from a parameter (a copy of it, `JSValue::decode(param)`) bound to a
+reference forwards it opaquely; and the copies of the bases and members an
+implicit copy (or move) constructor makes, which are charged where it is
+called (it has no summary), are given parts of its argument, so that
+`Request{request}` forwards the parameter `request` opaquely to them:
+copying a parameter three times exports one obligation per slot.
 
 A function exports **at most one obligation of each kind** (each category,
 `argument`, `opaque` or `into`) for each parameter (`this` included), what it
