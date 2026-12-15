@@ -136,10 +136,12 @@ public:
 
   /// \returns whether the configuration names \p FD a static storage
   /// wrapper.
-  bool isStaticStorageWrapper(const FunctionDecl *FD) const;
+  bool isStaticStorageWrapper(const FunctionDecl *FD) const {
+    return roleOf(FD).StaticStorageWrapper;
+  }
 
   /// \returns whether the configuration names \p FD a guardian.
-  bool isGuardian(const FunctionDecl *FD) const;
+  bool isGuardian(const FunctionDecl *FD) const { return roleOf(FD).Guardian; }
 
   /// \returns whether \p E, its parentheses looked through, is a fresh
   /// allocation: a `new` that is not given a pointer to construct in (as

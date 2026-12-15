@@ -133,31 +133,17 @@ public:
   }
 
   // Visited before the operands: an assignment whose result (the variable)
-  // an expression uses other than by reading it (`int *&r = (p = q)`,
+  // is used other than by reading it (`int *&r = (p = q)`,
   // `(u = f()).reset()`) does not assign it only.
   bool VisitStmt(const Stmt *S) override {
-    const auto *E = dyn_cast<Expr>(S);
-    if (!E)
+    const auto *Cast = dyn_cast<CastExpr>(S);
+    const auto *BO = dyn_cast<BinaryOperator>(S);
+    if (!isa<Expr>(S) || isa<ParenExpr, FullExpr>(S) ||
+        (Cast && llvm::is_contained({CK_LValueToRValue, CK_ToVoid},
+                                    Cast->getCastKind())) ||
+        (BO && BO->getOpcode() == BO_Comma))
       return true;
-    // What gives the result of an operand uses it if it is used.
-    const Expr *Passed = nullptr;
-    if (const auto *Paren = dyn_cast<ParenExpr>(E))
-      Passed = Paren->getSubExpr();
-    else if (const auto *Full = dyn_cast<FullExpr>(E))
-      Passed = Full->getSubExpr();
-    else if (const auto *BO = dyn_cast<BinaryOperator>(E);
-             BO && BO->getOpcode() == BO_Comma)
-      Passed = BO->getRHS();
-    if (Passed) {
-      if (ResultUsed.contains(E))
-        useResult(Passed);
-      return true;
-    }
-    if (const auto *Cast = dyn_cast<CastExpr>(E);
-        Cast &&
-        llvm::is_contained({CK_LValueToRValue, CK_ToVoid}, Cast->getCastKind()))
-      return true;
-    for (const Stmt *Child : E->children())
+    for (const Stmt *Child : S->children())
       if (const auto *Operand = dyn_cast_or_null<Expr>(Child))
         useResult(Operand);
     return true;
@@ -225,12 +211,15 @@ private:
     allow(ignoreParenNoOpCasts(E), Assigns);
   }
 
-  /// Records that the result of \p E is used, if it may be an assignment's.
+  /// Records that the result of \p E is used, if it is an assignment's
+  /// lvalue (in C, it is a value).
   void useResult(const Expr *E) {
+    E = E->IgnoreParens();
+    if (!E->isGLValue())
+      return;
     const auto *BO = dyn_cast<BinaryOperator>(E);
     const auto *Op = dyn_cast<CXXOperatorCallExpr>(E);
-    if (isa<ParenExpr, FullExpr>(E) ||
-        (BO && llvm::is_contained({BO_Assign, BO_Comma}, BO->getOpcode())) ||
+    if ((BO && BO->getOpcode() == BO_Assign) ||
         (Op && Op->getOperator() == OO_Equal))
       ResultUsed.insert(E);
   }
@@ -240,7 +229,7 @@ private:
   llvm::DenseSet<const DeclRefExpr *> Allowed;
   /// Those of Allowed that assign the variable.
   llvm::DenseSet<const DeclRefExpr *> Assigned;
-  /// The expressions whose result is used other than by reading it.
+  /// The assignments whose result is used other than by reading it.
   llvm::DenseSet<const Expr *> ResultUsed;
 };
 
@@ -452,22 +441,6 @@ private:
   /// the full expression \p E: those of its temporaries, but those of the
   /// standard smart pointers moved into another (`u = std::make_unique<T>()`),
   /// which then do nothing.
-  /// \returns the temporary \p E is, if any: `std::unique_ptr<T>(new T)`
-  /// too.
-  static const Expr *temporaryOf(const Expr *E) {
-    while (true) {
-      E = E->IgnoreParens();
-      if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
-        E = MTE->getSubExpr();
-      else if (const auto *Cast = dyn_cast<CastExpr>(E);
-               Cast && llvm::is_contained({CK_NoOp, CK_ConstructorConversion},
-                                          Cast->getCastKind()))
-        E = Cast->getSubExpr();
-      else
-        return E;
-    }
-  }
-
   static bool destroysTemporaries(const ExprWithCleanups *E) {
     llvm::SmallPtrSet<const Expr *, 4> Moved;
     llvm::SmallVector<const Stmt *, 8> Worklist{E->getSubExpr()};
@@ -479,14 +452,14 @@ private:
       if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(S);
           Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2 &&
           isTrackedSmartPointer(Op->getArg(0)->getType()))
-        Moved.insert(temporaryOf(Op->getArg(1)));
+        Moved.insert(Op->getArg(1)->IgnoreCasts()->IgnoreImplicit());
       if (const auto *Construct = dyn_cast<CXXConstructExpr>(S);
           Construct && isTrackedSmartPointer(Construct->getType()))
         for (const Expr *Arg : Construct->arguments())
-          Moved.insert(temporaryOf(Arg));
+          Moved.insert(Arg->IgnoreCasts()->IgnoreImplicit());
       if (const auto *Bind = dyn_cast<CXXBindTemporaryExpr>(S);
-          Bind &&
-          !(isTrackedSmartPointer(Bind->getType()) && Moved.contains(Bind)))
+          Bind && !(isTrackedSmartPointer(Bind->getType()) &&
+                    Moved.contains(Bind->IgnoreImplicit())))
         return true;
       llvm::append_range(Worklist, S->children());
     }
@@ -532,13 +505,8 @@ private:
       return;
 
     solveMustDataflow(
-        *Graph, Places.size(),
-        [this](llvm::BitVector &State, const CFGElement &Elem, bool Record) {
-          transfer(State, Elem, Record);
-        },
-        [this](llvm::BitVector &State, const CFGBlock &B, bool TrueBranch) {
-          refine(State, B, TrueBranch);
-        });
+        *Graph, Places.size(), [this](auto &&...A) { transfer(A...); },
+        [this](auto &&...A) { refine(A...); });
   }
 
   /// \returns whether whether \p E is non-null may depend on the state: it
@@ -1077,13 +1045,8 @@ public:
     if (!Graph)
       return {};
     solveMustDataflow(
-        *Graph, Index.size(),
-        [this](llvm::BitVector &State, const CFGElement &Elem, bool Record) {
-          transfer(State, Elem, Record);
-        },
-        [this](llvm::BitVector &State, const CFGBlock &B, bool TrueBranch) {
-          refine(State, B, TrueBranch);
-        });
+        *Graph, Index.size(), [this](auto &&...A) { transfer(A...); },
+        [this](auto &&...A) { refine(A...); });
     // A site that appears more than once must be nonzero at each.
     for (const Expr *E : MaybeZero)
       Result.erase(E);

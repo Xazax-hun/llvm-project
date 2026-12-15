@@ -211,15 +211,6 @@ SmartPointerKnowledge::roleOf(const FunctionDecl *FD) const {
   return It->second;
 }
 
-bool SmartPointerKnowledge::isStaticStorageWrapper(
-    const FunctionDecl *FD) const {
-  return roleOf(FD).StaticStorageWrapper;
-}
-
-bool SmartPointerKnowledge::isGuardian(const FunctionDecl *FD) const {
-  return roleOf(FD).Guardian;
-}
-
 bool SmartPointerKnowledge::isFreshAllocation(
     const Expr *E, const FunctionDecl **Configured) const {
   E = E->IgnoreParens();
