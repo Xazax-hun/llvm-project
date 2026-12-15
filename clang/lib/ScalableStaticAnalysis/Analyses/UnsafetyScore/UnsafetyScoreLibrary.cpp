@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "UnsafetyScoreLibrary.h"
+#include "UnsafetyScoreUtils.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
@@ -21,12 +22,6 @@
 
 using namespace clang;
 using namespace ssaf;
-
-StringRef ssaf::getStdClassName(const CXXRecordDecl *RD) {
-  if (!RD || !RD->isInStdNamespace() || !RD->getIdentifier())
-    return "";
-  return RD->getName();
-}
 
 /// \returns whether \p D is declared in namespace `std`, possibly in a
 /// namespace or class nested in it (`std::__1::ranges`, `std::__fs`).

@@ -52,16 +52,39 @@ const Expr *ssaf::ignoreTemporaries(const Expr *E) {
   }
 }
 
+const VarDecl *ssaf::getRootVariable(const Expr *E) {
+  while (true) {
+    E = E->IgnoreParenImpCasts();
+    if (const auto *ME = dyn_cast<MemberExpr>(E); ME && !ME->isArrow()) {
+      E = ME->getBase();
+      continue;
+    }
+    if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E);
+        ASE &&
+        ASE->getBase()->IgnoreParenImpCasts()->getType()->isArrayType()) {
+      E = ASE->getBase();
+      continue;
+    }
+    const auto *DRE = dyn_cast<DeclRefExpr>(E);
+    return DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
+  }
+}
+
 bool ssaf::isPointerLike(QualType T) {
   if (const auto *Ref = T->getAs<ReferenceType>())
     T = Ref->getPointeeType();
   return T->isObjectPointerType();
 }
 
+llvm::StringRef ssaf::getStdClassName(const CXXRecordDecl *RD) {
+  if (!RD || !RD->isInStdNamespace() || !RD->getIdentifier())
+    return "";
+  return RD->getName();
+}
+
 bool ssaf::isStdSmartPointer(const CXXRecordDecl *RD) {
-  return RD && RD->isInStdNamespace() && RD->getIdentifier() &&
-         llvm::is_contained({"unique_ptr", "shared_ptr", "weak_ptr"},
-                            RD->getName());
+  return llvm::is_contained({"unique_ptr", "shared_ptr", "weak_ptr"},
+                            getStdClassName(RD));
 }
 
 bool ssaf::anyFieldOrBaseType(const RecordDecl &RD,

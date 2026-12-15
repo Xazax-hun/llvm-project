@@ -815,26 +815,6 @@ private:
       return !E->isGLValue() || Unaliased.contains(E);
     }
 
-    /// \returns the variable whose storage \p E designates part of, without
-    /// going through a pointer or reference.
-    static const VarDecl *getRootVariable(const Expr *E) {
-      while (true) {
-        E = E->IgnoreParenImpCasts();
-        if (const auto *ME = dyn_cast<MemberExpr>(E); ME && !ME->isArrow()) {
-          E = ME->getBase();
-          continue;
-        }
-        if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E);
-            ASE &&
-            ASE->getBase()->IgnoreParenImpCasts()->getType()->isArrayType()) {
-          E = ASE->getBase();
-          continue;
-        }
-        const auto *DRE = dyn_cast<DeclRefExpr>(E);
-        return DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
-      }
-    }
-
     /// Passing a pointer by const reference does not let it change, nor does
     /// passing an object of class type (to its copy constructor, say).
     void allowConstReferenceArguments(const Expr *Call,

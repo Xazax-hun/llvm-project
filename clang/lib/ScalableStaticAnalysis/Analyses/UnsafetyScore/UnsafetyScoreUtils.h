@@ -23,6 +23,7 @@ namespace clang {
 class CXXRecordDecl;
 class Expr;
 class RecordDecl;
+class VarDecl;
 
 namespace ssaf {
 
@@ -40,6 +41,14 @@ const Expr *ignoreTemporaries(const Expr *E);
 /// \returns whether a value of type \p T is a pointer to an object, or a
 /// reference to one.
 bool isPointerLike(QualType T);
+
+/// \returns the variable whose storage \p E designates (a part of: a member,
+/// an element of an array), reached without a pointer or reference.
+const VarDecl *getRootVariable(const Expr *E);
+
+/// \returns the name of the standard library class \p RD, or an empty string
+/// if it is not one.
+llvm::StringRef getStdClassName(const CXXRecordDecl *RD);
 
 /// \returns whether \p RD is a standard smart pointer: `std::unique_ptr`,
 /// `std::shared_ptr` or `std::weak_ptr`.

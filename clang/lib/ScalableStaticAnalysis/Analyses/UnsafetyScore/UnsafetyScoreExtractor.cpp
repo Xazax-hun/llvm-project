@@ -317,8 +317,8 @@ const Expr *withoutByteViews(const Expr *E, const ASTContext &Ctx) {
 QualType getSharedPointerElementType(QualType T, const ASTContext &Ctx) {
   const auto *Spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
       T.getNonReferenceType()->getAsCXXRecordDecl());
-  if (!Spec || !Spec->isInStdNamespace() || !Spec->getIdentifier() ||
-      Spec->getName() != "shared_ptr" || Spec->getTemplateArgs().size() < 1 ||
+  if (!Spec || getStdClassName(Spec) != "shared_ptr" ||
+      Spec->getTemplateArgs().size() < 1 ||
       Spec->getTemplateArgs()[0].getKind() != TemplateArgument::Type)
     return QualType();
   QualType Element = Spec->getTemplateArgs()[0].getAsType();
@@ -681,9 +681,8 @@ bool isTypeErasedCall(const FunctionDecl *FD) {
   const CXXRecordDecl *RD = MD->getParent();
   if (lifetimes::isStdCallableWrapperType(RD))
     return true;
-  return RD->isInStdNamespace() && RD->getIdentifier() &&
-         llvm::is_contained({"copyable_function", "function_ref"},
-                            RD->getName());
+  return llvm::is_contained({"copyable_function", "function_ref"},
+                            getStdClassName(RD));
 }
 
 bool isLambdaCallOperator(const FunctionDecl *FD) {
@@ -1808,10 +1807,8 @@ public:
     // A thread runs what it is given once its constructor returns.
     if (const CXXConstructorDecl *Ctor = Construct->getConstructor();
         Ctor && System.isSystem(Ctor) &&
-        Ctor->getParent()->isInStdNamespace() &&
-        Ctor->getParent()->getIdentifier() &&
         llvm::is_contained({"thread", "jthread"},
-                           Ctor->getParent()->getName()) &&
+                           getStdClassName(Ctor->getParent())) &&
         !Construct->isInstantiationDependent() &&
         !Ctor->isCopyOrMoveConstructor())
       for (const Expr *Arg : Construct->arguments())
@@ -2899,21 +2896,15 @@ private:
   llvm::SmallVector<const Expr *, 1> escapedValues(const Expr *E) const {
     bool Temporary = false;
     while (true) {
-      for (const Expr *S = E->IgnoreParens(); !Temporary;
-           S = S->IgnoreParens()) {
-        if (isa<MaterializeTemporaryExpr, CXXBindTemporaryExpr>(S))
-          Temporary = true;
-        else if (const auto *FE = dyn_cast<FullExpr>(S))
-          S = FE->getSubExpr();
-        else if (const auto *CE = dyn_cast<CastExpr>(S);
-                 CE && (CE->getCastKind() == CK_NoOp ||
-                        CE->getCastKind() == CK_ConstructorConversion))
-          S = CE->getSubExpr();
-        else
-          break;
-      }
-      E = ignoreTemporaries(E);
-      if (const auto *DIE = dyn_cast<CXXDefaultInitExpr>(E))
+      E = E->IgnoreParens();
+      Temporary |= isa<MaterializeTemporaryExpr, CXXBindTemporaryExpr>(E);
+      if (const auto *FE = dyn_cast<FullExpr>(E))
+        E = FE->getSubExpr();
+      else if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
+        E = MTE->getSubExpr();
+      else if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E))
+        E = BTE->getSubExpr();
+      else if (const auto *DIE = dyn_cast<CXXDefaultInitExpr>(E))
         E = DIE->getExpr();
       else if (const auto *DAE = dyn_cast<CXXDefaultArgExpr>(E))
         E = DAE->getExpr();
@@ -2951,9 +2942,7 @@ private:
     const auto *Construct = dyn_cast<CXXConstructExpr>(E);
     if (!Construct)
       return {withoutErasure(E)};
-    const CXXConstructorDecl *Ctor = Construct->getConstructor();
-    while (Ctor && Ctor->isInheritingConstructor())
-      Ctor = Ctor->getInheritedConstructor().getConstructor();
+    const CXXConstructorDecl *Ctor = getConstructorCalled(Construct);
     if (!Ctor)
       return {E};
     bool IsSystem = System.isSystem(Ctor);
@@ -3148,10 +3137,8 @@ private:
     T = T.getNonReferenceType();
     if (lifetimes::isGslPointerType(T))
       return true;
-    const CXXRecordDecl *RD = T->getAsCXXRecordDecl();
-    if (RD && RD->isInStdNamespace() && RD->getIdentifier() &&
-        llvm::is_contained({"span", "basic_string_view", "reference_wrapper"},
-                           RD->getName()))
+    if (llvm::is_contained({"span", "basic_string_view", "reference_wrapper"},
+                           getStdClassName(T->getAsCXXRecordDecl())))
       return true;
     return holdsReferences(T);
   }
@@ -3181,77 +3168,87 @@ private:
   /// only points to objects of static storage duration, or a glvalue a
   /// reference is bound to that designates one.
   bool outlivesAnyStorage(const Expr *E, ValueLevel Level) const {
-    switch (Level) {
-    case ValueLevel::Pointer:
-      return pointsToStaticStorage(E);
-    case ValueLevel::Object:
-      return designatesStaticStorage(E);
-    case ValueLevel::Inner:
-      return false;
-    }
-    llvm_unreachable("unknown ValueLevel");
+    return !staticStorageOf(E, Level).isNull();
   }
 
-  bool pointsToStaticStorage(const Expr *E) const {
+  /// \returns the type of the object of static storage duration what the
+  /// level \p Level of \p E is about is, as it is before a conversion (to
+  /// `void *`, to a base class): for a pointer, what it points to (`void`
+  /// for a null pointer); for a glvalue, the object it designates. A null
+  /// type if it may be anything else (see outlivesAnyStorage).
+  QualType staticStorageOf(const Expr *E, ValueLevel Level) const {
     E = getArgumentValue(E);
-    if (E->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull) ||
-        isa<ObjCStringLiteral>(E))
-      return true;
-    if (const auto *CO = dyn_cast<ConditionalOperator>(E))
-      return pointsToStaticStorage(CO->getTrueExpr()) &&
-             pointsToStaticStorage(CO->getFalseExpr());
-    if (const auto *BO = dyn_cast<BinaryOperator>(E);
-        BO && BO->getOpcode() == BO_Comma)
-      return pointsToStaticStorage(BO->getRHS());
-    if (const auto *UO = dyn_cast<UnaryOperator>(E);
-        UO && UO->getOpcode() == UO_AddrOf)
-      return designatesStaticStorage(UO->getSubExpr());
-    if (const auto *Cast = dyn_cast<CastExpr>(E)) {
-      switch (Cast->getCastKind()) {
-      case CK_NoOp:
-      case CK_BitCast:
-      case CK_DerivedToBase:
-      case CK_UncheckedDerivedToBase:
-      case CK_BaseToDerived:
-        return pointsToStaticStorage(Cast->getSubExpr());
-      case CK_ArrayToPointerDecay:
-      case CK_FunctionToPointerDecay:
-        return designatesStaticStorage(Cast->getSubExpr());
-      default:
-        return false;
+    if (Level == ValueLevel::Pointer) {
+      if (E->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull))
+        return Ctx.VoidTy;
+      if (isa<ObjCStringLiteral>(E))
+        return E->getType()->getPointeeType();
+      // Of either operand, the one that holds pointers.
+      if (const auto *CO = dyn_cast<ConditionalOperator>(E)) {
+        QualType T = staticStorageOf(CO->getTrueExpr(), Level);
+        QualType F = staticStorageOf(CO->getFalseExpr(), Level);
+        return T.isNull() || F.isNull() ? QualType() : Holders.holds(T) ? T : F;
       }
+      if (const auto *BO = dyn_cast<BinaryOperator>(E);
+          BO && BO->getOpcode() == BO_Comma)
+        return staticStorageOf(BO->getRHS(), Level);
+      if (const auto *UO = dyn_cast<UnaryOperator>(E);
+          UO && UO->getOpcode() == UO_AddrOf)
+        return staticStorageOf(UO->getSubExpr(), ValueLevel::Object);
+      if (const auto *Cast = dyn_cast<CastExpr>(E)) {
+        switch (Cast->getCastKind()) {
+        case CK_NoOp:
+        case CK_BitCast:
+        case CK_DerivedToBase:
+        case CK_UncheckedDerivedToBase:
+        case CK_BaseToDerived:
+          return staticStorageOf(Cast->getSubExpr(), Level);
+        case CK_ArrayToPointerDecay:
+        case CK_FunctionToPointerDecay:
+          return staticStorageOf(Cast->getSubExpr(), ValueLevel::Object);
+        default:
+          break;
+        }
+      }
+      return QualType();
     }
-    return false;
-  }
-
-  bool designatesStaticStorage(const Expr *E) const {
-    E = getArgumentValue(E);
+    if (Level != ValueLevel::Object)
+      return QualType();
     if (isa<StringLiteral, PredefinedExpr>(E))
-      return true;
+      return E->getType();
     if (const auto *CL = dyn_cast<CompoundLiteralExpr>(E))
-      return CL->isFileScope();
+      return CL->isFileScope() ? E->getType() : QualType();
     if (const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
         ICE && (ICE->getCastKind() == CK_NoOp ||
                 ICE->getCastKind() == CK_DerivedToBase ||
                 ICE->getCastKind() == CK_UncheckedDerivedToBase))
-      return designatesStaticStorage(ICE->getSubExpr());
-    if (const auto *ME = dyn_cast<MemberExpr>(E))
-      return ME->isArrow() ? pointsToStaticStorage(ME->getBase())
-                           : designatesStaticStorage(ME->getBase());
-    if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E))
-      return pointsToStaticStorage(ASE->getBase());
-    if (const auto *UO = dyn_cast<UnaryOperator>(E);
-        UO && UO->getOpcode() == UO_Deref)
-      return pointsToStaticStorage(UO->getSubExpr());
+      return staticStorageOf(ICE->getSubExpr(), Level);
+    // A part of an object of static storage duration is one.
+    const Expr *Whole = nullptr;
+    ValueLevel WholeLevel = ValueLevel::Pointer;
+    if (const auto *ME = dyn_cast<MemberExpr>(E)) {
+      Whole = ME->getBase();
+      if (!ME->isArrow())
+        WholeLevel = ValueLevel::Object;
+    } else if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E)) {
+      Whole = ASE->getBase();
+    } else if (const auto *UO = dyn_cast<UnaryOperator>(E);
+               UO && UO->getOpcode() == UO_Deref) {
+      return staticStorageOf(UO->getSubExpr(), ValueLevel::Pointer);
+    }
+    if (Whole)
+      return staticStorageOf(Whole, WholeLevel).isNull() ? QualType()
+                                                         : E->getType();
     if (const auto *DRE = dyn_cast<DeclRefExpr>(E)) {
       if (isa<FunctionDecl>(DRE->getDecl()))
-        return true;
+        return E->getType();
       const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
-      return VD && VD->hasGlobalStorage() &&
-             VD->getTLSKind() == VarDecl::TLS_None &&
-             !VD->getType()->isReferenceType();
+      if (VD && VD->hasGlobalStorage() &&
+          VD->getTLSKind() == VarDecl::TLS_None &&
+          !VD->getType()->isReferenceType())
+        return VD->getType();
     }
-    return false;
+    return QualType();
   }
 
   /// \returns whether \p RD is a holder of the standard library that may
@@ -3778,29 +3775,14 @@ private:
     }
     if (IsArrow)
       return Origins.trace(Base);
-    const Expr *Root = Base;
-    while (true) {
-      Root = Root->IgnoreParenImpCasts();
-      if (const auto *ME = dyn_cast<MemberExpr>(Root); ME && !ME->isArrow()) {
-        Root = ME->getBase();
-        continue;
-      }
-      if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(Root);
-          ASE && isArray(ASE->getBase())) {
-        Root = ASE->getBase();
-        continue;
-      }
-      break;
+    if (const auto *P = dyn_cast_or_null<ParmVarDecl>(getRootVariable(Base));
+        P && !P->getType()->isReferenceType() &&
+        P->getDeclContext() == static_cast<const DeclContext *>(&FD)) {
+      ParameterOrigin O =
+          ParameterOrigin::exact(P->getFunctionScopeIndex(), FD.getNumParams());
+      O.downgrade();
+      return O;
     }
-    if (const auto *DRE = dyn_cast<DeclRefExpr>(Root))
-      if (const auto *P = dyn_cast<ParmVarDecl>(DRE->getDecl());
-          P && !P->getType()->isReferenceType() &&
-          P->getDeclContext() == static_cast<const DeclContext *>(&FD)) {
-        ParameterOrigin O = ParameterOrigin::exact(P->getFunctionScopeIndex(),
-                                                   FD.getNumParams());
-        O.downgrade();
-        return O;
-      }
     return Origins.traceObject(Base);
   }
 
@@ -4393,8 +4375,6 @@ private:
         return;
       A.Forwards = Params.front();
       A.ForwardsAlso.assign(Params.begin() + 1, Params.end());
-      if (!A.Forwards)
-        return;
       A.ForwardsOpaque = true;
       A.ForwardsMixed = From.Mixed || From.Params.count() > 1;
     };
@@ -4541,8 +4521,6 @@ private:
             DRE->getType()->isReferenceType() || !DRE->getType()->isRecordType()
                 ? Origins.trace(DRE)
                 : Origins.traceObject(DRE);
-        if (isa<ParmVarDecl>(DRE->getDecl()) && O.K != ParameterOrigin::Exact)
-          O = Origins.traceObject(DRE);
         if (std::optional<unsigned> P = O.getParam();
             P && O.K == ParameterOrigin::Exact) {
           if (Named.size() <= *P)
@@ -4588,11 +4566,12 @@ private:
 
   /// \returns how much of what the value (or, for a glvalue, the object) of
   /// \p E holds is static storage: null, a pointer to (or array of) static
-  /// storage, a view of one (viewsStaticStorage), the result of an immediate
-  /// invocation (a `consteval` function or literal operator, whose result can
-  /// only point to static storage), or what a static storage wrapper of the
-  /// extraction configuration (a literal operator, `unsafeSpan`) makes of
-  /// what its first argument (or object) points into; seen through copies.
+  /// storage, a view of the library constructed from one, the result of an
+  /// immediate invocation (a `consteval` function or literal operator, whose
+  /// result can only point to static storage), or what a static storage
+  /// wrapper of the extraction configuration (a literal operator,
+  /// `unsafeSpan`) makes of what its first argument (or object) points into;
+  /// seen through copies.
   StaticReach staticReach(const Expr *E, unsigned Depth = 0) const {
     if (!E || Depth > 8)
       return StaticReach::None;
@@ -4628,10 +4607,10 @@ private:
     QualType T = E->getType();
     if (E->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull))
       return StaticReach::All;
-    if (T->isObjectPointerType() && pointsToStaticStorage(E))
+    if (T->isObjectPointerType() && outlivesAnyStorage(E, ValueLevel::Pointer))
       return Pointee(T->getPointeeType());
     if (const ArrayType *AT = Ctx.getAsArrayType(T);
-        AT && E->isGLValue() && designatesStaticStorage(E))
+        AT && E->isGLValue() && outlivesAnyStorage(E, ValueLevel::Object))
       return Pointee(AT->getElementType());
     // What a wrapper makes of the static storage \p Source points into.
     auto Wrapped = [&](const FunctionDecl *Wrapper, const Expr *Source) {
@@ -4657,13 +4636,13 @@ private:
     if (const auto *Call = dyn_cast<CallExpr>(E); Call && Call->getNumArgs())
       return Wrapped(Call->getDirectCallee(), Call->getArg(0));
     if (const auto *Construct = dyn_cast<CXXConstructExpr>(E);
-        Construct && Construct->getNumArgs() &&
-        !isViewType(Construct->getType()))
-      return Wrapped(Construct->getConstructor(), Construct->getArg(0));
-    if (isViewType(T) && viewsStaticStorage(E)) {
-      StaticReach R = staticReach(
-          cast<CXXConstructExpr>(ignoreTemporaries(E))->getArg(0), Depth + 1);
-      return R == StaticReach::None ? StaticReach::Pointers : R;
+        Construct && Construct->getNumArgs()) {
+      if (!isViewType(Construct->getType()))
+        return Wrapped(Construct->getConstructor(), Construct->getArg(0));
+      // The views of the library view what they are constructed from.
+      const CXXConstructorDecl *Ctor = Construct->getConstructor();
+      if (Ctor->getParent()->isInStdNamespace() && System.isSystem(Ctor))
+        return staticReach(Construct->getArg(0), Depth + 1);
     }
     return StaticReach::None;
   }
@@ -4699,26 +4678,6 @@ private:
     return !anyFieldOrBaseType(*Def, [&](QualType Member) {
       return !pointeesHoldNoPointers(Member, Depth + 1);
     });
-  }
-
-  /// \returns whether the view \p E only views static storage: a view of the
-  /// standard library constructed from a pointer to static storage, an array
-  /// of static storage (a string literal) or another such view. The
-  /// constructors of the library view what they are given.
-  bool viewsStaticStorage(const Expr *E) const {
-    E = ignoreTemporaries(E);
-    const auto *Construct = dyn_cast<CXXConstructExpr>(E);
-    if (!Construct || Construct->getNumArgs() == 0 ||
-        !isViewType(Construct->getType()) ||
-        !Construct->getConstructor()->getParent()->isInStdNamespace() ||
-        !System.isSystem(Construct->getConstructor()))
-      return false;
-    const Expr *Arg = Construct->getArg(0);
-    if (isViewType(Arg->getType()))
-      return viewsStaticStorage(Arg);
-    if (Arg->getType()->isPointerType())
-      return pointsToStaticStorage(Arg);
-    return Arg->getType()->isArrayType() && designatesStaticStorage(Arg);
   }
 
   /// \returns the origin of what the argument \p Arg passes: the pointer

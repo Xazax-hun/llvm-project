@@ -70,11 +70,6 @@ const Expr *getAccessedView(const CallExpr *Call);
 /// the lifetime safety analysis gives it the borrows of what it views.
 bool isViewType(QualType T);
 
-
-/// \returns the name of the standard library class \p RD, or an empty string
-/// if it is not one.
-llvm::StringRef getStdClassName(const CXXRecordDecl *RD);
-
 /// Tells whether standard library functions check their preconditions and
 /// stop the program when they fail, by looking at their bodies, which reflect
 /// how the library was configured (e.g. libc++ hardening, libstdc++
