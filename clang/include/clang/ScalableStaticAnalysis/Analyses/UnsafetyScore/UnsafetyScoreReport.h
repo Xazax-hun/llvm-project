@@ -331,54 +331,53 @@ constexpr unsigned NumObligationCategories =
 /// the member function's body, as are a lambda's of its captures. Code under a
 /// condition that folds to a constant (`if (verbose)`, `while (0)`) is dead and
 /// not charged, and so is what follows a jump in its block (`if (!0) break;`).
-/// The charges of calls and fallbacks record the roots of their Bounds, Cast
-/// and Union exports (ChargedObligation::Roots), so that an allowlist covers
-/// what the functions it matches export at every level of forwarding calls. A
-/// call passing `this` (or `*this`) to a parameter is not charged the lifetime
-/// of the object, which is charged where the callers name it. A function named
-/// as a template argument of a template of the scored code is not address-taken
-/// there: the specializations call it (or take its address) themselves.
-/// Known-non-null analyzes the member initializers of constructors, keeps what
-/// the operands of `&&` show where the condition has temporaries, and follows
-/// variables a lambda only reads. An extraction configuration
+/// Version 19: the WebKit audit changes the score (not comparable with version
+/// 18). The charges of calls and fallbacks record the roots of their Bounds,
+/// Cast and Union exports (ChargedObligation::Roots), so that an allowlist
+/// covers what the functions it matches export at every level of forwarding
+/// calls. A call passing `this` (or `*this`) to a parameter is not charged the
+/// lifetime of the object, which is charged where the callers name it. A
+/// function named as a template argument of a template of the scored code is
+/// not address-taken there: the specializations call it (or take its address)
+/// themselves. Known-non-null analyzes the member initializers of constructors,
+/// keeps what the operands of `&&` show where the condition has temporaries,
+/// and follows variables a lambda only reads. An extraction configuration
 /// (`--ssaf-unsafety-config`) may name the project's never-null, trapped and
 /// nullable smart pointers and its guardian functions; translation units record
 /// its fingerprint, and the Null obligations its never-null and trapped
 /// pointers decide (Mechanism::Configured, ConfiguredTrap) name the class
-/// trusted, which reports list with what each decides. The member copies
-/// of an implicit copy constructor are given parts of its argument (forwarding
-/// it opaquely), and a temporary of class type bound to a reference forwards
-/// what it is computed from. Under the WebKit rules, the argument of a
-/// guardian (a constructor of the family's smart pointers, `adoptRef`, or a
-/// guardian function of the extraction configuration) is decided, as is that
-/// of a reference parameter the checkers check. The result of an immediate
-/// invocation, and of a static storage wrapper of the extraction
-/// configuration given static storage, is static storage; static storage
-/// holding no pointers (a string literal, `nullptr`, an immediate invocation
-/// whose type points to no type holding pointers) also decides the Opaque
-/// Lifetime and Escape exports of an argument (CallArgument::Opaque,
-/// ChargedObligation::OpaqueBy), but not the Mixed ones (ExportKind::Mixed,
-/// of values that may be others than what is reached through the parameter:
-/// chosen among it and other values, or a call given none of them returns),
-/// which an
-/// argument that may be another value too forwards
-/// (CallArgument::ForwardsMixed); a parameter with both costs a call one
-/// obligation (ExportCounts::foldMixed). What a member function does with
-/// the object's own storage is charged in its body: a call passing a part
-/// of the object (`helper(&m_x)`, CallArgument::ForwardsOpaque for `this`)
-/// forwards only the escapes into it, and its casts are charged at the
-/// call; a fresh allocation (`malloc`, `new`, an `allocators` function of
-/// the extraction configuration) does not depend on the callers, and
-/// storing it, or what is only reached through the object into the object,
-/// is own-storage; a field the function assigns from a parameter has the
-/// parameter's value where it reads it. A boundary function of the
-/// extraction configuration (AnnotationKind::Boundary) is charged what it
-/// exports at its definition, not at its calls; reports list it. A value
-/// that may come from several parameters exports its Lifetime and Escape
-/// obligations for each that may pass a pointer, and an argument naming
-/// several forwards each (CallArgument::ForwardsAlso); parts that cannot
-/// hold a pointer add nothing to what a value depends on.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
+/// trusted, which reports list with what each decides. The member copies of an
+/// implicit copy constructor are given parts of its argument (forwarding it
+/// opaquely), and a temporary of class type bound to a reference forwards what
+/// it is computed from. Under the WebKit rules, the argument of a guardian (a
+/// constructor of the family's smart pointers, `adoptRef`, or a guardian
+/// function of the extraction configuration) is decided, as is that of a
+/// reference parameter the checkers check. The result of an immediate
+/// invocation, and of a static storage wrapper of the extraction configuration
+/// given static storage, is static storage; static storage holding no pointers
+/// (a string literal, `nullptr`, an immediate invocation whose type points to
+/// no type holding pointers) also decides the Opaque Lifetime and Escape
+/// exports of an argument (CallArgument::Opaque, ChargedObligation::OpaqueBy),
+/// but not the Mixed ones (ExportKind::Mixed, of values that may be others than
+/// what is reached through the parameter: chosen among it and other values, or
+/// a call given none of them returns), which an argument that may be another
+/// value too forwards (CallArgument::ForwardsMixed); a parameter with both
+/// costs a call one obligation (ExportCounts::foldMixed). What a member
+/// function does with the object's own storage is charged in its body: a call
+/// passing a part of the object (`helper(&m_x)`, CallArgument::ForwardsOpaque
+/// for `this`) forwards only the escapes into it, and its casts are charged at
+/// the call; a fresh allocation (`malloc`, `new`, an `allocators` function of
+/// the extraction configuration) does not depend on the callers, and storing
+/// it, or what is only reached through the object into the object, is
+/// own-storage; a field the function assigns from a parameter has the
+/// parameter's value where it reads it. A boundary function of the extraction
+/// configuration (AnnotationKind::Boundary) is charged what it exports at its
+/// definition, not at its calls; reports list it. A value that may come from
+/// several parameters exports its Lifetime and Escape obligations for each that
+/// may pass a pointer, and an argument naming several forwards each
+/// (CallArgument::ForwardsAlso); parts that cannot hold a pointer add nothing
+/// to what a value depends on.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 19;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {

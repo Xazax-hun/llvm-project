@@ -968,7 +968,11 @@ using llvm::json::Value;
 
 /// Version 2 (analysis version 18): no suppressions, root identities or
 /// attribution taxonomy; config sections are stored as text.
-constexpr int64_t ReportVersion = 2;
+/// Version 3 (analysis version 19): the configured, configured-trap and
+/// fresh-allocation mechanisms; the trusted configured entries with what each
+/// decides; the boundaries section and its header line; the extraction
+/// configuration fingerprint with a warning for mixed configurations; roots.
+constexpr int64_t ReportVersion = 3;
 
 static Value amount(uint64_t N) { return std::to_string(N); }
 
