@@ -808,40 +808,53 @@ void Charger::mergeCharge(ChargedObligation &Into,
   // with one that does, everything is charged, with the worse verdicts.
   if (Into.Forwards != From.Forwards)
     Into.Forwards = std::nullopt;
-  // Each count is that of the copy that decides it worse, so that a
-  // discharged ×5 and an unsafe ×1 do not make an unsafe ×5; the larger at
-  // the same verdict.
+  // A slot is charged if a copy charges it, with the worse verdict of the
+  // copies that do: what decides a slot without exports says nothing.
   ExportCounts Mine = Rows[Into.Counts];
   ExportCounts Theirs = Rows[From.Counts];
   ExportCounts Row;
   for (unsigned S = 0; S < ExportCounts::NumSlots; ++S)
     Row.Counts[S] = std::max(Mine.Counts[S], Theirs.Counts[S]);
   if (Into.Origin == ChargeOrigin::Call) {
-    auto Pick = [&](ExportCounts::Slot S, unsigned MineRank,
-                    unsigned TheirRank) {
-      if (MineRank != TheirRank)
-        Row[S] = MineRank < TheirRank ? Mine[S] : Theirs[S];
+    ChargedObligation Other = From;
+    // Gives the copy without exports in \p Slots the verdict of the other.
+    auto Adopt = [&](std::initializer_list<ExportCounts::Slot> Slots,
+                     auto &&Copy) {
+      auto Has = [&](const ExportCounts &R) {
+        return llvm::any_of(Slots, [&](ExportCounts::Slot S) { return R[S]; });
+      };
+      if (!Has(Mine))
+        Copy(Into, Other);
+      else if (!Has(Theirs))
+        Copy(Other, Into);
     };
-    Pick(ExportCounts::LifetimeArgument,
-         getMergeRank(Into.LifetimeBy, Into.Conditional),
-         getMergeRank(From.LifetimeBy, From.Conditional));
-    mergeVerdict(Into.LifetimeBy, Into.Conditional, From.LifetimeBy,
-                 From.Conditional);
+    Adopt({ExportCounts::LifetimeArgument},
+          [](ChargedObligation &To, const ChargedObligation &From) {
+            To.LifetimeBy = From.LifetimeBy;
+            To.Conditional = From.Conditional;
+          });
+    Adopt({ExportCounts::EscapeArgument},
+          [](ChargedObligation &To, const ChargedObligation &From) {
+            To.EscapeBy = From.EscapeBy;
+            To.Trusts = From.Trusts;
+          });
+    Adopt({ExportCounts::EscapeInto},
+          [](ChargedObligation &To, const ChargedObligation &From) {
+            To.IntoBy = From.IntoBy;
+          });
+    Adopt({ExportCounts::LifetimeOpaque, ExportCounts::EscapeOpaque},
+          [](ChargedObligation &To, const ChargedObligation &From) {
+            To.OpaqueBy = From.OpaqueBy;
+          });
+    mergeVerdict(Into.LifetimeBy, Into.Conditional, Other.LifetimeBy,
+                 Other.Conditional);
     std::vector<ConditionalVerdict> None;
-    Pick(ExportCounts::EscapeArgument, getMergeRank(Into.EscapeBy, None),
-         getMergeRank(From.EscapeBy, None));
     Mechanism IntoEscapeBy = Into.EscapeBy;
-    mergeVerdict(Into.EscapeBy, None, From.EscapeBy, None);
+    mergeVerdict(Into.EscapeBy, None, Other.EscapeBy, None);
     Into.Trusts = mergeTrusts(Into.EscapeBy, IntoEscapeBy, Into.Trusts,
-                              From.EscapeBy, From.Trusts);
-    Pick(ExportCounts::EscapeInto, getMergeRank(Into.IntoBy, None),
-         getMergeRank(From.IntoBy, None));
-    mergeVerdict(Into.IntoBy, None, From.IntoBy, None);
-    for (ExportCounts::Slot S :
-         {ExportCounts::LifetimeOpaque, ExportCounts::EscapeOpaque})
-      Pick(S, getMergeRank(Into.OpaqueBy, None),
-           getMergeRank(From.OpaqueBy, None));
-    mergeVerdict(Into.OpaqueBy, None, From.OpaqueBy, None);
+                              Other.EscapeBy, Other.Trusts);
+    mergeVerdict(Into.IntoBy, None, Other.IntoBy, None);
+    mergeVerdict(Into.OpaqueBy, None, Other.OpaqueBy, None);
   }
   // The roots of both copies of a slot, if both are known.
   for (auto [I, S] : llvm::enumerate(RootedSlots)) {

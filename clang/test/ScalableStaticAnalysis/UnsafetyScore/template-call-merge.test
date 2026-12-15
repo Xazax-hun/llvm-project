@@ -1,0 +1,49 @@
+// The specializations of a template are one function: the copies of a call
+// in them are charged once, each slot with the worse verdict of the copies
+// that export it. A copy without an export in a slot says nothing of it:
+// `helper<int>` exports no Lifetime obligation, so the merged call still
+// charges what `helper<Node>` exports, decided by what `webkit-ref-counted`
+// would decide (not in force).
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --text -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+
+// CHECK:      Total
+// CHECK:          bounds {{.*}}2.000  (2 unsafe)
+// CHECK:          lifetime {{.*}}2.000  (2 unsafe)
+// CHECK:        would no longer cost if in force everywhere:
+// CHECK-NEXT:     webkit-ref-counted {{.*}}1.000  (1 obligations)
+
+//--- a.cpp
+void sideEffect();
+template <typename T> struct RefPtr {
+  RefPtr(T *p);
+  ~RefPtr();
+  T *get() const { return t; }
+  T *t;
+};
+struct Node {
+  void ref() const;
+  void deref() const;
+  int x;
+};
+template <typename T> T *makeRaw();
+template <typename T> void helper(T *p);
+template <> void helper<int>(int *p) { (void)(p + 1); }
+template <> void helper<Node>(Node *p) {
+  sideEffect();
+  (void)p->x;
+}
+template <typename T> void caller() {
+  RefPtr<T> guard = makeRaw<T>();
+  helper(guard.get());
+}
+template void caller<int>();
+template void caller<Node>();

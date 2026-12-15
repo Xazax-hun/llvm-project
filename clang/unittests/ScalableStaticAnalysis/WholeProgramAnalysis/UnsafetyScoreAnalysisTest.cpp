@@ -1784,16 +1784,17 @@ TEST_F(UnsafetyScoreAnalysisTest, CopiesTakeTheLargerCountOfEachSlot) {
   EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=1,bounds=1,cast=1]"}));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, CopiesTakeTheWorseCount) {
+TEST_F(UnsafetyScoreAnalysisTest, CopiesWithoutAnExportDecideNothingOfIt) {
   // As above, but A's f only casts, and B's copy decides the lifetime of
-  // what it passes: the Lifetime count is that of A's copy, which is
-  // decided worse.
+  // what it passes: A's copy, without a Lifetime export, says nothing of
+  // it, so the merged call is charged B's, as B's copy decides it.
   exported("A::f", Cast, 2, 0);
   exported("B::f", Lifetime, 4, 0);
   exported("B::f", Cast, 6, 0);
   call("t<A>", "A::f", 10);
   call("t<B>", "B::f", 10, {known(0, Mechanism::LifetimeSafety)});
-  EXPECT_EQ(charges(), (Charges{"call@10#0 [cast=1]"}));
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime=1,cast=1] "
+                                "lifetime=lifetime-safety"}));
 }
 
 } // namespace
