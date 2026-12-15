@@ -6469,6 +6469,29 @@ void f(int *p) { static S s{p}; static S z{}; }
   EXPECT_THAT(obligationsOf("f"), ElementsAre("escape@10:27=exported:0"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, CastsOfReferencesAndMemberPointers) {
+  extract(R"cpp(
+struct RefHolder { int &r; };
+int forge(unsigned long a) { return __builtin_bit_cast(RefHolder, a).r; }
+void bytes(RefHolder *d, const char *s) {
+  __builtin_memcpy(d, s, sizeof(RefHolder));
+  __builtin_memset(d, 0xff, sizeof(RefHolder));
+}
+struct Base { int a; };
+struct Derived : Base { int b; };
+int Derived::*up(int Base::*m) { return static_cast<int Derived::*>(m); }
+int Base::*down(int Derived::*m) { return static_cast<int Base::*>(m); }
+)cpp");
+  // A reference may have values the bytes of another type are not.
+  EXPECT_THAT(obligationsOf("forge"), ElementsAre("cast@3:37=opaque:0"));
+  EXPECT_THAT(ofCategory(obligationsOf("bytes"), "cast"),
+              ElementsAre("cast@5:3=exported:1", "cast@6:3"));
+  // Converting to a member of a derived class is safe; to one of a base,
+  // the member may not be there.
+  EXPECT_THAT(obligationsOf("up"), IsEmpty());
+  EXPECT_THAT(obligationsOf("down"), ElementsAre("cast@11:43=opaque:0"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, BracedListsAreSeenInTheirSemanticForm) {
   extract(R"cpp(
 struct Evil { int *p; Evil(void *vp); };

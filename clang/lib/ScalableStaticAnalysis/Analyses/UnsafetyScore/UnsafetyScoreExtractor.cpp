@@ -208,7 +208,8 @@ bool mayAlias(QualType To, QualType From, const ASTContext &Ctx) {
 
 /// \returns whether reading an object of type \p T may read a trap
 /// representation if its bytes are those of another type: a pointer (to an
-/// object, a function or a member, or a block), a `bool`, an object of a
+/// object, a function or a member, or a block), a reference (a field of
+/// one), a `bool`, an object of a
 /// dynamic class (its virtual table pointer), or an aggregate holding one;
 /// with \p Enums, in C++, an enumeration without a fixed underlying type
 /// too, whose values are limited to the bits its enumerators need (one with
@@ -217,7 +218,7 @@ bool mayHaveTrapRepresentation(QualType T, const ASTContext &Ctx, bool Enums,
                                unsigned Depth = 0) {
   T = T.getCanonicalType();
   if (T->isAnyPointerType() || T->isBlockPointerType() ||
-      T->isMemberPointerType() || T->isBooleanType())
+      T->isMemberPointerType() || T->isReferenceType() || T->isBooleanType())
     return true;
   if (const auto *ET = T->getAs<EnumType>())
     return Enums && Ctx.getLangOpts().CPlusPlus && !ET->getDecl()->isFixed();
@@ -238,7 +239,8 @@ bool mayHaveTrapRepresentation(QualType T, const ASTContext &Ctx, bool Enums,
 }
 
 /// \returns whether a step of a cast reinterprets the bits of its operand or
-/// converts to a derived class without a check.
+/// converts to a derived class without a check (for a member pointer, to a
+/// member of a base: `static_cast<int Base::*>(&Derived::m)`).
 bool isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx) {
   switch (CE->getCastKind()) {
   case CK_BitCast: {
@@ -256,7 +258,7 @@ bool isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx) {
   case CK_LValueBitCast:
   case CK_IntegralToPointer:
   case CK_BaseToDerived:
-  case CK_BaseToDerivedMemberPointer:
+  case CK_DerivedToBaseMemberPointer:
   case CK_ReinterpretMemberPointer:
     return true;
   default:
