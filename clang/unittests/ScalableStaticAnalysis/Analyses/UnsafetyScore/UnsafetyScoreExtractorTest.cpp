@@ -4986,13 +4986,13 @@ int loaded(S *p) { return p->next->m; }
               ElementsAre("null@6:45", "lifetime@6:45=mixed:0"));
   EXPECT_THAT(obligationsOf("reference"),
               ElementsAre("null@7:39", "lifetime@7:39=exported:0"));
-  // The capture is charged where the lambda is called; capturing `p` makes
-  // what the caller knows about it not decide `*p` (the lambda may run later).
+  // The capture is charged where the lambda is called (it may run later);
+  // copying `p` into it does not change `p`.
   EXPECT_THAT(obligationsOf("operator()"),
               ElementsAre("null@8:46", "lifetime@8:46=opaque:this"));
   EXPECT_THAT(
       obligationsOf("captured"),
-      ElementsAre("overflow@8:64", "null@8:66", "lifetime@8:66=opaque:0"));
+      ElementsAre("overflow@8:64", "null@8:66", "lifetime@8:66=exported:0"));
   EXPECT_THAT(obligationsOf("aggregate"),
               ElementsAre("null@9:62", "lifetime@9:62=opaque:0"));
   // Several parameters: charged at each call, whatever it knows.
@@ -5308,6 +5308,26 @@ int deref(int *p);
   const UnsafetyScoreEntitySummary *S = summaryOf(declNamed("deref"));
   ASSERT_TRUE(S && S->Definition);
   EXPECT_TRUE(S->Definition->LifetimeVouched);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ExportsOfSeveralParametersAndCaptures) {
+  extract(R"cpp(
+struct Weight { double a, b; };
+int *get(Weight, int *);
+void storeWP(Weight w, int *p) { static int *gp; gp = get(w, p); }
+void storePW(int *p, Weight w) { static int *gp; gp = get(w, p); }
+int copied(int *p) { auto L = [p] { return *p; }; L(); return *p; }
+)cpp");
+  // Of the parameters a value may come from, those that may pass a pointer,
+  // whatever their order.
+  EXPECT_THAT(obligationsOf("storeWP"), ElementsAre("escape@4:53=mixed:1"));
+  EXPECT_FALSE(summaryOf(declNamed("storeWP"))->ExportedFor.count(0));
+  EXPECT_THAT(obligationsOf("storePW"), ElementsAre("escape@5:53=mixed:0"));
+  EXPECT_FALSE(summaryOf(declNamed("storePW"))->ExportedFor.count(1));
+  // What a lambda does with its copy of a parameter does not change the
+  // parameter.
+  EXPECT_THAT(lifetimes(obligationsOf("copied")),
+              ElementsAre("lifetime@6:63=exported:0"));
 }
 
 TEST(UnsafetyScoreMergeTest, WorstVerdictWins) {

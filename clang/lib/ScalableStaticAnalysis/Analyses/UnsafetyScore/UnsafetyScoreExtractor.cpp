@@ -3547,6 +3547,17 @@ private:
           From.Params.reset(I);
       if (From.Params.none() && !From.Closure)
         return;
+      // Of several, those that may pass a pointer (not a `Weight` of
+      // floats), as for a call forwarding them (finishCalls).
+      if (From.Params.count() > 1) {
+        llvm::SmallBitVector Holding = From.Params;
+        for (unsigned I : From.Params.set_bits())
+          if (I < FD.getNumParams() &&
+              !holdsPointers(FD.getParamDecl(I)->getType()))
+            Holding.reset(I);
+        if (Holding.any())
+          From.Params = std::move(Holding);
+      }
       O.By = Mechanism::Exported;
       O.Param = getParam(From, FD);
       // An obligation that depends on several parameters (or on the

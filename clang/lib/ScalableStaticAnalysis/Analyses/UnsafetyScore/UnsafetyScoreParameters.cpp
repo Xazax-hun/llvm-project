@@ -668,6 +668,13 @@ private:
       return traverseSemanticForm(*this, E);
     }
 
+    bool TraverseLambdaExpr(const LambdaExpr *L) override {
+      Lambdas.push_back(L);
+      bool Result = ConstDynamicRecursiveASTVisitor::TraverseLambdaExpr(L);
+      Lambdas.pop_back();
+      return Result;
+    }
+
     bool VisitStmt(const Stmt *S) override {
       noteUnaliasedResults(S, Unaliased);
       return true;
@@ -799,7 +806,10 @@ private:
       bool Pointer = isPointerLike(V->getType());
       bool Plain =
           Allowed.contains(DRE) && !DRE->refersToEnclosingVariableOrCapture();
-      if (Plain)
+      // A lambda's copy of a variable is the lambda's: using it does not
+      // change the variable.
+      if (Plain ||
+          (DRE->refersToEnclosingVariableOrCapture() && capturedByCopy(V)))
         return true;
       // A reference to an object other than a pointer is never rebound.
       if (!Pointer && V->getType()->isReferenceType())
@@ -852,7 +862,18 @@ private:
       Allowed.insert(E);
     }
 
+    /// \returns whether the innermost lambda being traversed that captures
+    /// \p V copies it.
+    bool capturedByCopy(const VarDecl *V) const {
+      for (const LambdaExpr *L : llvm::reverse(Lambdas))
+        for (const LambdaCapture &C : L->captures())
+          if (C.capturesVariable() && C.getCapturedVar() == V)
+            return C.getCaptureKind() == LCK_ByCopy;
+      return false;
+    }
+
     Impl &I;
+    llvm::SmallVector<const LambdaExpr *, 2> Lambdas;
     const Expr *FullExpression = nullptr;
     llvm::DenseSet<const Expr *> Allowed;
     llvm::DenseSet<const Expr *> Unaliased;
