@@ -38,6 +38,7 @@
 #include "UnsafetyScoreLibrary.h"
 #include "UnsafetyScoreUtils.h"
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/CXXInheritance.h"
 #include "clang/AST/DynamicRecursiveASTVisitor.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
@@ -51,6 +52,7 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include <map>
 #include <optional>
 #include <vector>
@@ -101,10 +103,11 @@ bool isFollowedSmartPointer(QualType T, const SmartPointerKnowledge *K) {
 
 /// Finds the automatic variables of the types \p IsCandidate accepts (object
 /// pointers and standard smart pointers, or integers) whose every reference
-/// reads them or is the left-hand side of an assignment; for a standard smart
-/// pointer, observes or assigns it. Any other reference (taking the address,
-/// binding a reference, incrementing, calling `reset`), or assigning it in a
-/// lambda or block, disqualifies the variable.
+/// reads them or is the left-hand side of an assignment whose result is only
+/// read, if used; for a standard smart pointer, observes or assigns it. Any
+/// other reference (taking the address, binding a reference, incrementing,
+/// calling `reset`), or assigning it in a lambda or block, disqualifies the
+/// variable.
 class TrackableVariableFinder : public ConstDynamicRecursiveASTVisitor {
 public:
   TrackableVariableFinder(llvm::function_ref<bool(QualType)> IsCandidate,
@@ -129,6 +132,43 @@ public:
     return true;
   }
 
+  // Visited before the operands: an assignment whose result (the variable)
+  // an expression uses other than by reading it (`int *&r = (p = q)`,
+  // `(u = f()).reset()`) does not assign it only.
+  bool VisitStmt(const Stmt *S) override {
+    const auto *E = dyn_cast<Expr>(S);
+    if (!E)
+      return true;
+    // What gives the result of an operand uses it if it is used.
+    const Expr *Passed = nullptr;
+    if (const auto *Paren = dyn_cast<ParenExpr>(E))
+      Passed = Paren->getSubExpr();
+    else if (const auto *Full = dyn_cast<FullExpr>(E))
+      Passed = Full->getSubExpr();
+    else if (const auto *BO = dyn_cast<BinaryOperator>(E);
+             BO && BO->getOpcode() == BO_Comma)
+      Passed = BO->getRHS();
+    if (Passed) {
+      if (ResultUsed.contains(E))
+        useResult(Passed);
+      return true;
+    }
+    if (const auto *Cast = dyn_cast<CastExpr>(E);
+        Cast &&
+        llvm::is_contained({CK_LValueToRValue, CK_ToVoid}, Cast->getCastKind()))
+      return true;
+    for (const Stmt *Child : E->children())
+      if (const auto *Operand = dyn_cast_or_null<Expr>(Child))
+        useResult(Operand);
+    return true;
+  }
+
+  bool VisitVarDecl(const VarDecl *VD) override {
+    if (VD->getType()->isReferenceType() && VD->getInit())
+      useResult(VD->getInit());
+    return true;
+  }
+
   bool VisitImplicitCastExpr(const ImplicitCastExpr *ICE) override {
     if (ICE->getCastKind() == CK_LValueToRValue)
       allow(ICE->getSubExpr());
@@ -136,7 +176,7 @@ public:
   }
 
   bool VisitBinaryOperator(const BinaryOperator *BO) override {
-    if (BO->getOpcode() == BO_Assign)
+    if (BO->getOpcode() == BO_Assign && !ResultUsed.contains(BO))
       allow(BO->getLHS(), /*Assigns=*/true);
     return true;
   }
@@ -154,6 +194,7 @@ public:
     if (isSmartPointerObserver(MD, K))
       allowObject(Call->getArg(0));
     else if (Call->getOperator() == OO_Equal && MD &&
+             !ResultUsed.contains(Call) &&
              (isTrackedSmartPointer(MD->getParent()) ||
               (K && K->isFollowed(MD->getParent()))))
       allowObject(Call->getArg(0), /*Assigns=*/true);
@@ -184,11 +225,23 @@ private:
     allow(ignoreParenNoOpCasts(E), Assigns);
   }
 
+  /// Records that the result of \p E is used, if it may be an assignment's.
+  void useResult(const Expr *E) {
+    const auto *BO = dyn_cast<BinaryOperator>(E);
+    const auto *Op = dyn_cast<CXXOperatorCallExpr>(E);
+    if (isa<ParenExpr, FullExpr>(E) ||
+        (BO && llvm::is_contained({BO_Assign, BO_Comma}, BO->getOpcode())) ||
+        (Op && Op->getOperator() == OO_Equal))
+      ResultUsed.insert(E);
+  }
+
   llvm::function_ref<bool(QualType)> IsCandidate;
   const SmartPointerKnowledge *K;
   llvm::DenseSet<const DeclRefExpr *> Allowed;
   /// Those of Allowed that assign the variable.
   llvm::DenseSet<const DeclRefExpr *> Assigned;
+  /// The expressions whose result is used other than by reading it.
+  llvm::DenseSet<const Expr *> ResultUsed;
 };
 
 bool isIntegerCandidate(QualType T) {
@@ -397,16 +450,43 @@ private:
 
   /// \returns whether destructors that may write memory run at the end of
   /// the full expression \p E: those of its temporaries, but those of the
-  /// standard smart pointers, which are mostly moved from (that of `u =
-  /// std::make_unique<T>()`) and then do nothing.
+  /// standard smart pointers moved into another (`u = std::make_unique<T>()`),
+  /// which then do nothing.
+  /// \returns the temporary \p E is, if any: `std::unique_ptr<T>(new T)`
+  /// too.
+  static const Expr *temporaryOf(const Expr *E) {
+    while (true) {
+      E = E->IgnoreParens();
+      if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
+        E = MTE->getSubExpr();
+      else if (const auto *Cast = dyn_cast<CastExpr>(E);
+               Cast && llvm::is_contained({CK_NoOp, CK_ConstructorConversion},
+                                          Cast->getCastKind()))
+        E = Cast->getSubExpr();
+      else
+        return E;
+    }
+  }
+
   static bool destroysTemporaries(const ExprWithCleanups *E) {
+    llvm::SmallPtrSet<const Expr *, 4> Moved;
     llvm::SmallVector<const Stmt *, 8> Worklist{E->getSubExpr()};
     while (!Worklist.empty()) {
       const Stmt *S = Worklist.pop_back_val();
       if (!S || isa<LambdaExpr, BlockExpr>(S))
         continue;
+      // Visited before their arguments.
+      if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(S);
+          Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2 &&
+          isTrackedSmartPointer(Op->getArg(0)->getType()))
+        Moved.insert(temporaryOf(Op->getArg(1)));
+      if (const auto *Construct = dyn_cast<CXXConstructExpr>(S);
+          Construct && isTrackedSmartPointer(Construct->getType()))
+        for (const Expr *Arg : Construct->arguments())
+          Moved.insert(temporaryOf(Arg));
       if (const auto *Bind = dyn_cast<CXXBindTemporaryExpr>(S);
-          Bind && !isTrackedSmartPointer(Bind->getType()))
+          Bind &&
+          !(isTrackedSmartPointer(Bind->getType()) && Moved.contains(Bind)))
         return true;
       llvm::append_range(Worklist, S->children());
     }
@@ -478,17 +558,21 @@ private:
   /// \returns the place whose value \p E is, if it can be one: a variable, or
   /// a field (through `.` or `->`) of a variable or `this`, of object
   /// pointer or standard smart pointer type, none of them volatile;
-  /// `p.get()` and `p.operator bool()` are as null as the smart pointer `p`.
+  /// `p.get()` and `p.operator bool()` are as null as the smart pointer `p`
+  /// (not `*p` nor `p[i]`, which give what it points to).
   std::optional<Place> describe(const Expr *E) const {
     E = E->IgnoreParenImpCasts();
     if (const auto *Call = dyn_cast<CXXMemberCallExpr>(E);
         Call && isSmartPointerObserver(Call->getMethodDecl(), &K) &&
+        !llvm::is_contained({OO_Star, OO_Subscript},
+                            Call->getMethodDecl()->getOverloadedOperator()) &&
         (Call->getType()->isPointerType() || Call->getType()->isBooleanType()))
       E = Call->getImplicitObjectArgument()->IgnoreParenImpCasts();
     // `p->m` of a smart pointer of the configuration: the builtin `->` of
     // what its `operator->` returns.
     else if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(E);
-             Op && Op->getNumArgs() == 1 && Op->getType()->isPointerType() &&
+             Op && Op->getOperator() == OO_Arrow &&
+             Op->getType()->isPointerType() &&
              K.isObserver(
                  dyn_cast_or_null<CXXMethodDecl>(Op->getDirectCallee())))
       E = Op->getArg(0)->IgnoreParenImpCasts();
@@ -511,6 +595,12 @@ private:
       if (const auto *UO = dyn_cast<UnaryOperator>(E);
           !ME->isArrow() && UO && UO->getOpcode() == UO_Deref)
         E = UO->getSubExpr()->IgnoreParenImpCasts();
+      // A field of a base the object has twice (not virtually) is two.
+      QualType Object = E->getType();
+      if (Object->isPointerType())
+        Object = Object->getPointeeType();
+      if (isAmbiguousBase(Object->getAsCXXRecordDecl(), F->getParent()))
+        return std::nullopt;
     }
     if (isa<CXXThisExpr>(E)) {
       if (!P.Field)
@@ -525,6 +615,24 @@ private:
     P.Root = VD;
     P.Private = !P.Field && PrivateVariables.contains(VD);
     return P;
+  }
+
+  /// \returns whether \p Base is a base class of \p Derived it has more
+  /// than one of.
+  bool isAmbiguousBase(const CXXRecordDecl *Derived,
+                       const RecordDecl *Base) const {
+    const auto *BaseClass = dyn_cast<CXXRecordDecl>(Base);
+    if (!Derived || !BaseClass || !Derived->hasDefinition() ||
+        Derived->getCanonicalDecl() == BaseClass->getCanonicalDecl())
+      return false;
+    auto [It, Inserted] = AmbiguousBases.try_emplace({Derived, BaseClass});
+    if (Inserted) {
+      CXXBasePaths Paths(/*FindAmbiguities=*/true, /*RecordPaths=*/false,
+                         /*DetectVirtual=*/false);
+      It->second = Derived->isDerivedFrom(BaseClass, Paths) &&
+                   Paths.isAmbiguous(Ctx.getCanonicalTagType(BaseClass));
+    }
+    return It->second;
   }
 
   std::optional<unsigned> placeOf(const Expr *E) const {
@@ -564,12 +672,11 @@ private:
     if (const auto *New = dyn_cast<CXXNewExpr>(E))
       return New->getNumPlacementArgs() == 0 &&
              !New->shouldNullCheckAllocation();
-    // `&*p` and `&p[i]` are only as non-null as `p`; in C they are not even
-    // dereferences that would have been undefined.
     if (const auto *UO = dyn_cast<UnaryOperator>(E)) {
       const Expr *Operand = UO->getSubExpr()->IgnoreParens();
-      return UO->getOpcode() == UO_AddrOf && !refersToWeak(Operand) &&
-             !isa<UnaryOperator, ArraySubscriptExpr>(Operand);
+      return UO->getOpcode() == UO_AddrOf &&
+             !isa<ArraySubscriptExpr>(Operand) &&
+             isAddressNonNull(Operand, State);
     }
     if (const auto *CO = dyn_cast<ConditionalOperator>(E))
       return isNonNull(CO->getTrueExpr(), State) &&
@@ -578,6 +685,35 @@ private:
       return true;
     std::optional<unsigned> P = placeOf(E);
     return P && State.test(*P);
+  }
+
+  /// \returns whether the address of the glvalue \p E is non-null in
+  /// \p State: not that of a weak declaration, nor of what a pointer points
+  /// to (`&*p`, `&p[i]`, only as non-null as `p`; in C not even dereferences
+  /// that would have been undefined), but for `&p->m` where `p` is non-null.
+  bool isAddressNonNull(const Expr *E, const llvm::BitVector &State) const {
+    while (true) {
+      E = E->IgnoreParenImpCasts();
+      if (const auto *ME = dyn_cast<MemberExpr>(E)) {
+        if (ME->isArrow())
+          return isNonNull(ME->getBase(), State);
+        E = ME->getBase();
+        continue;
+      }
+      if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E)) {
+        if (!ASE->getBase()->IgnoreParenImpCasts()->getType()->isArrayType())
+          return false;
+        E = ASE->getBase();
+        continue;
+      }
+      if (const auto *CO = dyn_cast<ConditionalOperator>(E))
+        return isAddressNonNull(CO->getTrueExpr(), State) &&
+               isAddressNonNull(CO->getFalseExpr(), State);
+      if (isa<UnaryOperator>(E))
+        return false;
+      const auto *DRE = dyn_cast<DeclRefExpr>(E);
+      return !DRE || !DRE->getDecl()->isWeak();
+    }
   }
 
   void transfer(llvm::BitVector &State, const CFGElement &Elem, bool Record) {
@@ -804,10 +940,17 @@ private:
     bool IsTrue = Truth == NonNullBranch;
     if (Opcode &&
         ((*Opcode == BO_LAnd && IsTrue) || (*Opcode == BO_LOr && !IsTrue))) {
+      // What an operand assigns (`p && (p = nullptr, c)`) is what the
+      // assignment left, whatever the operands test or dereference.
+      llvm::SmallVector<std::pair<unsigned, bool>, 2> Assigned;
+      forEachAssigned(
+          Cond, [&](unsigned P) { Assigned.push_back({P, State.test(P)}); });
       for (const Expr *Operand : {LHS, RHS}) {
         markDereferenced(State, Operand);
         refineCondition(State, Operand, IsTrue, /*OnlyPrivate=*/true);
       }
+      for (auto [P, Value] : Assigned)
+        State[P] = Value;
       return;
     }
     std::optional<unsigned> P;
@@ -826,6 +969,28 @@ private:
     }
     if (P && Truth == NonNullBranch && (!OnlyPrivate || Places[*P].Private))
       State.set(*P);
+  }
+
+  /// Calls \p F with each place \p E assigns (not in a lambda or block).
+  void forEachAssigned(const Expr *E,
+                       llvm::function_ref<void(unsigned)> F) const {
+    llvm::SmallVector<const Stmt *, 8> Worklist{E};
+    while (!Worklist.empty()) {
+      const Stmt *S = Worklist.pop_back_val();
+      if (!S || isa<LambdaExpr, BlockExpr>(S))
+        continue;
+      const Expr *Target = nullptr;
+      if (const auto *BO = dyn_cast<BinaryOperator>(S);
+          BO && BO->getOpcode() == BO_Assign)
+        Target = BO->getLHS();
+      else if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(S);
+               Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2)
+        Target = Op->getArg(0);
+      if (Target)
+        if (std::optional<unsigned> P = placeOf(Target))
+          F(*P);
+      llvm::append_range(Worklist, S->children());
+    }
   }
 
   /// Marks the variables only their assignments change that \p E certainly
@@ -864,6 +1029,9 @@ private:
   llvm::DenseSet<const VarDecl *> PrivateVariables;
   std::vector<Place> Places;
   std::map<std::pair<const void *, const void *>, unsigned> Index;
+  mutable llvm::DenseMap<
+      std::pair<const CXXRecordDecl *, const CXXRecordDecl *>, bool>
+      AmbiguousBases;
   /// The places in memory, and those rooted at each variable.
   llvm::BitVector Memory;
   llvm::DenseMap<const VarDecl *, llvm::BitVector> OfRoot;

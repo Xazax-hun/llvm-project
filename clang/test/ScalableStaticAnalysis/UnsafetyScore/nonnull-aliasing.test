@@ -1,0 +1,94 @@
+// Known-non-null and known-nonzero do not follow what the code they track
+// does not show plainly:
+// - the result of an assignment used other than by reading it (a reference
+//   bound to it, `.reset()` called on it) aliases or changes the variable;
+// - an operand of a short-circuit condition may assign what another tests;
+// - the destructor of a standard smart pointer temporary not moved into
+//   another may run any code;
+// - a field of a base an object has twice is two places;
+// - `&p->m` and `&*p` are only as non-null as `p`; `&(c ? *p : *q)` as both;
+// - `*p` of a smart pointer gives what it points to, not the pointer it
+//   holds, even when that is a pointer.
+// Discharged: `*p` in ok_assign, refine_ok and Single::f, `*u` in H::f, `*q`
+// in addr_local, `u.operator*()` in unique_ptr_star; `a / b` in ok_div.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp -Wno-everything \
+// RUN:   --ssaf-unsafety-config=%t/config.yaml \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --text -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+
+// CHECK:      Total
+// CHECK:          div-by-zero {{.*}}1.000  (1 unsafe)
+// CHECK-NEXT:       discharged:known-nonzero                1  credit 1.000
+// CHECK-NEXT:       unsafe                                  1
+// CHECK:          null {{.*}}16.000  (16 unsafe)
+// CHECK-NEXT:       discharged:known-non-null               6  credit 6.000
+// CHECK-NEXT:       unsafe                                 16
+
+//--- config.yaml
+version: 1
+nullable_pointers: [ "Ptr" ]
+never_null_pointers: [ "NN" ]
+
+//--- a.cpp
+namespace std {
+template <class T> struct default_delete {};
+template <class T, class D = default_delete<T>> struct unique_ptr {
+  unique_ptr(); unique_ptr(unique_ptr &&); ~unique_ptr();
+  unique_ptr &operator=(unique_ptr &&);
+  T *get() const; T &operator*() const; T *operator->() const;
+  explicit operator bool() const; void reset(T * = nullptr);
+};
+template <class T> unique_ptr<T> make_unique();
+}
+int alias_ptr(int *p) { int x = 1; int *&r = (p = &x); r = nullptr; return *p; }
+int alias_div(int a, int b) { int &r = (b = 1); r = 0; return a / b; }
+int uptr_alias(std::unique_ptr<int> u) { (u = std::make_unique<int>()).reset(); return *u; }
+int ok_assign(int *p) { int x = 1; p = &x; return *p; }
+int ok_div(int a, int b) { b = 1; return a / b; }
+int ok_cond(int *p, int *q) { if ((p = q)) return *p; return 0; }
+int refine_and_reassign(int *p, bool c) {
+  if (!(p && (p = nullptr, c))) return 0;
+  return *p;
+}
+int refine_deref_reassign(int *p, bool c) {
+  if (!((*p, p = nullptr, true) && c)) return 0;
+  return *p;
+}
+int refine_ok(int *p, bool c) {
+  if (!(p && c)) return 0;
+  return *p;
+}
+int *g_ptr;
+struct ClearG { ~ClearG() { g_ptr = nullptr; } };
+std::unique_ptr<ClearG> make_uptr(ClearG *);
+int temp_uptr_semi(ClearG *raw) {
+  int x = 1;
+  (void)(make_uptr(raw), g_ptr = &x);
+  return *g_ptr;
+}
+struct H { std::unique_ptr<int> u; int f() { u = std::make_unique<int>(); return *u; } };
+struct Base { int *p; }; struct Left : Base {}; struct Right : Base {};
+struct Diamond : Left, Right { int f() { if (Left::p) return *Right::p; return 0; } };
+struct Single : Base { int f() { if (p) return *p; return 0; } };
+struct S { int x; };
+int addr_arrow_zero() { int *q = &((S *)0)->x; return *q; }
+int addr_cond_deref(int *p, int *q, bool c) { int *r = &(c ? *p : *q); return *r; }
+int addr_local() { S s; int *q = &s.x; return *q; }
+template <class T> struct Ptr { T &operator*() const; T *operator->() const; T *get() const; explicit operator bool() const; };
+template <class T> struct NN { T operator*() const; T *operator->() const; T *get() const; };
+int unique_ptr_star(std::unique_ptr<int *> u) {
+  if (u) { int *q = u.operator*(); return *q; }
+  return 0;
+}
+int cfg_ptr_star(Ptr<int *> p) {
+  if (!p) return 0;
+  return **p;
+}
+int cfg_nn_star(NN<int *> p) { return **p; }

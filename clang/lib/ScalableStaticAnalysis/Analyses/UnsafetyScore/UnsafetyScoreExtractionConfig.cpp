@@ -143,7 +143,9 @@ SmartPointerKnowledge::observedClass(const Expr *Pointer,
   else if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(Pointer);
            Op && Op->getNumArgs() == 1)
     MD = dyn_cast_or_null<CXXMethodDecl>(Op->getDirectCallee());
-  if (!isObserver(MD) || !MD->getReturnType()->isPointerType())
+  // `*p` gives what `p` points to, not the pointer it holds.
+  if (!isObserver(MD) || MD->getOverloadedOperator() == OO_Star ||
+      !MD->getReturnType()->isPointerType())
     return nullptr;
   if (Method)
     *Method = MD;
