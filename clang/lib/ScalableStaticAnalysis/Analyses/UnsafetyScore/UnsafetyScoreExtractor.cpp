@@ -3913,11 +3913,14 @@ private:
   /// Notes on the definition of \p FD that it is a boundary function of
   /// the extraction configuration (AnnotationKind::Boundary): the
   /// whole-program step charges what it exports once at its definition,
-  /// not at its calls, and reports list it.
+  /// not at its calls, and reports list it with the pattern matching it.
   void addBoundary(const FunctionDecl &FD) {
-    if (Out.Definition && Pointers.isBoundary(&FD))
+    if (!Out.Definition)
+      return;
+    if (std::optional<llvm::StringRef> Pattern = Pointers.boundaryPattern(&FD))
       insertAnnotation(Out.Definition->Annotations,
-                       {AnnotationKind::Boundary, ImplicitObjectParam});
+                       {AnnotationKind::Boundary, ImplicitObjectParam,
+                        /*Trusted=*/true, Pattern->str()});
   }
 
   static void insertAnnotation(std::vector<CheckedAnnotation> &Annotations,

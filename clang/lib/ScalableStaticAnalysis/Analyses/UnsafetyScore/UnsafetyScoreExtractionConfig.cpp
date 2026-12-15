@@ -196,9 +196,11 @@ SmartPointerKnowledge::roleOf(const FunctionDecl *FD) const {
         llvm::is_contained(C->StaticStorageWrappers, Name);
     It->second.Guardian = llvm::is_contained(C->Guardians, Name);
     It->second.Allocator = llvm::is_contained(C->Allocators, Name);
-    It->second.Boundary =
-        llvm::any_of(C->BoundaryPatterns,
-                     [&](const llvm::GlobPattern &P) { return P.match(Name); });
+    for (auto [I, P] : llvm::enumerate(C->BoundaryPatterns))
+      if (P.match(Name)) {
+        It->second.Boundary = I;
+        break;
+      }
   }
   return It->second;
 }
@@ -249,8 +251,11 @@ bool SmartPointerKnowledge::isFreshAllocation(
          MD->getName() == "allocate";
 }
 
-bool SmartPointerKnowledge::isBoundary(const FunctionDecl *FD) const {
-  return roleOf(FD).Boundary;
+std::optional<llvm::StringRef>
+SmartPointerKnowledge::boundaryPattern(const FunctionDecl *FD) const {
+  if (std::optional<unsigned> I = roleOf(FD).Boundary)
+    return llvm::StringRef(C->BoundaryFunctions[*I]);
+  return std::nullopt;
 }
 
 const Expr *SmartPointerKnowledge::getGuarded(const Expr *E) const {

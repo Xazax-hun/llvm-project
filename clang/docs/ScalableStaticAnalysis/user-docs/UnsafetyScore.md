@@ -194,14 +194,19 @@ the report fails: the `prefix` is probably wrong.
 - **Allowlist**, **Owner invariants (trusted)**, **Trusted annotations** and
   **Untrusted annotations (credit withdrawn)**: the review surface for trust.
   Annotations of code outside the link unit, trusted unchecked, and the
-  never-null and trapped smart pointers of the extraction configuration are
-  listed among the trusted ones with what they discharge; its boundary
-  functions with what is charged in them (`boundary`, the JSON's
-  `obligations` and `penalty`), as their callers are not charged it.
+  never-null and trapped smart pointers and allocators of the extraction
+  configuration are listed among the trusted ones with what they discharge.
+- **Boundary functions**: how many definitions the `boundary_functions`
+  patterns of the extraction configuration match, which patterns, and what
+  is charged in them, then each charged something (overloads apart) with
+  the pattern matching it and what is charged in it (the JSON's
+  `boundaries`: `matched`, `patterns`, `obligations`, `penalty` and
+  `functions`), as their callers are not charged it.
 - **Excluded**: what `exclude` removed.
 - **Warnings**: configuration patterns that match nothing, differing
-  system root sets, files outside the root, and amounts saturated at
-  2^64-1.
+  system root sets, files outside the root, a `boundary_functions` pattern
+  that is `*` or matches more than a tenth of the functions charged or
+  matched, and amounts saturated at 2^64-1.
 - **Change from the baseline**: the totals before and after, the changed
   configuration sections, and the change of each category, component,
   allowlist entry, and ranked file and function.

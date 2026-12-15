@@ -44,6 +44,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/GlobPattern.h"
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -155,8 +156,9 @@ public:
   bool isFreshAllocation(const Expr *E,
                          const FunctionDecl **Configured = nullptr) const;
 
-  /// \returns whether the configuration names \p FD a boundary function.
-  bool isBoundary(const FunctionDecl *FD) const;
+  /// \returns the first pattern of boundary_functions that matches \p FD,
+  /// if any: \p FD is a boundary function.
+  std::optional<llvm::StringRef> boundaryPattern(const FunctionDecl *FD) const;
 
 private:
   /// \returns the class \p Pointer is got from by an observer, with it.
@@ -168,7 +170,8 @@ private:
     bool StaticStorageWrapper = false;
     bool Guardian = false;
     bool Allocator = false;
-    bool Boundary = false;
+    /// The index of the first boundary pattern that matches it.
+    std::optional<unsigned> Boundary;
   };
   Role roleOf(const FunctionDecl *FD) const;
 

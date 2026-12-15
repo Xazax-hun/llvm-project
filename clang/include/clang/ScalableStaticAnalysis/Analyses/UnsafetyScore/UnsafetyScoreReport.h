@@ -610,8 +610,7 @@ struct UnsafetyScoreReport {
     /// pointer of the extraction configuration (one obligation per
     /// dereference it decides), "allocator" for an allocator of the
     /// extraction configuration (one obligation per store of what it
-    /// returns), or "boundary" for a boundary function of the extraction
-    /// configuration.
+    /// returns).
     std::string Kind;
     /// The readable name of the function (with its file if it has internal
     /// linkage), of the owner class, or of the declaration outside the link
@@ -637,16 +636,41 @@ struct UnsafetyScoreReport {
     /// "outside-link-unit" (a function the link unit does not define) or
     /// "callee-unknown" (the type of a pointer to a function or block),
     /// "not-checked" for a `NODELETE`, wherever the function is, and
-    /// "configured" for an entry of the extraction configuration, and
-    /// "boundary" for a boundary function.
+    /// "configured" for an entry of the extraction configuration.
     std::string Check;
     /// For an annotation outside the link unit, a `NODELETE` and an entry
     /// of the extraction configuration: the
     /// obligations outside excluded files it discharges, and what they would
-    /// cost otherwise. For a boundary function, the unsafe obligations
-    /// charged in it and their penalty.
+    /// cost otherwise.
     uint64_t Obligations = 0;
     uint64_t Credit = 0;
+  };
+  /// A boundary function of the extraction configuration charged something
+  /// (AnnotationKind::Boundary): what its callers are not charged is
+  /// charged in its body. The specializations of a template share a place
+  /// and are listed once; overloads are listed apart.
+  struct BoundaryFunction {
+    std::string Name;
+    /// The pattern of `boundary_functions` that matches it.
+    std::string Pattern;
+    std::string File;
+    unsigned Line = 0;
+    unsigned Column = 0;
+    /// The unsafe obligations charged in it, and their penalty.
+    uint64_t Unsafe = 0;
+    uint64_t Penalty = 0;
+  };
+  /// The boundary functions outside excluded files.
+  struct Boundaries {
+    /// How many definitions (by place) the patterns match.
+    unsigned Matched = 0;
+    /// The patterns that match some, sorted.
+    std::vector<std::string> Patterns;
+    /// What is charged in all of them.
+    uint64_t Unsafe = 0;
+    uint64_t Penalty = 0;
+    /// Those charged something, by penalty, then by name and place.
+    std::vector<BoundaryFunction> Functions;
   };
   struct Change {
     uint64_t Before = 0;
@@ -726,6 +750,7 @@ struct UnsafetyScoreReport {
   /// name and parameter. The specializations of a template share a place
   /// and are listed once, trusted if any is.
   std::vector<Annotation> Annotations;
+  Boundaries Boundary;
   std::vector<std::string> Warnings;
   std::optional<Delta> Compared;
 };

@@ -960,10 +960,11 @@ What a boundary function exports is charged once at its definition (a
 `body-fallback`, if anything calls it), with what its own calls bring, and
 not at its calls, which charge and forward nothing: `Vector::append`
 reaching `fastFree` is not charged libpas' casts. A virtual call is charged
-the overrides that are not boundaries only. Reports list each
-boundary function charged something with what is charged in it
-(`boundary bmalloc::api::free at ...: charged in its body, not at its calls
-(extraction configuration), N points`).
+the overrides that are not boundaries only. Reports list the boundary
+functions apart: how many the patterns match and what is charged in them,
+then each charged something (`bmalloc::api::free at ... ('bmalloc::*'): N
+points`), and warn about a pattern that is `*` or matches more than a
+tenth of the functions charged or matched.
 
 The entries are trusted unchecked: what they say of a class is the
 configuration's responsibility. A `configured` or `configured-trap`
@@ -1523,6 +1524,12 @@ Notes:
   modeled as the library. The views of the standard library are trusted to view
   exactly what they are constructed from, and their const member functions
   to change nothing and end nothing.
+- **Boundary functions** of the extraction configuration are trusted to be
+  what no caller can do anything about: their callers are not charged what
+  they do with what they are given, which is charged once in their bodies.
+  A pattern matching code that is not the project's allocator hides those
+  charges at every call (the report lists the boundaries and what is
+  charged in them).
 - **Fresh allocations**: the allocation attributes of system code
   (`__attribute__((malloc))`, `alloc_size`) and the `allocators` of the
   extraction configuration are trusted to return memory the function owns,

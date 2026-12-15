@@ -8068,6 +8068,11 @@ int c(void *p) { return lib::heap::free(p); }
                                         "0:forwards=0"));
   EXPECT_THAT(annotationsOf("lib::heap::release"),
               ElementsAre("boundary:this=trusted"));
+  // It names the pattern matching it, for reports.
+  EXPECT_EQ(summaryOf(declNamed("lib::heap::release"))
+                ->Definition->Annotations.front()
+                .Reason,
+            "lib::heap::*");
   EXPECT_THAT(annotationsOf("c"), IsEmpty());
 }
 

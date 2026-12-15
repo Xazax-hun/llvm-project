@@ -40,10 +40,6 @@ static constexpr llvm::StringLiteral NotChecked = "not-checked";
 /// Of an entry of the extraction configuration (Mechanism::Configured,
 /// ConfiguredTrap), which nothing checks.
 static constexpr llvm::StringLiteral Configured = "configured";
-/// Of a boundary function of the extraction configuration
-/// (AnnotationKind::Boundary): what its callers are not charged is charged in
-/// its body; it lists those charges, not a credit.
-static constexpr llvm::StringLiteral Boundary = "boundary";
 
 /// \returns how text reports say the check \p Check of an annotation trusted
 /// unchecked, if it is one.
@@ -262,15 +258,9 @@ private:
       A.Line = Rec.At.Line;
       A.Column = Rec.At.Column;
       A.Trusted = CA.Trusted;
-      if (CA.Kind == AnnotationKind::Boundary) {
-        // One charged nothing hides nothing.
-        auto It = FunctionCosts.find(A.Name);
-        if (It == FunctionCosts.end() || !It->second.Unsafe)
-          continue;
-        A.Check = Boundary;
-        A.Obligations = It->second.Unsafe;
-        A.Credit = It->second.Penalty;
-      } else if (CA.Kind == AnnotationKind::LifetimeBound)
+      if (CA.Kind == AnnotationKind::Boundary)
+        continue;
+      if (CA.Kind == AnnotationKind::LifetimeBound)
         A.Check = "unchecked";
       else if (CA.Trusted)
         A.Check = "checked";
@@ -377,8 +367,11 @@ private:
   void heat(const ChargedObligation &Ch, const FileInfo &F,
             const std::string &Function, llvm::StringRef Category, uint64_t N,
             uint64_t Weight);
-  void rankCost(const FileInfo &F, const std::string &Function, uint64_t Unsafe,
-                uint64_t Penalty);
+  void rankCost(const ChargedObligation &Ch, const FileInfo &F,
+                const std::string &Function, uint64_t Unsafe, uint64_t Penalty);
+  /// Lists the boundary functions into \p Out, warning about patterns that
+  /// match too much.
+  void listBoundaries(UnsafetyScoreReport &Out);
   void credit(unsigned Entry, const FileInfo &F, uint64_t N, uint64_t W) {
     if (F.Excluded)
       return;
@@ -453,6 +446,12 @@ private:
   std::vector<llvm::SmallVector<unsigned, 1>> EntityEntries;
   std::map<std::string, UnsafetyScoreReport::Ranked> FileCosts;
   std::map<std::string, UnsafetyScoreReport::Ranked> FunctionCosts;
+  /// The pattern matching each boundary function (AnnotationKind::Boundary).
+  llvm::DenseMap<EntityId, std::string> BoundaryPatterns;
+  /// The unsafe obligations charged in each, and their penalty.
+  llvm::DenseMap<EntityId, std::pair<uint64_t, uint64_t>> BoundaryCosts;
+  /// The functions (and variables) charged something.
+  llvm::DenseSet<EntityId> Charged;
   std::vector<UnsafetyScoreReport::AllowlistCredit> Credits;
   /// By name and place of definition.
   std::map<std::tuple<std::string, std::string, unsigned, unsigned>,
@@ -548,10 +547,24 @@ void ReportBuilder::matchAllowlist() {
   }
 }
 
-void ReportBuilder::rankCost(const FileInfo &F, const std::string &Function,
-                             uint64_t Unsafe, uint64_t Penalty) {
+void ReportBuilder::rankCost(const ChargedObligation &Ch, const FileInfo &F,
+                             const std::string &Function, uint64_t Unsafe,
+                             uint64_t Penalty) {
   if (F.Excluded || (!Penalty && !Unsafe))
     return;
+  if (Ch.Owners) {
+    llvm::ArrayRef<EntityId> Owners = R.Owners[*Ch.Owners];
+    Charged.insert(Owners.begin(), Owners.end());
+    // What a boundary function is charged (its own obligations, and what
+    // its callers are not), for the first of the copies owning it.
+    for (EntityId Id : Owners)
+      if (BoundaryPatterns.contains(Id)) {
+        std::pair<uint64_t, uint64_t> &Cost = BoundaryCosts[Id];
+        addTo(Cost.first, Unsafe);
+        addTo(Cost.second, Penalty);
+        break;
+      }
+  }
   for (auto [Map, Key] :
        {std::pair{&FileCosts, &F.Rel}, std::pair{&FunctionCosts, &Function}}) {
     UnsafetyScoreReport::Ranked &Entry = (*Map)[*Key];
@@ -584,7 +597,7 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
     addTo(S.Indirect.Penalty, W);
     addTo(S.Penalty, W);
     S.Origins[Origin.str()].add(1, W);
-    rankCost(F, Function, 0, W);
+    rankCost(Ch, F, Function, 0, W);
     heat(Ch, F, Function, Origin, 1, W);
     return;
   }
@@ -669,9 +682,65 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
     }
     addTo(S.Penalty, W);
     S.Origins[Origin.str()].add(N, W);
-    rankCost(F, Function, N, W);
+    rankCost(Ch, F, Function, N, W);
     heat(Ch, F, Function, toString(P.Category), N, Weight);
   });
+}
+
+void ReportBuilder::listBoundaries(UnsafetyScoreReport &Out) {
+  UnsafetyScoreReport::Boundaries &B = Out.Boundary;
+  // By place and name: the specializations of a template share them.
+  std::map<std::tuple<std::string, unsigned, unsigned, std::string>,
+           UnsafetyScoreReport::BoundaryFunction>
+      Listed;
+  std::map<std::string, size_t> Matches;
+  for (const AnnotationRecord &Rec : R.Annotations) {
+    const FileInfo &F = Files[Rec.At.File];
+    if (Rec.Annotation.Kind != AnnotationKind::Boundary || F.Excluded)
+      continue;
+    const std::string &Pattern = Rec.Annotation.Reason;
+    ++Matches[Pattern];
+    std::string Name = displayName(Rec.Function);
+    UnsafetyScoreReport::BoundaryFunction &Fn =
+        Listed[std::make_tuple(F.Rel, Rec.At.Line, Rec.At.Column, Name)];
+    if (Fn.Name.empty()) {
+      Fn.Name = std::move(Name);
+      Fn.Pattern = Pattern;
+      Fn.File = F.Rel;
+      Fn.Line = Rec.At.Line;
+      Fn.Column = Rec.At.Column;
+    }
+    if (auto It = BoundaryCosts.find(Rec.Function); It != BoundaryCosts.end()) {
+      addTo(Fn.Unsafe, It->second.first);
+      addTo(Fn.Penalty, It->second.second);
+    }
+  }
+  B.Matched = Listed.size();
+  for (auto &[Key, Fn] : Listed) {
+    addTo(B.Unsafe, Fn.Unsafe);
+    addTo(B.Penalty, Fn.Penalty);
+    if (Fn.Unsafe || Fn.Penalty)
+      B.Functions.push_back(std::move(Fn));
+  }
+  llvm::stable_sort(B.Functions,
+                    [](const UnsafetyScoreReport::BoundaryFunction &L,
+                       const UnsafetyScoreReport::BoundaryFunction &R) {
+                      return L.Penalty > R.Penalty;
+                    });
+  // A pattern matching much of the link unit hides what its callers do
+  // with what they give it.
+  size_t Functions = Charged.size();
+  for (const auto &[Id, Pattern] : BoundaryPatterns)
+    Functions += !Charged.contains(Id);
+  for (const auto &[Pattern, Count] : Matches) {
+    B.Patterns.push_back(Pattern);
+    if (Pattern == "*" || Count * 10 > Functions)
+      warn("boundary_functions",
+           "boundary_functions pattern '" + Pattern + "' matches " +
+               std::to_string(Count) + " of the " + std::to_string(Functions) +
+               " functions charged or matched: nothing is charged at their "
+               "calls");
+  }
 }
 
 void ReportBuilder::heat(const ChargedObligation &Ch, const FileInfo &F,
@@ -801,6 +870,9 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
   }
   matchAllowlist();
 
+  for (const AnnotationRecord &Rec : R.Annotations)
+    if (Rec.Annotation.Kind == AnnotationKind::Boundary)
+      BoundaryPatterns.try_emplace(Rec.Function, Rec.Annotation.Reason);
   for (const ChargedObligation &Ch : R.Charges)
     charge(Ch);
   Out.Allowlist = std::move(Credits);
@@ -812,6 +884,7 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
                       return L.Penalty > R.Penalty;
                     });
   listAnnotations(Out);
+  listBoundaries(Out);
 
   // Components, with the parents of nested ones.
   std::map<std::string, ScoreSection> Components;
@@ -1057,12 +1130,22 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
       addTo(UncheckedCredit, A.Credit);
       Obj["obligations"] = amount(A.Obligations);
       Obj["credit"] = amount(A.Credit);
-    } else if (A.Check == Boundary) {
-      Obj["obligations"] = amount(A.Obligations);
-      Obj["penalty"] = amount(A.Credit);
     }
     (A.Trusted ? Trusted : Untrusted).push_back(std::move(Obj));
   }
+
+  const UnsafetyScoreReport::Boundaries &B = R.Boundary;
+  Array BoundaryFunctions, BoundaryPatterns;
+  for (const UnsafetyScoreReport::BoundaryFunction &Fn : B.Functions)
+    BoundaryFunctions.push_back(Object{{"name", Fn.Name},
+                                       {"pattern", Fn.Pattern},
+                                       {"file", Fn.File},
+                                       {"line", Fn.Line},
+                                       {"column", Fn.Column},
+                                       {"obligations", amount(Fn.Unsafe)},
+                                       {"penalty", amount(Fn.Penalty)}});
+  for (const std::string &P : B.Patterns)
+    BoundaryPatterns.push_back(P);
 
   Object Root{
       {"version", ReportVersion},
@@ -1085,6 +1168,11 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
       {"owner_invariants", std::move(Owners)},
       {"annotations", Object{{"trusted", std::move(Trusted)},
                              {"untrusted", std::move(Untrusted)}}},
+      {"boundaries", Object{{"matched", B.Matched},
+                            {"patterns", std::move(BoundaryPatterns)},
+                            {"obligations", amount(B.Unsafe)},
+                            {"penalty", amount(B.Penalty)},
+                            {"functions", std::move(BoundaryFunctions)}}},
       {"translation_units", R.TranslationUnits},
       {"system_roots", rootSetsToJSON(R.SystemRoots)},
       {"warnings", strings(R.Warnings)}};
@@ -1478,14 +1566,29 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
       if (std::optional<llvm::StringRef> Label = uncheckedLabel(A.Check))
         OS << *Label << ", " << Points{A.Credit} << " points (" << A.Obligations
            << (A.Obligations == 1 ? " obligation)" : " obligations)");
-      else if (A.Check == Boundary)
-        OS << "charged in its body, not at its calls (extraction "
-              "configuration), "
-           << Points{A.Credit} << " points (" << A.Obligations << " unsafe)";
       else
         OS << A.Check;
       OS << "\n";
     }
+  }
+
+  if (const UnsafetyScoreReport::Boundaries &B = R.Boundary; B.Matched) {
+    OS << "\nBoundary functions (extraction configuration: charged in their "
+          "bodies, not at their calls)\n";
+    OS << "  " << B.Matched << " matched (patterns "
+       << llvm::join(llvm::map_range(
+                         B.Patterns,
+                         [](const std::string &P) { return "'" + P + "'"; }),
+                     ", ")
+       << "), " << Points{B.Penalty} << " points charged in them (" << B.Unsafe
+       << " unsafe)\n";
+    for (const UnsafetyScoreReport::BoundaryFunction &Fn : B.Functions)
+      OS << "  " << Fn.Name << " at "
+         << (Fn.File.empty() ? std::string("(unknown)")
+                             : Fn.File + ":" + std::to_string(Fn.Line) + ":" +
+                                   std::to_string(Fn.Column))
+         << " ('" << Fn.Pattern << "'): " << Points{Fn.Penalty} << " points ("
+         << Fn.Unsafe << " unsafe)\n";
   }
 
   OS << "\nExcluded\n";

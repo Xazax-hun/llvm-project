@@ -761,7 +761,8 @@ struct CheckedAnnotation {
   /// they are the same code.
   bool Trusted = true;
   /// If not trusted, why (a short word, such as "disabled", "fired" or "not
-  /// analyzed"), if known.
+  /// analyzed"), if known; for a boundary function, the pattern of the
+  /// extraction configuration that matches it.
   std::string Reason = {};
   /// The name of the parameter, if it has one, for reports.
   std::string ParamName = {};

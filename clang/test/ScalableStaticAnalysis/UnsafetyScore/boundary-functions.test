@@ -5,9 +5,11 @@
 // is called at all), and its calls charge and forward nothing. A container
 // freeing its buffer through it is not charged the allocator's internals at
 // every call, while the same code outside the boundary (`other`) is charged
-// at each call of `destroyOther`. Reports list
-// each boundary charged something with what is charged in it (here not
-// `alloc::free`, which only calls `release`).
+// at each call of `destroyOther`. Reports list the boundary functions in
+// their own section: how many the patterns match (here three, `alloc::free`
+// among them, which is charged nothing as it only calls the others), what
+// is charged in them, and each charged something, overloads apart. A
+// pattern matching more than a tenth of the functions is warned about.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -22,20 +24,34 @@
 // RUN: clang-ssaf-unsafety-report %t/wpa.json -o %t/report.json
 // RUN: FileCheck %s --check-prefix=JSON --input-file=%t/report.json
 
+// CHECK:      warning: boundary_functions pattern 'alloc::*' matches 3 of the 5 functions charged or matched: nothing is charged at their calls
 // CHECK:      Top functions
-// CHECK-NEXT:   alloc::release [(unassigned)] {{.*}}3.000  (3 unsafe)
+// CHECK-NEXT:   alloc::release [(unassigned)] {{.*}}6.000  (6 unsafe)
 // CHECK-NEXT:   Buffer::destroyOther [(unassigned)] {{.*}}2.000  (2 unsafe)
 // CHECK-NEXT:   other [(unassigned)] {{.*}}1.000  (1 unsafe)
 // CHECK-EMPTY:
-// CHECK-NEXT: Trusted annotations
-// CHECK-NEXT:   boundary alloc::release at {{.*}}a.cpp:3:6: charged in its body, not at its calls (extraction configuration), 3.000 points (3 unsafe)
+// CHECK-NEXT: Boundary functions (extraction configuration: charged in their bodies, not at their calls)
+// CHECK-NEXT:   3 matched (patterns 'alloc::*'), 6.000 points charged in them (6 unsafe)
+// CHECK-NEXT:   alloc::release at {{.*}}a.cpp:3:6 ('alloc::*'): 3.000 points (3 unsafe)
+// CHECK-NEXT:   alloc::release at {{.*}}a.cpp:7:6 ('alloc::*'): 3.000 points (3 unsafe)
 // CHECK-EMPTY:
-// JSON:       "check": "boundary"
-// JSON:       "kind": "boundary"
-// JSON-NEXT:  "line": 3
-// JSON-NEXT:  "name": "alloc::release"
-// JSON-NEXT:  "obligations": "3"
-// JSON-NEXT:  "penalty": "3000"
+// CHECK-NOT:  Trusted annotations
+// JSON:       "boundaries": {
+// JSON-NEXT:    "functions": [
+// JSON-NEXT:      {
+// JSON-NEXT:        "column": 6,
+// JSON-NEXT:        "file": "{{.*}}a.cpp",
+// JSON-NEXT:        "line": 3,
+// JSON-NEXT:        "name": "alloc::release",
+// JSON-NEXT:        "obligations": "3",
+// JSON-NEXT:        "pattern": "alloc::*",
+// JSON-NEXT:        "penalty": "3000"
+// JSON:         "matched": 3,
+// JSON-NEXT:    "obligations": "6",
+// JSON-NEXT:    "patterns": [
+// JSON-NEXT:      "alloc::*"
+// JSON-NEXT:    ],
+// JSON-NEXT:    "penalty": "6000"
 
 // Without the configuration, `destroy` is charged what `release` does.
 // RUN: %{extract} --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/b.json
@@ -68,7 +84,10 @@ void release(void *p) {
   Page *page = reinterpret_cast<Page *>(p);
   page->used = 0;
 }
-void free(void *p) { release(p); }
+void release(void *p, int n) {
+  reinterpret_cast<Page *>(p)->used = n;
+}
+void free(void *p) { release(p), release(p, 1); }
 } // namespace alloc
 void other(void *p) { reinterpret_cast<alloc::Page *>(p)->used = 0; }
 struct Buffer {
