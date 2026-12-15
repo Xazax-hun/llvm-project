@@ -1667,6 +1667,9 @@ TEST(UnsafetyScoreNamesTest, NamesFromUSRs) {
       {"c:Verifier.cpp@aN@S@Verifier@F@verifyCompileUnits#",
        "(anonymous namespace)::Verifier::verifyCompileUnits"},
       {"c:a.cpp@F@sh#*I#", "sh"},
+      // Names that only start like an operator.
+      {"c:@F@operatorName#*I#", "operatorName"},
+      {"c:@S@A@F@operators#", "A::operators"},
       // Variables, and Objective-C.
       {"c:@N@llvm@S@Foo@Count", "llvm::Foo::Count"},
       {"c:a.cpp@gCounter", "gCounter"},

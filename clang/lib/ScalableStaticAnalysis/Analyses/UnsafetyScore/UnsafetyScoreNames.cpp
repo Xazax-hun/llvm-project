@@ -327,7 +327,9 @@ private:
   /// The name of a function, without its template arguments and parameters.
   std::string functionName() {
     llvm::StringRef Rest = S.substr(I);
-    if (!Rest.consume_front("operator"))
+    // Not `operatorName`.
+    if (!Rest.consume_front("operator") ||
+        (!Rest.empty() && isIdentifierChar(Rest[0])))
       return takeWhile(
                  [](char C) { return !llvm::StringRef("@#<").contains(C); })
           .str();
