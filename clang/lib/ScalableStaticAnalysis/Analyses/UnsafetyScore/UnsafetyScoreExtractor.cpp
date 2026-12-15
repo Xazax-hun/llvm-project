@@ -2728,9 +2728,10 @@ private:
   /// \returns the type of the object of static storage duration what the
   /// level \p Level of \p E is about is (Mechanism::StaticStorage: it
   /// outlives any storage), as it is before a conversion (to `void *`, to a
-  /// base class): for a pointer, what it points to (`void` for a null
-  /// pointer); for a glvalue, the object it designates. A null type if it
-  /// may be anything else.
+  /// base class), or the type it is converted to if only that holds
+  /// pointers (`Box *` of static bytes): for a pointer, what it points to
+  /// (`void` for a null pointer); for a glvalue, the object it designates. A
+  /// null type if it may be anything else.
   QualType staticStorageOf(const Expr *E, ValueLevel Level) const {
     // Of a pointer a reference to one designates, too.
     E = E->IgnoreParens();
@@ -2759,8 +2760,13 @@ private:
         case CK_BitCast:
         case CK_DerivedToBase:
         case CK_UncheckedDerivedToBase:
-        case CK_BaseToDerived:
-          return staticStorageOf(Cast->getSubExpr(), Level);
+        case CK_BaseToDerived: {
+          // Of the object and the type it is converted to, the one that
+          // holds pointers (`reinterpret_cast<Box *>(Bytes)`).
+          QualType T = staticStorageOf(Cast->getSubExpr(), Level);
+          QualType To = Cast->getType()->getPointeeType();
+          return T.isNull() || Holders.holds(T) || !Holders.holds(To) ? T : To;
+        }
         case CK_ArrayToPointerDecay:
         case CK_FunctionToPointerDecay:
           return staticStorageOf(Cast->getSubExpr(), ValueLevel::Object);

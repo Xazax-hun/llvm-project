@@ -6737,6 +6737,13 @@ int immediate() { return opaque(erased()); }
 struct S { int &r; };
 void take(int *p);
 void references() { int local = 0; static S gs{local}; take(&gs.r); }
+alignas(Box) static char Bytes[sizeof(Box)];
+int bytes() { return typed(reinterpret_cast<Box *>(Bytes)); }
+struct Base {};
+struct Derived : Base { int *q; };
+static Base GB;
+int down(Derived *d);
+int derived() { return down(static_cast<Derived *>(&GB)); }
 )cpp");
   // The static object holds pointers, whatever the type it is passed as:
   // what is reached through it may end.
@@ -6745,8 +6752,14 @@ void references() { int local = 0; static S gs{local}; take(&gs.r); }
                           "direct:typed@6:36 0:live:static,static"));
   EXPECT_THAT(callsOf("immediate"),
               ElementsAre("direct:opaque@8:26 0:live:static,static"));
+  // So does the type it is converted to: the callee may store pointers
+  // there, or load those of a derived object.
+  EXPECT_THAT(callsOf("bytes"),
+              ElementsAre("direct:typed@13:22 0:live:static,static"));
+  EXPECT_THAT(callsOf("derived"),
+              ElementsAre("direct:down@18:24 0:live:static,static"));
   // Nor is what the pointers of a static object point to static storage.
-  for (StringRef Caller : {"caller", "immediate"})
+  for (StringRef Caller : {"caller", "immediate", "bytes", "derived"})
     for (const CallSite &C : summaryOf(declNamed(Caller))->Calls)
       for (const CallArgument &A : C.Arguments)
         EXPECT_EQ(A.Opaque, Mechanism::None) << Caller.str();
