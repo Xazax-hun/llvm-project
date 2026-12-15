@@ -143,7 +143,8 @@ the callee of a call (the function the call names). Matching
 the callee covers all of the charge, including what the callee forwards its
 parameters to: allowlisting a wrapper also trusts what it passes on.
 A Bounds, Cast or Union export is also covered wherever it is charged when
-the entry matches every function it comes from (its roots, the functions
+entries match every function it comes from (the first of them in the
+configuration is credited) (its roots, the functions
 whose own obligation it is, through any number of forwarding calls; at most
 16): allowlisting `WTF::dynamicDowncast` covers the calls of a helper that
 downcasts its parameter with it, and of the helpers calling that one, but
@@ -235,7 +236,10 @@ out of the delta, as its cost there is not known. Files and functions are
 compared by name: a renamed one shows as a drop of the old name and a rise
 of the new one. The delta lists the configuration sections whose canonical
 text changed, by name, and warns if the baseline is of another analysis
-version, whose changes are then mixed with those of the code. It does not
+version, whose changes are then mixed with those of the code, and notes if
+other extraction configurations were used (or some translation units used
+none). It does not compare the system roots: compare the `system roots`
+lines of the two reports. It does not
 try to say what explains the change: to separate a configuration change
 from a code change, compare reports that differ in one of them only.
 
@@ -256,6 +260,8 @@ mechanisms, kinds) and rare keys keep their names:
 | `l` | line | `n` | ordinal | `lt` | lifetime |
 | `c` | column | `ne` | noescape | `es` | escape |
 | `e` | expansion | `lv` | lifetime vouched (of a definition) | `in` | into |
+| `mx` | mixed (may also be another value) | `fa` | forwards also (other parameters forwarded) | `oq` | what decides the Opaque exports |
+| `rp` | reported (which lifetime report a use is) | | | | |
 
 A summary does not name its entity: the id table of the summary file has
 its USR, from which reports decode the name. What a function exports to its
@@ -280,5 +286,5 @@ object that has a code, a single file listed in `fs` of a function, a `p`
 equal to the argument's position).
 
 The whole-program result (`wpa.json`) uses the same short keys for
-locations, `f`, `p`, `k`, `fw`, `lt`, `es` and `in`. The format is
+locations, `f`, `p`, `k`, `fw`, `lt`, `es`, `in`, `oq` and `rp`. The format is
 described in full in `UnsafetyScoreFormat.cpp`.

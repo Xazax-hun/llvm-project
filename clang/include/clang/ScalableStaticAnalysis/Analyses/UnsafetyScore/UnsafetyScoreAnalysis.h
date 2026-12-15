@@ -59,8 +59,8 @@
 // caller is charged only what it decides: the rest is the caller's. Into
 // exports (stores into the object a method is called on) are decided by whether
 // the object is storage of the caller's own (CallArgument::Into). The implicit
-// object parameter of a method (ImplicitObjectParam) only takes Cast, Union and
-// Into exports (ExportCounts::isForObject): an argument forwarding `this`
+// object parameter of a method (ImplicitObjectParam) only takes Cast and Into
+// exports (ExportCounts::isForObject): an argument forwarding `this`
 // (`helper(this)`) is charged the others at the call, but for the Lifetime
 // Argument exports of a parameter it initializes (the lifetime of `this`
 // itself, charged where the callers name the object).

@@ -101,7 +101,11 @@
 //      - for a call, its callee (the function the call names), and for a
 //        fallback of a function without a definition, that function:
 //        all of it, what the callee forwards its parameters to included.
-//        Trusting a wrapper trusts what it passes on.
+//        Trusting a wrapper trusts what it passes on; or
+//      - for a Bounds, Cast or Union export, each of its roots (the
+//        functions whose own obligation it is, ChargedObligation::Roots),
+//        each by some entry; the first of those in the configuration is
+//        credited.
 //  5. An unsafe part costs the weight of its category per
 //     obligation; discharged, trapped, allowlisted and not counted parts cost
 //     nothing (their weight is reported as credit). An indirect call costs
@@ -141,7 +145,11 @@
 // wherever the function is. So is WebKit's `NODELETE` on a function whose
 // call invalidates a borrow (kind "nodelete", at the declaration carrying
 // it), listed as "not-checked" ("unchecked (no checker runs)" in text) with
-// what it discharges.
+// what it discharges. What the entries of the extraction configuration
+// decide (Mechanism::Configured, ConfiguredTrap) is listed as "configured"
+// ("unchecked (extraction configuration)" in text), and its boundary
+// functions (AnnotationKind::Boundary) in their own section, with what is
+// charged in them.
 //
 // Allowlist entries match the readable names of entities, decoded from their
 // USRs (getReadableNameFromUSR): qualified names
@@ -669,7 +677,7 @@ struct UnsafetyScoreReport {
     /// What is charged in all of them.
     uint64_t Unsafe = 0;
     uint64_t Penalty = 0;
-    /// Those charged something, by penalty, then by name and place.
+    /// Those charged something, by penalty, then by place and name.
     std::vector<BoundaryFunction> Functions;
   };
   struct Change {

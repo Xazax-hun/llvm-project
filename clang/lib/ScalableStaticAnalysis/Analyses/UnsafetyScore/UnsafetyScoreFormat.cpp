@@ -21,11 +21,12 @@
 //   l     line             n     ordinal          lt    lifetime
 //   c     column           ne    noescape         es    escape
 //   e     expansion        lv    lifetime vouched in    into
-//   rp    reported
+//   rp    reported         mx    mixed            fa    forwards also
+//   oq    opaque (what decides the Opaque exports)
 //
 // The whole-program result uses the same keys for what it shares with
-// summaries (locations, "f", "p", "k", "fw", "lt", "es", "in"), and words
-// for the rest. The comments below name keys by what they stand for.
+// summaries (locations, "f", "p", "k", "fw", "lt", "es", "in", "oq", "rp"),
+// and words for the rest. The comments below name keys by what they stand for.
 //
 // A summary:
 //
@@ -146,9 +147,9 @@
 // contributor that is not a function with a body. "annotations"
 // (FunctionDefinition::Annotations), omitted when empty, are sorted by kind
 // and parameter, each with "trusted": false and why as "reason" (omitted
-// when unknown) if it is not trusted; their kind is "noescape" or
+// when unknown) if it is not trusted; their kind is "noescape",
 // "lifetimebound" (whose param is 4294967295 for the implicit object
-// parameter).
+// parameter) or "boundary" (with the pattern matching it as "reason").
 //
 // A summary does not name its entity: reports decode the name from the USR
 // of the entity (getReadableNameFromUSR in UnsafetyScoreReport.h), and its

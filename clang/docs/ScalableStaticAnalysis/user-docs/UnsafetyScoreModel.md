@@ -532,8 +532,8 @@ What a call can decide about each kind:
 
 - `argument`: a Lifetime obligation is decided if the argument is credited
   (`lifetime-safety`, for a callee the analysis vouches for, see
-  [Lifetime safety](#lifetime-safety); `static-storage`; or the WebKit rules
-  where they are in force), or, for a view, if what it views is. Whether the
+  [Lifetime safety](#lifetime-safety); `static-storage`; `webkit-borrow`; or
+  the WebKit rules where they are in force), or, for a view, if what it views is. Whether the
   callee ends what
   it is given before using it is not looked for: its own lifetime warnings
   are trusted to see that. An Escape obligation is decided if the argument
@@ -749,7 +749,7 @@ each parameter, with the per-slot maximum of what each would be charged.
   constructs, is charged its Escape obligation). A `noescape` on a parameter
   of the declaration the call names decides the Escape obligation of its
   argument. The translation unit records, with each call whose callee it
-  does not define, what each argument passes (`"unknown": "pointer"`
+  does not define, what each argument passes (`"u": "pointer"`
   or `"reference"`). The whole-program step charges them only if
   no reachable function is defined in the link unit; otherwise the callee's
   exports apply, and its own `noescape` gives credit only if checked (see
@@ -900,7 +900,8 @@ code system code. Files without a real path (made up by a VFS overlay or
 definition is, when the translation unit has it: a function that a system
 header declares and the translation unit defines is project code. One that the translation unit does
 not define gets the library model, even if the link unit defines it.
-Baselines compare roots by kind and path.
+Baselines do not compare roots: compare the `system roots` lines of the two
+reports.
 
 ### The project's library
 
@@ -1347,8 +1348,13 @@ caller-only categories are:
   each, so that a call forwarding either moves it to its caller; a call
   forwarding neither (`h(&x, &y)`) is charged both, one more than the inline
   form. This is an over-charge, of one per parameter at most.
-- Recursion: a call inside a call-graph SCC is charged in full (except what a
-  self-recursive call forwards). It is not propagated around the cycle.
+- Recursion: functions calling each other are one inlined body. Each
+  parameter in a cycle of forwarding calls exports what the whole cycle
+  exports (at most one obligation of each kind), and a call in the cycle
+  that forwards a parameter charges nothing for it; what the cycle forwards
+  computed from a parameter (`sum(p->next)`) is an Opaque export of it. A
+  parameter in the cycle exports what another one does even if it only takes
+  part of it, a small over-charge.
 - An uncalled internal helper is dead and exports nothing. An external helper
   with no caller in the link unit is charged only through its API fallback,
   which a closed API does not count.
@@ -1447,6 +1453,9 @@ baseline, which lists the configuration sections that changed (see
 | `NODELETE` on functions that invalidate a borrow | "Trusted annotations" as `unchecked (no checker runs)` with their credit (kind `nodelete`); the `unchecked_annotation` credit in JSON |
 | `WTF::Borrow` of classes implementing CanBorrow | `trapped:webkit-borrow` in the category breakdown |
 | System roots | The `system roots` line, warnings |
+| The extraction configuration (`--ssaf-unsafety-config`): `never_null_pointers`, `trapped_pointers`, `nullable_pointers`, `guardians`, `static_storage_wrappers`, `allocators` | `extraction configuration <fingerprint>` in the header, a warning if translation units differ, `extraction_config_changed` in a delta; what its entries decide as `configured` or `configured-trap` in "Trusted annotations" and the `unchecked_annotation` credit |
+| `boundary_functions` of the extraction configuration | The "Boundary functions" section (what is charged in them), a warning when a pattern matches more than a tenth of the functions |
+| `-fwrapv` | `-fwrapv: signed overflow is defined in N of M translation units` in the header |
 | Analysis version | "the analysis changed (version N)", a warning |
 
 Notes:
@@ -1669,7 +1678,10 @@ The remaining routes are visible to reviewers:
 - excluding the files;
 - closing the API (Cast exports of external functions that are not called
   inside the link unit are counted only with an open API);
-- adding a system root that covers project code.
+- adding a system root that covers project code;
+- making the cast helper a boundary function of the extraction
+  configuration (`boundary_functions`): its casts are charged once, in its
+  body, not at each call (the "Boundary functions" section lists it).
 
 One route is **not** visible today: copying bytes into a destination whose
 type was erased before the call (see
