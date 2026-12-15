@@ -88,54 +88,10 @@ JSONFormat::readTUSummaryEncodingFromObject(const Object &RootObject,
 
   TUSummaryEncoding Encoding(std::move(T), std::move(*ExpectedTUNamespace));
 
-  {
-    std::optional<LazyArray> IdTableArray =
-        LazyArray::get(RootObject, Raw, "id_table");
-    if (!IdTableArray) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedToReadObjectAtField,
-                                  "IdTable", "id_table", "array")
-          .build();
-    }
-
-    auto ExpectedIdTable = tuEntityIdTableFromJSON(*IdTableArray);
-    if (!ExpectedIdTable) {
-      return ErrorBuilder::wrap(ExpectedIdTable.takeError())
-          .context(ErrorMessages::ReadingFromField, "IdTable", "id_table")
-          .build();
-    }
-
-    getIdTable(Encoding) = std::move(*ExpectedIdTable);
-  }
-
-  {
-    std::optional<LazyArray> LinkageTableArray =
-        LazyArray::get(RootObject, Raw, "linkage_table");
-    if (!LinkageTableArray) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedToReadObjectAtField,
-                                  "LinkageTable", "linkage_table", "array")
-          .build();
-    }
-
-    auto ExpectedIdRange =
-        llvm::make_second_range(getEntities(getIdTable(Encoding)));
-    std::set<EntityId> ExpectedIds(ExpectedIdRange.begin(),
-                                   ExpectedIdRange.end());
-
-    // Move ExpectedIds in since linkageTableFromJSON consumes it to verify
-    // that the linkage table contains exactly the ids present in the IdTable.
-    auto ExpectedLinkageTable =
-        linkageTableFromJSON(*LinkageTableArray, std::move(ExpectedIds));
-    if (!ExpectedLinkageTable) {
-      return ErrorBuilder::wrap(ExpectedLinkageTable.takeError())
-          .context(ErrorMessages::ReadingFromField, "LinkageTable",
-                   "linkage_table")
-          .build();
-    }
-
-    getLinkageTable(Encoding) = std::move(*ExpectedLinkageTable);
-  }
+  if (auto Err =
+          readTablesFromJSON(RootObject, Raw, /*LinkUnit=*/false,
+                             getIdTable(Encoding), getLinkageTable(Encoding)))
+    return std::move(Err);
 
   {
     std::optional<LazyArray> SummaryDataArray =

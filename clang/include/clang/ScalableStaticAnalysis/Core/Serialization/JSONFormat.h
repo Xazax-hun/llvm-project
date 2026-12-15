@@ -263,11 +263,13 @@ private:
   llvm::Expected<WPASuite> readWPASuiteFromObject(const Object &Root,
                                                   const RawMembers &Raw);
 
-  EntityId entityIdFromJSON(const uint64_t EntityIdIndex) const;
   uint64_t entityIdToJSON(EntityId EI) const;
 
   static llvm::Expected<EntityId>
   entityIdFromJSONObject(const Object &EntityIdObject);
+  /// The entity id at \p Field of \p Obj, a number.
+  static llvm::Expected<EntityId> entityIdFieldFromJSON(const Object &Obj,
+                                                        llvm::StringRef Field);
   static Object entityIdToJSONObject(EntityId EI);
 
   llvm::Expected<BuildNamespace>
@@ -311,6 +313,12 @@ private:
   llvm::Expected<std::map<EntityId, EntityLinkage>>
   linkageTableFromJSON(const LazyArray &LinkageTableArray,
                        std::set<EntityId> ExpectedIds) const;
+  /// Reads the id table and the linkage table of a TU summary, or of an LU
+  /// summary if \p LinkUnit, from \p Root and \p Raw.
+  llvm::Error
+  readTablesFromJSON(const Object &Root, const RawMembers &Raw, bool LinkUnit,
+                     EntityIdTable &IdTable,
+                     std::map<EntityId, EntityLinkage> &LinkageTable) const;
   void linkageTableToJSON(
       OStream &J, const std::map<EntityId, EntityLinkage> &LinkageTable) const;
 

@@ -696,10 +696,6 @@ llvm::StringRef analysisNameToJSON(const AnalysisName &AN) { return AN.str(); }
 // EntityId
 //----------------------------------------------------------------------------
 
-EntityId JSONFormat::entityIdFromJSON(const uint64_t EntityIdIndex) const {
-  return makeEntityId(static_cast<size_t>(EntityIdIndex));
-}
-
 uint64_t JSONFormat::entityIdToJSON(EntityId EI) const {
   return static_cast<uint64_t>(getIndex(EI));
 }
@@ -995,30 +991,19 @@ Object JSONFormat::entityLinkageToJSON(const EntityLinkage &EL) const {
 // EntityIdTableEntry
 //----------------------------------------------------------------------------
 
-/// Shared logic for reading the "id" field from an EntityIdTableEntry object.
-static llvm::Expected<EntityId>
-entityIdTableEntryIdFromJSON(const Object &EntityIdTableEntryObject,
-                             llvm::function_ref<EntityId(uint64_t)> MakeId) {
-  const Value *EntityIdIntValue = EntityIdTableEntryObject.get("id");
-  if (!EntityIdIntValue) {
+llvm::Expected<EntityId>
+JSONFormat::entityIdFieldFromJSON(const Object &Obj, llvm::StringRef Field) {
+  std::optional<uint64_t> Index;
+  if (const Value *V = Obj.get(Field))
+    Index = V->getAsUINT64();
+  if (!Index) {
     return ErrorBuilder::create(std::errc::invalid_argument,
                                 ErrorMessages::FailedToReadObjectAtField,
-                                "EntityId", "id",
+                                "EntityId", Field,
                                 "number (unsigned 64-bit integer)")
         .build();
   }
-
-  const std::optional<uint64_t> OptEntityIdInt =
-      EntityIdIntValue->getAsUINT64();
-  if (!OptEntityIdInt) {
-    return ErrorBuilder::create(std::errc::invalid_argument,
-                                ErrorMessages::FailedToReadObjectAtField,
-                                "EntityId", "id",
-                                "number (unsigned 64-bit integer)")
-        .build();
-  }
-
-  return MakeId(*OptEntityIdInt);
+  return makeEntityId(static_cast<size_t>(*Index));
 }
 
 llvm::Expected<std::pair<EntityName, EntityId>>
@@ -1041,9 +1026,7 @@ JSONFormat::tuEntityIdTableEntryFromJSON(
         .build();
   }
 
-  auto ExpectedId = entityIdTableEntryIdFromJSON(
-      EntityIdTableEntryObject,
-      [this](uint64_t V) { return entityIdFromJSON(V); });
+  auto ExpectedId = entityIdFieldFromJSON(EntityIdTableEntryObject, "id");
   if (!ExpectedId)
     return ExpectedId.takeError();
 
@@ -1078,9 +1061,7 @@ JSONFormat::luEntityIdTableEntryFromJSON(
         .build();
   }
 
-  auto ExpectedId = entityIdTableEntryIdFromJSON(
-      EntityIdTableEntryObject,
-      [this](uint64_t V) { return entityIdFromJSON(V); });
+  auto ExpectedId = entityIdFieldFromJSON(EntityIdTableEntryObject, "id");
   if (!ExpectedId)
     return ExpectedId.takeError();
 
@@ -1186,26 +1167,10 @@ void JSONFormat::luEntityIdTableToJSON(OStream &J,
 llvm::Expected<std::pair<EntityId, EntityLinkage>>
 JSONFormat::linkageTableEntryFromJSON(
     const Object &LinkageTableEntryObject) const {
-  const Value *EntityIdIntValue = LinkageTableEntryObject.get("id");
-  if (!EntityIdIntValue) {
-    return ErrorBuilder::create(std::errc::invalid_argument,
-                                ErrorMessages::FailedToReadObjectAtField,
-                                "EntityId", "id",
-                                "number (unsigned 64-bit integer)")
-        .build();
-  }
-
-  const std::optional<uint64_t> OptEntityIdInt =
-      EntityIdIntValue->getAsUINT64();
-  if (!OptEntityIdInt) {
-    return ErrorBuilder::create(std::errc::invalid_argument,
-                                ErrorMessages::FailedToReadObjectAtField,
-                                "EntityId", "id",
-                                "number (unsigned 64-bit integer)")
-        .build();
-  }
-
-  EntityId EI = entityIdFromJSON(*OptEntityIdInt);
+  auto ExpectedId = entityIdFieldFromJSON(LinkageTableEntryObject, "id");
+  if (!ExpectedId)
+    return ExpectedId.takeError();
+  EntityId EI = *ExpectedId;
 
   const Object *OptEntityLinkageObject =
       LinkageTableEntryObject.getObject("linkage");
@@ -1296,6 +1261,49 @@ JSONFormat::linkageTableFromJSON(const LazyArray &LinkageTableArray,
   return LinkageTable;
 }
 
+llvm::Error JSONFormat::readTablesFromJSON(
+    const Object &RootObject, const RawMembers &Raw, bool LinkUnit,
+    EntityIdTable &IdTable,
+    std::map<EntityId, EntityLinkage> &LinkageTable) const {
+  std::optional<LazyArray> IdTableArray =
+      LazyArray::get(RootObject, Raw, "id_table");
+  if (!IdTableArray) {
+    return ErrorBuilder::create(std::errc::invalid_argument,
+                                ErrorMessages::FailedToReadObjectAtField,
+                                "IdTable", "id_table", "array")
+        .build();
+  }
+  auto ExpectedIdTable = LinkUnit ? luEntityIdTableFromJSON(*IdTableArray)
+                                  : tuEntityIdTableFromJSON(*IdTableArray);
+  if (!ExpectedIdTable) {
+    return ErrorBuilder::wrap(ExpectedIdTable.takeError())
+        .context(ErrorMessages::ReadingFromField, "IdTable", "id_table")
+        .build();
+  }
+  IdTable = std::move(*ExpectedIdTable);
+
+  std::optional<LazyArray> LinkageTableArray =
+      LazyArray::get(RootObject, Raw, "linkage_table");
+  if (!LinkageTableArray) {
+    return ErrorBuilder::create(std::errc::invalid_argument,
+                                ErrorMessages::FailedToReadObjectAtField,
+                                "LinkageTable", "linkage_table", "array")
+        .build();
+  }
+  // The linkage table must have exactly the ids of the id table.
+  auto Ids = llvm::make_second_range(getEntities(IdTable));
+  auto ExpectedLinkageTable = linkageTableFromJSON(
+      *LinkageTableArray, std::set<EntityId>(Ids.begin(), Ids.end()));
+  if (!ExpectedLinkageTable) {
+    return ErrorBuilder::wrap(ExpectedLinkageTable.takeError())
+        .context(ErrorMessages::ReadingFromField, "LinkageTable",
+                 "linkage_table")
+        .build();
+  }
+  LinkageTable = std::move(*ExpectedLinkageTable);
+  return llvm::Error::success();
+}
+
 void JSONFormat::linkageTableToJSON(
     OStream &J, const std::map<EntityId, EntityLinkage> &LinkageTable) const {
   J.array([&] {
@@ -1354,26 +1362,11 @@ JSONFormat::entityDataMapEntryFromJSON(const Object &EntityDataMapEntryObject,
                                        const SummaryName &SN,
                                        EntityIdTable &IdTable) const {
 
-  const Value *EntityIdIntValue = EntityDataMapEntryObject.get("entity_id");
-  if (!EntityIdIntValue) {
-    return ErrorBuilder::create(std::errc::invalid_argument,
-                                ErrorMessages::FailedToReadObjectAtField,
-                                "EntityId", "entity_id",
-                                "number (unsigned 64-bit integer)")
-        .build();
-  }
-
-  const std::optional<uint64_t> OptEntityIdInt =
-      EntityIdIntValue->getAsUINT64();
-  if (!OptEntityIdInt) {
-    return ErrorBuilder::create(std::errc::invalid_argument,
-                                ErrorMessages::FailedToReadObjectAtField,
-                                "EntityId", "entity_id",
-                                "number (unsigned 64-bit integer)")
-        .build();
-  }
-
-  EntityId EI = entityIdFromJSON(*OptEntityIdInt);
+  auto ExpectedId =
+      entityIdFieldFromJSON(EntityDataMapEntryObject, "entity_id");
+  if (!ExpectedId)
+    return ExpectedId.takeError();
+  EntityId EI = *ExpectedId;
 
   const Object *OptEntitySummaryObject =
       EntityDataMapEntryObject.getObject("entity_summary");
@@ -1675,26 +1668,11 @@ static llvm::Error checkEntityIds(const Value &V,
 llvm::Expected<std::pair<EntityId, std::unique_ptr<EntitySummaryEncoding>>>
 JSONFormat::encodingDataMapEntryFromJSON(const Object &EntityDataMapEntryObject,
                                          const RawMembers &Raw) const {
-  const Value *EntityIdIntValue = EntityDataMapEntryObject.get("entity_id");
-  if (!EntityIdIntValue) {
-    return ErrorBuilder::create(std::errc::invalid_argument,
-                                ErrorMessages::FailedToReadObjectAtField,
-                                "EntityId", "entity_id",
-                                "number (unsigned 64-bit integer)")
-        .build();
-  }
-
-  const std::optional<uint64_t> OptEntityIdInt =
-      EntityIdIntValue->getAsUINT64();
-  if (!OptEntityIdInt) {
-    return ErrorBuilder::create(std::errc::invalid_argument,
-                                ErrorMessages::FailedToReadObjectAtField,
-                                "EntityId", "entity_id",
-                                "number (unsigned 64-bit integer)")
-        .build();
-  }
-
-  EntityId EI = entityIdFromJSON(*OptEntityIdInt);
+  auto ExpectedId =
+      entityIdFieldFromJSON(EntityDataMapEntryObject, "entity_id");
+  if (!ExpectedId)
+    return ExpectedId.takeError();
+  EntityId EI = *ExpectedId;
 
   auto NotObject = [] {
     return ErrorBuilder::create(std::errc::invalid_argument,
