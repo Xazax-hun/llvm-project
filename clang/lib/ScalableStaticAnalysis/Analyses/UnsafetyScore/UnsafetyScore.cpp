@@ -744,6 +744,8 @@ void mergeArgument(CallArgument &Into, const CallArgument *From) {
       Into.Forwards && (Into.ForwardsOpaque || Other.ForwardsOpaque);
   Into.ForwardsMixed =
       Into.Forwards && (Into.ForwardsMixed || Other.ForwardsMixed);
+  Into.ForwardsView =
+      Into.Forwards && (Into.ForwardsView || Other.ForwardsView);
   if (!Into.Forwards)
     Into.ForwardsAlso.clear();
   // What a copy that does not see the callee's definition records of what

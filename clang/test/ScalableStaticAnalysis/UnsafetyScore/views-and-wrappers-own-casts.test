@@ -1,0 +1,67 @@
+// What a view parameter is indexed by is the function's to keep in bounds,
+// as the view knows its extent: only the Bounds obligations of a raw
+// pointer are exported (`equal(a, b)` indexing both). And what a static
+// storage wrapper converts is its own doing: its casts are charged once in
+// its body, not at its calls.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-unsafety-config=%t/config.yaml \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/a-lu.json
+// RUN: clang-ssaf-analyzer %t/a-lu.json -o %t/a-wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/a-wpa.json --text --top=0 -o %t/a.txt
+// RUN: FileCheck %s --input-file=%t/a.txt
+
+// Of `equal`, the index (and the lifetime) of `a` at each of the three calls,
+// and that of `b` once in its body (with the two null checks); of
+// `equalVia`, that of `b.data()` in `load` once, at its call. The cast of
+// `_bytes` once in its body, and that of `asBytes` once, at its call in
+// `_viaHelper`.
+// CHECK:      bounds 8.000 (8 unsafe)
+// CHECK:      cast 2.000 (2 unsafe)
+// CHECK:      Top functions
+// CHECK-NEXT: caller [(unassigned)] 6.000 (6 unsafe)
+// CHECK-NEXT: callerVia [(unassigned)] 6.000 (6 unsafe)
+// CHECK-NEXT: equal ({{.*}}) [(unassigned)] 3.000 (3 unsafe)
+// CHECK-NEXT: equalVia ({{.*}}) [(unassigned)] 2.000 (2 unsafe)
+// CHECK-NEXT: load ({{.*}}) [(unassigned)] 1.000 (1 unsafe)
+// CHECK-NEXT: operator""_bytes [(unassigned)] 1.000 (1 unsafe)
+// CHECK-NEXT: operator""_viaHelper [(unassigned)] 1.000 (1 unsafe)
+
+//--- config.yaml
+version: 1
+static_storage_wrappers:
+  - operator""_bytes
+  - operator""_viaHelper
+
+//--- a.cpp
+using u8 = short;
+struct [[gsl::Pointer]] Span {
+  const u8 *p;
+  unsigned long n;
+  const u8 *data() const [[clang::lifetimebound]] { return p; }
+};
+inline Span operator""_bytes(const char *s, unsigned long n) {
+  return Span{reinterpret_cast<const u8 *>(s), n};
+}
+static const u8 *asBytes(const char *s) {
+  return reinterpret_cast<const u8 *>(s);
+}
+inline Span operator""_viaHelper(const char *s, unsigned long n) {
+  return Span{asBytes(s), n};
+}
+static u8 load(const u8 *p) { return p[1]; }
+static bool equal(const u8 *a, Span b) { return a[1] == b.data()[1]; }
+static bool equalVia(const u8 *a, Span b) { return a[1] == load(b.data()); }
+const u8 *get();
+bool caller() {
+  return equal(get(), "ab"_bytes) && equal(get(), "cd"_bytes) &&
+         equal(get(), "ef"_bytes);
+}
+bool callerVia() {
+  return equalVia(get(), "ab"_viaHelper) && equalVia(get(), "cd"_viaHelper) &&
+         equalVia(get(), "ef"_viaHelper);
+}

@@ -3209,6 +3209,12 @@ private:
       assert(isCallerOnly(O.Category) && "exporting what the callee checks");
       if (O.By != Mechanism::None || !Origin.dependsOnCaller())
         return;
+      // What a static storage wrapper (or an immediate function) converts is
+      // its own doing, whatever it is given: `"abc"_span8` views the
+      // characters as bytes.
+      if (O.Category == ObligationCategory::Cast &&
+          (FD.isConsteval() || Pointers.isStaticStorageWrapper(&FD)))
+        return;
       // Only the parameters that may carry what the obligation is about. A
       // parameter declared `noescape` promises the callers that it does not
       // escape, but only a checked promise is kept: the whole-program step
@@ -3409,15 +3415,19 @@ private:
   /// that depend on the origin \p I of \p FD (a parameter, or `this`
   /// numbered after them; see ParameterOrigin) may be exported for it. For
   /// `this`, Lifetime obligations are only exported by the accessors of a
-  /// view (isViewAccessor).
+  /// view (isViewAccessor). A view knows its extent: what indexes through
+  /// it is the function's to keep in bounds.
   bool mayExportFor(const FunctionDecl &FD, unsigned I,
                     std::optional<ObligationCategory> C) const {
     if (I == FD.getNumParams())
       return exportsForObject(&FD) &&
              (!C || isExportedForObject(*C) ||
               (*C == ObligationCategory::Lifetime && isViewAccessor(&FD)));
-    return I < FD.getNumParams() &&
-           mayCarry(FD.getParamDecl(I)->getType(), Ctx);
+    if (I >= FD.getNumParams())
+      return false;
+    QualType T = FD.getParamDecl(I)->getType();
+    return mayCarry(T, Ctx) && !(C == ObligationCategory::Bounds &&
+                                 isViewType(T.getNonReferenceType()));
   }
 
   /// \returns whether a parameter of type \p T may pass a pointer: it is a
@@ -4150,11 +4160,17 @@ private:
                  ? classifyStorage(Arg.Arg)
                  : classifyPointee(Arg.Arg)) == StoreTarget::Own)
           A.Into = Mechanism::OwnStorage;
-        if (mayCarry(Arg.ParamType, Ctx)) {
+        // What a static storage wrapper (or an immediate function) passes on
+        // is its own doing, charged once in it (see exportObligations).
+        if (mayCarry(Arg.ParamType, Ctx) &&
+            !(FD &&
+              (FD->isConsteval() || Pointers.isStaticStorageWrapper(FD)))) {
           ParameterOrigin From = traceArgument(Arg, Origins);
           if (Arg.Part)
             From.downgrade();
           ForwardOpaquely(From, Arg.Arg, A);
+          A.ForwardsView = A.Forwards && *A.Forwards != ImplicitObjectParam &&
+                           isViewType(FD->getParamDecl(*A.Forwards)->getType());
         }
         // What proves an escape harmless is preferred to an annotation.
         if (Call.Unknown)

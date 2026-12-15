@@ -609,6 +609,11 @@ struct CallArgument {
   /// take its Lifetime and Escape exports too (as Mixed exports), not its
   /// Bounds, Cast and Union exports, which Forwards takes alone.
   std::vector<unsigned> ForwardsAlso = {};
+  /// With Forwards, whether the parameter it forwards is a view (passed by
+  /// value), which knows its extent: keeping what the callee does with it
+  /// (`b.data()`) in bounds is the caller's own doing, so the call is charged
+  /// the Bounds exports, which the caller does not export.
+  bool ForwardsView = false;
   /// For a call whose callee may not be known, what the argument passes, if
   /// a callee may do anything with it that only the caller can make safe.
   std::optional<UnknownArgument> IfUnknown = std::nullopt;
@@ -622,11 +627,12 @@ struct CallArgument {
   bool operator==(const CallArgument &Other) const {
     return std::tie(Param, Lifetime, Conditional, Escape, Opaque, Into,
                     Forwards, ForwardsOpaque, ForwardsMixed, ForwardsAlso,
-                    IfUnknown, NoEscape) ==
+                    ForwardsView, IfUnknown, NoEscape) ==
            std::tie(Other.Param, Other.Lifetime, Other.Conditional,
                     Other.Escape, Other.Opaque, Other.Into, Other.Forwards,
                     Other.ForwardsOpaque, Other.ForwardsMixed,
-                    Other.ForwardsAlso, Other.IfUnknown, Other.NoEscape);
+                    Other.ForwardsAlso, Other.ForwardsView, Other.IfUnknown,
+                    Other.NoEscape);
   }
 };
 

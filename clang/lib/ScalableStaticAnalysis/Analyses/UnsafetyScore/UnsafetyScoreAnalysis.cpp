@@ -1249,6 +1249,10 @@ void Charger::buildParameterGraph() {
                A.ForwardsOpaque,
                A.ForwardsMixed};
         E.setBrings();
+        // A view parameter knows its extent (CallArgument::ForwardsView):
+        // the Bounds exports are charged at the call (chargeCalls).
+        if (A.ForwardsView)
+          E.Brings[ExportCounts::Bounds] = false;
         Edges[From].push_back(E);
         // The other parameters the argument may be computed from take its
         // Lifetime and Escape exports.
@@ -1437,10 +1441,11 @@ void Charger::chargeCalls() {
   // Charges what the node \p Node exports for the argument of \p Charge,
   // which says what the argument knows: what it decides, and the rest unless
   // the argument forwards a parameter of the caller \p Fn, whose it is
-  // (as Opaque exports if \p Opaque, CallArgument::ForwardsOpaque).
+  // (as Opaque exports if \p Opaque, CallArgument::ForwardsOpaque; but the
+  // Bounds exports for a view, \p View, CallArgument::ForwardsView).
   PacksCharged Charged;
   auto ChargeArgument = [&](unsigned Fn, ChargedObligation Charge,
-                            unsigned Node, bool Opaque) {
+                            unsigned Node, bool Opaque, bool View) {
     // What lifetime safety credits of the argument decides nothing for a
     // callee it does not vouch for (or that brings exports of one); the
     // conditional mechanisms then may. Otherwise they are not consulted.
@@ -1466,18 +1471,25 @@ void Charger::chargeCalls() {
       if (Charge.Param != ImplicitObjectParam)
         Row[ExportCounts::LifetimeArgument] = 0;
       Charge.Forwards = std::nullopt;
-    } else if (Charge.Forwards && !Opaque &&
-               keepsEscapes(Fn, *Charge.Forwards)) {
+    } else if (bool KeepsEscapes = Charge.Forwards && !Opaque &&
+                                   keepsEscapes(Fn, *Charge.Forwards);
+               KeepsEscapes || (Charge.Forwards && View)) {
       // The caller's trusted `noescape` parameter does not take what
-      // escapes through the callee (see buildParameterGraph): it is charged
-      // here, as in the caller's body, with what the argument decides. The
-      // rest is the caller's.
+      // escapes through the callee, nor a view parameter its Bounds exports
+      // (see buildParameterGraph): they are charged here, as in the
+      // caller's body, with what the argument decides. The rest is the
+      // caller's.
       Row = ExportCounts();
-      for (ExportCounts::Slot S :
-           {ExportCounts::EscapeArgument, ExportCounts::LifetimeArgument,
-            ExportCounts::EscapeInto})
-        if (S == ExportCounts::EscapeArgument || paysSlot(Charge, S))
+      if (View)
+        Row[ExportCounts::Bounds] = Rows[Node][ExportCounts::Bounds];
+      for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
+        auto S = ExportCounts::Slot(I);
+        if ((KeepsEscapes && S == ExportCounts::EscapeArgument) ||
+            ((!KeepsEscapes || S == ExportCounts::LifetimeArgument ||
+              S == ExportCounts::EscapeInto) &&
+             paysSlot(Charge, S)))
           Row[S] = Rows[Node][S];
+      }
       Charge.Forwards = std::nullopt;
     }
     if (!Charge.Forwards)
@@ -1542,7 +1554,8 @@ void Charger::chargeCalls() {
           Charge.EscapeBy = unknownEscapeBy(A);
           if (Charge.EscapeBy == Mechanism::UncheckedAnnotation)
             Charge.Trusts = A.NoEscape;
-          ChargeArgument(Fn, std::move(Charge), *Node, A.ForwardsOpaque);
+          ChargeArgument(Fn, std::move(Charge), *Node, A.ForwardsOpaque,
+                         A.ForwardsView);
         }
         continue;
       }
@@ -1555,7 +1568,7 @@ void Charger::chargeCalls() {
           continue;
         ChargedObligation Charge = Call;
         Charge.Param = Param;
-        bool Opaque = false;
+        bool Opaque = false, View = false;
         if (auto A = llvm::find_if(C.Arguments,
                                    [Param = Param](const CallArgument &A) {
                                      return A.Param == Param;
@@ -1563,8 +1576,9 @@ void Charger::chargeCalls() {
             A != C.Arguments.end()) {
           Knows(Charge, *A);
           Opaque = A->ForwardsOpaque;
+          View = A->ForwardsView;
         }
-        ChargeArgument(Fn, std::move(Charge), *Node, Opaque);
+        ChargeArgument(Fn, std::move(Charge), *Node, Opaque, View);
       }
     }
   }

@@ -175,7 +175,8 @@
 // from the parameter, or, forwarding "this", if it is a part of the object;
 // "mx": true if it may also be another value,
 // CallArgument::ForwardsMixed, with "fa" the other parameters it may be
-// computed from, CallArgument::ForwardsAlso) and unknown
+// computed from, CallArgument::ForwardsAlso; "vw": true if the parameter it
+// forwards is a view, CallArgument::ForwardsView) and unknown
 // (CallArgument::IfUnknown, what it passes a callee that may not be known:
 // "pointer", "object" or "reference"; with it, noescape names the declaration
 // whose `noescape` is trusted, CallArgument::NoEscape). The arguments of a call
@@ -239,6 +240,7 @@ constexpr llvm::StringLiteral This = "t";
 constexpr llvm::StringLiteral Forwards = "fw";
 constexpr llvm::StringLiteral Opaque = "op";
 constexpr llvm::StringLiteral Mixed = "mx";
+constexpr llvm::StringLiteral ForwardsView = "vw";
 constexpr llvm::StringLiteral ForwardsAlso = "fa";
 constexpr llvm::StringLiteral Unknown = "u";
 constexpr llvm::StringLiteral Lifetime = "lt";
@@ -456,6 +458,8 @@ static Object serializeArgument(const CallArgument &A,
     Arg[keys::Opaque] = true;
   if (A.ForwardsMixed)
     Arg[keys::Mixed] = true;
+  if (A.ForwardsView)
+    Arg[keys::ForwardsView] = true;
   if (!A.ForwardsAlso.empty()) {
     Array Also;
     for (unsigned P : A.ForwardsAlso)
@@ -1106,6 +1110,12 @@ readArgument(const llvm::json::Value &V, unsigned Position,
       return makeSawButExpectedError(*Mixed,
                                      "true at key 'mx', with a key 'op'");
     A.ForwardsMixed = true;
+  }
+  if (const llvm::json::Value *View = Obj->get(keys::ForwardsView)) {
+    if (View->getAsBoolean() != true || !A.Forwards)
+      return makeSawButExpectedError(*View,
+                                     "true at key 'vw', with a key 'fw'");
+    A.ForwardsView = true;
   }
   if (const llvm::json::Value *Also = Obj->get(keys::ForwardsAlso)) {
     const Array *Params = Also->getAsArray();

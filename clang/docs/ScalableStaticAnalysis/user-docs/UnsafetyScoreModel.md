@@ -1055,7 +1055,11 @@ For `static-storage`, the result of a `static_storage_wrappers` function
 qualified name: an inline namespace is kept where the name would be ambiguous
 without it) only points into what its first argument (the object, for a
 member function; the string literal, for a literal operator) points into:
-given static storage, it is static storage.
+given static storage, it is static storage. What such a function (or an
+immediate, `consteval`, one) converts is its own doing, whatever it is
+given: its casts are not exported, nor is what its calls do with its
+parameters forwarded; both are charged once in it (`"abc"_span8` viewing the
+characters as bytes).
 
 An `allocators` function returns a fresh allocation, as `malloc` does (the
 allocation attributes of a function of the project are not trusted): a cast
@@ -1250,6 +1254,13 @@ The Lifetime obligation is decided as for a pointer dereference:
   `lifetime-safety` for a view of a live local array or container,
   `static-storage` for a view of a string literal or a global array
   (`at(G, 1)`, `first("abc")`).
+
+A view parameter knows its extent, so keeping what the function indexes
+through it in bounds is the function's own doing: its Bounds obligations
+are not exported for the view (charged in the body), nor are those a callee
+exports for a pointer computed from it (`load(b.data())`, charged at the
+call). In `equal(const T *a, std::span<const T> b)` only the indexing of
+`a` is the callers'.
 
 A view of the scored code (a class of the project annotated
 `[[gsl::Pointer]]`) is scored in its member functions. In a const member
