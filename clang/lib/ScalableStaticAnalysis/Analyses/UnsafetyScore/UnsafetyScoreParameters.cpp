@@ -14,11 +14,14 @@
 // aggregate holding a pointer, say) depends on everything the expressions it
 // is used in depend on, except where it is only loaded or, for a class, passed
 // by const reference. A parameter starts as Exact: it is what the caller
-// passed until it changes.
+// passed until it changes. A field of `this` the function assigns (or its
+// constructor initializes) also gets what it is given, which a read of it
+// joins. A fresh allocation is Independent, whatever it is given.
 //
 //===----------------------------------------------------------------------===//
 
 #include "UnsafetyScoreParameters.h"
+#include "UnsafetyScoreExtractionConfig.h"
 #include "UnsafetyScoreLibrary.h"
 #include "UnsafetyScoreUtils.h"
 #include "clang/AST/Decl.h"
@@ -120,6 +123,7 @@ void ParameterOrigin::join(const ParameterOrigin &Other) {
   }
   if (K == Independent && Other.K == Independent)
     return;
+  Part = Part || Other.Part;
   if (K == Exact && Other.K == Exact && Params == Other.Params)
     return;
   if (Params.size() < Other.Params.size())
@@ -226,7 +230,8 @@ const Expr *stripValuePreserving(const Expr *E) {
 
 class ParameterOrigins::Impl {
 public:
-  explicit Impl(const FunctionDecl *FD) : FD(FD) {
+  Impl(const FunctionDecl *FD, const SmartPointerKnowledge *Config)
+      : FD(FD), Config(Config) {
     if (!FD)
       return;
     NumParams = FD->getNumParams();
@@ -236,8 +241,14 @@ public:
     }
     for (auto [I, Param] : llvm::enumerate(FD->parameters()))
       Vars[Param].Entry = exactParams(I);
-    if (FD->doesThisDeclarationHaveABody())
+    if (FD->doesThisDeclarationHaveABody()) {
       Scanner(*this).TraverseDecl(const_cast<FunctionDecl *>(FD));
+      if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(FD))
+        for (const CXXCtorInitializer *Init : Ctor->inits())
+          if (const FieldDecl *F = Init->getMember();
+              F && Init->isWritten() && Init->getInit())
+            Fields[F].Sources.push_back({Init->getInit(), sourceUse(F)});
+    }
     // A fixpoint: origins only go up, and the lattice is finite.
     for (auto &[V, Info] : Vars)
       Origins[V] = Info.Entry;
@@ -252,6 +263,15 @@ public:
           O.downgrade();
         if (!(O == Origins[V])) {
           Origins[V] = std::move(O);
+          Changed = true;
+        }
+      }
+      for (auto &[F, Info] : Fields) {
+        ParameterOrigin O;
+        for (auto [Source, Use] : Info.Sources)
+          O.join(traceSource(Source, Use));
+        if (!(O == FieldOrigins[F])) {
+          FieldOrigins[F] = std::move(O);
           Changed = true;
         }
       }
@@ -314,6 +334,31 @@ private:
 
   ParameterOrigin exactParams(unsigned I) const {
     return ParameterOrigin::exact(I, NumParams + HasThis);
+  }
+
+  static SourceUse sourceUse(const FieldDecl *F) {
+    QualType T = F->getType();
+    return isPointerLike(T) || isViewType(T) ? SourceUse::Value
+                                             : SourceUse::Mentions;
+  }
+
+  /// \returns the field of `this` that \p E designates (a part of), reached
+  /// without a pointer but `this`, in a member function.
+  const FieldDecl *getThisField(const Expr *E) const {
+    if (!HasThis)
+      return nullptr;
+    while (true) {
+      const auto *ME = dyn_cast<MemberExpr>(E->IgnoreParenImpCasts());
+      if (!ME)
+        return nullptr;
+      if (!ME->isArrow()) {
+        E = ME->getBase();
+        continue;
+      }
+      if (!isa<CXXThisExpr>(ME->getBase()->IgnoreParenImpCasts()))
+        return nullptr;
+      return dyn_cast<FieldDecl>(ME->getMemberDecl());
+    }
   }
 
   /// \returns the origin of `this`: the implicit object parameter, or the
@@ -403,7 +448,8 @@ private:
     if (isa<CXXThisExpr>(E))
       return traceThis();
     if (isa<CXXNullPtrLiteralExpr, GNUNullExpr, IntegerLiteral,
-            CXXDefaultArgExpr, StringLiteral>(E))
+            CXXDefaultArgExpr, StringLiteral>(E) ||
+        isFreshAllocation(E))
       return ParameterOrigin::independent();
     if (isa<CallExpr>(E))
       if (std::optional<ParameterOrigin> O = traceLifetimeBound(E))
@@ -486,8 +532,11 @@ private:
       // refer to, not a part of the object.
       if (ME->getMemberDecl()->getType()->isReferenceType())
         return mentions(E);
-      return ME->isArrow() ? traceValue(ME->getBase())
-                           : traceObject(ME->getBase());
+      ParameterOrigin O = ME->isArrow() ? traceValue(ME->getBase())
+                                        : traceObject(ME->getBase());
+      O.Part |= O.K == ParameterOrigin::Exact &&
+                isa<FieldDecl, IndirectFieldDecl>(ME->getMemberDecl());
+      return O;
     }
     if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E))
       return traceValue(ASE->getBase());
@@ -544,8 +593,19 @@ private:
       }
       if (isa<CXXThisExpr>(S))
         O.join(traceThis());
+      // A field of `this` the function assigns has what it is given too, so
+      // that storing a parameter there does not hide what depends on it.
+      if (const auto *ME = dyn_cast<MemberExpr>(S))
+        if (const FieldDecl *F = getThisField(ME))
+          if (auto It = FieldOrigins.find(F); It != FieldOrigins.end())
+            O.join(It->second);
       // What `new` gives is the function's own; so is what a call returns
-      // unless the caller provides some of what it is given.
+      // unless the caller provides some of what it is given, and a fresh
+      // allocation, whatever its size.
+      if (isFreshAllocation(S)) {
+        O.join(ParameterOrigin::independent());
+        continue;
+      }
       if (isa<CXXNewExpr>(S) ||
           (isa<CallExpr, ObjCMessageExpr>(S) && !mentionsCaller(S)))
         O.join(ParameterOrigin::independent());
@@ -635,6 +695,8 @@ private:
         // Only an assignment to a variable (or a part of one) is seen as
         // giving it a value: one through a conditional, a comma or a
         // reference cast is not.
+        if (const FieldDecl *F = I.getThisField(BO->getLHS()))
+          I.Fields[F].Sources.push_back({BO->getRHS(), sourceUse(F)});
         if (const VarDecl *V = getRootVariable(BO->getLHS())) {
           bool Whole = isa<DeclRefExpr>(BO->getLHS()->IgnoreParens());
           if (I.isFollowed(V))
@@ -792,7 +854,14 @@ private:
     llvm::DenseSet<const Expr *> Unaliased;
   };
 
+  bool isFreshAllocation(const Stmt *S) const {
+    const auto *E = dyn_cast<Expr>(S);
+    return E && (Config ? *Config : NoConfig).isFreshAllocation(E);
+  }
+
   const FunctionDecl *FD;
+  const SmartPointerKnowledge *Config;
+  SmartPointerKnowledge NoConfig;
   unsigned NumParams = 0;
   bool IsLambda = false;
   /// Whether the function has an implicit object parameter, whose origin
@@ -800,10 +869,15 @@ private:
   bool HasThis = false;
   llvm::MapVector<const VarDecl *, VarInfo> Vars;
   llvm::DenseMap<const VarDecl *, ParameterOrigin> Origins;
+  /// The fields of `this` the function assigns (or its constructor
+  /// initializes), with what they are given.
+  llvm::MapVector<const FieldDecl *, VarInfo> Fields;
+  llvm::DenseMap<const FieldDecl *, ParameterOrigin> FieldOrigins;
 };
 
-ParameterOrigins::ParameterOrigins(const FunctionDecl *FD)
-    : I(std::make_unique<Impl>(FD)) {}
+ParameterOrigins::ParameterOrigins(const FunctionDecl *FD,
+                                   const SmartPointerKnowledge *Config)
+    : I(std::make_unique<Impl>(FD, Config)) {}
 ParameterOrigins::~ParameterOrigins() = default;
 ParameterOrigins::ParameterOrigins(ParameterOrigins &&) = default;
 

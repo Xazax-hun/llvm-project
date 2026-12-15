@@ -6,9 +6,10 @@
 // the object, are charged once, in the member function: no caller can do
 // anything about them, and charging them at every call would multiply them.
 // A lambda is charged so for its captures (`this`, `*this` and the
-// variables), the fields of its closure object. Passing `this`, or a part
-// of the object, to a free function forwards the function's Cast exports
-// to the callers of the member function, as for any parameter.
+// variables), the fields of its closure object. Passing `this` to a free
+// function forwards the function's Cast exports to the callers of the
+// member function, as for any parameter; passing a part of the object
+// (`&m_val`) does not: the function's cast of it is charged at the call.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -22,16 +23,17 @@
 // RUN: FileCheck %s --input-file=%t/report.txt
 
 // `use` pays one cast for each call of Crtp::self, of the three aliasing
-// downcasts, of Box::viaHelper and of Box::viaSub (12). Box::get, Box::asF
-// and the lambdas pay theirs once in their bodies, though each is called
-// three times.
+// downcasts and of Box::viaHelper (9). Box::get, Box::asF, Box::viaSub and
+// the lambdas pay theirs once in their bodies, though each is called three
+// times.
 // CHECK:      Total
-// CHECK:          cast {{.*}}15.000  (15 unsafe)
+// CHECK:          cast {{.*}}13.000  (13 unsafe)
 // CHECK:          union {{.*}}2.000  (2 unsafe)
 // CHECK:      Top functions
-// CHECK-DAG:  use [(unassigned)] {{.*}}12.000  (12 unsafe)
+// CHECK-DAG:  use [(unassigned)] {{.*}}9.000  (9 unsafe)
 // CHECK-DAG:  Box::get [(unassigned)] {{.*}}1.000  (1 unsafe)
 // CHECK-DAG:  Box::asF [(unassigned)] {{.*}}1.000  (1 unsafe)
+// CHECK-DAG:  Box::viaSub [(unassigned)] {{.*}}1.000  (1 unsafe)
 // CHECK-DAG:  Box::byRef::(lambda)::operator() [(unassigned)] {{.*}}2.000  (2 unsafe)
 // CHECK-DAG:  Box::byCopy::(lambda)::operator() [(unassigned)] {{.*}}2.000  (2 unsafe)
 // CHECK-DAG:  Box::unionByRef::(lambda)::operator() [(unassigned)] {{.*}}1.000  (1 unsafe)

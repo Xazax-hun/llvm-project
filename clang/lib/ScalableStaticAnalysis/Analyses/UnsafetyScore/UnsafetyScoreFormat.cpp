@@ -169,7 +169,8 @@
 // "if", escape, "oq" (what decides its Opaque exports, CallArgument::Opaque;
 // a charge of a call has it too, ChargedObligation::OpaqueBy), into,
 // forwards (with opaque: true if it is only computed
-// from the parameter, and "mx": true if it may also be another value,
+// from the parameter, or, forwarding "this", if it is a part of the object;
+// and "mx": true if it may also be another value,
 // CallArgument::ForwardsMixed) and unknown (CallArgument::IfUnknown, what
 // it passes a callee that may not be known: "pointer" or "reference"; with
 // it, noescape names the declaration whose `noescape` is

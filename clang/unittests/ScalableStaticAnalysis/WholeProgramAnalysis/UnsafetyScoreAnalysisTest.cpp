@@ -512,20 +512,33 @@ TEST_F(UnsafetyScoreAnalysisTest, ThisPassedAsAnArgument) {
   exported("helper", Escape, 2, 0);
   // View::elem() const { return *begin; } (an element through `this`)
   exported("elem", Lifetime, 3, This);
-  // T::m() { helper(this); helper(*this); helper(this->r); elem(); }
+  // helper2(T *p) { return *static_cast<D *>(p); }
+  exported("helper2", Cast, 4, 0);
+  // Sub::set(int *q) { this->q = q; }
+  exported("set", Escape, 5, This, ExportKind::Into);
+  // T::m() { helper(this); helper(&this->x); elem(); helper2(this);
+  //          helper2(&this->sub); sub.set(q); }
   call("m", "helper", 10, {forwards(0, This)});
   CallArgument Field = forwards(0, This);
   Field.ForwardsOpaque = true;
   call("m", "helper", 11, {Field});
   call("m", "elem", 12, {forwards(This, This)});
+  call("m", "helper2", 13, {forwards(0, This)});
+  call("m", "helper2", 14, {Field});
+  CallArgument Sub = forwards(This, This);
+  Sub.ForwardsOpaque = true;
+  call("m", "set", 15, {Sub});
   call("use", "m", 20);
-  // The lifetime of `this` itself is charged where the callers of m name
-  // the object; what it holds, what escapes, the lifetime of a field and
-  // that of the elements of a view are charged at the calls.
+  // The lifetime of `this` itself, or of a part of it, is charged where the
+  // callers of m name the object; what it holds, what escapes and the
+  // lifetime of the elements of a view are charged at the calls. A cast of
+  // `this` is the callers' of m, one of a part of it is charged at the call
+  // in m; what is stored in a part of the object is stored in the object.
   EXPECT_EQ(charges(),
             (Charges{"call@10#0 [lifetime-opaque=1,escape=1]",
-                     "call@11#0 [lifetime=1,lifetime-opaque=1,escape=1]",
-                     "call@12#4294967295 [lifetime=1]"}));
+                     "call@11#0 [lifetime-opaque=1,escape=1]",
+                     "call@12#4294967295 [lifetime=1]", "call@14#0 [cast=1]",
+                     "call@20#4294967295 [cast=1,escape-into=1]"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, ForwardingChains) {

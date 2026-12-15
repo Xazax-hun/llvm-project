@@ -1184,7 +1184,7 @@ public:
     for (auto [Site, Divisor, Index] : DivisorObligations)
       if (NonZero.contains(Site))
         Out.Obligations[Index].By = Mechanism::KnownNonZero;
-    ParameterOrigins Origins(FD);
+    ParameterOrigins Origins(FD, &Pointers);
     if (!FD) {
       finishCalls(nullptr, nullptr, Origins);
       return;
@@ -2833,6 +2833,9 @@ private:
     llvm::SmallVector<const Expr *, 1> Values;
     ValueLevel Level = ValueLevel::Inner;
     bool Static = true;
+    // Whether each value is static storage or a fresh allocation, which is
+    // the function's own (`m_buffer = static_cast<T *>(malloc(n))`).
+    bool StaticOrFresh = true;
     for (const Stored &S : Inits) {
       if (S.Init->isInstantiationDependent())
         continue;
@@ -2840,6 +2843,7 @@ private:
         Values.push_back(S.Init);
         Level = ValueLevel::Object;
         Static = Static && outlivesAnyStorage(S.Init, ValueLevel::Object);
+        StaticOrFresh = StaticOrFresh && Static;
         continue;
       }
       for (const Expr *Value : escapedValues(S.Init)) {
@@ -2848,14 +2852,20 @@ private:
         Values.push_back(Value);
         bool Pointer = Value->getType()->isObjectPointerType();
         Level = Pointer ? ValueLevel::Pointer : ValueLevel::Inner;
-        Static =
-            Static && Pointer && outlivesAnyStorage(Value, ValueLevel::Pointer);
+        bool StaticValue =
+            Pointer && outlivesAnyStorage(Value, ValueLevel::Pointer);
+        Static = Static && StaticValue;
+        StaticOrFresh =
+            StaticOrFresh &&
+            (StaticValue || (Pointer && Pointers.isFreshAllocation(
+                                            Value->IgnoreParenCasts())));
       }
     }
     if (Values.empty())
       return;
     addValueObligation(ObligationCategory::Escape, Loc, Values, Level,
                        Constant || Static ? Mechanism::StaticStorage
+                       : StaticOrFresh    ? Mechanism::OwnStorage
                                           : Mechanism::None,
                        IntoThis);
   }
@@ -3563,15 +3573,15 @@ private:
     // Of the casts that depend on `this`, only a downcast of exactly `this`
     // (`static_cast<D &>(*this)`, or through a copy or reference bound to
     // it) is up to the callers: they know what type the object has. A cast
-    // or union read of what is reached through it (a field) is charged in
-    // the body, once. So is, in a lambda, one of a capture (the captured
-    // `this`, `*this`, a variable): the captures are the fields of the
-    // closure object.
+    // or union read of what is reached through it (a field, `&m_x`) is
+    // charged in the body, once. So is, in a lambda, one of a capture (the
+    // captured `this`, `*this`, a variable): the captures are the fields of
+    // the closure object.
     auto KeepObjectInBody = [&](ParameterOrigin &Origin, bool Downcast) {
       unsigned This = FD.getNumParams();
       Origin.Closure = false;
       if (Origin.Params.size() > This &&
-          !(Downcast && Origin.K == ParameterOrigin::Exact &&
+          !(Downcast && Origin.K == ParameterOrigin::Exact && !Origin.Part &&
             Origin.getParam() == This))
         Origin.Params.reset(This);
     };
@@ -3605,8 +3615,15 @@ private:
         continue;
       }
       // A store into the object a member function is called on is up to
-      // where its callers have the object, whatever is stored.
+      // where its callers have the object, whatever is stored, but for
+      // what is only reached through the object itself (`m_buffer =
+      // inlineBuffer()`, `m_next = this`): storing that lets nothing new
+      // escape the object.
       Obligation &O = Out.Obligations[V.Index];
+      if (O.By == Mechanism::None && reachedOnlyThroughThis(FD, Origin)) {
+        O.By = Mechanism::OwnStorage;
+        continue;
+      }
       if (O.By == Mechanism::None && exportsForObject(&FD)) {
         O.By = Mechanism::Exported;
         O.Export = ExportKind::Into;
@@ -3677,6 +3694,17 @@ private:
               (*C == ObligationCategory::Lifetime && isViewAccessor(&FD)));
     return I < FD.getNumParams() &&
            mayCarry(FD.getParamDecl(I)->getType(), Ctx);
+  }
+
+  /// \returns whether a value with the origin \p O in \p FD is only reached
+  /// through the object a member function is called on: `this`, a part of
+  /// it, or what is loaded through it or a call given only it returns.
+  static bool reachedOnlyThroughThis(const FunctionDecl &FD,
+                                     const ParameterOrigin &O) {
+    unsigned This = FD.getNumParams();
+    return exportsForObject(&FD) && O.dependsOnCaller() && !O.Mixed &&
+           !O.Closure && O.Params.size() > This && O.Params.count() == 1 &&
+           O.Params.test(This);
   }
 
   /// \returns the parameter of \p FD that \p O depends on, if one, with
@@ -4283,11 +4311,13 @@ private:
     };
     // Likewise, also for a value computed from one explicit parameter (a
     // field of it, what it points to), with whether it is only computed
-    // from it (CallArgument::ForwardsOpaque).
+    // from it (CallArgument::ForwardsOpaque); or, for `this`, whether it is
+    // a part of the object (`&m_x`), which forwards only the escapes into
+    // it.
     auto ForwardedOpaquely = [&](const ParameterOrigin &From)
         -> std::pair<std::optional<unsigned>, bool> {
       if (std::optional<unsigned> Param = Forwarded(From))
-        return {Param, false};
+        return {Param, *Param == ImplicitObjectParam && From.Part};
       if (FD && From.K == ParameterOrigin::Derived && !From.Closure &&
           From.Params.count() == 1) {
         unsigned I = From.Params.find_first();
@@ -4380,14 +4410,17 @@ private:
       // variable of static storage duration, nor what `new` allocates).
       // A callee that may not be known may store the object's address.
       std::optional<unsigned> Object;
+      bool ObjectPart = false;
       bool IntoOwn = false;
       bool Static = false;
       if (Call.ConstructsThis && FD && exportsForObject(FD)) {
         Object = ImplicitObjectParam;
       } else if (Call.Object) {
         bool Pointer = Call.Object->getType()->isPointerType();
-        Object = Forwarded(Pointer ? Origins.trace(Call.Object)
-                                   : Origins.traceObject(Call.Object));
+        ParameterOrigin From = Pointer ? Origins.trace(Call.Object)
+                                       : Origins.traceObject(Call.Object);
+        Object = Forwarded(From);
+        ObjectPart = Object == ImplicitObjectParam && From.Part;
         IntoOwn = Call.StoresIntoObject &&
                   (Pointer ? classifyPointee(Call.Object)
                            : classifyStorage(Call.Object)) == StoreTarget::Own;
@@ -4404,6 +4437,7 @@ private:
       if (Object || IntoOwn || Unknown) {
         CallArgument A{ImplicitObjectParam};
         A.Forwards = Object;
+        A.ForwardsOpaque = ObjectPart;
         if (IntoOwn)
           A.Into = Mechanism::OwnStorage;
         if (Unknown)

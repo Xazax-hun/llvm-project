@@ -7,9 +7,11 @@
 //===----------------------------------------------------------------------===//
 
 #include "UnsafetyScoreExtractionConfig.h"
+#include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/Basic/Builtins.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -37,6 +39,7 @@ template <> struct MappingTraits<RawExtractionConfig> {
     IO.mapOptional("guardians", R.C.Guardians);
     IO.mapOptional("pointer_accessors", R.C.PointerAccessors);
     IO.mapOptional("static_storage_wrappers", R.C.StaticStorageWrappers);
+    IO.mapOptional("allocators", R.C.Allocators);
   }
 };
 } // namespace llvm::yaml
@@ -172,7 +175,9 @@ const FunctionDecl *SmartPointerKnowledge::getGuardian(const Expr *E,
 
 SmartPointerKnowledge::Role
 SmartPointerKnowledge::roleOf(const FunctionDecl *FD) const {
-  if (!C || !FD || (C->StaticStorageWrappers.empty() && C->Guardians.empty()))
+  if (!C || !FD ||
+      (C->StaticStorageWrappers.empty() && C->Guardians.empty() &&
+       C->Allocators.empty()))
     return {};
   auto [It, Inserted] = Roles.try_emplace(FD->getCanonicalDecl());
   if (Inserted) {
@@ -180,6 +185,7 @@ SmartPointerKnowledge::roleOf(const FunctionDecl *FD) const {
     It->second.StaticStorageWrapper =
         llvm::is_contained(C->StaticStorageWrappers, Name);
     It->second.Guardian = llvm::is_contained(C->Guardians, Name);
+    It->second.Allocator = llvm::is_contained(C->Allocators, Name);
   }
   return It->second;
 }
@@ -191,6 +197,40 @@ bool SmartPointerKnowledge::isStaticStorageWrapper(
 
 bool SmartPointerKnowledge::isGuardian(const FunctionDecl *FD) const {
   return roleOf(FD).Guardian;
+}
+
+bool SmartPointerKnowledge::isFreshAllocation(const Expr *E) const {
+  E = E->IgnoreParens();
+  if (const auto *New = dyn_cast<CXXNewExpr>(E))
+    return llvm::none_of(New->placement_arguments(), [](const Expr *Arg) {
+      return Arg->getType()->isPointerType();
+    });
+  const auto *Call = dyn_cast<CallExpr>(E);
+  const FunctionDecl *FD = Call ? Call->getDirectCallee() : nullptr;
+  if (!FD)
+    return false;
+  switch (FD->getBuiltinID()) {
+  case Builtin::BIalloca:
+  case Builtin::BI__builtin_alloca:
+    return false;
+  case Builtin::BImalloc:
+  case Builtin::BIcalloc:
+  case Builtin::BIrealloc:
+  case Builtin::BIaligned_alloc:
+  case Builtin::BIstrdup:
+  case Builtin::BI__builtin_operator_new:
+    return true;
+  default:
+    break;
+  }
+  if (FD->hasAttr<RestrictAttr>() || FD->hasAttr<AllocSizeAttr>() ||
+      FD->isReplaceableGlobalAllocationFunction())
+    return true;
+  if (const auto *MD = dyn_cast<CXXMethodDecl>(FD);
+      MD && MD->getParent()->isInStdNamespace() && MD->getIdentifier() &&
+      MD->getName() == "allocate")
+    return true;
+  return roleOf(FD).Allocator;
 }
 
 const Expr *SmartPointerKnowledge::getGuarded(const Expr *E) const {

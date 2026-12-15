@@ -4217,10 +4217,11 @@ void args(int *p, int &r) {
   // Variadic arguments are recorded only for a callee the translation unit
   // does not define, which any callee may stand for. `p + 1` forwards `p`, as
   // it is offset within the same buffer; `&r` and `r` forward the object `r`
-  // designates, and `this`, `m` and `&m` the object `self` is called on.
+  // designates, and `this` the object `self` is called on, `m` and `&m` a
+  // part of it (which forwards only what the callee stores in it).
   // `make` exports nothing, so its call is not recorded.
   EXPECT_THAT(callsOf("self"), ElementsAre("direct:g@9:18 0:forwards=this "
-                                           "1:forwards=this 2:forwards=this"));
+                                           "1:opaque=this 2:opaque=this"));
   EXPECT_THAT(callsOf("args"),
               ElementsAre("direct:f@12:3", "direct:f@13:3 0:forwards=1",
                           "direct:f@14:3", "direct:f@15:3",
@@ -6987,10 +6988,70 @@ void allocate() { gp = new H; }
   // The object a constructor the translation unit does not define constructs
   // may escape, as the object of a member function. What a `new` allocates
   // escapes with its pointer only: what it holds escapes where it is
-  // initialized (here, with nothing).
+  // initialized (here, with nothing). The pointer is a fresh allocation,
+  // storage of the function's own.
   EXPECT_THAT(unresolvedOf("construct"),
               ElementsAre("N::N:this=reference,own"));
-  EXPECT_THAT(obligationsOf("allocate"), ElementsAre("escape@6:22"));
+  EXPECT_THAT(obligationsOf("allocate"),
+              ElementsAre("escape@6:22=own-storage"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OwnStorageOfTheObject) {
+  extract(R"cpp(
+typedef unsigned long size_t;
+extern "C" void *malloc(size_t);
+void *sized(size_t) __attribute__((alloc_size(1)));
+void *plain(size_t);
+struct B { int b; };
+struct D : B {
+  int *buf;
+  B base;
+  D *next;
+  alignas(int) char inl[8];
+  int *fromMalloc(size_t n) { return static_cast<int *>(malloc(n)); }
+  int *fromSized(size_t n) { return static_cast<int *>(sized(n)); }
+  int *fromNew(size_t n) { return static_cast<int *>(operator new(n)); }
+  int *fromPlain(size_t n) { return static_cast<int *>(plain(n)); }
+  void store(size_t n) { buf = static_cast<int *>(malloc(n)); }
+  void self() { next = this; buf = reinterpret_cast<int *>(inl); }
+  void copy() { buf = next->buf; }
+  void param(int *p) { buf = p; }
+  D *ofPart() { return static_cast<D *>(&base); }
+  D *ofWhole() { return static_cast<D *>(static_cast<B *>(this)); }
+  void *raw;
+  int *stored(void *p) { raw = p; return static_cast<int *>(raw); }
+};
+)cpp");
+  // A fresh allocation is the function's own, whatever its size: a cast of
+  // it is charged in the body, storing it lets nothing escape. A function
+  // that is only declared is not taken to allocate.
+  for (const char *Name : {"D::fromMalloc", "D::fromSized", "D::fromNew"})
+    EXPECT_THAT(ofCategory(obligationsOf(Name), "cast"),
+                ElementsAre(testing::Not(testing::HasSubstr("="))))
+        << Name;
+  EXPECT_THAT(ofCategory(obligationsOf("D::fromPlain"), "cast"),
+              ElementsAre(testing::HasSubstr("=opaque:0")));
+  EXPECT_THAT(ofCategory(obligationsOf("D::store"), "escape"),
+              ElementsAre(testing::HasSubstr("=own-storage")));
+  // What is only reached through the object, stored in it, does not escape
+  // it; a parameter does, up to where the callers have the object.
+  EXPECT_THAT(ofCategory(obligationsOf("D::self"), "escape"),
+              ElementsAre(testing::HasSubstr("=own-storage"),
+                          testing::HasSubstr("=own-storage")));
+  EXPECT_THAT(ofCategory(obligationsOf("D::copy"), "escape"),
+              ElementsAre(testing::HasSubstr("=own-storage")));
+  EXPECT_THAT(ofCategory(obligationsOf("D::param"), "escape"),
+              ElementsAre(testing::HasSubstr("=into:this")));
+  // A downcast of a part of the object is charged in the body; one of the
+  // whole object is the callers'.
+  EXPECT_THAT(ofCategory(obligationsOf("D::ofPart"), "cast"),
+              ElementsAre(testing::Not(testing::HasSubstr("="))));
+  EXPECT_THAT(ofCategory(obligationsOf("D::ofWhole"), "cast"),
+              ElementsAre(testing::HasSubstr("=exported:this")));
+  // A field the function gives a parameter has the parameter's value: its
+  // cast stays the callers'.
+  EXPECT_THAT(ofCategory(obligationsOf("D::stored"), "cast"),
+              ElementsAre(testing::HasSubstr("=opaque:0")));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, InheritedSystemConstructors) {
@@ -7363,9 +7424,11 @@ int outside(Box &b) { return *b.p; }
                                    "lifetime@15:37=owner-invariant"));
   EXPECT_THAT(withoutLocations(obligationsOf("Box::local")),
               UnorderedElementsAre("null", "lifetime"));
-  // (The constructor also stores `q` in the object, an escape.)
-  EXPECT_THAT(withoutLocations(obligationsOf("Box::Box")),
-              UnorderedElementsAre("null", "lifetime", "escape=into:this"));
+  // (The constructor also stores `q` in the object, an escape; and `*p` is
+  // `*q`, as it initializes `p` with it.)
+  EXPECT_THAT(
+      withoutLocations(obligationsOf("Box::Box")),
+      UnorderedElementsAre("null", "lifetime=mixed:0", "escape=into:this"));
   EXPECT_THAT(withoutLocations(obligationsOf("Box::~Box")),
               UnorderedElementsAre("null", "lifetime"));
   // The class is located for reports.

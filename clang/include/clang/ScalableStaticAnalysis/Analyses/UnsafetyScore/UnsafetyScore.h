@@ -561,7 +561,10 @@ struct CallArgument {
   /// `s.p`, `*pp`): the caller exports what the call does not decide as
   /// Opaque exports. With ForwardsMixed too, it may also be another value
   /// (ParameterOrigin::Mixed: chosen among it and other values, or returned
-  /// by a call): they are Mixed exports (ExportKind::Mixed).
+  /// by a call): they are Mixed exports (ExportKind::Mixed). For `this`
+  /// (ImplicitObjectParam), ForwardsOpaque is a part of the object (`&m_x`,
+  /// the object of `m_x.f()`): it forwards only the escapes into the object
+  /// (ExportKind::Into); the call is charged the rest, its casts among them.
   std::optional<unsigned> Forwards = std::nullopt;
   bool ForwardsOpaque = false;
   bool ForwardsMixed = false;

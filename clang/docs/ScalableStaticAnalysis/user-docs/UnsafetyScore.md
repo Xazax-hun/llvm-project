@@ -54,8 +54,9 @@ whole-program step uses it to resolve virtual calls.
 `--ssaf-unsafety-config=<file>` tells the extractor what it may know of the
 project's own library: smart pointers that are never null, that trap on a
 null dereference or whose null checks are followed, functions returning
-a guardian of their argument, and functions (literal operators among them)
-whose result points into what their argument does (see
+a guardian of their argument, functions (literal operators among them)
+whose result points into what their argument does, and functions that
+return a fresh allocation (`allocators`, see
 [The project's library](UnsafetyScoreModel.md#the-projects-library)). Use the
 same file for every translation unit: the report shows its fingerprint and
 the entries it trusted, and warns if the translation units differ.
@@ -260,7 +261,8 @@ located obligations.
 An argument of a call (in `a`, or `t`) that only forwards a parameter of
 the caller is written as that parameter, `0` for `{"fw": 0}` and `"this"`
 for `{"fw": "this"}`, and one that is only storage of the caller's own as
-`"own"` for `{"in": "own-storage"}`. A function's summary that refers to
+`"own"` for `{"in": "own-storage"}`. `{"fw": "this", "op": true}` forwards
+a part of the object (`&m_x`): only what the callee stores in it. A function's summary that refers to
 one file only has no `fs`: the `fi` of its definition (`d`) is the entity
 of the file instead of an index. Keys whose value would be empty (`o`, `fs`) are
 omitted, and the readers reject the long forms of what has a short one (an

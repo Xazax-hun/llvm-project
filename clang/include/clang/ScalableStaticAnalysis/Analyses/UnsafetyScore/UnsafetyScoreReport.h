@@ -363,7 +363,15 @@ constexpr unsigned NumObligationCategories =
 /// which an
 /// argument that may be another value too forwards
 /// (CallArgument::ForwardsMixed); a parameter with both costs a call one
-/// obligation (ExportCounts::foldMixed).
+/// obligation (ExportCounts::foldMixed). What a member function does with
+/// the object's own storage is charged in its body: a call passing a part
+/// of the object (`helper(&m_x)`, CallArgument::ForwardsOpaque for `this`)
+/// forwards only the escapes into it, and its casts are charged at the
+/// call; a fresh allocation (`malloc`, `new`, an `allocators` function of
+/// the extraction configuration) does not depend on the callers, and
+/// storing it, or what is only reached through the object into the object,
+/// is own-storage; a field the function assigns from a parameter has the
+/// parameter's value where it reads it.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

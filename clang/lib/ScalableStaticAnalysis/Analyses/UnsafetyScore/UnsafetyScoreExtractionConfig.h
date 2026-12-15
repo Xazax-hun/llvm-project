@@ -22,6 +22,8 @@
 //   pointer_accessors: [ "get", "ptr" ]     # default: [ "get" ]
 //   static_storage_wrappers:                # f(x) points into what x does
 //     [ "WTF::unsafeSpan", "WTF::operator\"\"_s" ]
+//   allocators: [ "WTF::fastMalloc" ]       # f(...) returns a fresh
+//                                           # allocation
 //
 // Names are qualified, without template arguments, as clang prints them
 // (`WTF::Ref`, `(anonymous namespace)::Ptr` for a class of an anonymous
@@ -61,6 +63,8 @@ struct ExtractionConfig {
   /// what their first argument points into, or designates: given a string
   /// literal, they give static storage.
   std::vector<std::string> StaticStorageWrappers;
+  /// Functions that return a fresh allocation, as `malloc` does.
+  std::vector<std::string> Allocators;
   /// The first 16 hexadecimal digits of the SHA-256 of the file.
   std::string Fingerprint;
 
@@ -121,6 +125,18 @@ public:
   /// \returns whether the configuration names \p FD a guardian.
   bool isGuardian(const FunctionDecl *FD) const;
 
+  /// \returns whether \p E, its parentheses looked through, is a fresh
+  /// allocation: a `new` that is not given a pointer to construct in (as
+  /// placement `new` is; `new (std::nothrow)` allocates), or a call of a
+  /// function declared `__attribute__((malloc))` or `alloc_size`, of a C
+  /// allocation function (`malloc`, `calloc`, `realloc`, `aligned_alloc`,
+  /// `strdup`; not `alloca`), of a replaceable global `operator new`, of
+  /// the `allocate` of a standard class (`std::allocator`,
+  /// `std::allocator_traits`), or of an allocator of the configuration.
+  /// The result is storage of the function's own: it does not depend on
+  /// what the callers provide, and storing it lets nothing escape.
+  bool isFreshAllocation(const Expr *E) const;
+
 private:
   /// \returns the class \p Pointer is got from by an observer, with it.
   const CXXRecordDecl *observedClass(const Expr *Pointer,
@@ -130,6 +146,7 @@ private:
   struct Role {
     bool StaticStorageWrapper = false;
     bool Guardian = false;
+    bool Allocator = false;
   };
   Role roleOf(const FunctionDecl *FD) const;
 

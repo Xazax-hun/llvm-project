@@ -591,10 +591,26 @@ itself is decided by where its value comes from, so a copy of `this`
 (`Base *p = this;`), a reference bound to `*this` (`Base &self = *this;`)
 and `&*this` count; a field (a pointer or a reference) does not. Other casts
 and union reads that depend on `this` (`static_cast<T *>(m_ptr)`,
-`reinterpret_cast<long *>(this)`, reading a union member of the object) are
+`reinterpret_cast<long *>(this)`, `static_cast<D *>(&m_base)`, reading a
+union member of the object) are
 charged once, in the member function's body: no caller can do anything about
 them, and an accessor called from everywhere would otherwise cost one at each
-of its calls. A lambda is charged so for its captures, which are the fields
+of its calls. So is a helper's cast of a part of the object: passing `this`
+to a helper (`helper(this)`) forwards its Cast exports to the callers of the
+member function, but passing a part of the object (`helper(&m_x)`,
+`helper(m_array)`, `m_x.self()`) charges them at that call, once; what the
+helper stores in the part is still stored in the object (an `into` export).
+A field the member function itself assigns from a parameter (or a
+constructor initializes with one) has that parameter's value where the
+function reads it, so `m_p = p; return static_cast<T *>(m_p);` exports the
+cast for `p`, as `static_cast<T *>(p)` does. A fresh allocation (a `new`
+that is not a placement `new`, `malloc`, `calloc`, `realloc`,
+`aligned_alloc`, `strdup`, a function declared `__attribute__((malloc))` or
+`alloc_size`, a replaceable global `operator new`, the `allocate` of a
+standard class, or an `allocators` entry of the extraction configuration,
+see [The project's library](#the-projects-library)) is the function's own,
+whatever size the callers ask for: `static_cast<T *>(malloc(n))` is charged
+once in the body, not exported for `n`. A lambda is charged so for its captures, which are the fields
 of its closure object: a cast or union read of the captured `this` or
 `*this`, of what is reached through them, or of a captured variable is
 charged once in the lambda's body, however many times it is called; one of a
@@ -735,7 +751,10 @@ or thread-local variable, through a pointer or reference, the heap (`new`), an
 exception, a coroutine frame, or a system function that keeps it. Each store
 is one Escape obligation, however many pointers it stores (a struct holding
 two, a braced list, a pointer to pointers). It is decided if all it stores
-points only to static storage or is null. Escapes that depend on a parameter
+points only to static storage or is null, and is `own-storage` if all it
+stores is that or a fresh allocation (`g = new T`, `m_buffer =
+static_cast<T *>(malloc(n))`): the heap memory the function allocated is
+its own to give away. Escapes that depend on a parameter
 are exported. A null pointer constant and a value-initialization store
 nothing; a braced list stores its elements; what a constant initializer
 stores points only to static storage; what `new` allocates escapes with its
@@ -751,7 +770,10 @@ it is an `into` export, whatever is stored, decided at each call whose object
 (or the object a constructor constructs) is a local or a temporary of the
 caller (`own-storage`). So `RefPtr<T> q = p;` into a local costs nothing, while
 initializing a global, or what `new` allocates, is charged what the
-constructor stores. A free function storing through a reference to a local
+constructor stores. A store into the object of what is only reached through
+the object itself (`m_buffer = inlineBuffer()`, `m_next = this`, `m_a =
+m_b->c`) lets nothing new escape the object: `own-storage`, not exported. A
+free function storing through a reference to a local
 (`set(local, p)`) is charged as an escape: only member functions have `into`
 exports. A temporary built by a user-provided constructor is the
 caller's own (what the constructor stores into it is decided at the
@@ -865,6 +887,7 @@ nullable_pointers: [ "WTF::RefPtr", "WTF::CheckedPtr" ]
 guardians: [ "WTF::protect" ]
 pointer_accessors: [ get, ptr ]   # the default is [ get ]
 static_storage_wrappers: [ "WTF::StringLiterals::operator\"\"_s", "WTF::unsafeSpan" ]
+allocators: [ "WTF::fastMalloc", "WTF::FastMalloc::malloc" ]
 ```
 
 Names are qualified class (or class template) and function names, without
@@ -896,6 +919,11 @@ without it) only points into what its first argument (the object, for a
 member function; the string literal, for a literal operator) points into:
 given static storage, it is static storage.
 
+An `allocators` function returns a fresh allocation, as `malloc` does (for
+functions not declared `__attribute__((malloc))` or `alloc_size`): a cast of
+what it returns is charged where it is written, and storing it is
+`own-storage` (see [Export kinds](#export-kinds) and [Escapes](#escapes)).
+
 The entries are trusted unchecked: what they say of a class is the
 configuration's responsibility. A `configured` or `configured-trap`
 obligation names the class it trusts, so that reports list each
@@ -904,10 +932,11 @@ obligations it decides (`never_null WTF::Ref at ...: unchecked (extraction
 configuration), N points`); an entry that decides nothing (misspelled, or
 never dereferenced) is not listed. What the other entries decide is shown by
 the mechanism they enable (`known-non-null`, `webkit-ref-counted`,
-`webkit-checked`, `static-storage`), and is not told apart from what the
-mechanism decides by itself: a `static_storage_wrappers` or `guardians`
-entry naming a function that does not keep its promise lowers the score
-without the report naming the entry. Review those entries as code. Each translation unit records the fingerprint of the
+`webkit-checked`, `static-storage`, `own-storage`; an `allocators` entry
+keeps casts in the body), and is not told apart from what the
+mechanism decides by itself: a `static_storage_wrappers`, `guardians` or
+`allocators` entry naming a function that does not keep its promise lowers
+the score without the report naming the entry. Review those entries as code. Each translation unit records the fingerprint of the
 file (16 hexadecimal digits of its SHA-256): reports show the
 configurations, warn when the translation units of a link unit used
 different ones (or some none), and a baseline extracted with another tells
@@ -1229,12 +1258,21 @@ caller-only categories are:
   it at every call made a few accessors dominate the score. A downcast of
   `this` itself is still charged at each call. A member function passing
   `this` to a free function (`helper(this)`) forwards the helper's Cast
-  exports to its own callers, as for any parameter, and so does one passing
-  a part of the object (`helper(&m_val)`, an address within `this`): these
-  are charged at each call of the member function, while the helper's casts
-  written inline in it would be charged once. The same holds for
+  exports to its own callers, as for any parameter: these are charged at
+  each call of the member function, while the helper's casts written inline
+  in it would be charged once. One passing a part of the object
+  (`helper(&m_val)`, an address within `this`) is charged the helper's casts
+  at that call, once, as if they were written inline. The same holds for
   lambdas and their captures: the captured `this`, `*this` and variables are
   fields of the closure object, charged once in the lambda's body.
+- The internals of a container (a cast of its buffer, `static_cast<T
+  *>(malloc(n))`, storing a fresh allocation or its inline buffer in itself)
+  are charged once, where they are written, not at each call that makes the
+  container grow. A parameter stored in a field and cast in the same member
+  function stays the callers'; one stored by a setter and cast by another
+  member function of an object the caller owns (`Box b; b.set(p);
+  b.get<T>()`) is charged once in the getter: an under-charge, bounded by the
+  number of such getters.
 - Wrapping a pointer in a struct and casting it in a member function
   (`Box{p}.as<T>()`) costs one Cast per member function instead of one per
   call, as a field cast does; so does capturing it in a lambda. The

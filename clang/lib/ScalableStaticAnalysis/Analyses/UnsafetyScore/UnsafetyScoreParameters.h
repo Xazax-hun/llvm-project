@@ -42,6 +42,8 @@ class VarDecl;
 
 namespace ssaf {
 
+class SmartPointerKnowledge;
+
 /// What the value of an expression depends on, as far as the parameters of
 /// the function are concerned. A lattice, from Bottom (no value) up.
 struct ParameterOrigin {
@@ -88,6 +90,12 @@ struct ParameterOrigin {
   /// the caller knows of everything reached through an argument
   /// (CallArgument::Opaque) holds of a value that is not Mixed.
   bool Mixed = false;
+  /// For Exact, whether a value may be the address (or the object) of a
+  /// part of what the parameter points to or designates rather than the
+  /// whole: a field (`&m_x`, `m_array`, `p->field` as an object). For
+  /// `this`, a part of the object is storage of its own, whose casts are
+  /// not up to the callers (only a downcast of the whole is).
+  bool Part = false;
 
   static ParameterOrigin independent() { return {Independent, {}, false}; }
   static ParameterOrigin exact(unsigned Param, unsigned NumParams);
@@ -105,7 +113,7 @@ struct ParameterOrigin {
 
   bool operator==(const ParameterOrigin &Other) const {
     return K == Other.K && Params == Other.Params && Closure == Other.Closure &&
-           Mixed == Other.Mixed;
+           Mixed == Other.Mixed && Part == Other.Part;
   }
 };
 
@@ -113,7 +121,9 @@ struct ParameterOrigin {
 class ParameterOrigins {
 public:
   /// Analyzes \p FD, which may be null for code that is not in a function.
-  explicit ParameterOrigins(const FunctionDecl *FD);
+  /// \p Config tells the allocators of the project (isFreshAllocation).
+  explicit ParameterOrigins(const FunctionDecl *FD,
+                            const SmartPointerKnowledge *Config = nullptr);
   ~ParameterOrigins();
   ParameterOrigins(ParameterOrigins &&);
 

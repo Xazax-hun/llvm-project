@@ -600,7 +600,9 @@ private:
     bool FromObject = false;
     /// The argument is only computed from the parameter of the source node
     /// (CallArgument::ForwardsOpaque): what it does not decide is exported
-    /// as Opaque exports, the Argument ones among them.
+    /// as Opaque exports, the Argument ones among them. From the implicit
+    /// object parameter, it is a part of the object, which takes only the
+    /// escapes into it.
     bool Opaque = false;
     /// It may also be another value (CallArgument::ForwardsMixed): the
     /// Opaque exports it brings are Mixed ones.
@@ -1156,6 +1158,14 @@ void Charger::propagate() {
        false},
       {{ExportCounts::Cast}, nullptr, true},
   };
+  // Whether the class \p K propagates over the edge \p E. An edge from the
+  // caller's `this` that is only a part of the object (Edge::Opaque) brings
+  // the escapes into it, not the casts, which are about the part.
+  auto takes = [](const Class &K, const Edge &E) {
+    if (E.FromObject)
+      return K.ForObject && (K.DecidedBy ? !(E.*K.DecidedBy) : !E.Opaque);
+    return !K.DecidedBy || (!(E.*K.DecidedBy) && !E.Opaque);
+  };
   Rows.assign(Own.size(), ExportCounts());
   NodeRoots.assign(Own.size(), {});
   Vouched = OwnVouched;
@@ -1167,8 +1177,7 @@ void Charger::propagate() {
       Successors[N].clear();
       Taken[N].clear();
       for (const Edge &E : Edges[N])
-        if ((!K.DecidedBy || (!(E.*K.DecidedBy) && !E.Opaque)) &&
-            (K.ForObject || !E.FromObject)) {
+        if (takes(K, E)) {
           Successors[N].push_back(E.To);
           Taken[N].push_back(&E);
         }
@@ -1317,15 +1326,18 @@ void Charger::chargeCalls() {
     }
     if (Charge.Forwards == ImplicitObjectParam) {
       // The caller's `this` only takes the exports that
-      // ExportCounts::isForObject (see propagate): the others are charged
-      // here, but for the lifetime of `this` itself passed to a parameter
-      // (`helper(this)`, `helper(*this)`), which is charged where the
-      // callers name the object, as a dereference of `this` is not charged.
+      // ExportCounts::isForObject (see propagate), and a part of the object
+      // (\p Opaque, `&m_x`) only the escapes into it: the others are
+      // charged here, but for the lifetime of `this` itself passed to a
+      // parameter (`helper(this)`, `helper(*this)`, `helper(&m_x)`), which
+      // is charged where the callers name the object, as a dereference of
+      // `this` is not charged.
       ExportCounts Row = Rows[Node];
       for (unsigned I = 0; I < ExportCounts::NumSlots; ++I)
-        if (ExportCounts::isForObject(ExportCounts::Slot(I)))
+        if (ExportCounts::isForObject(ExportCounts::Slot(I)) &&
+            (!Opaque || I == ExportCounts::EscapeInto))
           Row.Counts[I] = 0;
-      if (!Opaque && Charge.Param != ImplicitObjectParam)
+      if (Charge.Param != ImplicitObjectParam)
         Row[ExportCounts::LifetimeArgument] = 0;
       if (Row.empty())
         return;

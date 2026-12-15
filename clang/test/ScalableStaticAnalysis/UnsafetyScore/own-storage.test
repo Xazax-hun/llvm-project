@@ -1,0 +1,93 @@
+// What a member function does with the object's own storage (its fields,
+// its inline buffer, what it allocates) is charged once, in its body, not
+// at every call: no caller can do anything about it. A cast of a fresh
+// allocation (`static_cast<T *>(malloc(n))`, or of an allocator of the
+// extraction configuration) does not depend on what the callers provide,
+// whatever the size; storing it, or a pointer into the object itself
+// (`m_buffer = inlineBuffer()`), into the object lets nothing escape
+// (own-storage). A helper's cast of a part of the object (`bytes(m_bytes)`)
+// is charged at the call in the member function. Storing a parameter in a
+// field does not hide what depends on it: the cast of the field in
+// `Box::set` stays the callers'.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/sys \
+// RUN:   --ssaf-unsafety-system-root=%t/sys \
+// RUN:   --ssaf-unsafety-config=%t/extract.yaml %t/a.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --text --top=0 -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+
+// CHECK:      by category
+// CHECK:        cast {{.*}}7.000  (7 unsafe)
+// CHECK:        escape {{.*}}0.000  (0 unsafe)
+// CHECK-NEXT:     discharged:own-storage{{ +}}5
+// CHECK:      Top functions
+// CHECK-DAG:  use [(unassigned)] {{.*}}2.000  (2 unsafe)
+// CHECK-DAG:  Raw::view [(unassigned)] {{.*}}1.000  (1 unsafe)
+// CHECK-DAG:  Vector::allocate [(unassigned)] {{.*}}1.000  (1 unsafe)
+// CHECK-DAG:  Vector::allocateHeap [(unassigned)] {{.*}}1.000  (1 unsafe)
+// CHECK-DAG:  Vector::inlineBuffer [(unassigned)] {{.*}}1.000  (1 unsafe)
+// CHECK-DAG:  fresh [(unassigned)] {{.*}}1.000  (1 unsafe)
+// CHECK-NOT:  Vector::grow
+// CHECK-NOT:  Vector::reset
+
+//--- sys/stdlib.h
+typedef unsigned long size_t;
+extern "C" void *malloc(size_t);
+
+//--- extract.yaml
+version: 1
+allocators: [ "Heap::allocate" ]
+
+//--- a.cpp
+#include <stdlib.h>
+struct Heap { static void *allocate(size_t); };
+template <typename T> struct Vector {
+  T *m_buffer = nullptr;
+  size_t m_size = 0, m_capacity = 0;
+  alignas(T) char m_inline[4 * sizeof(T)];
+  T *inlineBuffer() { return reinterpret_cast<T *>(m_inline); }
+  void allocate(size_t n) {
+    m_buffer = static_cast<T *>(malloc(n * sizeof(T)));
+    m_capacity = n;
+  }
+  void allocateHeap(size_t n) {
+    m_buffer = static_cast<T *>(Heap::allocate(n * sizeof(T)));
+  }
+  void reset() { m_buffer = inlineBuffer(); }
+  void grow() { allocate(m_capacity * 2); }
+  void append(T v) {
+    if (m_size == m_capacity)
+      grow();
+    m_buffer[m_size++] = v;
+  }
+};
+int *bytes(char *p) { return reinterpret_cast<int *>(p); }
+struct Raw {
+  char m_bytes[8];
+  int *view() { return bytes(m_bytes); }
+};
+struct Box {
+  void *m_p;
+  int *set(void *p) {
+    m_p = p;
+    return static_cast<int *>(m_p);
+  }
+};
+int *fresh(size_t n) { return static_cast<int *>(malloc(n)); }
+void use() {
+  Vector<int> a, b;
+  a.append(1), a.append(2), b.append(3);
+  a.reset(), a.allocateHeap(4);
+  Raw r;
+  r.view(), r.view();
+  int local;
+  Box x;
+  x.set(&local), x.set(&local);
+  fresh(1), fresh(2);
+}
