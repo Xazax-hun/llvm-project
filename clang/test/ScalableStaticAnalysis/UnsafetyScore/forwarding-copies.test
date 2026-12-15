@@ -16,6 +16,10 @@
 // RUN: clang-ssaf-unsafety-report %t/wpa.json --text --top=0 -o %t/report.txt
 // RUN: FileCheck %s --input-file=%t/report.txt
 // RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.json
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/more.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=more --ssaf-tu-summary-file=%t/more.json
+// RUN: FileCheck %s --check-prefix=MORE --input-file=%t/more.json
 
 // `copies` forwards its parameter to the copy constructors of Str (opaquely:
 // they copy members of it), `append` its own to them, `get` its own to
@@ -44,6 +48,45 @@
 // CHECK-NEXT:   Vec::append [(unassigned)]                      2.000  (2 unsafe)
 // CHECK-NEXT:   Str::Str [(unassigned)]                         1.000  (1 unsafe)
 // CHECK-EMPTY:
+
+// The copies of bases and array elements, and the moves of an implicit move
+// constructor, forward their part too. Under the WebKit rules, a part is not
+// decided as an argument the checkers check: they do not visit the member
+// copies of an implicit constructor (an explicit copy is decided).
+// MORE: "x":[{"a":[{"fw":0,"op":true}],"c":47,"f":{"@":[[COPY:[0-9]+]]},"l":13,"t":"own"}]
+// MORE: "x":[{"a":[{"fw":0,"op":true}],"c":40,"f":{"@":[[COPY]]},"l":14,"t":"own"}]
+// MORE: "x":[{"a":[{"fw":0,"op":true}],"c":37,"f":{"@":{{[0-9]+}}},"l":15,"t":"own"}]
+// MORE: "x":[{"a":[{"fw":0,"op":true}],"c":33,"f":{"@":[[OBJ:[0-9]+]]},"l":26,"t":"own"}
+// MORE: "x":[{"a":[{"fw":0,"if":{"webkit-ref-counted":"discharged"},"u":"reference"}],"c":28,"f":{"@":[[OBJ]]},"l":27,
+
+//--- more.cpp
+struct Str {
+  Str(int *q) : p(q) {}
+  Str(const Str &o) : p(o.p) { (void)*o.p; }
+  Str(Str &&o) : p(o.p) { (void)*o.p; }
+  int *p;
+};
+struct Base { Str s; };
+struct Derived : Base { int n; };
+struct Arr { Str a[2]; };
+struct Moved { Str s; };
+
+
+void baseCopy(const Derived &d) { Derived c = d; }
+void arrayCopy(const Arr &a) { Arr c = a; }
+void moveCopy(Moved &m) { Moved c = static_cast<Moved &&>(m); }
+struct Obj {
+  void ref() const;
+  void deref() const;
+  Obj(const Obj &o);
+  int *p;
+};
+struct Pair {
+  Obj a;
+  int n;
+};
+void copies(Pair &p) { Pair c = p; }
+void direct(Pair &p) { Obj d(p.a); }
 
 //--- a.cpp
 struct Str {

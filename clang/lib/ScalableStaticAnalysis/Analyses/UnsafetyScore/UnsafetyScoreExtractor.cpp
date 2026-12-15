@@ -4267,7 +4267,7 @@ private:
         StaticReach Reach = staticReach(Arg.Arg);
         if (isPointerLike(Arg.ParamType)) {
           if (Arg.ParamType->isObjectPointerType() &&
-              (Reach != StaticReach::None || pointsToStaticStorage(Arg.Arg))) {
+              Reach != StaticReach::None) {
             A.Lifetime = Mechanism::StaticStorage;
           } else if (Proven && Proven->BorrowedArguments.contains(Arg.Arg)) {
             A.Lifetime = Mechanism::WebKitBorrow;
@@ -4287,7 +4287,7 @@ private:
         } else if (isViewType(Arg.ParamType)) {
           // What a view of static storage views is alive and outlives
           // anything.
-          if (Reach != StaticReach::None || viewsStaticStorage(Arg.Arg))
+          if (Reach != StaticReach::None)
             A.Lifetime = A.Escape = Mechanism::StaticStorage;
           else if (Proven && Proven->BorrowedArguments.contains(Arg.Arg))
             A.Lifetime = Mechanism::WebKitBorrow;
@@ -4298,8 +4298,7 @@ private:
         // that outlives any storage decides the callee's escapes of it; a
         // pointer a reference designates may change.
         if (Arg.ParamType->isObjectPointerType()
-                ? Reach != StaticReach::None ||
-                      outlivesAnyStorage(Arg.Arg, ValueLevel::Pointer)
+                ? Reach != StaticReach::None
                 : Arg.ParamType->isReferenceType() &&
                       !Arg.ParamType.getNonReferenceType()->isPointerType() &&
                       outlivesAnyStorage(Arg.Arg, ValueLevel::Object))
@@ -4386,7 +4385,9 @@ private:
   /// (`protect(p)`), which the guardian it returns protects.
   void decideByWebKit(const FunctionDecl *FD, const PendingCall &Call,
                       const PendingArgument &Arg, CallArgument &A) {
-    if (!FD || Call.EmittedElsewhere)
+    // The checkers do not visit the member copies of an implicit copy
+    // constructor (PendingArgument::Part).
+    if (!FD || Call.EmittedElsewhere || Arg.Part)
       return;
     const auto *CE = dyn_cast<CallExpr>(Call.Call);
     SaferCpp.decideArgument(*FD, Call.Call, Arg.Arg, Arg.ParamType, A,
