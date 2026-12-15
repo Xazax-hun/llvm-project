@@ -1,0 +1,52 @@
+// An integer variable of the function's own (a size computed from a
+// parameter) is not what a value is reached through: a view of the
+// object's own storage cut to that size is not the parameter's, so what a
+// callee does with the view is charged once, at the call, rather than as a
+// Mixed export at every call of the function. An integer parameter (an
+// encoded value) still is what a value made of it depends on.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/a-lu.json
+// RUN: clang-ssaf-analyzer %t/a-lu.json -o %t/a-wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/a-wpa.json --text --top=0 -o %t/a.txt
+// RUN: FileCheck %s --input-file=%t/a.txt
+
+// The dereference in `at` is charged at its call in `violation`, not at the
+// three calls of `violation`; the cast and the dereference
+// of `decode(e)` still at each call of `fromEncoded`.
+// CHECK:      Top functions
+// CHECK-NEXT: caller [(unassigned)] 10.000 (10 unsafe)
+// CHECK:      Parser::violation [(unassigned)] 1.000 (1 unsafe)
+
+//--- a.cpp
+struct [[gsl::Pointer]] View {
+  const char *p;
+  unsigned long n;
+  View first(unsigned long k) const { return View{p, k}; }
+};
+struct Iter {
+  const char *pos;
+  unsigned long since(const char *b) const { return pos - b; }
+};
+static char at(View v) { return *v.p; }
+struct Thing { int x; };
+static Thing *decode(long e) { return reinterpret_cast<Thing *>(e); }
+static int fromEncoded(long e) { return decode(e)->x; }
+struct Parser {
+  View m_input;
+  char violation(const Iter &it) {
+    unsigned long n = it.since(m_input.p);
+    return at(m_input.first(n));
+  }
+};
+long encoded();
+int caller(Parser &p) {
+  Iter a{nullptr}, b{nullptr}, c{nullptr};
+  return p.violation(a) + p.violation(b) + p.violation(c) +
+         fromEncoded(encoded()) + fromEncoded(encoded()) +
+         fromEncoded(encoded());
+}

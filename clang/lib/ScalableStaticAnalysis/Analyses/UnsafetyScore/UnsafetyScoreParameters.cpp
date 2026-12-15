@@ -579,10 +579,10 @@ private:
   }
 
   /// \returns what anything in \p E depends on, at most Derived: Mixed
-  /// unless every variable it reads (but integers the caller does not
-  /// provide, as an index) is of the same parameters, and it calls nothing
-  /// that is given none of them (`heap()`; what a call given one returns,
-  /// `lookup(p)`, `p->get()`, is taken to be reached through it).
+  /// unless every variable it reads (but integer variables of the function's
+  /// own, as an index or a size) is of the same parameters, and it calls
+  /// nothing that is given none of them (`heap()`; what a call given one
+  /// returns, `lookup(p)`, `p->get()`, is taken to be reached through it).
   ParameterOrigin mentions(const Expr *E) const {
     ParameterOrigin O;
     llvm::SmallVector<const Stmt *, 8> Worklist{E};
@@ -603,13 +603,18 @@ private:
         O.join(traceObject(UO->getSubExpr()));
         continue;
       }
+      // An integer variable of the function's own (an index, a size computed
+      // from a parameter: `first(n)`) is not what the value is reached
+      // through; an integer parameter (an encoded value) is.
       if (const auto *DRE = dyn_cast<DeclRefExpr>(S);
           DRE && isa<VarDecl>(DRE->getDecl())) {
-        ParameterOrigin V = traceVar(DRE);
         QualType T = DRE->getType();
-        if (V.K != ParameterOrigin::Independent ||
-            !(T->isArithmeticType() || T->isEnumeralType()))
-          O.join(V);
+        if (!(T->isArithmeticType() || T->isEnumeralType()))
+          O.join(traceVar(DRE));
+        else if (isa<ParmVarDecl>(DRE->getDecl()))
+          if (ParameterOrigin V = traceVar(DRE);
+              V.K != ParameterOrigin::Independent)
+            O.join(V);
       }
       if (isa<CXXThisExpr>(S))
         O.join(traceThis());

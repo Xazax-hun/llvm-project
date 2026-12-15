@@ -664,7 +664,10 @@ takes what the callee exports of the Lifetime and Escape categories, the
 first also its Bounds, Cast and Union exports. A part of the argument that
 cannot hold a pointer (a `bool`, a `float`, an integer narrower than a
 pointer: `w.frequencyClass()`, a size) adds nothing, so `Edge(taken,
-w.kind())` forwards `taken` alone. One whose parameters are only reached
+w.kind())` forwards `taken` alone; nor does an integer variable of the
+function's own (an index, a size computed from a parameter:
+`m_input.first(n)` is the object's, not the parameter's `n` was computed
+from), while an integer parameter (an encoded value) does. One whose parameters are only reached
 through a variable (an aggregate used with other parameters in an
 expression, which the flow-insensitive analysis takes to depend on all of
 them) forwards none of them: the call is charged.
