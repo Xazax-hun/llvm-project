@@ -1136,20 +1136,10 @@ void Charger::buildParameterGraph() {
       unsigned Node = paramNode(Fn, Param);
       Own[Node] = Counts;
     }
-  // What a callee that is not known may do with what an argument passes;
-  // Objective-C objects, only if one is passed.
-  bool PassesObjects = llvm::any_of(Graph.Functions, [](const auto &F) {
-    return llvm::any_of(F.Calls, [](const auto &C) {
-      return llvm::any_of(C.Arguments, [](const CallArgument &A) {
-        return A.IfUnknown == UnknownArgument::Object;
-      });
-    });
-  });
+  // What a callee that is not known may do with what an argument passes.
   for (UnknownArgument K :
        {UnknownArgument::Pointer, UnknownArgument::Reference,
         UnknownArgument::Object}) {
-    if (K == UnknownArgument::Object && !PassesObjects)
-      continue;
     unsigned Node = UnknownNodes[static_cast<unsigned>(K)] = newNode();
     Own[Node][ExportCounts::EscapeArgument] = 1;
     if (K != UnknownArgument::Reference)
