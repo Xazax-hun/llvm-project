@@ -63,16 +63,15 @@ protected:
   static UnsafetyScoreResult sample() {
     UnsafetyScoreResult R;
     R.Files = {"/a.cpp", "/b.h"};
-    ExportCounts Small, Huge;
+    ExportCounts Small, Other;
     Small[ExportCounts::Cast] = 1;
     Small[ExportCounts::Union] = 3;
     Small[ExportCounts::Bounds] = 2;
     Small[ExportCounts::EscapeArgument] = 4;
     Small[ExportCounts::EscapeOpaque] = 5;
     Small[ExportCounts::EscapeInto] = 6;
-    // Above 2^53: written as a string.
-    Huge[ExportCounts::LifetimeOpaque] = (uint64_t(1) << 60) + 1;
-    R.Counts = {Small, Huge};
+    Other[ExportCounts::LifetimeOpaque] = 1;
+    R.Counts = {Small, Other};
     std::sort(R.Counts.begin(), R.Counts.end());
 
     ChargedObligation Body;

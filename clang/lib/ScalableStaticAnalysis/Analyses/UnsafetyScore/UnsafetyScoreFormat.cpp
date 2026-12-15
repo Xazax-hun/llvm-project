@@ -395,22 +395,12 @@ serializeObligations(const std::vector<Obligation> &Obligations,
   return Result;
 }
 
-static llvm::json::Value serializeCount(uint64_t N) {
-  constexpr uint64_t Exact = uint64_t(1) << 53;
-  if (N <= Exact)
-    return static_cast<int64_t>(N);
-  return std::to_string(N);
-}
-
+/// Counts are small: at most one per slot is charged
+/// (ExportCounts::capPerSlot).
 static llvm::Expected<uint64_t> readCount(const llvm::json::Value &V) {
   if (std::optional<int64_t> Int = V.getAsInteger(); Int && *Int > 0)
     return static_cast<uint64_t>(*Int);
-  uint64_t N = 0;
-  if (std::optional<llvm::StringRef> Str = V.getAsString();
-      Str && !Str->getAsInteger(10, N) && N > (uint64_t(1) << 53))
-    return N;
-  return makeSawButExpectedError(
-      V, "a positive count, as a string of digits above 2^53");
+  return makeSawButExpectedError(V, "a positive count");
 }
 
 static std::optional<ExportCounts::Slot> slotFromName(llvm::StringRef Name) {
@@ -514,7 +504,7 @@ static void serializeCounts(Object &Obj, const ExportCounts &Row) {
   for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
     auto S = static_cast<ExportCounts::Slot>(I);
     if (Row[S])
-      Obj[ExportCounts::getName(S)] = serializeCount(Row[S]);
+      Obj[ExportCounts::getName(S)] = static_cast<int64_t>(Row[S]);
   }
 }
 
@@ -1575,8 +1565,7 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // "owner_invariant", the declaration one with "trusted_at"). The other
 // charges but indirect calls have
 // the index of their row of "counts", which maps the name of each slot of
-// ExportCounts to its count, omitted when 0: a number, or a string of decimal
-// digits above 2^53, which JSON numbers do not represent exactly everywhere. A
+// ExportCounts to its count, omitted when 0. A
 // call has what its argument knows as an argument of a summary does (its escape
 // may also be "unchecked-annotation", for a callee that is not known, with the
 // declaration trusted as "trusts"). The charges in code, and the fallbacks,

@@ -663,9 +663,8 @@ private:
 
   void resolveCalls();
   void findFallbacks();
-  /// Computes what each parameter exports and brings, for the calls as
+  /// Together, compute what each parameter exports and brings, for the calls as
   /// Targets charges them.
-  void computeExports();
   void buildParameterGraph();
   void propagate();
   void chargeCalls();
@@ -839,35 +838,28 @@ void Charger::mergeCharge(ChargedObligation &Into,
     Row.Counts[S] = std::max(Mine.Counts[S], Theirs.Counts[S]);
   if (Into.Origin == ChargeOrigin::Call) {
     ChargedObligation Other = From;
-    // Gives the copy without exports in \p Slots the verdict of the other.
+    // Gives the copy without exports in \p Slots the verdict \p Fields of
+    // the other.
     auto Adopt = [&](std::initializer_list<ExportCounts::Slot> Slots,
-                     auto &&Copy) {
+                     auto... Fields) {
       auto Has = [&](const ExportCounts &R) {
         return llvm::any_of(Slots, [&](ExportCounts::Slot S) { return R[S]; });
+      };
+      auto Copy = [&](ChargedObligation &To, const ChargedObligation &From) {
+        ((To.*Fields = From.*Fields), ...);
       };
       if (!Has(Mine))
         Copy(Into, Other);
       else if (!Has(Theirs))
         Copy(Other, Into);
     };
-    Adopt({ExportCounts::LifetimeArgument},
-          [](ChargedObligation &To, const ChargedObligation &From) {
-            To.LifetimeBy = From.LifetimeBy;
-            To.Conditional = From.Conditional;
-          });
-    Adopt({ExportCounts::EscapeArgument},
-          [](ChargedObligation &To, const ChargedObligation &From) {
-            To.EscapeBy = From.EscapeBy;
-            To.Trusts = From.Trusts;
-          });
-    Adopt({ExportCounts::EscapeInto},
-          [](ChargedObligation &To, const ChargedObligation &From) {
-            To.IntoBy = From.IntoBy;
-          });
+    Adopt({ExportCounts::LifetimeArgument}, &ChargedObligation::LifetimeBy,
+          &ChargedObligation::Conditional);
+    Adopt({ExportCounts::EscapeArgument}, &ChargedObligation::EscapeBy,
+          &ChargedObligation::Trusts);
+    Adopt({ExportCounts::EscapeInto}, &ChargedObligation::IntoBy);
     Adopt({ExportCounts::LifetimeOpaque, ExportCounts::EscapeOpaque},
-          [](ChargedObligation &To, const ChargedObligation &From) {
-            To.OpaqueBy = From.OpaqueBy;
-          });
+          &ChargedObligation::OpaqueBy);
     mergeVerdict(Into.LifetimeBy, Into.Conditional, Other.LifetimeBy,
                  Other.Conditional);
     std::vector<ConditionalVerdict> None;
@@ -902,7 +894,8 @@ void Charger::run(UnsafetyScoreResult &Out) {
     FunctionIndex[F.Id] = I;
   resolveCalls();
   findFallbacks();
-  computeExports();
+  buildParameterGraph();
+  propagate();
 
   Charges = Graph.Body;
   chargeCalls();
@@ -1136,18 +1129,6 @@ void Charger::findFallbacks() {
   }
 }
 
-void Charger::computeExports() {
-  Own.clear();
-  Edges.clear();
-  OwnVouched.clear();
-  IsFamily.clear();
-  NodeFunction.clear();
-  ParamNodes.clear();
-  FamilyNodes.clear();
-  buildParameterGraph();
-  propagate();
-}
-
 void Charger::buildParameterGraph() {
   for (auto [Fn, F] : llvm::enumerate(Graph.Functions))
     for (const auto &[Param, Counts] : F.Own) {
@@ -1246,25 +1227,23 @@ void Charger::propagate() {
   // another slot as one of this (Edge::forwarded: an Argument export as an
   // Opaque one, an Opaque one as a Mixed one); those slots come first, so
   // they are done, inside a component too.
-  struct Class {
-    ExportCounts::Slot Slot;
-    bool Edge::*DecidedBy = nullptr;
-  };
-  const Class Classes[] = {
-      {ExportCounts::LifetimeArgument, &Edge::LifetimeDecided},
-      {ExportCounts::EscapeArgument, &Edge::EscapeDecided},
-      {ExportCounts::EscapeInto, &Edge::IntoDecided},
-      {ExportCounts::LifetimeOpaque},
-      {ExportCounts::EscapeOpaque},
-      {ExportCounts::LifetimeMixed},
-      {ExportCounts::EscapeMixed},
-      {ExportCounts::Bounds},
-      {ExportCounts::Cast},
-      {ExportCounts::Union},
-  };
-  // Whether the class \p K propagates over the edge \p E.
-  auto takes = [](const Class &K, const Edge &E) {
-    return (!K.DecidedBy || !(E.*K.DecidedBy)) && E.Brings[K.Slot];
+  const ExportCounts::Slot Order[] = {ExportCounts::LifetimeArgument,
+                                      ExportCounts::EscapeArgument,
+                                      ExportCounts::EscapeInto,
+                                      ExportCounts::LifetimeOpaque,
+                                      ExportCounts::EscapeOpaque,
+                                      ExportCounts::LifetimeMixed,
+                                      ExportCounts::EscapeMixed,
+                                      ExportCounts::Bounds,
+                                      ExportCounts::Cast,
+                                      ExportCounts::Union};
+  // Whether the argument of the edge \p E decides the slot \p S, but for
+  // what lifetime safety credits (see LifetimeDecidedBy).
+  auto Decides = [](const Edge &E, ExportCounts::Slot S) {
+    return S == ExportCounts::LifetimeArgument ? E.LifetimeDecided
+           : S == ExportCounts::EscapeArgument ? E.EscapeDecided
+           : S == ExportCounts::EscapeInto     ? E.IntoDecided
+                                               : false;
   };
   Rows.assign(Own.size(), ExportCounts());
   NodeRoots.assign(Own.size(), {});
@@ -1272,17 +1251,16 @@ void Charger::propagate() {
   std::vector<std::vector<unsigned>> Successors(Own.size());
   std::vector<std::vector<const Edge *>> Taken(Own.size());
   std::vector<unsigned> Of;
-  for (const Class &K : Classes) {
+  for (ExportCounts::Slot T : Order) {
     for (size_t N = 0; N < Own.size(); ++N) {
       Successors[N].clear();
       Taken[N].clear();
       for (const Edge &E : Edges[N])
-        if (takes(K, E)) {
+        if (E.Brings[T] && !Decides(E, T)) {
           Successors[N].push_back(E.To);
           Taken[N].push_back(&E);
         }
     }
-    ExportCounts::Slot T = K.Slot;
     bool LifetimeClass = T == ExportCounts::LifetimeArgument;
     // Whether the argument of the edge \p E decides the Lifetime Argument
     // exports of the node it reaches, once that is done.
@@ -1293,9 +1271,7 @@ void Charger::propagate() {
     // \p S of the node it reaches.
     auto DecidedBy = [&](const Edge &E, ExportCounts::Slot S) {
       return S == ExportCounts::LifetimeArgument ? LifetimeDecidedBy(E)
-             : S == ExportCounts::EscapeArgument ? E.EscapeDecided
-             : S == ExportCounts::EscapeInto     ? E.IntoDecided
-                                                 : false;
+                                                 : Decides(E, S);
     };
     // Gives each node of Component, one inlined body, what all of them
     // export and what all the edges leaving it bring: what the calls bring,
