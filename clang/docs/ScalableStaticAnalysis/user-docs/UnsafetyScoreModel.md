@@ -513,6 +513,7 @@ a pointer. Obligations that depend only on other parameters (`bool`, `int`,
 |---|---|
 | `argument` | The operand is exactly the parameter's value: possibly copied, offset, or chosen by `?:`; a view parameter, or a copy of it (see [Views](#views)); or what a call returns for a `lifetimebound` parameter given exactly the parameter (see [Lifetimebound](#lifetimebound)). |
 | `opaque` | The operand is computed from the parameter in some other way. |
+| `mixed` | A Lifetime or Escape obligation of an operand that may also be something other than what is reached through the parameter: chosen among it and other values (`c ? p : heap()`, another parameter), or what a call returns (`lookup(p)`, `p->get()`). |
 | `into` | A store into `this` (fields, or what fields hold by value), from setters and member initializers. |
 
 What a call can decide about each kind:
@@ -526,29 +527,35 @@ What a call can decide about each kind:
   are trusted to see that. An Escape obligation is decided if the argument
   points to static storage or is null. Nothing decides Bounds, Cast or Union
   at a call.
-- `opaque`: nothing. The call is charged unless it forwards the parameter
+- `opaque`: only an argument through which nothing reached ends
+  (`static-storage`: `nullptr`, `"abc"_s`) decides a Lifetime or Escape
+  obligation. Otherwise the call is charged unless it forwards the parameter
   the obligation depends on. Values loaded through a parameter, values that
   depend on several parameters (exported for the lowest of them), and lambda
-  captures (exported for `this`, so always charged at the call) are opaque. So are an
-  escape of a value holding pointers
-  (a struct, or several values stored at once),
-  what an unannotated call returns, and fields of parameters (see
+  captures (exported for `this`, so always charged at the call) are opaque.
+  So are an escape of a value holding pointers (a struct, or several values
+  stored at once), and fields of parameters (see
   [Fields of by-value parameters](#fields-of-by-value-parameters)).
+- `mixed`: nothing. The call is charged unless it forwards the parameter:
+  what the argument holds says nothing of the other values, so passing a
+  literal does not decide a function's choice between the parameter and a
+  value of its own.
 - `into`: `own-storage`, when the call's object is a local or a temporary.
 
 When the argument of a call *forwards* a parameter of the caller, whatever the
 call does not decide is exported by the caller in turn. A copy forwards what
 it copies: an argument constructed by placement `new`
 (`new (p) T(std::forward<U>(v))`) forwards `v`; a temporary of class type
-computed from a parameter (a copy of it, `JSValue::decode(param)`) bound to a
-reference forwards it opaquely; and the copies of the bases and members an
-implicit copy (or move) constructor makes, which are charged where it is
+constructed from a parameter alone (a copy of it, `W(param)`) bound to a
+reference forwards it opaquely, unlike one a call returns
+(`JSValue::decode(param)`) or one given other values too; and the copies of
+the bases and members an implicit copy (or move) constructor makes, which are charged where it is
 called (it has no summary), are given parts of its argument, so that
 `Request{request}` forwards the parameter `request` opaquely to them:
 copying a parameter three times exports one obligation per slot.
 
 A function exports **at most one obligation of each kind** (each category,
-`argument`, `opaque` or `into`) for each parameter (`this` included), what it
+`argument`, `opaque`, `mixed` or `into`) for each parameter (`this` included), what it
 forwards from its calls included. The kinds of a category are kept apart, as
 a call decides them differently: `f(S *s) { return deref(s->p); }` exports
 both the `argument` dereference of `s` and the `opaque` one of `s->p`, and

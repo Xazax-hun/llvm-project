@@ -288,6 +288,13 @@ enum class ExportKind : uint8_t {
   /// any other call is charged it, as `local.p = q` is no escape and
   /// `global.p = q` is one.
   Into,
+  /// A Lifetime or Escape obligation exported as Opaque would be, of a value
+  /// that may also be one the caller does not provide, or another
+  /// parameter's (ParameterOrigin::Mixed: `c ? p : heap()`, `lookup(p)`):
+  /// nothing a call knows about the argument decides it, not even that
+  /// nothing reached through it ends (CallArgument::Opaque). A call is
+  /// charged it unless it forwards that parameter.
+  Mixed,
 };
 
 llvm::StringRef toString(ExportKind K);
@@ -623,6 +630,10 @@ struct ExportCounts {
     /// implicit object parameter, or for a parameter designating the object
     /// a call forwarding it is made on.
     EscapeInto,
+    /// Lifetime and Escape exports of ExportKind::Mixed, which no call
+    /// decides.
+    LifetimeMixed,
+    EscapeMixed,
     NumSlots
   };
 

@@ -232,6 +232,8 @@ llvm::StringRef ssaf::toString(ExportKind K) {
     return "opaque";
   case ExportKind::Into:
     return "into";
+  case ExportKind::Mixed:
+    return "mixed";
   }
   llvm_unreachable("unknown ExportKind");
 }
@@ -241,6 +243,7 @@ std::optional<ExportKind> ssaf::exportKindFromString(llvm::StringRef Name) {
       .Case("argument", ExportKind::Argument)
       .Case("opaque", ExportKind::Opaque)
       .Case("into", ExportKind::Into)
+      .Case("mixed", ExportKind::Mixed)
       .Default(std::nullopt);
 }
 
@@ -465,6 +468,7 @@ ObligationCategory ExportCounts::getCategory(Slot S) {
   switch (S) {
   case LifetimeArgument:
   case LifetimeOpaque:
+  case LifetimeMixed:
     return ObligationCategory::Lifetime;
   case Bounds:
     return ObligationCategory::Bounds;
@@ -475,6 +479,7 @@ ObligationCategory ExportCounts::getCategory(Slot S) {
   case EscapeArgument:
   case EscapeOpaque:
   case EscapeInto:
+  case EscapeMixed:
     return ObligationCategory::Escape;
   case NumSlots:
     break;
@@ -488,6 +493,10 @@ std::optional<ExportCounts::Slot> ExportCounts::getSlot(ObligationCategory C,
   if (K == ExportKind::Into)
     return C == ObligationCategory::Escape ? std::optional(EscapeInto)
                                            : std::nullopt;
+  if (K == ExportKind::Mixed)
+    return C == ObligationCategory::Lifetime ? std::optional(LifetimeMixed)
+           : C == ObligationCategory::Escape ? std::optional(EscapeMixed)
+                                             : std::nullopt;
   switch (C) {
   case ObligationCategory::Lifetime:
     return Argument ? LifetimeArgument : LifetimeOpaque;
@@ -522,6 +531,10 @@ llvm::StringRef ExportCounts::getName(Slot S) {
     return "escape-opaque";
   case EscapeInto:
     return "escape-into";
+  case LifetimeMixed:
+    return "lifetime-mixed";
+  case EscapeMixed:
+    return "escape-mixed";
   case NumSlots:
     break;
   }
@@ -667,12 +680,15 @@ void mergeObligation(Obligation &Into, const Obligation &From) {
     Into.Param = From.Param;
     return;
   }
+  bool Mixed =
+      Into.Export == ExportKind::Mixed || From.Export == ExportKind::Mixed;
   if (!FromExported ||
-      (Into.Param == From.Param && From.Export != ExportKind::Opaque))
+      (Into.Param == From.Param && From.Export != ExportKind::Opaque && !Mixed))
     return;
-  // Opaque, of the lower of the parameters the copies depend on.
+  // Opaque (Mixed if either is), of the lower of the parameters the copies
+  // depend on.
   Into.Param = std::min(*Into.Param, *From.Param);
-  Into.Export = ExportKind::Opaque;
+  Into.Export = Mixed ? ExportKind::Mixed : ExportKind::Opaque;
 }
 
 void mergeArgument(CallArgument &Into, const CallArgument *From) {

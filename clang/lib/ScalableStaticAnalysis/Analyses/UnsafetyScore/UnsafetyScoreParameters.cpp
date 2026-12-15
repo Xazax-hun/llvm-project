@@ -26,6 +26,7 @@
 #include "clang/AST/DynamicRecursiveASTVisitor.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/AST/ExprObjC.h"
 #include "clang/AST/StmtCXX.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/StaticAnalyzer/Checkers/WebKit/PtrTypesSemantics.h"
@@ -121,11 +122,13 @@ void ParameterOrigin::join(const ParameterOrigin &Other) {
     return;
   if (K == Exact && Other.K == Exact && Params == Other.Params)
     return;
-  K = Derived;
   if (Params.size() < Other.Params.size())
     Params.resize(Other.Params.size());
   llvm::SmallBitVector OtherParams = Other.Params;
   OtherParams.resize(Params.size());
+  Mixed = Mixed || Other.Mixed || K == Independent || Other.K == Independent ||
+          Params != OtherParams || Closure != Other.Closure;
+  K = Derived;
   Params |= OtherParams;
   Closure |= Other.Closure;
 }
@@ -469,8 +472,9 @@ private:
   ParameterOrigin traceObject(const Expr *E) const {
     E = stripValuePreserving(E);
     // A temporary is an object of its own, computed from what it mentions
-    // when it is of class type: a copy of a parameter, or a conversion of
-    // one (`JSValue::decode(param)`).
+    // when it is of class type: a copy of a parameter, or a construction
+    // from one (`W(param)`); Mixed if it is given anything else, or what a
+    // call returns (`W(param, heap())`, `JSValue::decode(param)`).
     if (E->isPRValue())
       return E->getType()->isRecordType() ? mentions(E)
                                           : ParameterOrigin::independent();
@@ -500,31 +504,43 @@ private:
     return mentions(E);
   }
 
-  /// \returns what anything in \p E depends on, at most Derived.
+  /// \returns what anything in \p E depends on, at most Derived: Mixed
+  /// unless every variable it reads (but integers the caller does not
+  /// provide, as an index) is of the same parameters, and it calls nothing.
   ParameterOrigin mentions(const Expr *E) const {
-    ParameterOrigin O = ParameterOrigin::independent();
+    ParameterOrigin O;
     llvm::SmallVector<const Stmt *, 8> Worklist{E};
     while (!Worklist.empty()) {
       const Stmt *S = Worklist.pop_back_val();
       if (!S)
         continue;
-      if (const auto *DRE = dyn_cast<DeclRefExpr>(S))
-        O.join(traceVar(DRE));
+      if (const auto *DRE = dyn_cast<DeclRefExpr>(S);
+          DRE && isa<VarDecl>(DRE->getDecl())) {
+        ParameterOrigin V = traceVar(DRE);
+        QualType T = DRE->getType();
+        if (V.K != ParameterOrigin::Independent ||
+            !(T->isArithmeticType() || T->isEnumeralType()))
+          O.join(V);
+      }
       if (isa<CXXThisExpr>(S))
         O.join(traceThis());
+      if (isa<CallExpr, CXXNewExpr, ObjCMessageExpr>(S))
+        O.join(ParameterOrigin::independent());
       // The body of a lambda in it is code of another function.
       if (const auto *L = dyn_cast<LambdaExpr>(S)) {
         for (const Expr *Init : L->capture_inits())
           Worklist.push_back(Init);
         continue;
       }
-      if (isa<CXXDefaultArgExpr>(S))
+      if (isa<CXXDefaultArgExpr, CXXDefaultInitExpr>(S)) {
+        O.join(ParameterOrigin::independent());
         continue;
+      }
       for (const Stmt *Child : S->children())
         Worklist.push_back(Child);
     }
     O.downgrade();
-    return O;
+    return orIndependent(O);
   }
 
   /// Collects the values given to the variables.

@@ -70,8 +70,8 @@ struct ParameterOrigin {
     Exact,
     /// Some value is computed from parameters (or, in a lambda, from its
     /// captures) in another way, e.g. loaded through them, or chosen among
-    /// them and other values: what the caller knows does not decide it, but
-    /// the caller provides it.
+    /// them and other values (Mixed): what the caller knows does not decide
+    /// it, but the caller provides it.
     Derived,
   };
   Kind K = Bottom;
@@ -80,6 +80,12 @@ struct ParameterOrigin {
   /// Whether it depends on the captures of the lambda the function is the
   /// call operator of.
   bool Closure = false;
+  /// For Derived, whether a value may be other than one reached through the
+  /// one parameter it depends on: one of several parameters (or captures),
+  /// a value the caller does not provide, or what a call returns. Only what
+  /// the caller knows of everything reached through an argument
+  /// (CallArgument::Opaque) holds of a value that is not Mixed.
+  bool Mixed = false;
 
   static ParameterOrigin independent() { return {Independent, {}, false}; }
   static ParameterOrigin exact(unsigned Param, unsigned NumParams);
@@ -96,7 +102,8 @@ struct ParameterOrigin {
   bool dependsOnCaller() const { return K == Exact || K == Derived; }
 
   bool operator==(const ParameterOrigin &Other) const {
-    return K == Other.K && Params == Other.Params && Closure == Other.Closure;
+    return K == Other.K && Params == Other.Params && Closure == Other.Closure &&
+           Mixed == Other.Mixed;
   }
 };
 

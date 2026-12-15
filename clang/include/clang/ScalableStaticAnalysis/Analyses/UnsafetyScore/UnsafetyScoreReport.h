@@ -356,7 +356,10 @@ constexpr unsigned NumObligationCategories =
 /// configuration given static storage, is static storage; static storage
 /// holding no pointers (a string literal, `nullptr`) also decides the Opaque
 /// Lifetime and Escape exports of an argument (CallArgument::Opaque,
-/// ChargedObligation::OpaqueBy).
+/// ChargedObligation::OpaqueBy), but not the Mixed ones (ExportKind::Mixed,
+/// of values that may be others than what is reached through the parameter:
+/// chosen among it and other values, or returned by a call), which forward
+/// nothing either.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

@@ -3515,6 +3515,11 @@ private:
       O.Export = From.K == ParameterOrigin::Exact && Decidable
                      ? ExportKind::Argument
                      : ExportKind::Opaque;
+      // What a call knows of everything reached through an argument
+      // (CallArgument::Opaque) does not decide a value that may be
+      // something else too.
+      if (From.Mixed && ExportCounts::getSlot(O.Category, ExportKind::Mixed))
+        O.Export = ExportKind::Mixed;
     };
     for (auto [Site, Pointer, Index] : LifetimeObligations)
       Export(Index, Origins.trace(Pointer));
@@ -4241,14 +4246,14 @@ private:
       return Param;
     };
     // Likewise, also for a value computed from one explicit parameter (a
-    // field of it, what it points to), with whether it is only computed
-    // from it (CallArgument::ForwardsOpaque).
+    // field of it, what it points to) and nothing else (not Mixed), with
+    // whether it is only computed from it (CallArgument::ForwardsOpaque).
     auto ForwardedOpaquely = [&](const ParameterOrigin &From)
         -> std::pair<std::optional<unsigned>, bool> {
       if (std::optional<unsigned> Param = Forwarded(From))
         return {Param, false};
       if (FD && From.K == ParameterOrigin::Derived && !From.Closure &&
-          From.Params.count() == 1) {
+          !From.Mixed && From.Params.count() == 1) {
         unsigned I = From.Params.find_first();
         if (I < FD->getNumParams() && mayExportFor(*FD, I, std::nullopt))
           return {I, true};

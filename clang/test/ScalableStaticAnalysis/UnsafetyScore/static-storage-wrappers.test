@@ -25,6 +25,13 @@
 // RUN: clang-ssaf-analyzer %t/b-lu.json -o %t/b-wpa.json -a UnsafetyScoreResult
 // RUN: clang-ssaf-unsafety-report %t/b-wpa.json --text --top=0 -o %t/b.txt
 // RUN: FileCheck %s --check-prefix=NONE --input-file=%t/b.txt
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/mixed.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=m --ssaf-tu-summary-file=%t/m.json
+// RUN: clang-ssaf-linker %t/m.json -o %t/m-lu.json
+// RUN: clang-ssaf-analyzer %t/m-lu.json -o %t/m-wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/m-wpa.json --text --top=0 -o %t/m.txt
+// RUN: FileCheck %s --check-prefix=MIXED --input-file=%t/m.txt
 
 // SUMMARY: "a":[{"oq":"static-storage"}],"c":10,"f":{"@":{{[0-9]+}}},"l":21}
 // SUMMARY: "a":[{"lt":"static-storage","oq":"static-storage"}],"c":10,"f":{"@":{{[0-9]+}}},"l":22}
@@ -45,6 +52,22 @@
 // NONE-NEXT:   discharged:static-storage               3  credit 3.000
 // NONE-NEXT:   not-counted                             4  credit 4.000
 // NONE-NEXT:   unsafe                                  4
+
+// What may be another value than one reached through the argument (chosen
+// among it and what a call returns, or constructed from both) is not
+// decided by it: `one` exports a mixed Lifetime obligation, charged at the
+// calls; `mid` and `midW` do not forward their parameter, and pay for the
+// calls they make. A temporary constructed from the parameter alone is
+// (`sameW`).
+// MIXED:      Top functions
+// MIXED-NEXT:   lit [(unassigned)]                              1.000  (1 unsafe)
+// MIXED-NEXT:   load [(unassigned)]                             1.000  (1 unsafe)
+// MIXED-NEXT:   loadW [(unassigned)]                            1.000  (1 unsafe)
+// MIXED-NEXT:   mid [(unassigned)]                              1.000  (1 unsafe)
+// MIXED-NEXT:   midW [(unassigned)]                             1.000  (1 unsafe)
+// MIXED-NEXT:   null [(unassigned)]                             1.000  (1 unsafe)
+// MIXED-NEXT:   one [(unassigned)]                              1.000  (1 unsafe)
+// MIXED-EMPTY:
 
 //--- config.yaml
 version: 1
@@ -79,3 +102,21 @@ int user() {
          len(lib::Lit::fromLiteralUnsafe(buf));
 }
 void keeps() { keep("abc"_s); }
+
+//--- mixed.cpp
+const char *heapStr();
+char load(const char *p) { return *p; }
+char one(const char *s, bool c) { const char *t = c ? s : heapStr(); return *t; }
+char mid(const char *s, bool c) { const char *t = c ? s : heapStr(); return load(t); }
+struct W {
+  const char *a, *b;
+  W(const char *x, const char *y) : a(x), b(y) {}
+};
+char loadW(W w) { return *w.b; }
+char midW(const char *s) { return loadW(W(s, heapStr())); }
+char sameW(const char *s) { return loadW(W(s, s)); }
+char lit(bool c) { return one("lit", c); }
+char null(bool c) { return one(nullptr, c); }
+char mids(bool c) { return mid("lit", c); }
+char midWs() { return midW("lit"); }
+char sameWs() { return sameW("lit"); }

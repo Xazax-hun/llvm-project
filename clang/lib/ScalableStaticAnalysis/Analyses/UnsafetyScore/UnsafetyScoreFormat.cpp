@@ -106,14 +106,14 @@
 // charged): "ec" (omitted when empty) has a row for each parameter, "p",
 // with the count of each slot of ExportCounts by its name ("lifetime",
 // "lifetime-opaque", "bounds", "cast", "union", "escape", "escape-opaque",
-// "escape-into"; omitted when 0), the rows sorted by parameter, and unique.
-// The writer keeps at most one per slot (ExportCounts::capPerSlot), as the
-// whole-program step does. An
-// Escape obligation exported as the very value of a parameter declared
-// `noescape` (with an annotation in the definition) stays located, an
-// obligation with its param: the whole-program step charges it in the body if
-// the annotation is trusted. Merged copies of an entity, which are the same
-// code, keep the larger count of each slot, capped likewise.
+// "escape-into", "lifetime-mixed", "escape-mixed"; omitted when 0), the rows
+// sorted by parameter, and unique. The writer keeps at most one per slot
+// (ExportCounts::capPerSlot), as the whole-program step does. An Escape
+// obligation exported as the very value of a parameter declared `noescape`
+// (with an annotation in the definition) stays located, an obligation with its
+// param: the whole-program step charges it in the body if the annotation is
+// trusted. Merged copies of an entity, which are the same code, keep the larger
+// count of each slot, capped likewise.
 //
 // Everything is located by its file, the index of a file in the files
 // (omitted when 0), line and column. A summary of a function (with a
@@ -978,6 +978,10 @@ readObligation(const Object *Obj, size_t NumFiles,
     return makeSawButExpectedError(
         *Obj, "an export with a parameter, or an escape into export with "
               "the implicit object parameter");
+  if (O.By == Mechanism::Exported && O.Export == ExportKind::Mixed &&
+      !ExportCounts::getSlot(O.Category, O.Export))
+    return makeSawButExpectedError(
+        *Obj, "a mixed export of a lifetime or escape obligation");
   // What the function can check itself is charged in its body.
   if (O.By == Mechanism::Exported && !isCallerOnly(O.Category))
     return makeSawButExpectedError(

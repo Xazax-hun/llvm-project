@@ -253,7 +253,7 @@ its USR, from which reports decode the name. What a function exports to its
 callers is counted, not located: `ec` has a row for each parameter (`p`)
 with the count of each kind of export (`lifetime`,
 `lifetime-opaque`, `bounds`, `cast`, `union`, `escape`, `escape-opaque`,
-`escape-into`), as the calls are where exports are charged (and where the
+`escape-into`, `lifetime-mixed`, `escape-mixed`), as the calls are where exports are charged (and where the
 heat map shows them). Only the escapes of a `noescape` parameter stay
 located obligations.
 
