@@ -4417,7 +4417,7 @@ private:
       E = E->IgnoreParens();
       if (const auto *CE = dyn_cast<ConstantExpr>(E);
           CE && CE->isImmediateInvocation())
-        return immediateReach(CE->getSubExpr(), Depth);
+        return immediateReach(CE->getType());
       if (const auto *Default = dyn_cast<CXXDefaultArgExpr>(E))
         E = Default->getExpr();
       else if (const auto *FE = dyn_cast<FullExpr>(E))
@@ -4465,7 +4465,7 @@ private:
         return StaticReach::None;
       const FunctionDecl *Op = UDL->getDirectCallee();
       if (Op && Op->isConsteval())
-        return StaticReach::All;
+        return immediateReach(UDL->getType());
       return Wrapped(Op, nullptr);
     }
     if (const auto *Member = dyn_cast<CXXMemberCallExpr>(E))
@@ -4485,21 +4485,37 @@ private:
     return StaticReach::None;
   }
 
-  /// \returns how much of what the immediate invocation \p E gives is static
-  /// storage: at least its pointers (a constant expression points to nothing
-  /// else), all if what it is given holds nothing else either.
-  StaticReach immediateReach(const Expr *E, unsigned Depth) const {
-    E = E->IgnoreImplicit();
-    llvm::ArrayRef<const Expr *> Args;
-    if (const auto *Call = dyn_cast<CallExpr>(E))
-      Args = {Call->getArgs(), Call->getNumArgs()};
-    else if (const auto *Construct = dyn_cast<CXXConstructExpr>(E))
-      Args = {Construct->getArgs(), Construct->getNumArgs()};
-    for (const Expr *Arg : Args)
-      if (staticReach(Arg, Depth + 1) != StaticReach::All &&
-          (Arg->isGLValue() || Holders.holds(Arg->getType())))
-        return StaticReach::Pointers;
-    return StaticReach::All;
+  /// \returns how much of what an immediate invocation gives, of type \p T,
+  /// is static storage: its pointers (the pointers of a constant expression
+  /// are null or point to objects of static storage duration), and what they
+  /// point to too if no pointer in \p T points to a type holding pointers
+  /// (those may point to objects the program changes).
+  StaticReach immediateReach(QualType T) const {
+    return pointeesHoldNoPointers(T, 0) ? StaticReach::All
+                                        : StaticReach::Pointers;
+  }
+
+  /// \returns whether what the pointers a value of type \p T holds (in its
+  /// elements, fields and bases) point to holds no pointers.
+  bool pointeesHoldNoPointers(QualType T, unsigned Depth) const {
+    if (T.isNull() || T->isDependentType() || Depth > 8)
+      return false;
+    T = T.getCanonicalType();
+    if (T->isReferenceType() || T->isAnyPointerType() ||
+        T->isBlockPointerType())
+      return !Holders.holds(T->getPointeeType());
+    while (const ArrayType *AT = T->getAsArrayTypeUnsafe())
+      T = AT->getElementType().getCanonicalType();
+    if (!Holders.holds(T))
+      return true;
+    const auto *RD = T->getAsCXXRecordDecl();
+    const CXXRecordDecl *Def = RD ? RD->getDefinition() : nullptr;
+    if (!Def || lifetimes::isGslPointerType(T) || ownsWhatItPointsTo(Def) ||
+        lifetimes::isStdCallableWrapperType(Def))
+      return false;
+    return !anyFieldOrBaseType(*Def, [&](QualType Member) {
+      return !pointeesHoldNoPointers(Member, Depth + 1);
+    });
   }
 
   /// \returns whether the view \p E only views static storage: a view of the

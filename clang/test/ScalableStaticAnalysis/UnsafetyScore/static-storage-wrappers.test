@@ -58,8 +58,13 @@
 // decided by it: `one` exports a mixed Lifetime obligation, charged at the
 // calls; `mid` and `midW` do not forward their parameter, and pay for the
 // calls they make. A temporary constructed from the parameter alone is
-// (`sameW`).
+// (`sameW`). What an immediate invocation returns points to static storage,
+// but what that holds may change, unless it holds no pointers: `immediate`
+// pays the lifetime of `*pp`, `immediateLit` nothing.
 // MIXED:      Top functions
+// MIXED-NEXT:   store [(unassigned)]                            2.000  (2 unsafe)
+// MIXED-NEXT:   first [(unassigned)]                            1.000  (1 unsafe)
+// MIXED-NEXT:   immediate [(unassigned)]                        1.000  (1 unsafe)
 // MIXED-NEXT:   lit [(unassigned)]                              1.000  (1 unsafe)
 // MIXED-NEXT:   load [(unassigned)]                             1.000  (1 unsafe)
 // MIXED-NEXT:   loadW [(unassigned)]                            1.000  (1 unsafe)
@@ -120,3 +125,11 @@ char null(bool c) { return one(nullptr, c); }
 char mids(bool c) { return mid("lit", c); }
 char midWs() { return midW("lit"); }
 char sameWs() { return sameW("lit"); }
+int *g;
+consteval int **addrOfG() { return &g; }
+void store(int **pp) { **pp = 1; }
+void immediate() { store(addrOfG()); }
+struct Lit { const char *p; };
+consteval Lit makeLit() { return {"abc"}; }
+char first(Lit l) { return *l.p; }
+char immediateLit() { return first(makeLit()); }

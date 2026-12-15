@@ -354,7 +354,8 @@ constexpr unsigned NumObligationCategories =
 /// of a reference parameter the checkers check. The result of an immediate
 /// invocation, and of a static storage wrapper of the extraction
 /// configuration given static storage, is static storage; static storage
-/// holding no pointers (a string literal, `nullptr`) also decides the Opaque
+/// holding no pointers (a string literal, `nullptr`, an immediate invocation
+/// whose type points to no type holding pointers) also decides the Opaque
 /// Lifetime and Escape exports of an argument (CallArgument::Opaque,
 /// ChargedObligation::OpaqueBy), but not the Mixed ones (ExportKind::Mixed,
 /// of values that may be others than what is reached through the parameter:

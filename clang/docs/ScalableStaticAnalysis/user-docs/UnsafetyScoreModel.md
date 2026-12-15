@@ -243,15 +243,17 @@ give the conditions.
 - `static-storage`: the pointer only points to static storage, or is null;
   or the view, passed to a call, views only static storage (a string literal,
   a global array). So does the result of an immediate invocation (a
-  `consteval` function or literal operator: a constant expression points to
-  nothing else), and what a `static_storage_wrappers` function of the
-  extraction configuration makes of static storage (see
-  [The project's library](#the-projects-library)): `f("abc"_s)`,
-  `g(unsafeSpan("abc"))`. When what the argument points to holds no pointers
-  either (`nullptr`, a string literal), it also decides the `opaque`
-  Lifetime and Escape exports of the argument (what the callee loads through
-  it, or through the fields of an object passed by value): nothing reached
-  through it ends.
+  `consteval` function or literal operator: the pointers of a constant
+  expression only point to objects of static storage duration), and what a
+  `static_storage_wrappers` function of the extraction configuration makes
+  of static storage (see [The project's library](#the-projects-library)):
+  `f("abc"_s)`, `g(unsafeSpan("abc"))`. When what the argument points to
+  holds no pointers either (`nullptr`, a string literal; for an immediate
+  invocation, when no pointer of its type points to a type holding
+  pointers, as a global `int *` may be changed), it also decides the
+  `opaque` Lifetime and Escape exports of the argument (what the callee
+  loads through it, or through the fields of an object passed by value):
+  nothing reached through it ends.
 - `own-storage`: the object of a call is a local variable or a temporary of
   the caller.
 - `owner-invariant`: the pointer (or standard smart pointer) is a field of
