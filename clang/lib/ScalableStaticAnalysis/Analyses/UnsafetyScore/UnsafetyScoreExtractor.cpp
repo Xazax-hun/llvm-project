@@ -500,6 +500,9 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
     /// Whether the callee may store into the object (it is not a `const`
     /// method), which only matters then.
     bool StoresIntoObject = false;
+    /// Whether the callee is an accessor of a view (isViewAccessor), which
+    /// exports what it accesses through the object.
+    bool AccessesThroughObject = false;
     /// Whether its callee may not be known: it is indirect, or the link unit
     /// may not define it (the translation unit, part of the link unit, does
     /// not; for a virtual call, the method it names, whose override family
@@ -3654,6 +3657,7 @@ private:
           lifetimes::hasImplicitObjectArg(*Signature) && !Info.Args.empty()) {
         Pending.Object = Info.Args.front();
         Pending.StoresIntoObject = !cast<CXXMethodDecl>(Signature)->isConst();
+        Pending.AccessesThroughObject = isViewAccessor(Signature);
       }
     } else {
       Pending.Args = getPendingIndirectArguments(Call);
@@ -4050,7 +4054,12 @@ private:
                                    ? Origins.trace(Call.Object)
                                    : Origins.traceObject(Call.Object);
         Object = Forwarded(From);
-        ObjectPart = Object == ImplicitObjectParam && From.Part;
+        // What an accessor of a view accesses through the caller's own
+        // object is only the caller's callers' to decide if the caller is
+        // one too: another method may have changed what the object views.
+        ObjectPart =
+            Object == ImplicitObjectParam &&
+            (From.Part || (Call.AccessesThroughObject && !isViewAccessor(FD)));
         IntoOwn = Call.StoresIntoObject &&
                   (Pointer ? classifyPointee(Call.Object)
                            : classifyStorage(Call.Object)) == StoreTarget::Own;
