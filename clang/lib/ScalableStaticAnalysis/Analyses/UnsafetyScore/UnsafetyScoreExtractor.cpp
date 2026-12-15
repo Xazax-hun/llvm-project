@@ -1329,9 +1329,13 @@ public:
   // parameter (`template <void (*F)(int *)> void call(int *p) { F(p); }`):
   // a call through the parameter is a direct call of it, and any other use
   // (storing it, passing it on) names it there, which those specializations
-  // record. The code of system templates is not looked into: a function
-  // named as an argument of one may be called where no call shows it.
+  // record. The code of system templates (or of templates without a
+  // definition here) is not looked into: a function named as an argument of
+  // one may be called where no call shows it. A type argument is looked
+  // into whatever it is an argument of (`Outer<SysBox<&f>>`).
   bool TraverseTemplateArgumentLoc(const TemplateArgumentLoc &TAL) override {
+    if (TAL.getArgument().getKind() == TemplateArgument::Type)
+      return ConstDynamicRecursiveASTVisitor::TraverseTemplateArgumentLoc(TAL);
     if (ArgsOfScoredTemplate)
       return true;
     if (TAL.getArgument().getKind() == TemplateArgument::Expression)
@@ -1342,14 +1346,23 @@ public:
         addAddressTaken(Fn);
     return true;
   }
-  /// \returns whether the template arguments of a reference to \p D are
-  /// those of a template of the scored code whose specializations are
-  /// looked into: a function or class template outside system headers.
+  /// \returns whether the template arguments of a reference to \p D, a
+  /// specialization of a function or class template, are those of a
+  /// template of the scored code whose specializations are looked into: it
+  /// is outside system headers, and \p D is defined here (not only
+  /// instantiated elsewhere, `extern template`).
   bool isScoredTemplate(const Decl *D) const {
-    if (const auto *FD = dyn_cast_or_null<FunctionDecl>(D))
-      D = FD->getPrimaryTemplate();
-    return isa_and_nonnull<FunctionTemplateDecl, ClassTemplateDecl>(D) &&
-           !System.isSystem(D);
+    const Decl *Template = nullptr;
+    if (const auto *FD = dyn_cast_or_null<FunctionDecl>(D);
+        FD && FD->isDefined())
+      Template = FD->getPrimaryTemplate();
+    else if (const auto *Spec =
+                 dyn_cast_or_null<ClassTemplateSpecializationDecl>(D);
+             Spec && Spec->hasDefinition() &&
+             Spec->getTemplateSpecializationKind() !=
+                 TSK_ExplicitInstantiationDeclaration)
+      Template = Spec->getSpecializedTemplate();
+    return Template && !System.isSystem(Template);
   }
   bool TraverseDeclRefExpr(const DeclRefExpr *E) override {
     llvm::SaveAndRestore Scored(ArgsOfScoredTemplate,
@@ -1363,10 +1376,17 @@ public:
   }
   bool TraverseTemplateSpecializationTypeLoc(TemplateSpecializationTypeLoc TL,
                                              bool TraverseQualifier) override {
+    // Of an alias template, the arguments are not those of the class.
+    const auto *Spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
+        TL.getTypePtr()->getAsCXXRecordDecl());
+    const TemplateDecl *Named =
+        TL.getTypePtr()->getTemplateName().getAsTemplateDecl();
     llvm::SaveAndRestore Scored(
         ArgsOfScoredTemplate,
-        isScoredTemplate(
-            TL.getTypePtr()->getTemplateName().getAsTemplateDecl()));
+        Spec && Named &&
+            Spec->getSpecializedTemplate()->getCanonicalDecl() ==
+                Named->getCanonicalDecl() &&
+            isScoredTemplate(Spec));
     return ConstDynamicRecursiveASTVisitor::
         TraverseTemplateSpecializationTypeLoc(TL, TraverseQualifier);
   }

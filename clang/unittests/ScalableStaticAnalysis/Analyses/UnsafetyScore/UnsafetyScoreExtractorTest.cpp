@@ -4060,6 +4060,30 @@ void use(int *p) {
                           "0:forwards=0"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, TemplateArgumentsInTypesAndUndefined) {
+  extract(R"cpp(
+# 1 "sys.h" 3
+template <void (*F)(void *)> struct SysBox { static void run(void *p) { F(p); } };
+template <class T> struct SysWrap { static void run(void *p) { T::run(p); } };
+# 5 "input.cc" 2
+template <class T> struct Outer { static void run(void *p) { T::run(p); } };
+template <void (*F)(void *)> struct Ext { static void run(void *p) { F(p); } };
+void inner(void *p) { (void)static_cast<int *>(p); }
+void wrapped(void *p) { (void)static_cast<int *>(p); }
+void undefined(void *p) { (void)static_cast<int *>(p); }
+extern template struct Ext<&undefined>;
+void use(void *p) {
+  Outer<SysBox<&inner>>::run(p);
+  SysWrap<SysBox<&wrapped>>::run(p);
+  Ext<&undefined>::run(p);
+}
+)cpp");
+  // What a system template is given in a type argument may be called
+  // anywhere, as may what a template instantiated elsewhere is given.
+  EXPECT_THAT(addressTakenOf("use"),
+              UnorderedElementsAre("inner", "wrapped", "undefined"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, ImplicitCallsMayCallAnywhere) {
   extract(R"cpp(
 struct C {
