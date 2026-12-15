@@ -949,6 +949,31 @@ TEST_F(UnsafetyScoreReportFixture, ComparesWithABaselineOfAnOlderAnalysis) {
   // A baseline must say which version of the analysis made it.
   Root.erase("analysis_version");
   EXPECT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Failed());
+  Root["analysis_version"] = -1;
+  EXPECT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Failed());
+}
+
+TEST_F(UnsafetyScoreReportFixture, ComparesTheExtractionConfigurations) {
+  body("/p/a.cpp", Null, {entity("use")});
+  llvm::StringRef Config = "version: 1\n";
+  R.SystemRoots = {{{}, 1}};
+  R.ExtractionConfigs = {{"cfg", 1}};
+  llvm::json::Value Baseline = toJSON(report(Config));
+  auto Changed = [&] {
+    UnsafetyScoreReport Rep = report(Config);
+    EXPECT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Succeeded());
+    return Rep.Compared->ExtractionConfigChanged;
+  };
+  // More translation units with the same configuration.
+  R.SystemRoots = {{{}, 2}};
+  R.ExtractionConfigs = {{"cfg", 2}};
+  EXPECT_FALSE(Changed());
+  // One without any.
+  R.ExtractionConfigs = {{"cfg", 1}};
+  EXPECT_TRUE(Changed());
+  // Another configuration.
+  R.ExtractionConfigs = {{"other", 2}};
+  EXPECT_TRUE(Changed());
 }
 
 TEST_F(UnsafetyScoreReportFixture, ShowsTheSystemRoots) {

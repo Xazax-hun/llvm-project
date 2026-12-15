@@ -1269,14 +1269,29 @@ llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
     if (!Sections || Sections->getString(K) != llvm::StringRef(V))
       D.ChangedSections.push_back(K);
   {
+    // The configurations used, and whether some translation units used
+    // none, whatever the number of translation units of each.
+    auto Used = [](const std::map<std::string, unsigned> &Configs,
+                   uint64_t TranslationUnits) {
+      std::set<std::string> Names;
+      uint64_t Configured = 0;
+      for (const auto &[Name, Count] : Configs) {
+        Names.insert(Name);
+        Configured += Count;
+      }
+      return std::pair(Names, Configured < TranslationUnits);
+    };
     std::map<std::string, unsigned> Configs;
     if (const Object *C = Root->getObject("extraction_configs"))
       for (const auto &[Name, Count] : *C)
         Configs[Name.str()] = Count.getAsUINT64().value_or(0);
-    D.ExtractionConfigChanged = Configs != R.ExtractionConfigs;
+    D.ExtractionConfigChanged =
+        Used(Configs, Root->getInteger("translation_units").value_or(0)) !=
+        Used(R.ExtractionConfigs, R.TranslationUnits);
   }
   std::optional<int64_t> AnalysisVersion = Root->getInteger("analysis_version");
-  if (!AnalysisVersion)
+  if (!AnalysisVersion || *AnalysisVersion < 0 ||
+      *AnalysisVersion > std::numeric_limits<unsigned>::max())
     return llvm::createStringError("baseline report: missing sections");
   if (*AnalysisVersion != UnsafetyScoreAnalysisVersion) {
     D.BaselineAnalysisVersion = static_cast<unsigned>(*AnalysisVersion);
