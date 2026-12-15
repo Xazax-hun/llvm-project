@@ -177,9 +177,8 @@ private:
 };
 
 /// Records what the analysis reports: the uses of dangling and invalidated
-/// borrows, with what invalidated them, and (for the noescape query, which
-/// runs with Sema's options) the parameters it reports escaping despite
-/// `noescape`.
+/// borrows, with what invalidated them, and (for the noescape query) the
+/// parameters it reports escaping despite `noescape`.
 class ReportRecorder final : public LifetimeSafetySemaHelper {
 public:
   /// A use of a dangling or invalidated borrow: where, for an invalidation
@@ -598,8 +597,8 @@ std::optional<llvm::StringRef>
 LifetimeSafetyModel::whyNoEscapeUntrusted(const FunctionDecl &FD,
                                           const ParmVarDecl &P) {
   const DiagnosticsEngine &Diags = Ctx.getDiagnostics();
-  // Sema decides to check at the function (getLifetimeSafetyOpts), and warns
-  // at the parameter, where a pragma may ignore the warning.
+  // Sema decides to check at the function, and warns at the parameter, where
+  // a pragma may ignore the warning.
   if (!semaAnalyzes(FD) ||
       Diags.isIgnored(diag::warn_lifetime_safety_noescape_escapes,
                       FD.getBeginLoc()) ||
@@ -608,12 +607,18 @@ LifetimeSafetyModel::whyNoEscapeUntrusted(const FunctionDecl &FD,
     return llvm::StringRef("disabled");
   auto [It, Inserted] = NoEscapeViolations.try_emplace(&FD);
   std::optional<llvm::DenseSet<const ParmVarDecl *>> &Violations = It->second;
-  if (Inserted)
-    runAnalysis(Ctx, FD, getLifetimeSafetyOpts(Diags, Ctx.getLangOpts(), &FD),
+  if (Inserted) {
+    // Sema's cap on the size of the functions it analyzes; only the check
+    // of noescape matters.
+    LifetimeSafetyOpts Opts;
+    Opts.MaxCFGBlocks = Ctx.getLangOpts().LifetimeSafetyMaxCFGBlocks;
+    Opts.CheckNoescapeViolations = true;
+    runAnalysis(Ctx, FD, Opts,
                 [&](const CFG &, LifetimeSafetyAnalysis &,
                     const ReportRecorder &Reports) {
                   Violations = Reports.NoEscapeViolations;
                 });
+  }
   if (!Violations)
     return llvm::StringRef("not analyzed");
   if (Violations->contains(&P))

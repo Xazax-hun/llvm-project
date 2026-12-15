@@ -55,8 +55,10 @@ struct Family {
 class SaferCppModel::Impl {
 public:
   explicit Impl(ASTContext &Ctx) : SM(Ctx.getSourceManager()), Ctx(Ctx) {
-    Families.push_back({Mechanism::WebKitRefCounted, makeRefPtrSafetyModel()});
-    Families.push_back({Mechanism::WebKitChecked, makeCheckedPtrSafetyModel()});
+    Families.push_back(
+        {Mechanism::WebKitRefCounted, makeRefPtrSafetyModel(), {}});
+    Families.push_back(
+        {Mechanism::WebKitChecked, makeCheckedPtrSafetyModel(), {}});
   }
 
   void decide(const FunctionDecl &FD, const Dereference &D, Obligation &O) {
@@ -241,7 +243,7 @@ bool ssaf::isCheckedBorrow(QualType T) {
         Sets |= II->getName() == "setIsBorrowed";
         Crashes |= II->getName() == "crashIfBorrowed";
       }
-    return true;
+    return !(Sets && Crashes);
   };
   Find(Borrowed->getDefinition());
   Borrowed->getDefinition()->forallBases(Find);

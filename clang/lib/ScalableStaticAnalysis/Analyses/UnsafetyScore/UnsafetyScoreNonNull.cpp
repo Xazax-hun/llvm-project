@@ -243,6 +243,55 @@ const Expr *getBranchCondition(const CFGBlock &B) {
   return B.getLastCondition();
 }
 
+/// Solves a forward must-analysis of \p NumBits facts over \p Graph, from
+/// nothing known at the entry and where an exception is caught: \p Transfer
+/// applies an element to the state, \p Refine what taking the true (first)
+/// or false successor of a block tells. Then applies each reachable block
+/// to its fixed-point state, with Record set.
+void solveMustDataflow(
+    const CFG &Graph, unsigned NumBits,
+    llvm::function_ref<void(llvm::BitVector &, const CFGElement &, bool)>
+        Transfer,
+    llvm::function_ref<void(llvm::BitVector &, const CFGBlock &, bool)>
+        Refine) {
+  std::vector<std::optional<llvm::BitVector>> In(Graph.getNumBlockIDs());
+  In[Graph.getEntry().getBlockID()] = llvm::BitVector(NumBits);
+  PostOrderCFGView PostOrder(&Graph);
+  ForwardDataflowWorklist Worklist(Graph, &PostOrder);
+  Worklist.enqueueBlock(&Graph.getEntry());
+  // Nothing is known where an exception is caught.
+  for (const CFGBlock *Try : Graph.try_blocks()) {
+    In[Try->getBlockID()] = llvm::BitVector(NumBits);
+    Worklist.enqueueBlock(Try);
+  }
+  while (const CFGBlock *B = Worklist.dequeue()) {
+    llvm::BitVector State = *In[B->getBlockID()];
+    for (const CFGElement &Elem : *B)
+      Transfer(State, Elem, /*Record=*/false);
+    for (auto [I, Succ] : llvm::enumerate(B->succs())) {
+      if (!Succ)
+        continue;
+      llvm::BitVector Out = State;
+      Refine(Out, *B, /*TrueBranch=*/I == 0);
+      std::optional<llvm::BitVector> &SuccIn = In[Succ->getBlockID()];
+      if (!SuccIn) {
+        SuccIn = std::move(Out);
+        Worklist.enqueueBlock(Succ);
+      } else if (!SuccIn->subsetOf(Out)) {
+        *SuccIn &= Out;
+        Worklist.enqueueBlock(Succ);
+      }
+    }
+  }
+  for (const CFGBlock *B : Graph) {
+    if (!In[B->getBlockID()])
+      continue;
+    llvm::BitVector State = *In[B->getBlockID()];
+    for (const CFGElement &Elem : *B)
+      Transfer(State, Elem, /*Record=*/true);
+  }
+}
+
 /// A pointer or smart pointer the analysis tracks: a variable (Root, no
 /// Field), or a field of the object a variable, or `this`, designates or
 /// points to.
@@ -402,43 +451,14 @@ private:
     if (!Graph)
       return;
 
-    std::vector<std::optional<llvm::BitVector>> In(Graph->getNumBlockIDs());
-    In[Graph->getEntry().getBlockID()] = llvm::BitVector(Places.size());
-    PostOrderCFGView PostOrder(Graph.get());
-    ForwardDataflowWorklist Worklist(*Graph, &PostOrder);
-    Worklist.enqueueBlock(&Graph->getEntry());
-    // Nothing is known where an exception is caught.
-    for (const CFGBlock *Try : Graph->try_blocks()) {
-      In[Try->getBlockID()] = llvm::BitVector(Places.size());
-      Worklist.enqueueBlock(Try);
-    }
-    while (const CFGBlock *B = Worklist.dequeue()) {
-      llvm::BitVector State = *In[B->getBlockID()];
-      for (const CFGElement &Elem : *B)
-        transfer(State, Elem, /*Record=*/false);
-      for (auto [I, Succ] : llvm::enumerate(B->succs())) {
-        if (!Succ)
-          continue;
-        llvm::BitVector Out = State;
-        refine(Out, *B, /*TrueBranch=*/I == 0);
-        std::optional<llvm::BitVector> &SuccIn = In[Succ->getBlockID()];
-        if (!SuccIn) {
-          SuccIn = std::move(Out);
-          Worklist.enqueueBlock(Succ);
-        } else if (!SuccIn->subsetOf(Out)) {
-          *SuccIn &= Out;
-          Worklist.enqueueBlock(Succ);
-        }
-      }
-    }
-
-    for (const CFGBlock *B : *Graph) {
-      if (!In[B->getBlockID()])
-        continue;
-      llvm::BitVector State = *In[B->getBlockID()];
-      for (const CFGElement &Elem : *B)
-        transfer(State, Elem, /*Record=*/true);
-    }
+    solveMustDataflow(
+        *Graph, Places.size(),
+        [this](llvm::BitVector &State, const CFGElement &Elem, bool Record) {
+          transfer(State, Elem, Record);
+        },
+        [this](llvm::BitVector &State, const CFGBlock &B, bool TrueBranch) {
+          refine(State, B, TrueBranch);
+        });
   }
 
   /// \returns whether whether \p E is non-null may depend on the state: it
@@ -888,42 +908,14 @@ public:
         CFG::buildCFG(FD, FD->getBody(), &Ctx, Options);
     if (!Graph)
       return {};
-    std::vector<std::optional<llvm::BitVector>> In(Graph->getNumBlockIDs());
-    In[Graph->getEntry().getBlockID()] = llvm::BitVector(Index.size());
-    PostOrderCFGView PostOrder(Graph.get());
-    ForwardDataflowWorklist Worklist(*Graph, &PostOrder);
-    Worklist.enqueueBlock(&Graph->getEntry());
-    // Nothing is known where an exception is caught.
-    for (const CFGBlock *Try : Graph->try_blocks()) {
-      In[Try->getBlockID()] = llvm::BitVector(Index.size());
-      Worklist.enqueueBlock(Try);
-    }
-    while (const CFGBlock *B = Worklist.dequeue()) {
-      llvm::BitVector State = *In[B->getBlockID()];
-      for (const CFGElement &Elem : *B)
-        transfer(State, Elem, /*Record=*/false);
-      for (auto [I, Succ] : llvm::enumerate(B->succs())) {
-        if (!Succ)
-          continue;
-        llvm::BitVector Out = State;
-        refine(Out, *B, /*TrueBranch=*/I == 0);
-        std::optional<llvm::BitVector> &SuccIn = In[Succ->getBlockID()];
-        if (!SuccIn) {
-          SuccIn = std::move(Out);
-          Worklist.enqueueBlock(Succ);
-        } else if (!SuccIn->subsetOf(Out)) {
-          *SuccIn &= Out;
-          Worklist.enqueueBlock(Succ);
-        }
-      }
-    }
-    for (const CFGBlock *B : *Graph) {
-      if (!In[B->getBlockID()])
-        continue;
-      llvm::BitVector State = *In[B->getBlockID()];
-      for (const CFGElement &Elem : *B)
-        transfer(State, Elem, /*Record=*/true);
-    }
+    solveMustDataflow(
+        *Graph, Index.size(),
+        [this](llvm::BitVector &State, const CFGElement &Elem, bool Record) {
+          transfer(State, Elem, Record);
+        },
+        [this](llvm::BitVector &State, const CFGBlock &B, bool TrueBranch) {
+          refine(State, B, TrueBranch);
+        });
     // A site that appears more than once must be nonzero at each.
     for (const Expr *E : MaybeZero)
       Result.erase(E);

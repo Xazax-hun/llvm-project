@@ -85,8 +85,10 @@ struct ExtractionConfig {
   static llvm::Expected<ExtractionConfig> load(llvm::StringRef Path);
 };
 
-/// What known-non-null and the Null obligations of dereferences may use of
-/// an ExtractionConfig (none if it is null).
+/// What the extractor asks of an ExtractionConfig (nothing is configured if
+/// it is null): the smart pointers, the guardians, the static storage
+/// wrappers, the allocators (and the fresh allocations of system code), and
+/// the boundary functions.
 class SmartPointerKnowledge {
 public:
   /// \p System tells which declarations are system code, whose allocation
@@ -129,9 +131,6 @@ public:
   /// through, if it calls a guardian of the configuration with a pointer
   /// (`protect(p)`, as null as `p`).
   const Expr *getGuarded(const Expr *E) const;
-  /// \returns the guardian \p E calls, and its argument in \p Arg.
-  const FunctionDecl *getGuardian(const Expr *E,
-                                  const Expr **Arg = nullptr) const;
 
   /// \returns whether the configuration names \p FD a static storage
   /// wrapper.

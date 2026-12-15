@@ -104,7 +104,7 @@ SmartPointerKnowledge::Kind
 SmartPointerKnowledge::kindOf(const CXXRecordDecl *RD) const {
   if (!C || !RD)
     return {};
-  auto [It, Inserted] = Kinds.try_emplace(RD);
+  auto [It, Inserted] = Kinds.try_emplace(RD->getCanonicalDecl());
   if (Inserted) {
     std::string Name = className(RD);
     It->second.NeverNull = llvm::is_contained(C->NeverNull, Name);
@@ -164,8 +164,7 @@ SmartPointerKnowledge::nullnessOf(const Expr *Pointer) const {
   return {};
 }
 
-const FunctionDecl *SmartPointerKnowledge::getGuardian(const Expr *E,
-                                                       const Expr **Arg) const {
+const Expr *SmartPointerKnowledge::getGuarded(const Expr *E) const {
   if (!C || C->Guardians.empty())
     return nullptr;
   E = E->IgnoreImplicit();
@@ -178,9 +177,7 @@ const FunctionDecl *SmartPointerKnowledge::getGuardian(const Expr *E,
   if (!Callee || Call->getNumArgs() != 1 ||
       !Call->getArg(0)->getType()->isPointerType() || !isGuardian(Callee))
     return nullptr;
-  if (Arg)
-    *Arg = Call->getArg(0);
-  return Callee;
+  return Call->getArg(0);
 }
 
 SmartPointerKnowledge::Role
@@ -256,10 +253,4 @@ SmartPointerKnowledge::boundaryPattern(const FunctionDecl *FD) const {
   if (std::optional<unsigned> I = roleOf(FD).Boundary)
     return llvm::StringRef(C->BoundaryFunctions[*I]);
   return std::nullopt;
-}
-
-const Expr *SmartPointerKnowledge::getGuarded(const Expr *E) const {
-  const Expr *Arg = nullptr;
-  getGuardian(E, &Arg);
-  return Arg;
 }
