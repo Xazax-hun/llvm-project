@@ -32,6 +32,7 @@
 #include "clang/AST/ExprObjC.h"
 #include "clang/AST/StmtCXX.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
+#include "clang/Basic/TargetInfo.h"
 #include "clang/StaticAnalyzer/Checkers/WebKit/PtrTypesSemantics.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
@@ -583,6 +584,19 @@ private:
       const Stmt *S = Worklist.pop_back_val();
       if (!S)
         continue;
+      // A part that cannot hold a pointer (a `bool`, a `float`, an integer
+      // narrower than a pointer: a size, a flag, `w.frequencyClass()`) adds
+      // nothing the value may be reached through.
+      if (const auto *Part = dyn_cast<Expr>(S);
+          Part && S != E && !Part->isGLValue() &&
+          cannotHoldPointer(Part->getType()))
+        continue;
+      // The address of an object is that of its storage.
+      if (const auto *UO = dyn_cast<UnaryOperator>(S);
+          UO && UO->getOpcode() == UO_AddrOf) {
+        O.join(traceObject(UO->getSubExpr()));
+        continue;
+      }
       if (const auto *DRE = dyn_cast<DeclRefExpr>(S);
           DRE && isa<VarDecl>(DRE->getDecl())) {
         ParameterOrigin V = traceVar(DRE);
@@ -857,6 +871,23 @@ private:
   bool isFreshAllocation(const Stmt *S) const {
     const auto *E = dyn_cast<Expr>(S);
     return E && (Config ? *Config : NoConfig).isFreshAllocation(E);
+  }
+
+  /// \returns whether a value of type \p T cannot hold a pointer: a `bool`,
+  /// a floating-point value, or an integer (or enumeration) narrower than a
+  /// pointer.
+  bool cannotHoldPointer(QualType T) const {
+    if (!FD || T.isNull() || T->isDependentType())
+      return false;
+    T = T.getCanonicalType();
+    if (T->isBooleanType() || T->isRealFloatingType())
+      return true;
+    const ASTContext &Ctx = FD->getASTContext();
+    return T->isIntegralOrEnumerationType() &&
+           (!T->isEnumeralType() ||
+            T->castAs<EnumType>()->getDecl()->isComplete()) &&
+           Ctx.getIntWidth(T) <
+               Ctx.getTargetInfo().getPointerWidth(LangAS::Default);
   }
 
   const FunctionDecl *FD;

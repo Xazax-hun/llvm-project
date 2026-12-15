@@ -568,6 +568,17 @@ struct CallArgument {
   std::optional<unsigned> Forwards = std::nullopt;
   bool ForwardsOpaque = false;
   bool ForwardsMixed = false;
+  /// With ForwardsMixed, the other parameters of the caller the argument may
+  /// be computed from (`c ? p : q`, `W(p, q)`), sorted, after Forwards: they
+  /// take its Lifetime and Escape exports too (as Mixed exports), not its
+  /// Bounds, Cast and Union exports, which Forwards takes alone.
+  std::vector<unsigned> ForwardsAlso = {};
+  /// With Forwards: the argument is a closure that captures by reference,
+  /// and what the callee stores in the object of the call (its Into
+  /// exports) may be it. The forwarded parameters take those exports, as
+  /// Mixed Escape exports, rather than the call being charged them, where
+  /// the object is neither storage of the caller's own nor forwarded.
+  bool StoredInObject = false;
   /// For a call whose callee may not be known, what the argument passes, if
   /// a callee may do anything with it that only the caller can make safe.
   std::optional<UnknownArgument> IfUnknown = std::nullopt;
@@ -582,11 +593,12 @@ struct CallArgument {
 
   bool operator==(const CallArgument &Other) const {
     return std::tie(Param, Lifetime, Conditional, Escape, Opaque, Into,
-                    Forwards, ForwardsOpaque, ForwardsMixed, IfUnknown,
-                    NoEscape) ==
+                    Forwards, ForwardsOpaque, ForwardsMixed, ForwardsAlso,
+                    StoredInObject, IfUnknown, NoEscape) ==
            std::tie(Other.Param, Other.Lifetime, Other.Conditional,
                     Other.Escape, Other.Opaque, Other.Into, Other.Forwards,
-                    Other.ForwardsOpaque, Other.ForwardsMixed, Other.IfUnknown,
+                    Other.ForwardsOpaque, Other.ForwardsMixed,
+                    Other.ForwardsAlso, Other.StoredInObject, Other.IfUnknown,
                     Other.NoEscape);
   }
 };

@@ -265,7 +265,10 @@ An argument of a call (in `a`, or `t`) that only forwards a parameter of
 the caller is written as that parameter, `0` for `{"fw": 0}` and `"this"`
 for `{"fw": "this"}`, and one that is only storage of the caller's own as
 `"own"` for `{"in": "own-storage"}`. `{"fw": "this", "op": true}` forwards
-a part of the object (`&m_x`): only what the callee stores in it. A function's summary that refers to
+a part of the object (`&m_x`): only what the callee stores in it. `fa`
+lists the other parameters an argument forwards (of the Lifetime and Escape
+exports, with `mx`), and `si` marks a closure the object of the call may
+store. A function's summary that refers to
 one file only has no `fs`: the `fi` of its definition (`d`) is the entity
 of the file instead of an index. Keys whose value would be empty (`o`, `fs`) are
 omitted, and the readers reject the long forms of what has a short one (an

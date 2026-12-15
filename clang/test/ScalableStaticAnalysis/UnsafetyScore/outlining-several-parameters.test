@@ -1,6 +1,6 @@
-// What depends on several parameters of a helper is charged as if the helper
-// were inlined: where the parameters it depends on stop being forwarded,
-// whether the API is open or closed.
+// What depends on several parameters of a helper is charged where the
+// parameters it depends on stop being forwarded, whether the API is open or
+// closed, as if the helper were inlined, but for one per parameter.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -22,20 +22,33 @@
 // REDEFINE: %{variant} = helper
 // RUN: %{score}
 // RUN: FileCheck %s --check-prefix=CLOSED --input-file=%t/inline.closed.txt
-// RUN: FileCheck %s --check-prefix=CLOSED --input-file=%t/helper.closed.txt
+// RUN: FileCheck %s --check-prefix=CLOSED-HELPER \
+// RUN:   --input-file=%t/helper.closed.txt
 // RUN: FileCheck %s --check-prefix=OPEN --input-file=%t/inline.open.txt
-// RUN: FileCheck %s --check-prefix=OPEN --input-file=%t/helper.open.txt
+// RUN: FileCheck %s --check-prefix=OPEN-HELPER --input-file=%t/helper.open.txt
 
 // The dereference in w, whatever the API, and that in each of x1, x2 and x3
 // (through v), for their unknown callers if the API is open. (Whether a
-// pointer is null is checked where it is dereferenced, in h.)
+// pointer is null is checked where it is dereferenced, in h.) A Lifetime
+// obligation of a value that may be either of two parameters of h is
+// exported for each of them, so that a call forwarding either moves it to
+// its caller: the call in w, which forwards neither, is charged both, one
+// more than the inline dereference (an over-charge, one per parameter at
+// most).
 // CLOSED:      lifetime 1.000 (1 unsafe)
 // CLOSED-NEXT:   not-counted 3 credit 3.000
 // CLOSED-NEXT:   unsafe 1
 // CLOSED-NEXT: null
+// CLOSED-HELPER:      lifetime 2.000 (2 unsafe)
+// CLOSED-HELPER-NEXT:   not-counted 3 credit 3.000
+// CLOSED-HELPER-NEXT:   unsafe 2
+// CLOSED-HELPER-NEXT: null
 // OPEN:        lifetime 4.000 (4 unsafe)
 // OPEN-NEXT:     unsafe 4
 // OPEN-NEXT:   null
+// OPEN-HELPER:        lifetime 5.000 (5 unsafe)
+// OPEN-HELPER-NEXT:     unsafe 5
+// OPEN-HELPER-NEXT:   null
 
 //--- inline.cpp
 int cond();

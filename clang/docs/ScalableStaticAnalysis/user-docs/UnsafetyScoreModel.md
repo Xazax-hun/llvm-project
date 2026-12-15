@@ -536,8 +536,10 @@ What a call can decide about each kind:
   (`static-storage`: `nullptr`, `"abc"_s`) decides a Lifetime or Escape
   obligation. Otherwise the call is charged unless it forwards the parameter
   the obligation depends on. Values loaded through a parameter, values that
-  depend on several parameters (exported for the lowest of them), and lambda
-  captures (exported for `this`, so always charged at the call) are opaque.
+  depend on several parameters (`mixed`; a Lifetime or Escape obligation is
+  exported for each of them that may pass a pointer, a Bounds, Cast or Union
+  obligation for the lowest only), and lambda captures (exported for `this`,
+  so always charged at the call) are opaque.
   So are an escape of a value holding pointers (a struct, or several values
   stored at once), and fields of parameters (see
   [Fields of by-value parameters](#fields-of-by-value-parameters)).
@@ -558,7 +560,17 @@ the bases and members an implicit copy (or move) constructor makes, which
 are charged where it is called (it has no summary), are given parts of its
 argument, so that `Request{request}` forwards the parameter `request`
 opaquely to them: copying a parameter three times exports one obligation per
-slot.
+slot. An argument that names several parameters (`c ? taken : notTaken`, a
+temporary `Pair(p, q)`, a closure capturing them) forwards each of them that
+may pass a pointer (not a `Weight` of floats), as `mixed` exports: each
+takes what the callee exports of the Lifetime and Escape categories, the
+first also its Bounds, Cast and Union exports. A part of the argument that
+cannot hold a pointer (a `bool`, a `float`, an integer narrower than a
+pointer: `w.frequencyClass()`, a size) adds nothing, so `Edge(taken,
+w.kind())` forwards `taken` alone. One whose parameters are only reached
+through a variable (an aggregate used with other parameters in an
+expression, which the flow-insensitive analysis takes to depend on all of
+them) forwards none of them: the call is charged.
 
 A function exports **at most one obligation of each kind** (each category,
 `argument`, `opaque`, `mixed` or `into`) for each parameter (`this`
@@ -780,6 +792,15 @@ caller's own (what the constructor stores into it is decided at the
 construction); storing it, if its class holds pointers, stores what the
 constructor was given, as for a braced list: `G = Holder(&local)`, `*out = Holder(&local)` and
 `gv.push_back(Holder(&local))` cost one escape each.
+
+A closure capturing by reference a parameter (a `const Validator &`) and
+given to a member function of an object that is neither storage of the
+caller's own nor its `this` (`m_types->add([&validate] { ... })`) may be
+what the callee stores in that object: what it stores (its `into` exports)
+is exported as `mixed` escapes of the captured parameters, charged at each
+call of the caller, rather than charged once at that call. A closure
+capturing only locals by reference is charged there, as any store into such
+an object is.
 
 The system function models are deliberately coarse:
 
@@ -1293,6 +1314,11 @@ caller-only categories are:
   of what a struct field points to is laundered the same way already (a
   pointer field of a by-value parameter is an opaque export, and one of
   `this` is not exported at all).
+- A Lifetime or Escape obligation of a value that may be either of two
+  parameters of a helper (`*(c ? a : b)` in `h(a, b)`) is exported for
+  each, so that a call forwarding either moves it to its caller; a call
+  forwarding neither (`h(&x, &y)`) is charged both, one more than the inline
+  form. This is an over-charge, of one per parameter at most.
 - Recursion: a call inside a call-graph SCC is charged in full (except what a
   self-recursive call forwards). It is not propagated around the cycle.
 - An uncalled internal helper is dead and exports nothing. An external helper

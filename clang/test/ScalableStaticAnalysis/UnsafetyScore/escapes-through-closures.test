@@ -1,0 +1,118 @@
+// Escapes through closures and temporaries, and values that may come from
+// several parameters, are exported for every parameter they come from:
+// - `f` stores a closure capturing its reference parameter `l` by
+//   reference in a global `std::function`: an escape of `l`, at each call;
+// - `alloc` gives a closure capturing `validate` by reference to a setter
+//   storing it in an object `alloc` does not own: what the setter stores is
+//   an escape of `validate` (charged at each call of `alloc`), not one
+//   charged once in `alloc`;
+// - `branch` packs its parameters into temporaries (`Edge(taken, w.k())`)
+//   given to a setter that stores them, and passes `c ? taken : notTaken`
+//   to `jump`: escapes of both `taken` and `notTaken` (a size or flag
+//   computed from another parameter holds no pointer);
+// - a local captured by reference into the setter's object is charged once,
+//   where it is stored.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/sys \
+// RUN:   --ssaf-unsafety-system-root=%t/sys %t/a.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --text --top=0 -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+// RUN: clang-ssaf-format --encoding --pretty %t/a.json -o %t/a.pretty.json
+// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.pretty.json
+
+// CHECK:      Top functions
+// CHECK-DAG:  useF [(unassigned)] {{.*}}2.000  (2 unsafe)
+// CHECK-DAG:  useAlloc [(unassigned)] {{.*}}2.000  (2 unsafe)
+// CHECK-DAG:  useBranch [(unassigned)] {{.*}}4.000  (4 unsafe)
+// CHECK-DAG:  local [(unassigned)] {{.*}}1.000  (1 unsafe)
+
+// The closure argument of the setter forwards `validate` (mixed), and may be
+// what the setter stores; `jump`'s argument forwards both parameters.
+// SUMMARY:      "fw": 0,
+// SUMMARY-NEXT: "mx": true,
+// SUMMARY-NEXT: "op": true,
+// SUMMARY-NEXT: "si": true
+// SUMMARY:      "fa": [
+// SUMMARY-NEXT:   3
+// SUMMARY-NEXT: ],
+// SUMMARY-NEXT: "fw": 1,
+
+//--- sys/functional
+namespace std {
+template <typename> class function;
+template <typename R, typename... A> class function<R(A...)> {
+  void *storage;
+public:
+  function();
+  template <class F> function(F) {}
+  function(function &&);
+  template <class F> function &operator=(F &&) { return *this; }
+  function &operator=(function &&);
+  R operator()(A...) const;
+};
+template <class T> T &&move(T &t) { return static_cast<T &&>(t); }
+} // namespace std
+
+//--- a.cpp
+#include <functional>
+std::function<void()> g;
+struct L { void operator()() const; };
+void f(const L &l) { g = [&l] { l(); }; }
+void useF() { L a, b; f(a); f(b); }
+
+struct Store {
+  std::function<void()> m_f;
+  void add(std::function<void()> &&fn) { m_f = std::move(fn); }
+};
+struct TC {
+  Store *m_types;
+  template <class V> void alloc(const V &validate, int n) {
+    m_types->add([this, &validate, n] { validate(); });
+  }
+  void useAlloc();
+};
+void TC::useAlloc() {
+  auto v = [] {};
+  alloc(v, 1);
+  alloc(v, 2);
+}
+void local(Store *s) {
+  int x = 0;
+  s->add([&x] { ++x; });
+}
+
+struct Block;
+struct Edge {
+  Edge(Block *b, int k) : block(b), kind(k) {}
+  Block *block;
+  int kind;
+};
+struct Weight { float w; int k() const; };
+struct Edges { Edge &at(int i); };
+struct Block {
+  Edges successors;
+  void set(Edge a, Edge b) { successors.at(0) = a; successors.at(1) = b; }
+  void set(Edge a) { successors.at(0) = a; }
+};
+struct Output {
+  Block *m_block;
+  void jump(Block *t) { m_block->set(Edge(t, 0)); }
+  void branch(bool c, Block *taken, Weight tw, Block *notTaken, Weight nw) {
+    if (c) {
+      jump(c ? taken : notTaken);
+      return;
+    }
+    m_block->set(Edge(taken, tw.k()), Edge(notTaken, nw.k()));
+  }
+};
+void useBranch(Output &o, Weight w) {
+  Block a, b;
+  o.branch(true, &a, w, &b, w);
+  o.branch(false, &b, w, &a, w);
+}

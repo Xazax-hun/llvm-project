@@ -3568,6 +3568,20 @@ private:
       // something else too.
       if (From.Mixed && ExportCounts::getSlot(O.Category, ExportKind::Mixed))
         O.Export = ExportKind::Mixed;
+      // A Lifetime or Escape obligation of a value that may come from
+      // several parameters is exported for each of them (as the call of a
+      // helper given each would be charged), at most one in each slot; a
+      // Bounds, Cast or Union obligation, for the lowest only.
+      if (Several && From.Params.count() > 1)
+        if (std::optional<ExportCounts::Slot> Slot =
+                ExportCounts::getSlot(O.Category, O.Export);
+            Slot && (O.Category == ObligationCategory::Lifetime ||
+                     O.Category == ObligationCategory::Escape))
+          for (unsigned I : From.Params.set_bits())
+            if (unsigned P = I < FD.getNumParams() ? I : ImplicitObjectParam;
+                P != *O.Param && (P == ImplicitObjectParam ||
+                                  holdsPointers(FD.getParamDecl(P)->getType())))
+              Out.ExportedFor[P][*Slot] = 1;
     };
     for (auto [Site, Pointer, Index] : LifetimeObligations)
       Export(Index, Origins.trace(Pointer));
@@ -3695,6 +3709,13 @@ private:
               (*C == ObligationCategory::Lifetime && isViewAccessor(&FD)));
     return I < FD.getNumParams() &&
            mayCarry(FD.getParamDecl(I)->getType(), Ctx);
+  }
+
+  /// \returns whether a parameter of type \p T may pass a pointer: it is a
+  /// pointer or reference, or of a class holding pointers (PointerHolders).
+  bool holdsPointers(QualType T) {
+    return passesAddress(T) || T->isMemberPointerType() ||
+           (T->isRecordType() && Holders.holds(T));
   }
 
   /// \returns whether a value with the origin \p O in \p FD is only reached
@@ -4320,22 +4341,50 @@ private:
         Param = getParam(From, *FD);
       return Param;
     };
-    // Likewise, also for a value computed from one explicit parameter (a
-    // field of it, what it points to), with whether it is only computed
-    // from it (CallArgument::ForwardsOpaque); or, for `this`, whether it is
-    // a part of the object (`&m_x`), which forwards only the escapes into
-    // it.
-    auto ForwardedOpaquely = [&](const ParameterOrigin &From)
-        -> std::pair<std::optional<unsigned>, bool> {
-      if (std::optional<unsigned> Param = Forwarded(From))
-        return {Param, *Param == ImplicitObjectParam && From.Part};
-      if (FD && From.K == ParameterOrigin::Derived && !From.Closure &&
-          From.Params.count() == 1) {
-        unsigned I = From.Params.find_first();
-        if (I < FD->getNumParams() && mayExportFor(*FD, I, std::nullopt))
-          return {I, true};
+    // Likewise, into \p A, also for a value computed from explicit
+    // parameters (a field of one, what it points to), which is only computed
+    // from them (CallArgument::ForwardsOpaque), and may be other values
+    // (ForwardsMixed) if it is computed from several (ForwardsAlso), or from
+    // `this` too; or, for `this`, whether it is a part of the object
+    // (`&m_x`), which forwards only the escapes into it.
+    auto ForwardOpaquely = [&](const ParameterOrigin &From, const Expr *Arg,
+                               CallArgument &A) {
+      if (std::optional<unsigned> Param = Forwarded(From)) {
+        A.Forwards = Param;
+        A.ForwardsOpaque = *Param == ImplicitObjectParam && From.Part;
+        return;
       }
-      return {std::nullopt, false};
+      if (!FD || From.K != ParameterOrigin::Derived || From.Closure)
+        return;
+      // Of several, those holding pointers (not a `Weight` of floats).
+      llvm::SmallVector<unsigned, 2> Params, Holding;
+      for (unsigned I : From.Params.set_bits())
+        if (I < FD->getNumParams() && mayExportFor(*FD, I, std::nullopt)) {
+          Params.push_back(I);
+          if (holdsPointers(FD->getParamDecl(I)->getType()))
+            Holding.push_back(I);
+        }
+      if (Params.size() > 1 && !Holding.empty())
+        Params = std::move(Holding);
+      // Several only if the argument names each (`c ? p : q`, `W(p, q)`, a
+      // closure capturing them), not if a variable it names may be any of
+      // them: the analysis of variables is flow-insensitive, and an
+      // aggregate used with others in one expression is taken to depend on
+      // all of them.
+      if (Params.size() > 1 &&
+          !llvm::all_of(Params,
+                        [&, Named = namedParams(Arg, Origins)](unsigned I) {
+                          return I < Named.size() && Named.test(I);
+                        }))
+        return;
+      if (Params.empty())
+        return;
+      A.Forwards = Params.front();
+      A.ForwardsAlso.assign(Params.begin() + 1, Params.end());
+      if (!A.Forwards)
+        return;
+      A.ForwardsOpaque = true;
+      A.ForwardsMixed = From.Mixed || From.Params.count() > 1;
     };
     for (const PendingCall &Call : PendingCalls) {
       CallSite &Site = Out.Calls[Call.Index];
@@ -4401,8 +4450,9 @@ private:
           ParameterOrigin From = traceArgument(Arg, Origins);
           if (Arg.Part)
             From.downgrade();
-          std::tie(A.Forwards, A.ForwardsOpaque) = ForwardedOpaquely(From);
-          A.ForwardsMixed = A.ForwardsOpaque && From.Mixed;
+          ForwardOpaquely(From, Arg.Arg, A);
+          A.StoredInObject = A.Forwards && (Call.Object || Call.Constructs) &&
+                             capturesByReference(Arg.Arg);
         }
         // What proves an escape harmless is preferred to an annotation.
         if (Call.Unknown)
@@ -4458,6 +4508,64 @@ private:
         Site.Arguments.push_back(std::move(A));
       }
     }
+  }
+
+  /// \returns the parameters \p E names (by \p Origins' numbering):
+  /// those it refers to, or the local variables it refers to have exactly,
+  /// also as the captures of a closure in it.
+  static llvm::SmallBitVector namedParams(const Expr *E,
+                                          const ParameterOrigins &Origins) {
+    llvm::SmallBitVector Named;
+    llvm::SmallVector<const Stmt *, 8> Worklist{E};
+    while (!Worklist.empty()) {
+      const Stmt *S = Worklist.pop_back_val();
+      if (!S)
+        continue;
+      if (const auto *L = dyn_cast<LambdaExpr>(S)) {
+        llvm::append_range(Worklist, L->capture_inits());
+        continue;
+      }
+      if (const auto *DRE = dyn_cast<DeclRefExpr>(S);
+          DRE && isa<VarDecl>(DRE->getDecl())) {
+        ParameterOrigin O =
+            DRE->getType()->isReferenceType() || !DRE->getType()->isRecordType()
+                ? Origins.trace(DRE)
+                : Origins.traceObject(DRE);
+        if (isa<ParmVarDecl>(DRE->getDecl()) && O.K != ParameterOrigin::Exact)
+          O = Origins.traceObject(DRE);
+        if (std::optional<unsigned> P = O.getParam();
+            P && O.K == ParameterOrigin::Exact) {
+          if (Named.size() <= *P)
+            Named.resize(*P + 1);
+          Named.set(*P);
+        } else if (const auto *PVD = dyn_cast<ParmVarDecl>(DRE->getDecl())) {
+          unsigned I = PVD->getFunctionScopeIndex();
+          if (Named.size() <= I)
+            Named.resize(I + 1);
+          Named.set(I);
+        }
+      }
+      llvm::append_range(Worklist, S->children());
+    }
+    return Named;
+  }
+
+  /// \returns whether \p E is a closure that captures by reference, or a
+  /// temporary constructed from one (a `std::function` wrapping it).
+  static bool capturesByReference(const Expr *E) {
+    while (true) {
+      E = ignoreTemporaries(E)->IgnoreImplicit();
+      if (const auto *Construct = dyn_cast<CXXConstructExpr>(E);
+          Construct && Construct->getNumArgs() >= 1) {
+        E = Construct->getArg(0);
+        continue;
+      }
+      break;
+    }
+    const auto *L = dyn_cast<LambdaExpr>(E);
+    return L && llvm::any_of(L->captures(), [](const LambdaCapture &C) {
+             return C.capturesVariable() && C.getCaptureKind() == LCK_ByRef;
+           });
   }
 
   /// Records in \p A what WebKit's rules decide about the argument \p Arg of
@@ -5070,12 +5178,21 @@ void dropCallsCarryingNothing(
       for (const CallArgument &A : C.Arguments) {
         if (!A.Forwards)
           continue;
-        if (Callee)
-          ForwardingCallers[*Callee].push_back(
-              {static_cast<unsigned>(I), *A.Forwards, A.Param, A.ForwardsOpaque,
-               A.ForwardsMixed});
-        else
-          Carry(I, *A.Forwards, All);
+        llvm::SmallVector<unsigned, 2> From{*A.Forwards};
+        llvm::append_range(From, A.ForwardsAlso);
+        for (unsigned P : From) {
+          if (!Callee) {
+            Carry(I, P, All);
+            continue;
+          }
+          ForwardingCallers[*Callee].push_back({static_cast<unsigned>(I), P,
+                                                A.Param, A.ForwardsOpaque,
+                                                A.ForwardsMixed});
+          // What the callee stores in its object may be the argument.
+          if (A.StoredInObject)
+            ForwardingCallers[*Callee].push_back(
+                {static_cast<unsigned>(I), P, ImplicitObjectParam, true, true});
+        }
       }
     }
   }
@@ -5114,7 +5231,10 @@ void dropCallsCarryingNothing(
         return true;
       llvm::erase_if(C.Arguments, [&](CallArgument &A) {
         Slots S = CarriedFor(*Callee, A.Param);
-        if (S.none())
+        if (A.StoredInObject &&
+            !CarriedFor(*Callee, ImplicitObjectParam)[ExportCounts::EscapeInto])
+          A.StoredInObject = false;
+        if (S.none() && !A.StoredInObject)
           return true;
         if (!S[ExportCounts::EscapeInto])
           A.Into = Mechanism::None;

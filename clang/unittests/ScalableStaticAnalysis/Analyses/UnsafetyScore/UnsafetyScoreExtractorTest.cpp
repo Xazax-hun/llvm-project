@@ -1430,7 +1430,7 @@ unsigned aliased(S *p, S *q, S *r) {
 )cpp");
   // Each pointer may have changed through an alias since it was checked.
   EXPECT_THAT(obligationsOf("aliased"),
-              UnorderedElementsAre("null@9:12", "lifetime@9:12=opaque:0",
+              UnorderedElementsAre("null@9:12", "lifetime@9:12=mixed:0",
                                    "null@12:12", "lifetime@12:12=mixed:1",
                                    "null@14:15", "lifetime@14:15=opaque:2",
                                    "null@14:24", "lifetime@14:24=opaque:2"));
@@ -2356,11 +2356,12 @@ TEST_F(UnsafetyScoreLibraryTest, UncheckedLibrary) {
   // to be within bounds. Dereferencing `u` makes it known to be non-null.
   // Indexing the span (a view) is accessing what it views; its non-const
   // `operator[]` may change it, so what it views is computed from the
-  // parameters some other way than copying them.
+  // parameters (`p`, which it is constructed from) some other way than
+  // copying them.
   EXPECT_THAT(library(),
               UnorderedElementsAre("bounds@7:23", "bounds@8:13", "bounds@8:19",
                                    "bounds@8:42", "bounds@8:49=constant-index",
-                                   "bounds@8:56", "lifetime@8:56=mixed:0",
+                                   "bounds@8:56", "lifetime@8:56=mixed:4",
                                    "precondition@8:61", "precondition@8:70",
                                    "null@9:11", "null@9:20=known-non-null"));
 }
@@ -2373,7 +2374,7 @@ TEST_F(UnsafetyScoreLibraryTest, CheckingLibraryTraps) {
                   "bounds@7:23", "bounds@8:13=hardening",
                   "bounds@8:19=hardening", "bounds@8:42=hardening",
                   "bounds@8:49=constant-index", "bounds@8:56=hardening",
-                  "lifetime@8:56=mixed:0", "precondition@8:61=hardening",
+                  "lifetime@8:56=mixed:4", "precondition@8:61=hardening",
                   "precondition@8:70=hardening", "null@9:11",
                   "null@9:20=known-non-null"));
 }
@@ -2948,15 +2949,14 @@ int callers(int *p) {
           LifetimeSafetyArgs);
   // A view of a live local array is credited, one of static storage decides
   // it too; a parameter forwards it. (The local array is used in an
-  // expression with `p`, which it may therefore depend on, among other
-  // values: what the calls do not decide is exported as Mixed exports.)
+  // expression with `p`, but only through integers, which hold no pointer.)
   EXPECT_THAT(callsOf("forward"),
               ElementsAre("direct:param@34:40 0:forwards=0"));
   EXPECT_THAT(callsOf("callers"),
-              ElementsAre("direct:param@38:10 0:live,mixed=0",
-                          "direct:param@38:21 0:live:static,static,mixed=0",
+              ElementsAre("direct:param@38:10 0:live",
+                          "direct:param@38:21 0:live:static",
                           "direct:param@38:32 0:forwards=0",
-                          "direct:forward@38:62 0:live,mixed=0"));
+                          "direct:forward@38:62 0:live"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, RangeForOverViewsHasLifetime) {
@@ -4134,8 +4134,9 @@ int member(int *p) { struct L { int *q; } l{p}; return *l.q; }
   EXPECT_THAT(obligationsOf("incremented"),
               ElementsAre("bounds@6:27=exported:0", "null@6:39",
                           "lifetime@6:39=exported:0"));
+  // One whose address is taken may be changed through it to anything.
   EXPECT_THAT(obligationsOf("escaped"),
-              ElementsAre("null@7:40", "lifetime@7:40=opaque:0"));
+              ElementsAre("null@7:40", "lifetime@7:40=mixed:0"));
   // A capture is provided by whoever calls the lambda.
   EXPECT_THAT(obligationsOf("operator()"),
               ElementsAre("null@8:44", "lifetime@8:44=opaque:this"));
@@ -4979,10 +4980,10 @@ int loaded(S *p) { return p->next->m; }
               ElementsAre("null@4:42", "lifetime@4:42=exported:0"));
   EXPECT_THAT(obligationsOf("self"),
               ElementsAre("null@5:34", "lifetime@5:34=exported:0"));
-  // An alias may change it: what the caller knows does not decide it, but
-  // it is still charged at the calls.
+  // An alias may change it (to anything): what the caller knows does not
+  // decide it, but it is still charged at the calls.
   EXPECT_THAT(obligationsOf("addressTaken"),
-              ElementsAre("null@6:45", "lifetime@6:45=opaque:0"));
+              ElementsAre("null@6:45", "lifetime@6:45=mixed:0"));
   EXPECT_THAT(obligationsOf("reference"),
               ElementsAre("null@7:39", "lifetime@7:39=exported:0"));
   // The capture is charged where the lambda is called; capturing `p` makes

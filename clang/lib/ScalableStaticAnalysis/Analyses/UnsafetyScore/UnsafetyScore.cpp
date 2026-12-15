@@ -714,12 +714,17 @@ void mergeArgument(CallArgument &Into, const CallArgument *From) {
   mergeVerdict(Into.Escape, None, Other.Escape, {});
   mergeVerdict(Into.Opaque, None, Other.Opaque, {});
   mergeVerdict(Into.Into, None, Other.Into, {});
-  if (Into.Forwards != Other.Forwards)
+  if (Into.Forwards != Other.Forwards ||
+      Into.ForwardsAlso != Other.ForwardsAlso)
     Into.Forwards = std::nullopt;
   Into.ForwardsOpaque =
       Into.Forwards && (Into.ForwardsOpaque || Other.ForwardsOpaque);
   Into.ForwardsMixed =
       Into.Forwards && (Into.ForwardsMixed || Other.ForwardsMixed);
+  if (!Into.Forwards)
+    Into.ForwardsAlso.clear();
+  Into.StoredInObject =
+      Into.Forwards && Into.StoredInObject && Other.StoredInObject;
   // What a copy that does not see the callee's definition records of what
   // the argument passes is kept (a copy that sees it records nothing): the
   // more severe (a pointer, charged more than a reference), for a

@@ -373,7 +373,14 @@ constexpr unsigned NumObligationCategories =
 /// is own-storage; a field the function assigns from a parameter has the
 /// parameter's value where it reads it. A boundary function of the
 /// extraction configuration (AnnotationKind::Boundary) is charged what it
-/// exports at its definition, not at its calls; reports list it.
+/// exports at its definition, not at its calls; reports list it. A value
+/// that may come from several parameters exports its Lifetime and Escape
+/// obligations for each that may pass a pointer, and an argument naming
+/// several forwards each (CallArgument::ForwardsAlso); parts that cannot
+/// hold a pointer add nothing to what a value depends on. A closure
+/// capturing parameters by reference given to an object that may store it
+/// exports what the callee stores as their escapes
+/// (CallArgument::StoredInObject).
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

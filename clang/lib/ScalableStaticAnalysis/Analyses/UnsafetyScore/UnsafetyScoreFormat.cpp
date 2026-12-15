@@ -170,13 +170,15 @@
 // a charge of a call has it too, ChargedObligation::OpaqueBy), into,
 // forwards (with opaque: true if it is only computed
 // from the parameter, or, forwarding "this", if it is a part of the object;
-// and "mx": true if it may also be another value,
-// CallArgument::ForwardsMixed) and unknown (CallArgument::IfUnknown, what
-// it passes a callee that may not be known: "pointer" or "reference"; with
-// it, noescape names the declaration whose `noescape` is
-// trusted, CallArgument::NoEscape). The arguments of a call are sorted by
-// parameter: the args are those of explicit parameters, each with its param
-// unless it is its position in the args (and the reader rejects a param
+// "mx": true if it may also be another value,
+// CallArgument::ForwardsMixed, with "fa" the other parameters it may be
+// computed from, CallArgument::ForwardsAlso; and "si": true if the object of
+// the call may store it, CallArgument::StoredInObject) and unknown
+// (CallArgument::IfUnknown, what it passes a callee that may not be known:
+// "pointer" or "reference"; with it, noescape names the declaration whose
+// `noescape` is trusted, CallArgument::NoEscape). The arguments of a call are
+// sorted by parameter: the args are those of explicit parameters, each with its
+// param unless it is its position in the args (and the reader rejects a param
 // that is), and this that of the implicit object, without param. An
 // argument without param that only forwards a parameter is written as that
 // parameter (`0` for {"fw": 0}, "this" for {"fw": "this"}), and one that
@@ -235,6 +237,8 @@ constexpr llvm::StringLiteral This = "t";
 constexpr llvm::StringLiteral Forwards = "fw";
 constexpr llvm::StringLiteral Opaque = "op";
 constexpr llvm::StringLiteral Mixed = "mx";
+constexpr llvm::StringLiteral ForwardsAlso = "fa";
+constexpr llvm::StringLiteral StoredInObject = "si";
 constexpr llvm::StringLiteral Unknown = "u";
 constexpr llvm::StringLiteral Lifetime = "lt";
 constexpr llvm::StringLiteral Escape = "es";
@@ -460,6 +464,14 @@ static Object serializeArgument(const CallArgument &A,
     Arg[keys::Opaque] = true;
   if (A.ForwardsMixed)
     Arg[keys::Mixed] = true;
+  if (!A.ForwardsAlso.empty()) {
+    Array Also;
+    for (unsigned P : A.ForwardsAlso)
+      Also.push_back(serializeParam(P));
+    Arg[keys::ForwardsAlso] = std::move(Also);
+  }
+  if (A.StoredInObject)
+    Arg[keys::StoredInObject] = true;
   if (A.IfUnknown)
     Arg[keys::Unknown] = toString(*A.IfUnknown);
   if (A.NoEscape)
@@ -1093,6 +1105,26 @@ readArgument(const llvm::json::Value &V, unsigned Position,
       return makeSawButExpectedError(*Mixed,
                                      "true at key 'mx', with a key 'op'");
     A.ForwardsMixed = true;
+  }
+  if (const llvm::json::Value *Also = Obj->get(keys::ForwardsAlso)) {
+    const Array *Params = Also->getAsArray();
+    if (!Params || Params->empty() || !A.ForwardsMixed)
+      return makeSawButExpectedError(
+          *Also, "a non-empty array at key 'fa', with a key 'mx'");
+    for (const llvm::json::Value &V : *Params) {
+      std::optional<unsigned> P = readParam(V);
+      if (!P ||
+          *P <= (A.ForwardsAlso.empty() ? *A.Forwards : A.ForwardsAlso.back()))
+        return makeSawButExpectedError(
+            V, "parameters after the one at key 'fw', sorted and unique");
+      A.ForwardsAlso.push_back(*P);
+    }
+  }
+  if (const llvm::json::Value *Stored = Obj->get(keys::StoredInObject)) {
+    if (Stored->getAsBoolean() != true || !A.Forwards)
+      return makeSawButExpectedError(*Stored,
+                                     "true at key 'si', with a key 'fw'");
+    A.StoredInObject = true;
   }
   if (const llvm::json::Value *Unknown = Obj->get(keys::Unknown)) {
     std::optional<llvm::StringRef> Name = Unknown->getAsString();

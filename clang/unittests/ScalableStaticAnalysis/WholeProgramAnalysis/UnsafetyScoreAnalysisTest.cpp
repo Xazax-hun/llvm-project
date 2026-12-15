@@ -854,6 +854,45 @@ TEST_F(UnsafetyScoreAnalysisTest, CallsOfFallbackFunctionsAreCharged) {
             (Charges{"call@2#0 [cast=1]", "body-fallback@50#0 [cast=1]"}));
 }
 
+TEST_F(UnsafetyScoreAnalysisTest, ArgumentsOfSeveralParameters) {
+  // jump(t) { *(D *)t; store(t); } exports a Cast, a Lifetime and an Escape.
+  exported("jump", Cast, 1, 0);
+  exported("jump", Lifetime, 1, 0);
+  exported("jump", Escape, 2, 0);
+  // branch(c, p, q) { jump(c ? p : q); }
+  CallArgument Either = forwards(0, 1);
+  Either.ForwardsOpaque = Either.ForwardsMixed = true;
+  Either.ForwardsAlso = {2};
+  call("branch", "jump", 3, {Either});
+  call("use", "branch", 10);
+  // Both parameters take the Lifetime and Escape exports (as Mixed ones);
+  // the Cast stays with the first only.
+  EXPECT_EQ(charges(),
+            (Charges{"call@10#1 [cast=1,lifetime-mixed=1,escape-mixed=1]",
+                     "call@10#2 [lifetime-mixed=1,escape-mixed=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, ClosuresStoredInTheObject) {
+  // Store::add(F f) { m_f = move(f); }
+  exported("add", Escape, 1, ImplicitObjectParam, ExportKind::Into);
+  // alloc(V &v) { store->add([&v] {...}); }, the store not its own;
+  // own(V &v) { Store s; s.add([&v] {...}); }
+  CallArgument Closure = forwards(0, 0);
+  Closure.ForwardsOpaque = Closure.ForwardsMixed = true;
+  Closure.StoredInObject = true;
+  call("alloc", "add", 2, {Closure});
+  CallArgument Own{ImplicitObjectParam};
+  Own.Into = Mechanism::OwnStorage;
+  call("own", "add", 3, {Closure, Own});
+  call("use", "alloc", 10);
+  call("use", "own", 11);
+  // What add stores is an escape of v, charged at the call of alloc, not at
+  // the call of add; storage of the caller's own decides it at the call.
+  EXPECT_EQ(charges(),
+            (Charges{"call@3#4294967295 [escape-into=1] into=own-storage",
+                     "call@10#0 [escape-mixed=1]"}));
+}
+
 TEST_F(UnsafetyScoreAnalysisTest, BoundariesAreChargedAtTheirDefinition) {
   // release(p) { *(T *)p; }, a boundary, internal.
   exported("release", Cast, 1, 0);
