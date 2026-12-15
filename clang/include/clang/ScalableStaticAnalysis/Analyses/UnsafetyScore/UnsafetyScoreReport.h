@@ -611,8 +611,10 @@ struct UnsafetyScoreReport {
     /// call invalidates a borrow; one obligation per use it invalidates),
     /// "owner" for an owner class, or "never_null" and "trapped" for a smart
     /// pointer of the extraction configuration (one obligation per
-    /// dereference it decides), or "boundary" for a boundary function of the
-    /// extraction configuration.
+    /// dereference it decides), "allocator" for an allocator of the
+    /// extraction configuration (one obligation per store of what it
+    /// returns), or "boundary" for a boundary function of the extraction
+    /// configuration.
     std::string Kind;
     /// The readable name of the function (with its file if it has internal
     /// linkage), of the owner class, or of the declaration outside the link

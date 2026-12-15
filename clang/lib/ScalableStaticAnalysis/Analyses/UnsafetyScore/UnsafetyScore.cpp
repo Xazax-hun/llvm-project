@@ -106,6 +106,7 @@ Verdict ssaf::getVerdict(Mechanism M) {
   case Mechanism::OwnerInvariant:
   case Mechanism::StaticStorage:
   case Mechanism::OwnStorage:
+  case Mechanism::FreshAllocation:
   case Mechanism::UncheckedAnnotation:
   case Mechanism::Configured:
     return Verdict::Discharged;
@@ -212,6 +213,8 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "static-storage";
   case Mechanism::OwnStorage:
     return "own-storage";
+  case Mechanism::FreshAllocation:
+    return "fresh-allocation";
   case Mechanism::UncheckedAnnotation:
     return "unchecked-annotation";
   case Mechanism::Configured:
@@ -337,6 +340,7 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("owner-invariant", Mechanism::OwnerInvariant)
       .Case("static-storage", Mechanism::StaticStorage)
       .Case("own-storage", Mechanism::OwnStorage)
+      .Case("fresh-allocation", Mechanism::FreshAllocation)
       .Case("unchecked-annotation", Mechanism::UncheckedAnnotation)
       .Case("configured", Mechanism::Configured)
       .Case("configured-trap", Mechanism::ConfiguredTrap)

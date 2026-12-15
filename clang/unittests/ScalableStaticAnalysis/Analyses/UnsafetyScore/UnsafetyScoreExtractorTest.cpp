@@ -6994,15 +6994,49 @@ void allocate() { gp = new H; }
   EXPECT_THAT(unresolvedOf("construct"),
               ElementsAre("N::N:this=reference,own"));
   EXPECT_THAT(obligationsOf("allocate"),
-              ElementsAre("escape@6:22=own-storage"));
+              ElementsAre("escape@6:22=fresh-allocation"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, PlacementAndArenaNew) {
+  extract(R"cpp(
+typedef unsigned long size_t;
+struct Arena {};
+void *operator new(size_t, void *p) noexcept;
+void *operator new(size_t, Arena &);
+struct T { int x; };
+T *g;
+void placed(void *buf) { g = new (buf) T; }
+void arena(Arena &a) { g = new (a) T; }
+struct V {
+  T *m_buffer;
+  alignas(T) char m_inline[8];
+  void copy(const V &other) { m_buffer = other.m_buffer; }
+  void inl(V &other) { m_buffer = reinterpret_cast<T *>(other.m_inline); }
+};
+)cpp");
+  // Placement `new` constructs in what it is given; a `new` given an arena
+  // by reference is taken to allocate (an approximation).
+  EXPECT_THAT(ofCategory(obligationsOf("placed"), "escape"),
+              ElementsAre(testing::HasSubstr("=mixed:0")));
+  EXPECT_THAT(ofCategory(obligationsOf("arena"), "escape"),
+              ElementsAre(testing::HasSubstr("=fresh-allocation")));
+  // What another object of the class holds is not the object's own.
+  for (const char *Name : {"V::copy", "V::inl"})
+    EXPECT_THAT(ofCategory(obligationsOf(Name), "escape"),
+                ElementsAre(testing::HasSubstr("=into:this")))
+        << Name;
 }
 
 TEST_F(UnsafetyScoreExtractorTest, OwnStorageOfTheObject) {
   extract(R"cpp(
+# 1 "system.h" 3
 typedef unsigned long size_t;
 extern "C" void *malloc(size_t);
 void *sized(size_t) __attribute__((alloc_size(1)));
+# 5 "input.cc" 2
 void *plain(size_t);
+void *fake(void *p) __attribute__((malloc, alloc_size(2)));
+void *fake(void *p) { return p; }
 struct B { int b; };
 struct D : B {
   int *buf;
@@ -7014,6 +7048,8 @@ struct D : B {
   int *fromNew(size_t n) { return static_cast<int *>(operator new(n)); }
   int *fromPlain(size_t n) { return static_cast<int *>(plain(n)); }
   void store(size_t n) { buf = static_cast<int *>(malloc(n)); }
+  int *fromFake(void *p) { return static_cast<int *>(fake(p)); }
+  void storeFake(void *p) { raw = fake(p); }
   void self() { next = this; buf = reinterpret_cast<int *>(inl); }
   void copy() { buf = next->buf; }
   void param(int *p) { buf = p; }
@@ -7030,10 +7066,16 @@ struct D : B {
     EXPECT_THAT(ofCategory(obligationsOf(Name), "cast"),
                 ElementsAre(testing::Not(testing::HasSubstr("="))))
         << Name;
-  EXPECT_THAT(ofCategory(obligationsOf("D::fromPlain"), "cast"),
-              ElementsAre(testing::HasSubstr("=opaque:0")));
+  // Nor is one of the project that its attributes say allocates: nothing
+  // checks them (`fake` returns its parameter).
+  for (const char *Name : {"D::fromPlain", "D::fromFake"})
+    EXPECT_THAT(ofCategory(obligationsOf(Name), "cast"),
+                ElementsAre(testing::HasSubstr("=opaque:0")))
+        << Name;
   EXPECT_THAT(ofCategory(obligationsOf("D::store"), "escape"),
-              ElementsAre(testing::HasSubstr("=own-storage")));
+              ElementsAre(testing::HasSubstr("=fresh-allocation")));
+  EXPECT_THAT(ofCategory(obligationsOf("D::storeFake"), "escape"),
+              ElementsAre(testing::HasSubstr("=into:this")));
   // What is only reached through the object, stored in it, does not escape
   // it; a parameter does, up to where the callers have the object.
   EXPECT_THAT(ofCategory(obligationsOf("D::self"), "escape"),

@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "UnsafetyScoreExtractionConfig.h"
+#include "UnsafetyScoreSystem.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclTemplate.h"
@@ -211,7 +212,8 @@ bool SmartPointerKnowledge::isGuardian(const FunctionDecl *FD) const {
   return roleOf(FD).Guardian;
 }
 
-bool SmartPointerKnowledge::isFreshAllocation(const Expr *E) const {
+bool SmartPointerKnowledge::isFreshAllocation(
+    const Expr *E, const FunctionDecl **Configured) const {
   E = E->IgnoreParens();
   if (const auto *New = dyn_cast<CXXNewExpr>(E))
     return llvm::none_of(New->placement_arguments(), [](const Expr *Arg) {
@@ -221,28 +223,30 @@ bool SmartPointerKnowledge::isFreshAllocation(const Expr *E) const {
   const FunctionDecl *FD = Call ? Call->getDirectCallee() : nullptr;
   if (!FD)
     return false;
+  if (FD->getBuiltinID() == Builtin::BI__builtin_operator_new ||
+      FD->isReplaceableGlobalAllocationFunction())
+    return true;
+  if (roleOf(FD).Allocator) {
+    if (Configured)
+      *Configured = FD;
+    return true;
+  }
+  if (!System || !System->isSystem(FD))
+    return false;
   switch (FD->getBuiltinID()) {
   case Builtin::BIalloca:
   case Builtin::BI__builtin_alloca:
     return false;
-  case Builtin::BImalloc:
-  case Builtin::BIcalloc:
-  case Builtin::BIrealloc:
-  case Builtin::BIaligned_alloc:
   case Builtin::BIstrdup:
-  case Builtin::BI__builtin_operator_new:
     return true;
   default:
     break;
   }
-  if (FD->hasAttr<RestrictAttr>() || FD->hasAttr<AllocSizeAttr>() ||
-      FD->isReplaceableGlobalAllocationFunction())
+  if (FD->hasAttr<RestrictAttr>() || FD->hasAttr<AllocSizeAttr>())
     return true;
-  if (const auto *MD = dyn_cast<CXXMethodDecl>(FD);
-      MD && MD->getParent()->isInStdNamespace() && MD->getIdentifier() &&
-      MD->getName() == "allocate")
-    return true;
-  return roleOf(FD).Allocator;
+  const auto *MD = dyn_cast<CXXMethodDecl>(FD);
+  return MD && MD->getParent()->isInStdNamespace() && MD->getIdentifier() &&
+         MD->getName() == "allocate";
 }
 
 bool SmartPointerKnowledge::isBoundary(const FunctionDecl *FD) const {

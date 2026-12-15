@@ -218,8 +218,17 @@ enum class Mechanism : uint8_t {
   /// local variable that is not a reference, or a temporary. What the callee
   /// stores in it does not outlive the caller. (So is taken a variable whose
   /// initializer is constant, which only stores what points to static
-  /// storage.) Only decides Into exports at calls (ExportKind::Into).
+  /// storage.) Decides Into exports at calls (ExportKind::Into), and Escape
+  /// obligations of storing what is only reached through `this` into the
+  /// object.
   OwnStorage,
+  /// What is stored is a fresh allocation (SmartPointerKnowledge::
+  /// isFreshAllocation: `new`, `malloc` and the allocation functions of
+  /// system code), or static storage: the function's own storage, which
+  /// lets nothing its callers provide escape. Decides Escape obligations.
+  /// A store of what an allocator of the extraction configuration returns
+  /// is Configured instead, trusting the allocator.
+  FreshAllocation,
   /// An annotation of code outside the link unit, which nothing can check,
   /// is trusted (model: Annotations, Outside the link unit):
   /// the Escape obligation of an argument of a parameter declared
@@ -239,7 +248,9 @@ enum class Mechanism : uint8_t {
   /// dereference. Nothing checks the configuration, so the charge names the
   /// class trusted (Obligation::Trusts, located as for UncheckedAnnotation)
   /// and reports list what each entry decides. A null check of the pointer
-  /// wins (KnownNonNull).
+  /// wins (KnownNonNull). Also decides the Escape obligation of storing
+  /// what an allocator of the configuration returns (as FreshAllocation),
+  /// naming the allocator.
   Configured,
   /// Likewise, but the configuration says the `operator->` of the smart
   /// pointer checks it and stops the program if it is null: trapped.

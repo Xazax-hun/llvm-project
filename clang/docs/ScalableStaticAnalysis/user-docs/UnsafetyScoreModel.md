@@ -166,10 +166,11 @@ give the conditions.
 | `constant-index` | discharged | bounds |
 | `lifetime-safety` | discharged | lifetime |
 | `static-storage` | discharged | lifetime and escape (outer level) |
-| `own-storage` | discharged | `into` exports |
+| `own-storage` | discharged | `into` exports, escape (into the object, of what is reached only through it) |
+| `fresh-allocation` | discharged | escape (of a fresh allocation) |
 | `owner-invariant` | discharged | null and lifetime |
 | `unchecked-annotation` | discharged | escape (of an argument), null (of a result declared non-null), lifetime (of an invalidation by a `NODELETE` call) |
-| `configured` | discharged | null (of a never-null smart pointer of the extraction configuration) |
+| `configured` | discharged | null (of a never-null smart pointer of the extraction configuration), escape (of what an `allocators` function returns) |
 | `configured-trap` | trapped | null (of a trapped smart pointer of the extraction configuration) |
 | `webkit-ref-counted` | discharged, conditional | lifetime |
 | `webkit-checked` | trapped, conditional | lifetime |
@@ -255,7 +256,10 @@ give the conditions.
   loads through it, or through the fields of an object passed by value):
   nothing reached through it ends.
 - `own-storage`: the object of a call is a local variable or a temporary of
-  the caller.
+  the caller; or what a member function stores into its object is only
+  reached through the object itself.
+- `fresh-allocation`: what is stored is a fresh allocation (see
+  [Escapes](#escapes)).
 - `owner-invariant`: the pointer (or standard smart pointer) is a field of
   `this` in an owner class (see
   [Owner invariants](#owner-invariants)). The class is trusted, and the report
@@ -616,13 +620,16 @@ A field the member function itself assigns from a parameter (or a
 constructor initializes with one) has that parameter's value where the
 function reads it, so `m_p = p; return static_cast<T *>(m_p);` exports the
 cast for `p`, as `static_cast<T *>(p)` does. A fresh allocation (a `new`
-that is not a placement `new`, `malloc`, `calloc`, `realloc`,
-`aligned_alloc`, `strdup`, a function declared `__attribute__((malloc))` or
-`alloc_size`, a replaceable global `operator new`, the `allocate` of a
-standard class, or an `allocators` entry of the extraction configuration,
-see [The project's library](#the-projects-library)) is the function's own,
+that is not given a pointer to construct in, a replaceable global
+`operator new`, a function of system code declared `__attribute__((malloc))`
+or `alloc_size`, as clang declares `malloc`, `calloc`, `realloc` and
+`aligned_alloc`, or `strdup`, the `allocate` of a standard class, or an
+`allocators` entry of the extraction configuration, see
+[The project's library](#the-projects-library)) is the function's own,
 whatever size the callers ask for: `static_cast<T *>(malloc(n))` is charged
-once in the body, not exported for `n`. A lambda is charged so for its captures, which are the fields
+once in the body, not exported for `n`. The attributes of a function of the
+project are not trusted (nothing checks that it allocates): its allocator
+is named by `allocators`. A lambda is charged so for its captures, which are the fields
 of its closure object: a cast or union read of the captured `this` or
 `*this`, of what is reached through them, or of a captured variable is
 charged once in the lambda's body, however many times it is called; one of a
@@ -763,10 +770,11 @@ or thread-local variable, through a pointer or reference, the heap (`new`), an
 exception, a coroutine frame, or a system function that keeps it. Each store
 is one Escape obligation, however many pointers it stores (a struct holding
 two, a braced list, a pointer to pointers). It is decided if all it stores
-points only to static storage or is null, and is `own-storage` if all it
-stores is that or a fresh allocation (`g = new T`, `m_buffer =
+points only to static storage or is null, and is `fresh-allocation` if all
+it stores is that or a fresh allocation (`g = new T`, `m_buffer =
 static_cast<T *>(malloc(n))`): the heap memory the function allocated is
-its own to give away. Escapes that depend on a parameter
+its own to give away (`configured` if an `allocators` function allocated
+it, see [The project's library](#the-projects-library)). Escapes that depend on a parameter
 are exported. A null pointer constant and a value-initialization store
 nothing; a braced list stores its elements; what a constant initializer
 stores points only to static storage; what `new` allocates escapes with its
@@ -941,10 +949,11 @@ without it) only points into what its first argument (the object, for a
 member function; the string literal, for a literal operator) points into:
 given static storage, it is static storage.
 
-An `allocators` function returns a fresh allocation, as `malloc` does (for
-functions not declared `__attribute__((malloc))` or `alloc_size`): a cast of
-what it returns is charged where it is written, and storing it is
-`own-storage` (see [Export kinds](#export-kinds) and [Escapes](#escapes)).
+An `allocators` function returns a fresh allocation, as `malloc` does (the
+allocation attributes of a function of the project are not trusted): a cast
+of what it returns is charged where it is written, and storing it is
+`configured`, naming the allocator (see [Export kinds](#export-kinds) and
+[Escapes](#escapes)).
 
 A `boundary_functions` pattern (a glob on the qualified name, `*` matching
 any characters, `::` included) names functions that are a boundary, as
@@ -960,17 +969,18 @@ boundary function charged something with what is charged in it
 
 The entries are trusted unchecked: what they say of a class is the
 configuration's responsibility. A `configured` or `configured-trap`
-obligation names the class it trusts, so that reports list each
-never-null and trapped entry among the trusted annotations with the
-obligations it decides (`never_null WTF::Ref at ...: unchecked (extraction
-configuration), N points`); an entry that decides nothing (misspelled, or
-never dereferenced) is not listed. What the other entries decide is shown by
-the mechanism they enable (`known-non-null`, `webkit-ref-counted`,
-`webkit-checked`, `static-storage`, `own-storage`; an `allocators` entry
-keeps casts in the body), and is not told apart from what the
-mechanism decides by itself: a `static_storage_wrappers`, `guardians` or
-`allocators` entry naming a function that does not keep its promise lowers
-the score without the report naming the entry. Review those entries as code. Each translation unit records the fingerprint of the
+obligation names the class (or allocator) it trusts, so that reports list
+each never-null, trapped and allocator entry among the trusted annotations
+with the obligations it decides (`never_null WTF::Ref at ...: unchecked
+(extraction configuration), N points`, `allocator WTF::fastMalloc at ...`);
+an entry that decides nothing (misspelled, or never dereferenced) is not
+listed. What the other entries decide is shown by the mechanism they enable
+(`known-non-null`, `webkit-ref-counted`, `webkit-checked`,
+`static-storage`; an `allocators` entry also keeps casts in the body,
+which the report does not count), and is not told apart from what the
+mechanism decides by itself: a `static_storage_wrappers` or `guardians`
+entry naming a function that does not keep its promise lowers the score
+without the report naming the entry. Review those entries as code. Each translation unit records the fingerprint of the
 file (16 hexadecimal digits of its SHA-256): reports show the
 configurations, warn when the translation units of a link unit used
 different ones (or some none), and a baseline extracted with another tells
@@ -1515,6 +1525,13 @@ Notes:
   modeled as the library. The views of the standard library are trusted to view
   exactly what they are constructed from, and their const member functions
   to change nothing and end nothing.
+- **Fresh allocations**: the allocation attributes of system code
+  (`__attribute__((malloc))`, `alloc_size`) and the `allocators` of the
+  extraction configuration are trusted to return memory the function owns,
+  unchecked: a cast of what they return is charged in the body, and storing
+  it is no escape (`fresh-allocation`, `configured`). A `new` given anything
+  but a pointer to construct in (an arena by reference: `new (arena) T`) is
+  taken to allocate, whatever its `operator new` does.
 - **Views**: a const member function of a view of the project is trusted not
   to change the view unless the class has a mutable field.
 - **Lifetime safety** is trusted (see [Lifetime safety](#lifetime-safety)):

@@ -55,6 +55,7 @@ class FunctionDecl;
 class QualType;
 
 namespace ssaf {
+class SystemRoots;
 
 struct ExtractionConfig {
   std::vector<std::string> NeverNull;
@@ -87,7 +88,11 @@ struct ExtractionConfig {
 /// an ExtractionConfig (none if it is null).
 class SmartPointerKnowledge {
 public:
-  explicit SmartPointerKnowledge(const ExtractionConfig *C = nullptr) : C(C) {}
+  /// \p System tells which declarations are system code, whose allocation
+  /// attributes are trusted (isFreshAllocation); none are without it.
+  explicit SmartPointerKnowledge(const ExtractionConfig *C = nullptr,
+                                 const SystemRoots *System = nullptr)
+      : C(C), System(System) {}
 
   /// What the configuration says of a class.
   struct Kind {
@@ -136,15 +141,19 @@ public:
 
   /// \returns whether \p E, its parentheses looked through, is a fresh
   /// allocation: a `new` that is not given a pointer to construct in (as
-  /// placement `new` is; `new (std::nothrow)` allocates), or a call of a
-  /// function declared `__attribute__((malloc))` or `alloc_size`, of a C
-  /// allocation function (`malloc`, `calloc`, `realloc`, `aligned_alloc`,
-  /// `strdup`; not `alloca`), of a replaceable global `operator new`, of
-  /// the `allocate` of a standard class (`std::allocator`,
-  /// `std::allocator_traits`), or of an allocator of the configuration.
-  /// The result is storage of the function's own: it does not depend on
-  /// what the callers provide, and storing it lets nothing escape.
-  bool isFreshAllocation(const Expr *E) const;
+  /// placement `new` is; `new (std::nothrow)` allocates, and so does one
+  /// given an arena by reference), a call of a replaceable global
+  /// `operator new` or of `__builtin_operator_new`, of a function of system
+  /// code declared `__attribute__((malloc))` or `alloc_size` (as clang
+  /// declares `malloc`, `calloc`, `realloc` and `aligned_alloc`) or `strdup`
+  /// (not `alloca`), of the `allocate` of a standard class
+  /// (`std::allocator`, `std::allocator_traits`), or of an allocator of the
+  /// configuration, which \p Configured is then set to. The attributes of
+  /// a function of the project are not trusted: nothing checks that it
+  /// allocates. The result is storage of the function's own: it does not
+  /// depend on what the callers provide, and storing it lets nothing escape.
+  bool isFreshAllocation(const Expr *E,
+                         const FunctionDecl **Configured = nullptr) const;
 
   /// \returns whether the configuration names \p FD a boundary function.
   bool isBoundary(const FunctionDecl *FD) const;
@@ -164,6 +173,7 @@ private:
   Role roleOf(const FunctionDecl *FD) const;
 
   const ExtractionConfig *C;
+  const SystemRoots *System;
   mutable llvm::DenseMap<const CXXRecordDecl *, Kind> Kinds;
   mutable llvm::DenseMap<const FunctionDecl *, Role> Roles;
 };

@@ -2835,8 +2835,10 @@ private:
     ValueLevel Level = ValueLevel::Inner;
     bool Static = true;
     // Whether each value is static storage or a fresh allocation, which is
-    // the function's own (`m_buffer = static_cast<T *>(malloc(n))`).
+    // the function's own (`m_buffer = static_cast<T *>(malloc(n))`), and
+    // the allocator of the configuration trusted to return one.
     bool StaticOrFresh = true;
+    const FunctionDecl *Allocator = nullptr;
     for (const Stored &S : Inits) {
       if (S.Init->isInstantiationDependent())
         continue;
@@ -2858,17 +2860,24 @@ private:
         Static = Static && StaticValue;
         StaticOrFresh =
             StaticOrFresh &&
-            (StaticValue || (Pointer && Pointers.isFreshAllocation(
-                                            Value->IgnoreParenCasts())));
+            (StaticValue ||
+             (Pointer && Pointers.isFreshAllocation(Value->IgnoreParenCasts(),
+                                                    &Allocator)));
       }
     }
     if (Values.empty())
       return;
-    addValueObligation(ObligationCategory::Escape, Loc, Values, Level,
-                       Constant || Static ? Mechanism::StaticStorage
-                       : StaticOrFresh    ? Mechanism::OwnStorage
-                                          : Mechanism::None,
-                       IntoThis);
+    Mechanism By = Constant || Static ? Mechanism::StaticStorage
+                   : !StaticOrFresh   ? Mechanism::None
+                   : Allocator        ? Mechanism::Configured
+                                      : Mechanism::FreshAllocation;
+    if (addValueObligation(ObligationCategory::Escape, Loc, Values, Level, By,
+                           IntoThis) &&
+        By == Mechanism::Configured) {
+      Obligation &O = Out.Obligations.back();
+      if (!(O.Trusts = trustUncheckedCallee(*Allocator)))
+        O.By = Mechanism::None;
+    }
   }
 
   /// \returns what initializing (or assigning) an object with \p E stores
@@ -5293,7 +5302,7 @@ private:
       }
       Config = std::move(*Loaded);
     }
-    SmartPointerKnowledge Pointers(Config ? &*Config : nullptr);
+    SmartPointerKnowledge Pointers(Config ? &*Config : nullptr, &Roots);
     TrapOracle Traps(Ctx, SummaryBuilder.getCodeGenOptions());
     LibraryChecks Library(Ctx, Roots);
     SafeBuffersModel SafeBuffers;

@@ -3,12 +3,13 @@
 // at every call: no caller can do anything about it. A cast of a fresh
 // allocation (`static_cast<T *>(malloc(n))`, or of an allocator of the
 // extraction configuration) does not depend on what the callers provide,
-// whatever the size; storing it, or a pointer into the object itself
-// (`m_buffer = inlineBuffer()`), into the object lets nothing escape
-// (own-storage). A helper's cast of a part of the object (`bytes(m_bytes)`)
-// is charged at the call in the member function. Storing a parameter in a
-// field does not hide what depends on it: the cast of the field in
-// `Box::set` stays the callers'.
+// whatever the size; storing it lets nothing escape (fresh-allocation, or
+// configured for the allocator, which the report lists as trusted), nor
+// does storing a pointer into the object itself (`m_buffer =
+// inlineBuffer()`) into the object (own-storage). A helper's cast of a part
+// of the object (`bytes(m_bytes)`) is charged at the call in the member
+// function. Storing a parameter in a field does not hide what depends on
+// it: the cast of the field in `Box::set` stays the callers'.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -25,7 +26,9 @@
 // CHECK:      by category
 // CHECK:        cast {{.*}}7.000  (7 unsafe)
 // CHECK:        escape {{.*}}0.000  (0 unsafe)
-// CHECK-NEXT:     discharged:own-storage{{ +}}5
+// CHECK-NEXT:     discharged:configured{{ +}}1
+// CHECK-NEXT:     discharged:fresh-allocation{{ +}}1
+// CHECK-NEXT:     discharged:own-storage{{ +}}3
 // CHECK:      Top functions
 // CHECK-DAG:  use [(unassigned)] {{.*}}2.000  (2 unsafe)
 // CHECK-DAG:  Raw::view [(unassigned)] {{.*}}1.000  (1 unsafe)
@@ -35,6 +38,8 @@
 // CHECK-DAG:  fresh [(unassigned)] {{.*}}1.000  (1 unsafe)
 // CHECK-NOT:  Vector::grow
 // CHECK-NOT:  Vector::reset
+// CHECK:      Trusted annotations
+// CHECK-NEXT:   allocator Heap::allocate at {{.*}}a.cpp:2:28: unchecked (extraction configuration), 1.000 points (1 obligation)
 
 //--- sys/stdlib.h
 typedef unsigned long size_t;

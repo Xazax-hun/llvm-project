@@ -424,7 +424,7 @@ private:
     // compiling. Nothing checks the extraction configuration either.
     if (Kind == "nodelete")
       Key.Check = NotChecked.str();
-    else if (Kind == "never_null" || Kind == "trapped")
+    else if (Kind == "never_null" || Kind == "trapped" || Kind == "allocator")
       Key.Check = Configured.str();
     else
       Key.Check =
@@ -625,7 +625,9 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
       if ((M == Mechanism::Configured || M == Mechanism::ConfiguredTrap) &&
           Ch.Trusts && !F.Excluded)
         creditUnchecked(*Ch.Trusts,
-                        M == Mechanism::Configured ? "never_null" : "trapped",
+                        P.Category == ObligationCategory::Escape ? "allocator"
+                        : M == Mechanism::Configured             ? "never_null"
+                                                                 : "trapped",
                         P.Count, WeightOf(P.Count));
       return;
     }
