@@ -5389,6 +5389,35 @@ TEST(UnsafetyScoreSummaryMergeTest, ExportCountsKeepOneInEachSlot) {
   EXPECT_EQ(Again, AB);
 }
 
+TEST(UnsafetyScoreSummaryMergeTest, MergesDoNotDependOnTheOrder) {
+  // Copies of an annotation differing only in the name of the parameter
+  // (an ODR violation), and copies of an exported obligation differing in
+  // how it is exported, merge to the same whatever the order.
+  EntityIdTable Ids;
+  UnsafetyScoreEntitySummary A, B;
+  A.Files = B.Files = {Ids.getId(EntityName("@file", "", {}))};
+  A.Definition.emplace();
+  B.Definition.emplace();
+  CheckedAnnotation Bound{AnnotationKind::LifetimeBound, 0};
+  Bound.ParamName = "p";
+  A.Definition->Annotations.push_back(Bound);
+  Bound.ParamName = "q";
+  B.Definition->Annotations.push_back(Bound);
+  Obligation O{ObligationCategory::Escape, 0, 1, 1};
+  O.By = Mechanism::Exported;
+  O.Param = ImplicitObjectParam;
+  O.Export = ExportKind::Into;
+  A.Obligations.push_back(O);
+  O.Export = ExportKind::Argument;
+  B.Obligations.push_back(O);
+  UnsafetyScoreEntitySummary AB = A, BA = B;
+  mergeSummaries(AB, B);
+  mergeSummaries(BA, A);
+  EXPECT_EQ(AB, BA);
+  EXPECT_EQ(AB.Definition->Annotations.front().ParamName, "p");
+  EXPECT_EQ(AB.Obligations.front().Export, ExportKind::Opaque);
+}
+
 TEST(UnsafetyScoreSummaryMergeTest, CapKeepsOneInEachSlot) {
   ExportCounts Row;
   Row[ExportCounts::LifetimeArgument] = 3;

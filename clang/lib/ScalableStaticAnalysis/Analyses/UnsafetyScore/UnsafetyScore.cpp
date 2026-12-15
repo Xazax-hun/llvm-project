@@ -719,13 +719,12 @@ void mergeObligation(Obligation &Into, const Obligation &From) {
     Into.Param = From.Param;
     return;
   }
+  if (!FromExported || (Into.Param == From.Param && Into.Export == From.Export))
+    return;
+  // Otherwise Opaque (Mixed if either is), of the lower of the parameters
+  // the copies depend on.
   bool Mixed =
       Into.Export == ExportKind::Mixed || From.Export == ExportKind::Mixed;
-  if (!FromExported ||
-      (Into.Param == From.Param && From.Export != ExportKind::Opaque && !Mixed))
-    return;
-  // Opaque (Mixed if either is), of the lower of the parameters the copies
-  // depend on.
   Into.Param = std::min(*Into.Param, *From.Param);
   Into.Export = Mixed ? ExportKind::Mixed : ExportKind::Opaque;
 }
@@ -871,7 +870,9 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
       CheckedAnnotation A = *DI++;
       if (II != IE && II->key() == A.key()) {
         const CheckedAnnotation &B = *II++;
-        if (B.Trusted != A.Trusted ? B.Trusted : B.Reason < A.Reason)
+        if (B.Trusted != A.Trusted ? B.Trusted
+                                   : std::tie(B.Reason, B.ParamName) <
+                                         std::tie(A.Reason, A.ParamName))
           A = B;
       }
       Annotations.push_back(std::move(A));
