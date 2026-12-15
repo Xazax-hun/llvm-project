@@ -647,7 +647,8 @@ each parameter, with the per-slot maximum of what each would be charged.
   concept-id (`C<f>`, `requires C<f>`) is not evaluated, and does not take
   it. A captureless lambda converted to a function pointer
   (`call<+[](int *p) { ... }>(q)`) is its call operator: calling or naming
-  the pointer calls or names the call operator.
+  the pointer calls or names the call operator (for a generic lambda,
+  `call<[](auto *p) { ... }>(q)`, the specialization the conversion uses).
 - A function is dead when it is internal or discardable (an implicit
   instantiation, or an inline function of the main file, hidden or local to
   a function: an inline function of a header is `External`, as code outside

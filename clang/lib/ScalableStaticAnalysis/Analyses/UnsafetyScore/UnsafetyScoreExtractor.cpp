@@ -693,16 +693,26 @@ bool isLambdaCallOperator(const FunctionDecl *FD) {
 }
 
 /// \returns the call operator that \p FD, if it is the static invoker of a
-/// non-generic lambda (the function a captureless lambda converts to a
-/// function pointer of), forwards to; otherwise \p FD. The invoker has no
-/// code of its own: a call through it, or its address, is the call
-/// operator's (`call<+[](int *p) { ... }>(q)`).
+/// lambda (the function a captureless lambda converts to a function pointer
+/// of), forwards to: for a generic lambda, the specialization with the
+/// invoker's template arguments; otherwise \p FD. The invoker has no code
+/// of its own: a call through it, or its address, is the call operator's
+/// (`call<+[](int *p) { ... }>(q)`).
 const FunctionDecl *getInvokedFunction(const FunctionDecl *FD) {
   const auto *MD = dyn_cast<CXXMethodDecl>(FD);
   if (!MD || !MD->isLambdaStaticInvoker())
     return FD;
-  const CXXMethodDecl *CallOp = MD->getParent()->getLambdaCallOperator();
-  return CallOp && !CallOp->getDescribedFunctionTemplate() ? CallOp : FD;
+  CXXMethodDecl *CallOp = MD->getParent()->getLambdaCallOperator();
+  if (!CallOp)
+    return FD;
+  FunctionTemplateDecl *Template = CallOp->getDescribedFunctionTemplate();
+  if (!Template)
+    return CallOp;
+  const TemplateArgumentList *Args = MD->getTemplateSpecializationArgs();
+  llvm::FoldingSetInsertToken InsertPos;
+  FunctionDecl *Spec =
+      Args ? Template->findSpecialization(Args->asArray(), InsertPos) : nullptr;
+  return Spec ? Spec : FD;
 }
 
 /// \returns whether a parameter of type \p T may carry what a caller-only
