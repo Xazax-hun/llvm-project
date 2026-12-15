@@ -33,11 +33,17 @@
 // SUMMARY: "a":[{"if":{"webkit-ref-counted":"discharged"}}],"c":21,"f":{"@":{{[0-9]+}}},"l":13}
 
 // The dereference of a Both, of both families, is discharged by
-// webkit-ref-counted rather than trapped by webkit-checked.
-// CHECK:      lifetime                                        4.000  (4 unsafe)
-// CHECK-NEXT:   discharged:webkit-ref-counted          10  credit 10.000
+// webkit-ref-counted rather than trapped by webkit-checked. A downcast whose
+// result nothing guards has its argument decided too (`unchecked`,
+// `returned`), but the use of its result is still charged: `->y` in
+// `unchecked`, and in `useReturned` through what `returned` returns.
+// CHECK:      lifetime                                        6.000  (6 unsafe)
+// CHECK-NEXT:   discharged:webkit-ref-counted          12  credit 12.000
 // CHECK-NEXT:   trapped:webkit-checked                  2  credit 2.000
-// CHECK-NEXT:   unsafe                                  4
+// CHECK-NEXT:   unsafe                                  6
+// CHECK:      Top functions
+// CHECK-DAG:  unchecked [(unassigned)] 3.000 (3 unsafe)
+// CHECK-DAG:  useReturned [(unassigned)] 2.000 (2 unsafe)
 
 // Without the configuration, the argument of `protect` is checked as any
 // other: a raw call result, which the checkers do not accept.
@@ -131,3 +137,6 @@ int downcast() {
   return e->y;
 }
 int both() { return lib::protect(getBoth())->w; }
+int unchecked() { return dynamicDowncast<Element>(getNode())->y; }
+Element *returned() { return dynamicDowncast<Element>(getNode()); }
+int useReturned() { return returned()->y; }
