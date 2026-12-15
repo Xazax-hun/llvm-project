@@ -1479,8 +1479,10 @@ Notes:
   `for (; false;)` bodies, the right operand of `false && x`), as the
   discarded branch of `if constexpr` and unevaluated operands (`sizeof`,
   `decltype`) are not. So is what follows, in the same block, a statement
-  that always jumps away: `break`, `continue`, `return`, `goto`, `throw`, or
-  an `if` whose constant condition takes such a branch (libpas'
+  that always jumps away: `break`, `continue`, `return`, `goto`, `throw`, a
+  call of a `noreturn` function (`abort()`, `__builtin_unreachable()`), a
+  block ending in one, a label or `case` of one (`case 1: return;`), or an
+  `if` whose constant condition takes such a branch (libpas'
   `do { if (!PAS_ENABLE_ASSERT) break; ... } while (0)`). Neither are its
   calls, so a helper only called from it exports nothing. The condition is
   folded in each translation unit and

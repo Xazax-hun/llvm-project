@@ -1022,7 +1022,8 @@ public:
       SaferCppModel &SaferCpp, const SmartPointerKnowledge &Pointers,
       const SystemRoots &System, PointerHolders &Holders, SourcePaths &Paths,
       llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity,
-      llvm::function_ref<EntityId(llvm::StringRef)> AddUnknownCallee,
+      llvm::function_ref<std::optional<EntityId>(llvm::StringRef)>
+          AddUnknownCallee,
       UnsafetyScoreEntitySummary &Out)
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
         SafeBuffers(SafeBuffers), Lifetimes(Lifetimes), SaferCpp(SaferCpp),
@@ -1431,15 +1432,27 @@ public:
     if (S->isConsteval())
       return TraverseStmt(S->isNegatedConsteval() ? S->getThen()
                                                   : S->getElse());
-    std::optional<const Stmt *> Taken = S->getNondiscardedCase(Ctx);
-    if (!Taken && !S->getConditionVariable())
-      if (std::optional<bool> Value =
-              getConstantCondition(S->getCond(), S->getElse(), S->getThen()))
-        return TraverseStmt(S->getInit()) && TraverseStmt(S->getCond()) &&
-               TraverseStmt(*Value ? S->getThen() : S->getElse());
+    std::optional<const Stmt *> Taken = takenBranch(S);
     if (!Taken)
       return ConstDynamicRecursiveASTVisitor::TraverseIfStmt(S);
-    return TraverseStmt(S->getInit()) && TraverseStmt(*Taken);
+    return TraverseStmt(S->getInit()) &&
+           (S->isConstexpr() || TraverseStmt(S->getCond())) &&
+           TraverseStmt(*Taken);
+  }
+
+  /// \returns the branch of \p If that runs (null for a missing `else`) if
+  /// only one may: of `if constexpr`, or under a condition that is a
+  /// constant.
+  std::optional<const Stmt *> takenBranch(const IfStmt *If) const {
+    if (std::optional<const Stmt *> Taken = If->getNondiscardedCase(Ctx))
+      return Taken;
+    if (If->getConditionVariable())
+      return std::nullopt;
+    std::optional<bool> Value =
+        getConstantCondition(If->getCond(), If->getElse(), If->getThen());
+    if (!Value)
+      return std::nullopt;
+    return *Value ? If->getThen() : If->getElse();
   }
   bool TraverseConditionalOperator(const ConditionalOperator *E) override {
     if (std::optional<bool> Value = getConstantCondition(
@@ -1496,25 +1509,37 @@ public:
   }
 
   /// \returns whether the statement \p S never completes normally: it is a
-  /// jump, `throw`, an `if` whose condition is a constant (or that is
-  /// `constexpr`) taking a branch that always jumps, or a block whose last
-  /// statement does.
+  /// jump, `throw`, a call of a `noreturn` function (`abort()`,
+  /// `__builtin_unreachable()`), an `if` whose condition is a constant (or
+  /// that is `constexpr`) taking a branch that always jumps, or a block whose
+  /// last statement does; seen through labels and cases (`case 1: return;`).
   bool alwaysJumps(const Stmt *S) const {
-    if (const auto *Attributed = dyn_cast_or_null<AttributedStmt>(S))
-      S = Attributed->getSubStmt();
+    while (true) {
+      if (const auto *Attributed = dyn_cast_or_null<AttributedStmt>(S))
+        S = Attributed->getSubStmt();
+      else if (const auto *Label = dyn_cast_or_null<LabelStmt>(S))
+        S = Label->getSubStmt();
+      else if (const auto *Case = dyn_cast_or_null<SwitchCase>(S))
+        S = Case->getSubStmt();
+      else
+        break;
+    }
+    if (const auto *E = dyn_cast_or_null<Expr>(S))
+      S = E->IgnoreImplicit();
     if (isa_and_nonnull<BreakStmt, ContinueStmt, ReturnStmt, GotoStmt,
-                        CXXThrowExpr>(S))
+                        IndirectGotoStmt, CXXThrowExpr>(S))
       return true;
+    if (const auto *Call = dyn_cast_or_null<CallExpr>(S)) {
+      const FunctionDecl *Callee = Call->getDirectCallee();
+      return Callee && Callee->isNoReturn();
+    }
     if (const auto *Block = dyn_cast_or_null<CompoundStmt>(S))
       return !Block->body_empty() && alwaysJumps(Block->body_back());
     const auto *If = dyn_cast_or_null<IfStmt>(S);
-    if (!If || If->isConsteval() || If->getConditionVariable())
+    if (!If || If->isConsteval())
       return false;
-    if (std::optional<const Stmt *> Taken = If->getNondiscardedCase(Ctx))
-      return alwaysJumps(*Taken);
-    std::optional<bool> Value =
-        getConstantCondition(If->getCond(), If->getElse(), If->getThen());
-    return Value && alwaysJumps(*Value ? If->getThen() : If->getElse());
+    std::optional<const Stmt *> Taken = takenBranch(If);
+    return Taken && alwaysJumps(*Taken);
   }
 
   bool VisitUnaryOperator(const UnaryOperator *UO) override {
@@ -2734,10 +2759,12 @@ private:
     std::optional<FileLocation> L = locate(Loc);
     if (!L)
       return std::nullopt;
-    EntityId Id = AddUnknownCallee(
+    std::optional<EntityId> Id = AddUnknownCallee(
         getUnknownCalleeUSR(Files[L->File], L->Line, L->Column, L->Expansion));
+    if (!Id)
+      return std::nullopt;
     TrustedDeclarations.insert(
-        {Id, "(indirect callee)", /*Internal=*/false,
+        {*Id, "(indirect callee)", /*Internal=*/false,
          DeclarationLocation{L->File, L->Line, L->Column, L->Expansion},
          /*Holder=*/true});
     return Id;
@@ -4820,7 +4847,7 @@ private:
   PointerHolders &Holders;
   SourcePaths &Paths;
   llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity;
-  llvm::function_ref<EntityId(llvm::StringRef)> AddUnknownCallee;
+  llvm::function_ref<std::optional<EntityId>(llvm::StringRef)> AddUnknownCallee;
   UnsafetyScoreEntitySummary &Out;
   const NamedDecl *Root = nullptr;
   /// See UnsafetyScoreEntitySummary::TrustedDeclarations: those trusted,
@@ -5139,10 +5166,23 @@ private:
       EntityDecls.try_emplace(Id, D->getCanonicalDecl());
       return Id;
     };
-    auto AddUnknownCallee = [&](llvm::StringRef USR) {
+    auto AddUnknownCallee =
+        [&](llvm::StringRef USR) -> std::optional<EntityId> {
       return addProvisional(EntityName(USR.str(), "", {}),
                             EntityLinkageType::External);
     };
+    auto MakeCollector =
+        [&](llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddE,
+            llvm::function_ref<std::optional<EntityId>(llvm::StringRef)> AddU,
+            UnsafetyScoreEntitySummary &S, ArrayRef<const NamedDecl *> Decls) {
+          auto C = std::make_unique<ObligationCollector>(
+              Ctx, Traps, Library, SafeBuffers, Lifetimes, SaferCpp, Pointers,
+              System, Holders, Paths, AddE, AddU, S);
+          for (const NamedDecl *D : Decls)
+            C->collect(D);
+          C->finish();
+          return C;
+        };
     for (const auto &[Canonical, Decls] : Contributors) {
       // Templates are skipped, but their instantiations are handled.
       if (Decls[0]->isTemplated())
@@ -5157,28 +5197,19 @@ private:
           Added = true;
           return std::nullopt;
         };
-        auto NoUnknownCallee = [&](llvm::StringRef USR) {
+        auto NoUnknownCallee = [&](llvm::StringRef) -> std::optional<EntityId> {
           Added = true;
-          return AddUnknownCallee(USR);
+          return std::nullopt;
         };
-        ObligationCollector Check(Ctx, Traps, Library, SafeBuffers, Lifetimes,
-                                  SaferCpp, Pointers, System, Holders, Paths,
-                                  NoEntity, NoUnknownCallee, Skipped);
-        for (const NamedDecl *D : Decls)
-          Check.collect(D);
-        Check.finish();
+        MakeCollector(NoEntity, NoUnknownCallee, Skipped, Decls);
         assert(!Added && Skipped.empty() &&
                "collectsNothing skipped a contributor that records something");
 #endif
         continue;
       }
       auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
-      ObligationCollector Collector(Ctx, Traps, Library, SafeBuffers, Lifetimes,
-                                    SaferCpp, Pointers, System, Holders, Paths,
-                                    AddEntity, AddUnknownCallee, *Summary);
-      for (const NamedDecl *D : Decls)
-        Collector.collect(D);
-      Collector.finish();
+      std::unique_ptr<ObligationCollector> Collector =
+          MakeCollector(AddEntity, AddUnknownCallee, *Summary, Decls);
       // A definition other translation units may call with arguments their
       // unresolved calls are charged for (mayExport, or variadic arguments),
       // or whose result they may see declared non-null and list as trusted
@@ -5210,7 +5241,7 @@ private:
         continue;
       }
       EntityId Id = addProvisional(*Name, getLinkageForDecl(Decls[0]));
-      for (const std::string &Path : Collector.getFiles())
+      for (const std::string &Path : Collector->getFiles())
         Summary->Files.push_back(addFileEntity(Path));
       if (KeepIfEmpty)
         KeptIfEmpty.insert(Summary.get());

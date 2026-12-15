@@ -8,7 +8,7 @@
 // RUN: %clang_cc1 -fsyntax-only %t/a.c \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
 // RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
-// RUN: %clang_cc1 -fsyntax-only -x c++ -std=c++20 %t/a.c \
+// RUN: %clang_cc1 -fsyntax-only -x c++ -std=c++20 -fcxx-exceptions %t/a.c \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
 // RUN:   --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/b.json
 // RUN: clang-ssaf-linker %t/a.json -o %t/a-lu.json
@@ -30,12 +30,15 @@
 // `live`, `chains`, `once` and `jump`. What follows a jump in its block is
 // dead, also under a constant condition (`ASSERT`, as libpas' `PAS_ASSERT`
 // when disabled, and `after_return`), but not under another condition
-// (`checked_break`), nor where a label may be jumped to (`label_after`).
+// (`checked_break`), nor where a label may be jumped to (`label_after`, a
+// case after it, `case_then_case`, or in a loop, `duff`). A case, a nested
+// block ending in a jump, a call of a `noreturn` function or of
+// `__builtin_unreachable`, and `throw` jump too.
 // CHECK:      Total
-// CHECK-NEXT:   penalty 7.000 points: 7 of 7 obligations cost, 0 indirect calls
+// CHECK-NEXT:   penalty 9.000 points: 9 of 9 obligations cost, 0 indirect calls
 // CHECK-NEXT:   by category (penalty, and obligations by outcome):
-// CHECK-NEXT:     cast                                            6.000  (6 unsafe)
-// CHECK-NEXT:       unsafe                                  6
+// CHECK-NEXT:     cast                                            8.000  (8 unsafe)
+// CHECK-NEXT:       unsafe                                  8
 // CHECK-NEXT:     null                                            1.000  (1 unsafe)
 // CHECK:      Top functions
 // CHECK-DAG:    live [(unassigned)]                             1.000  (1 unsafe)
@@ -45,8 +48,15 @@
 // CHECK-DAG:    jump [(unassigned)]                             1.000  (1 unsafe)
 // CHECK-DAG:    checked_break [(unassigned)]                    1.000  (1 unsafe)
 // CHECK-DAG:    label_after [(unassigned)]                      1.000  (1 unsafe)
+// CHECK-DAG:    case_then_case [(unassigned)]                   1.000  (1 unsafe)
+// CHECK-DAG:    duff [(unassigned)]                             1.000  (1 unsafe)
 // CHECK-NOT:    asserts
 // CHECK-NOT:    after_return
+// CHECK-NOT:    case_return
+// CHECK-NOT:    nested_block
+// CHECK-NOT:    no_return
+// CHECK-NOT:    unreachable
+// CHECK-NOT:    throws
 
 //--- a.c
 static void log_ptr(long n) { (void)*(int *)n; }
@@ -116,6 +126,53 @@ void label_after(int x) {
     (void)(int *)g;
   } while (0);
 }
+void case_return(int x) {
+  switch (x) {
+  case 1:
+    return;
+    (void)(int *)g;
+  }
+}
+void case_then_case(int x) {
+  switch (x) {
+  case 1:
+    return;
+  case 2:
+    (void)(int *)g;
+  }
+}
+void duff(int n) {
+  switch (n) {
+  case 0:
+    return;
+    do {
+    case 1:
+      (void)(int *)g;
+    } while (g);
+  }
+}
+void nested_block(int x) {
+  {
+    x = 1;
+    return;
+  }
+  (void)(int *)g;
+}
+__attribute__((noreturn)) void die(void);
+void no_return(void) {
+  die();
+  (void)(int *)g;
+}
+void unreachable(void) {
+  __builtin_unreachable();
+  (void)(int *)g;
+}
+#ifdef __cplusplus
+void throws() {
+  throw 1;
+  (void)(int *)g;
+}
+#endif
 
 //--- config.yaml
 version: 1
