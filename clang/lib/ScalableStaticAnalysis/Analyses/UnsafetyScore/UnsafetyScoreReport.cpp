@@ -1418,15 +1418,7 @@ llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
 
 namespace {
 
-/// Millipoints as points with three decimals.
-struct Points {
-  uint64_t Millipoints;
-  friend llvm::raw_ostream &operator<<(llvm::raw_ostream &OS, Points P) {
-    return OS << P.Millipoints / 1000 << "."
-              << llvm::format("%03u", unsigned(P.Millipoints % 1000));
-  }
-};
-
+/// A change of millipoints, as points with its sign.
 struct SignedPoints {
   int64_t Millipoints;
   friend llvm::raw_ostream &operator<<(llvm::raw_ostream &OS, SignedPoints P) {

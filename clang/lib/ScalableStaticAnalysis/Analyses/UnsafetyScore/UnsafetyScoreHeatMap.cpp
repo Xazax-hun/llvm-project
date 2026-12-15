@@ -46,15 +46,6 @@ void HeatCell::add(const HeatCell &O) {
     addTo(Penalties[K], P);
 }
 
-/// Millipoints as points with three decimals.
-static std::string points(uint64_t Millipoints) {
-  std::string S;
-  llvm::raw_string_ostream OS(S);
-  OS << Millipoints / 1000 << "."
-     << llvm::format("%03u", unsigned(Millipoints % 1000));
-  return S;
-}
-
 //===----------------------------------------------------------------------===//
 // LCOV
 //===----------------------------------------------------------------------===//
@@ -155,8 +146,8 @@ llvm::json::Value ssaf::heatMapToSARIF(const UnsafetyScoreHeatMap &H) {
         Any = true;
       }
     }
-    std::string Message =
-        points(Cell.Penalty) + " points of unsafety charged here: ";
+    std::string Message = llvm::formatv("{0} points of unsafety charged here: ",
+                                        Points{Cell.Penalty});
     bool First = true;
     for (const std::string &C : Categories) {
       auto It = Cell.Counts.find(C);

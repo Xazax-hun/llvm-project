@@ -1809,12 +1809,11 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
 
   // The keys each origin may have.
   llvm::SmallVector<llvm::StringRef, 12> Allowed = {
-      "origin",        keys::File,    keys::Line,  keys::Column,
-      keys::Expansion, keys::Ordinal, keys::Callee};
+      "origin",        keys::File,    keys::Line, keys::Column,
+      keys::Expansion, keys::Ordinal, "owners"};
   switch (C.Origin) {
   case ChargeOrigin::Body: {
-    Allowed.append(
-        {keys::Category, "by", "if", "trusts", "owners", keys::Reported});
+    Allowed.append({keys::Category, "by", "if", "trusts", keys::Reported});
     const llvm::json::Value *Category = Obj->get(keys::Category);
     std::optional<llvm::StringRef> Name =
         Category ? Category->getAsString() : std::nullopt;
@@ -1843,7 +1842,7 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
   }
   case ChargeOrigin::Call: {
     Allowed.append({keys::Lifetime, "if", keys::Escape, "trusts", keys::Into,
-                    keys::OpaqueBy, keys::Forwards, "owners"});
+                    keys::OpaqueBy, keys::Forwards});
     CallArgument A{0};
     if (llvm::Error Err =
             readMechanism(*Obj, keys::Lifetime,
@@ -1894,7 +1893,7 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
   }
   case ChargeOrigin::BodyFallback:
   case ChargeOrigin::ApiFallback: {
-    Allowed.append({keys::Param, "counts", "owners", "roots"});
+    Allowed.append({keys::Param, "counts", "roots", keys::Callee});
     if (llvm::Error Err = readOptionalUnsigned(*Obj, keys::Param, C.Param))
       return std::move(Err);
     llvm::Expected<unsigned> Row = readUnsigned(*Obj, "counts");
@@ -1925,7 +1924,7 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     break;
   }
   case ChargeOrigin::IndirectCall:
-    Allowed.append({"owners"});
+    Allowed.push_back(keys::Callee);
     break;
   }
   for (const auto &[Key, Value] : *Obj)

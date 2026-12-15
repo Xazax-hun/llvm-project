@@ -19,7 +19,9 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/raw_ostream.h"
 #include <cstdint>
 
 namespace clang {
@@ -114,6 +116,15 @@ private:
 inline void addTo(uint64_t &Into, uint64_t N) {
   Into = llvm::SaturatingAdd(Into, N);
 }
+
+/// Millipoints, printed as points with three decimals.
+struct Points {
+  uint64_t Millipoints;
+  friend llvm::raw_ostream &operator<<(llvm::raw_ostream &OS, Points P) {
+    return OS << P.Millipoints / 1000 << "."
+              << llvm::format("%03u", unsigned(P.Millipoints % 1000));
+  }
+};
 
 } // namespace ssaf
 } // namespace clang
