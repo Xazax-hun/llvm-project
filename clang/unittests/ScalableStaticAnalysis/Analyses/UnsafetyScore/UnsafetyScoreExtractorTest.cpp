@@ -6638,6 +6638,37 @@ void nothing() { gb = ^{}; }
   EXPECT_THAT(obligationsOf("nothing"), IsEmpty());
 }
 
+TEST_F(UnsafetyScoreExtractorTest, StaticStorageSeenThroughConversions) {
+  extract(R"cpp(
+struct Box { int *p; };
+static Box G;
+int opaque(void *vp);
+int typed(Box *b);
+int caller() { return opaque(&G) + typed(&G); }
+consteval void *erased() { return &G; }
+int immediate() { return opaque(erased()); }
+struct S { int &r; };
+void take(int *p);
+void references() { int local = 0; static S gs{local}; take(&gs.r); }
+)cpp");
+  // The static object holds pointers, whatever the type it is passed as:
+  // what is reached through it may end.
+  EXPECT_THAT(callsOf("caller"),
+              ElementsAre("direct:opaque@6:23 0:live:static,static",
+                          "direct:typed@6:36 0:live:static,static"));
+  EXPECT_THAT(callsOf("immediate"),
+              ElementsAre("direct:opaque@8:26 0:live:static,static"));
+  // Nor is what the pointers of a static object point to static storage.
+  for (StringRef Caller : {"caller", "immediate"})
+    for (const CallSite &C : summaryOf(declNamed(Caller))->Calls)
+      for (const CallArgument &A : C.Arguments)
+        EXPECT_EQ(A.Opaque, Mechanism::None) << Caller.str();
+  // A reference member designates what it is bound to: storing a local in
+  // it escapes, and the local is not static storage.
+  EXPECT_THAT(obligationsOf("references"), ElementsAre("escape@11:45"));
+  EXPECT_THAT(callsOf("references"), ElementsAre("direct:take@11:56"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, IndirectArgumentsOfStaticStorage) {
   extract(R"cpp(
 struct S { int *a; };

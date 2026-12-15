@@ -2187,47 +2187,60 @@ private:
                             ILE->getInitializedFieldInUnion());
   }
 
-  /// Likewise for the aggregate of type \p T initialized by \p Inits (bases
-  /// first); \p UnionField is the member of a union initialized. What is
-  /// value-initialized converts nothing.
-  void addAggregateConversions(QualType T, llvm::ArrayRef<const Expr *> Inits,
-                               const FieldDecl *UnionField) {
-    if (T->isDependentType())
-      return;
-    // The element \p Init of type \p Target. A list that an error left
-    // incomplete may have no expression for an element.
-    auto Element = [&](const Expr *Init, QualType Target) {
-      if (!Init)
-        return;
-      if (const auto *Nested = dyn_cast<InitListExpr>(Init))
-        addAggregateConversions(Nested);
-      else if (!isa<ImplicitValueInitExpr, CXXConstructExpr, CXXDefaultInitExpr,
-                    CXXParenListInitExpr>(Init))
-        addStoreConversions(Init, Target,
-                            isNonNullPointer(Target.getNonReferenceType()),
-                            /*MayTrap=*/false);
+  /// Calls \p Element with each of \p Inits, the elements initializing an
+  /// aggregate of type \p T (bases first; \p UnionField is the member of a
+  /// union initialized), and the type of what it initializes (\p T itself
+  /// for a scalar, `int *p{q}`). A list that an error left incomplete may
+  /// have no expression for an element.
+  void forEachElement(
+      QualType T, llvm::ArrayRef<const Expr *> Inits,
+      const FieldDecl *UnionField,
+      llvm::function_ref<void(const Expr *, QualType)> Element) const {
+    auto Visit = [&](size_t I, QualType Target) {
+      if (I < Inits.size() && Inits[I])
+        Element(Inits[I], Target);
     };
     if (const ArrayType *AT = Ctx.getAsArrayType(T)) {
-      for (const Expr *Init : Inits)
-        Element(Init, AT->getElementType());
+      for (size_t I = 0; I < Inits.size(); ++I)
+        Visit(I, AT->getElementType());
       return;
     }
     const RecordDecl *RD = T->getAsRecordDecl();
-    if (!RD)
+    if (!RD) {
+      for (size_t I = 0; I < Inits.size(); ++I)
+        Visit(I, T);
       return;
+    }
     if (RD->isUnion()) {
-      if (UnionField && !Inits.empty())
-        Element(Inits.front(), UnionField->getType());
+      if (UnionField)
+        Visit(0, UnionField->getType());
       return;
     }
     size_t I = 0;
     if (const auto *CRD = dyn_cast<CXXRecordDecl>(RD))
       for (const CXXBaseSpecifier &B : CRD->bases())
-        if (I < Inits.size())
-          Element(Inits[I++], B.getType());
+        Visit(I++, B.getType());
     for (const FieldDecl *F : RD->fields())
-      if (!F->isUnnamedBitField() && I < Inits.size())
-        Element(Inits[I++], F->getType());
+      if (!F->isUnnamedBitField())
+        Visit(I++, F->getType());
+  }
+
+  /// Likewise for the aggregate of type \p T initialized by \p Inits (see
+  /// forEachElement). What is value-initialized converts nothing.
+  void addAggregateConversions(QualType T, llvm::ArrayRef<const Expr *> Inits,
+                               const FieldDecl *UnionField) {
+    if (T->isDependentType() || !(T->isArrayType() || T->isRecordType()))
+      return;
+    forEachElement(
+        T, Inits, UnionField, [&](const Expr *Init, QualType Target) {
+          if (const auto *Nested = dyn_cast<InitListExpr>(Init))
+            addAggregateConversions(Nested);
+          else if (!isa<ImplicitValueInitExpr, CXXConstructExpr,
+                        CXXDefaultInitExpr, CXXParenListInitExpr>(Init))
+            addStoreConversions(Init, Target,
+                                isNonNullPointer(Target.getNonReferenceType()),
+                                /*MayTrap=*/false);
+        });
   }
 
   /// \returns whether returning null at \p Loc from \p FD stops the program:
@@ -2815,7 +2828,16 @@ private:
         StaticOrFresh = StaticOrFresh && Static;
         continue;
       }
-      for (const Expr *Value : escapedValues(S.Init)) {
+      llvm::SmallVector<const Expr *, 1> References;
+      llvm::SmallVector<const Expr *, 1> Escaped =
+          escapedValues(S.Init, &References);
+      for (const Expr *Reference : References) {
+        Values.push_back(Reference);
+        Level = ValueLevel::Object;
+        Static = Static && outlivesAnyStorage(Reference, ValueLevel::Object);
+        StaticOrFresh = StaticOrFresh && Static;
+      }
+      for (const Expr *Value : Escaped) {
         if (!storesPointer(Value))
           continue;
         Values.push_back(Value);
@@ -2861,8 +2883,12 @@ private:
   /// at the construction unless the object is storage of the caller's own.
   /// A temporary such a constructor constructs is the caller's own, and what
   /// stores it copies what it was given, if its class holds pointers: its
-  /// arguments, as for a braced list (`G = Holder(&local)`).
-  llvm::SmallVector<const Expr *, 1> escapedValues(const Expr *E) const {
+  /// arguments, as for a braced list (`G = Holder(&local)`). The elements of
+  /// an aggregate bound to its reference members are added to
+  /// \p References instead, if given.
+  llvm::SmallVector<const Expr *, 1> escapedValues(
+      const Expr *E,
+      llvm::SmallVectorImpl<const Expr *> *References = nullptr) const {
     bool Temporary = false;
     while (true) {
       E = E->IgnoreParens();
@@ -2888,26 +2914,33 @@ private:
     }
     if (isa<ImplicitValueInitExpr>(E) || isNullPointer(E))
       return {};
-    auto Elements = [&](llvm::ArrayRef<const Expr *> Inits,
-                        const Expr *Filler) {
+    auto Elements = [&](llvm::ArrayRef<const Expr *> Inits, const Expr *Filler,
+                        const FieldDecl *UnionField) {
       llvm::SmallVector<const Expr *, 1> Values;
-      for (const Expr *Init : Inits)
-        if (Init)
-          llvm::append_range(Values, escapedValues(Init));
+      forEachElement(E->getType(), Inits, UnionField,
+                     [&](const Expr *Init, QualType Target) {
+                       if (Target->isReferenceType() && References)
+                         References->push_back(Init);
+                       else if (!Target->isReferenceType())
+                         llvm::append_range(Values,
+                                            escapedValues(Init, References));
+                     });
       if (Filler)
-        llvm::append_range(Values, escapedValues(Filler));
+        llvm::append_range(Values, escapedValues(Filler, References));
       return Values;
     };
     if (const auto *ILE = dyn_cast<InitListExpr>(E)) {
       if (const InitListExpr *Semantic = ILE->getSemanticForm())
         ILE = Semantic;
       return Elements(ILE->inits(),
-                      ILE->hasArrayFiller() ? ILE->getArrayFiller() : nullptr);
+                      ILE->hasArrayFiller() ? ILE->getArrayFiller() : nullptr,
+                      ILE->getInitializedFieldInUnion());
     }
     if (const auto *PLE = dyn_cast<CXXParenListInitExpr>(E))
-      return Elements(PLE->getInitExprs(), PLE->getArrayFiller());
+      return Elements(PLE->getInitExprs(), PLE->getArrayFiller(),
+                      PLE->getInitializedFieldInUnion());
     if (const auto *Loop = dyn_cast<ArrayInitLoopExpr>(E))
-      return escapedValues(Loop->getCommonExpr()->getSourceExpr());
+      return escapedValues(Loop->getCommonExpr()->getSourceExpr(), References);
     const auto *Construct = dyn_cast<CXXConstructExpr>(E);
     if (!Construct)
       return {withoutErasure(E)};
@@ -2929,7 +2962,7 @@ private:
       return Values;
     }
     if (Ctor->isCopyOrMoveConstructor())
-      return escapedValues(Construct->getArg(0));
+      return escapedValues(Construct->getArg(0), References);
     if (!IsSystem)
       return {};
     // A smart pointer adopts the raw pointer it is given, which its type
@@ -3196,6 +3229,9 @@ private:
     const Expr *Whole = nullptr;
     ValueLevel WholeLevel = ValueLevel::Pointer;
     if (const auto *ME = dyn_cast<MemberExpr>(E)) {
+      // A reference member designates what it is bound to.
+      if (ME->getMemberDecl()->getType()->isReferenceType())
+        return QualType();
       Whole = ME->getBase();
       if (!ME->isArrow())
         WholeLevel = ValueLevel::Object;
@@ -4569,18 +4605,18 @@ private:
       else
         break;
     }
-    // What it points to, if it points to static storage.
-    auto Pointee = [&](QualType T) {
-      return Holders.holds(T) ? StaticReach::Pointers : StaticReach::All;
-    };
+    // What it points to (or is), if that is static storage: the object
+    // before it is viewed as bytes or as a base (`&g` given for a `void *`).
     QualType T = E->getType();
     if (E->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull))
       return StaticReach::All;
-    if (T->isObjectPointerType() && outlivesAnyStorage(E, ValueLevel::Pointer))
-      return Pointee(T->getPointeeType());
-    if (const ArrayType *AT = Ctx.getAsArrayType(T);
-        AT && E->isGLValue() && outlivesAnyStorage(E, ValueLevel::Object))
-      return Pointee(AT->getElementType());
+    QualType Static;
+    if (T->isObjectPointerType())
+      Static = staticStorageOf(E, ValueLevel::Pointer);
+    else if (Ctx.getAsArrayType(T) && E->isGLValue())
+      Static = staticStorageOf(E, ValueLevel::Object);
+    if (!Static.isNull())
+      return Holders.holds(Static) ? StaticReach::Pointers : StaticReach::All;
     // What a wrapper makes of the static storage \p Source points into.
     auto Wrapped = [&](const FunctionDecl *Wrapper, const Expr *Source) {
       if (!Pointers.isStaticStorageWrapper(Wrapper))
@@ -4606,8 +4642,10 @@ private:
       return Wrapped(Call->getDirectCallee(), Call->getArg(0));
     if (const auto *Construct = dyn_cast<CXXConstructExpr>(E);
         Construct && Construct->getNumArgs()) {
-      if (!isViewType(Construct->getType()))
-        return Wrapped(Construct->getConstructor(), Construct->getArg(0));
+      StaticReach R =
+          Wrapped(Construct->getConstructor(), Construct->getArg(0));
+      if (R != StaticReach::None || !isViewType(Construct->getType()))
+        return R;
       // The views of the library view what they are constructed from.
       const CXXConstructorDecl *Ctor = Construct->getConstructor();
       if (Ctor->getParent()->isInStdNamespace() && System.isSystem(Ctor))
@@ -4632,9 +4670,12 @@ private:
     if (T.isNull() || T->isDependentType() || Depth > 8)
       return false;
     T = T.getCanonicalType();
+    // What a `void *` points to may be anything (a constant expression
+    // cannot reinterpret a pointer otherwise).
     if (T->isReferenceType() || T->isAnyPointerType() ||
         T->isBlockPointerType())
-      return !Holders.holds(T->getPointeeType());
+      return !Holders.holds(T->getPointeeType()) &&
+             !T->getPointeeType()->isVoidType();
     while (const ArrayType *AT = T->getAsArrayTypeUnsafe())
       T = AT->getElementType().getCanonicalType();
     if (!Holders.holds(T))
