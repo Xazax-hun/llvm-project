@@ -1182,6 +1182,22 @@ weights: { categories: { lifetime: 2000 } }
   EXPECT_TRUE(Rep.Annotations[0].Trusted);
 }
 
+TEST_F(UnsafetyScoreReportFixture, BoundaryWarningCountsWhatIsNotExcluded) {
+  for (unsigned I = 0; I < 8; ++I)
+    body("/p/a.cpp", Null, {entity("f" + std::to_string(I))});
+  auto Boundary = [&](llvm::StringRef Name, llvm::StringRef File) {
+    CheckedAnnotation A{AnnotationKind::Boundary, 0, true, "b*"};
+    R.Annotations.push_back({entity(Name, File), {file(File), 1, 1, 0}, A});
+  };
+  // One of 9 functions, the excluded ones apart.
+  Boundary("b", "/p/a.cpp");
+  for (llvm::StringRef Name : {"b1", "b2", "b3"})
+    Boundary(Name, "/p/ext/x.cpp");
+  UnsafetyScoreReport Rep =
+      report("version: 1\nroot: /p\nexclude: [ \"ext/**\" ]\n");
+  EXPECT_TRUE(warns(Rep, "matches 1 of the 9 functions"));
+}
+
 TEST_F(UnsafetyScoreReportFixture, ListsTrustedAndUntrustedAnnotations) {
   auto Annotate = [&](EntityId Fn, llvm::StringRef File, unsigned Line,
                       unsigned Param, llvm::StringRef Untrusted = "") {

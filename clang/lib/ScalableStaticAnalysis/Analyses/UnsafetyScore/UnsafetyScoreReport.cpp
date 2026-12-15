@@ -874,7 +874,8 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
   matchAllowlist();
 
   for (const AnnotationRecord &Rec : R.Annotations)
-    if (Rec.Annotation.Kind == AnnotationKind::Boundary)
+    if (Rec.Annotation.Kind == AnnotationKind::Boundary &&
+        !Files[Rec.At.File].Excluded)
       BoundaryPatterns.try_emplace(Rec.Function, Rec.Annotation.Reason);
   for (const ChargedObligation &Ch : R.Charges)
     charge(Ch);
