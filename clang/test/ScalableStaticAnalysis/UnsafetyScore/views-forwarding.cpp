@@ -14,10 +14,11 @@
 
 // CHECK: lifetime {{.*}}3.000  (3 unsafe)
 // CHECK: Top functions
-// CHECK-DAG: caller [(unassigned)] {{.*}}4.000  (4 unsafe)
+// CHECK-DAG: caller [(unassigned)] {{.*}}5.000  (5 unsafe)
 // CHECK-DAG: direct [(unassigned)] {{.*}}2.000  (2 unsafe)
 // CHECK-DAG: viaAt [(unassigned)] {{.*}}2.000  (2 unsafe)
 // CHECK-DAG: viaFree [(unassigned)] {{.*}}2.000  (2 unsafe)
+// CHECK-NOT: MyView::at
 
 struct [[gsl::Pointer]] MyView {
   int *p;

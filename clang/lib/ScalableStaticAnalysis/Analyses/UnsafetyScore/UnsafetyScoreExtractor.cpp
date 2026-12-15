@@ -4048,11 +4048,15 @@ private:
         Object = ImplicitObjectParam;
       } else if (Call.Object) {
         // A view's value is what it views (ParameterOrigin::Exact): a view
-        // passed by value forwards what its accessors access.
+        // passed by value forwards what its accessors access, as the
+        // caller's own object does (`(*this)[i]`).
         bool Pointer = Call.Object->getType()->isPointerType();
-        ParameterOrigin From = Pointer || isViewType(Call.Object->getType())
-                                   ? Origins.trace(Call.Object)
-                                   : Origins.traceObject(Call.Object);
+        ParameterOrigin From = Pointer ? Origins.trace(Call.Object)
+                                       : Origins.traceObject(Call.Object);
+        if (!Pointer && isViewType(Call.Object->getType()) &&
+            !(FD && From.K == ParameterOrigin::Exact && !From.Part &&
+              getParam(From, *FD) == ImplicitObjectParam))
+          From = Origins.trace(Call.Object);
         Object = Forwarded(From);
         // What an accessor of a view accesses through the caller's own
         // object is only the caller's callers' to decide if the caller is

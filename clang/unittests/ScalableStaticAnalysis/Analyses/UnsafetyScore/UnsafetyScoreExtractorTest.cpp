@@ -2999,12 +2999,12 @@ struct [[gsl::Pointer(int)]] View {
   int *p;
   int &operator[](unsigned i) const { return p[i]; }
   int &get() { return *p; }
-  int &at(unsigned i) const { return this->operator[](i); }
+  int &at(unsigned i) const { return (*this)[i]; }
   int &set();
 };
 int user(View v) { return v[0]; }
 int other[4];
-int &View::set() { p = other; return this->operator[](0); }
+int &View::set() { p = other; return (*this)[0]; }
 )cpp",
           LifetimeSafetyArgs);
   // A const member function of a view of the scored code dereferencing its
@@ -3020,9 +3020,9 @@ int &View::set() { p = other; return this->operator[](0); }
   // So does an accessor calling another on its object; a non-const method
   // may have changed what it views: it takes only the escapes into it.
   EXPECT_THAT(callsOf("at"),
-              ElementsAre("direct:View::operator[]@6:44 this:forwards=this"));
+              ElementsAre("direct:View::operator[]@6:47 this:forwards=this"));
   EXPECT_THAT(callsOf("set"),
-              ElementsAre("direct:View::operator[]@11:44 this:opaque=this"));
+              ElementsAre("direct:View::operator[]@11:47 this:opaque=this"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyInLambdas) {
