@@ -39,17 +39,19 @@ using namespace ssaf;
 
 namespace {
 
+// Lists of StringLiterals, not of `const char *`: each comparison with
+// those would measure the string again (most of the time of decoding USRs).
+constexpr llvm::StringLiteral RecordKinds[] = {
+    "S", "U", "E", "ST", "SP", "UT", "UP", "Sa", "Ua", "Ea", "SA", "UA", "EA"};
+constexpr llvm::StringLiteral OtherKinds[] = {
+    "N", "aN", "NA", "F", "FT", "FI", "T", "M", "UD", "UUV", "UUT", "CT"};
+
 bool isRecordKind(llvm::StringRef K) {
-  return llvm::is_contained({"S", "U", "E", "ST", "SP", "UT", "UP", "Sa", "Ua",
-                             "Ea", "SA", "UA", "EA"},
-                            K);
+  return llvm::is_contained(RecordKinds, K);
 }
 
 bool isKind(llvm::StringRef K) {
-  return isRecordKind(K) ||
-         llvm::is_contained({"N", "aN", "NA", "F", "FT", "FI", "T", "M", "UD",
-                             "UUV", "UUT", "CT"},
-                            K);
+  return isRecordKind(K) || llvm::is_contained(OtherKinds, K);
 }
 
 /// The builtin types, one letter each (USRGenerator::VisitType).
@@ -401,7 +403,9 @@ private:
         I = K;
         continue;
       }
-      if (!llvm::is_contained({"S", "U", "E", "Sa", "Ua", "Ea"}, Kind))
+      static constexpr llvm::StringLiteral Records[] = {"S",  "U",  "E",
+                                                        "Sa", "Ua", "Ea"};
+      if (!llvm::is_contained(Records, Kind))
         return false;
       I = K;
       if (Kind.size() == 1 && peek() == '@') {
@@ -456,7 +460,7 @@ private:
       if (Nested && LastRecord && LastArgs && (Kind == "Sa" || Kind == "Ua"))
         return;
       if (Nested && LastRecord && LastArgs &&
-          llvm::is_contained({"S", "U", "E"}, Kind) &&
+          (Kind == "S" || Kind == "U" || Kind == "E") &&
           (!Next || llvm::StringRef("@>#").contains(Next))) {
         // A member class of a specialization named in a type is followed by
         // more of the type; one that more declaration contexts follow is
@@ -472,7 +476,9 @@ private:
           return;
       }
       LastRecord = isRecordKind(Kind);
-      if (llvm::is_contained({"ST", "SP", "UT", "UP"}, Kind) && Next == '>') {
+      static constexpr llvm::StringLiteral Templates[] = {"ST", "SP", "UT",
+                                                          "UP"};
+      if (llvm::is_contained(Templates, Kind) && Next == '>') {
         I = K;
         templateParameters();
         if (peek() != '@')
