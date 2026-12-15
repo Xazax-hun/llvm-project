@@ -38,10 +38,11 @@ struct Family {
   std::unique_ptr<PtrRefSafetyModel> Model;
   /// What isUnsafePtr told of each type: looking up the reference counting
   /// methods in the bases of the pointee is slow, and the same types are
-  /// asked about at every call.
+  /// asked about at every call. Both models look at the canonical type only.
   mutable llvm::DenseMap<QualType, bool> UnsafePtrs;
 
   bool isUnsafePtr(QualType T) const {
+    T = T.getCanonicalType();
     auto [It, Inserted] = UnsafePtrs.try_emplace(T, false);
     if (Inserted)
       It->second = Model->isUnsafePtr(T).value_or(false);
