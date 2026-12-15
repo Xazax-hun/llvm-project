@@ -1383,10 +1383,6 @@ void Charger::chargeCalls() {
   // (as Opaque exports if \p Opaque, CallArgument::ForwardsOpaque).
   auto ChargeArgument = [&](unsigned Fn, ChargedObligation Charge,
                             unsigned Node, bool Opaque) {
-    if (Rows[Node].empty())
-      return;
-    Charge.Counts = Node;
-    setRoots(Charge, Node);
     // What lifetime safety credits of the argument decides nothing for a
     // callee it does not vouch for (or that brings exports of one); the
     // conditional mechanisms then may. Otherwise they are not consulted.
@@ -1394,23 +1390,7 @@ void Charger::chargeCalls() {
       Charge.LifetimeBy = Mechanism::None;
     if (Charge.LifetimeBy != Mechanism::None)
       Charge.Conditional.clear();
-    // Nor does what decides Into exports where there are none (what a
-    // callee that is not known may do has none); nor, for an argument
-    // forwarding nothing, what decides other exports where there are none,
-    // which the extractor drops (dropCallsCarryingNothing).
-    if (!Rows[Node][ExportCounts::EscapeInto])
-      Charge.IntoBy = Mechanism::None;
-    if (!Rows[Node][ExportCounts::LifetimeOpaque] &&
-        !Rows[Node][ExportCounts::EscapeOpaque])
-      Charge.OpaqueBy = Mechanism::None;
-    if (!Charge.Forwards && !Rows[Node][ExportCounts::LifetimeArgument]) {
-      Charge.LifetimeBy = Mechanism::None;
-      Charge.Conditional.clear();
-    }
-    if (!Charge.Forwards && !Rows[Node][ExportCounts::EscapeArgument]) {
-      Charge.EscapeBy = Mechanism::None;
-      Charge.Trusts = std::nullopt;
-    }
+    ExportCounts Row = Rows[Node];
     if (Charge.Forwards == ImplicitObjectParam) {
       // The caller's `this` only takes the exports that
       // ExportCounts::isForObject (see propagate), and a part of the object
@@ -1419,7 +1399,6 @@ void Charger::chargeCalls() {
       // parameter (`helper(this)`, `helper(*this)`, `helper(&m_x)`), which
       // is charged where the callers name the object, as a dereference of
       // `this` is not charged.
-      ExportCounts Row = Rows[Node];
       for (unsigned I = 0; I < ExportCounts::NumSlots; ++I)
         if (ExportCounts::getForwardedSlot(ExportCounts::Slot(I),
                                            ImplicitObjectParam,
@@ -1428,9 +1407,6 @@ void Charger::chargeCalls() {
           Row.Counts[I] = 0;
       if (Charge.Param != ImplicitObjectParam)
         Row[ExportCounts::LifetimeArgument] = 0;
-      if (Row.empty())
-        return;
-      Charge.Counts = addRow(Row);
       Charge.Forwards = std::nullopt;
     } else if (Charge.Forwards && !Opaque &&
                keepsEscapes(Fn, *Charge.Forwards)) {
@@ -1438,23 +1414,39 @@ void Charger::chargeCalls() {
       // escapes through the callee (see buildParameterGraph): it is charged
       // here, as in the caller's body, with what the argument decides. The
       // rest is the caller's.
-      ExportCounts Row;
+      Row = ExportCounts();
       for (ExportCounts::Slot S :
            {ExportCounts::EscapeArgument, ExportCounts::LifetimeArgument,
             ExportCounts::EscapeInto})
         if (S == ExportCounts::EscapeArgument || paysSlot(Charge, S))
           Row[S] = Rows[Node][S];
-      if (Row.empty())
-        return;
-      Charge.Counts = addRow(Row);
       Charge.Forwards = std::nullopt;
-    } else if (Charge.Forwards && Charge.LifetimeBy == Mechanism::None &&
-               Charge.EscapeBy == Mechanism::None &&
-               Charge.IntoBy == Mechanism::None &&
-               Charge.OpaqueBy == Mechanism::None) {
-      // What a forwarding argument does not decide is its caller's.
-      return;
     }
+    if (Row.empty())
+      return;
+    // Nor does what decides Into exports where there are none (what a
+    // callee that is not known may do has none); nor, for an argument
+    // forwarding nothing, what decides other exports where there are none,
+    // which the extractor drops (dropCallsCarryingNothing).
+    if (!Row[ExportCounts::EscapeInto])
+      Charge.IntoBy = Mechanism::None;
+    if (!Row[ExportCounts::LifetimeOpaque] && !Row[ExportCounts::EscapeOpaque])
+      Charge.OpaqueBy = Mechanism::None;
+    if (!Charge.Forwards && !Row[ExportCounts::LifetimeArgument]) {
+      Charge.LifetimeBy = Mechanism::None;
+      Charge.Conditional.clear();
+    }
+    if (!Charge.Forwards && !Row[ExportCounts::EscapeArgument]) {
+      Charge.EscapeBy = Mechanism::None;
+      Charge.Trusts = std::nullopt;
+    }
+    // What a forwarding argument does not decide is its caller's.
+    if (Charge.Forwards && Charge.LifetimeBy == Mechanism::None &&
+        Charge.EscapeBy == Mechanism::None &&
+        Charge.IntoBy == Mechanism::None && Charge.OpaqueBy == Mechanism::None)
+      return;
+    Charge.Counts = Row == Rows[Node] ? Node : addRow(Row);
+    setRoots(Charge, Node);
     Charges.push_back(std::move(Charge));
   };
   auto Knows = [](ChargedObligation &Charge, const CallArgument &A) {
