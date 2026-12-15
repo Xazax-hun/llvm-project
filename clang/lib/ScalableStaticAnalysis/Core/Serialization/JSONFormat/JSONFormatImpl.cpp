@@ -1653,6 +1653,32 @@ llvm::Error JSONFormat::summaryDataMapToJSON(
 // EncodingDataMapEntry
 //----------------------------------------------------------------------------
 
+/// Checks that \p Read reads each entity id object in \p V: each object with
+/// the key JSONEntityIdKey.
+static llvm::Error checkEntityIds(const Value &V,
+                                  JSONFormat::EntityIdFromJSONFn Read);
+
+static llvm::Error checkEntityIds(const Object &O,
+                                  JSONFormat::EntityIdFromJSONFn Read) {
+  if (O.get(JSONEntityIdKey))
+    return Read(O).takeError();
+  for (const auto &KV : O)
+    if (auto Err = checkEntityIds(KV.second, Read))
+      return Err;
+  return llvm::Error::success();
+}
+
+static llvm::Error checkEntityIds(const Value &V,
+                                  JSONFormat::EntityIdFromJSONFn Read) {
+  if (const Object *O = V.getAsObject())
+    return checkEntityIds(*O, Read);
+  if (const Array *A = V.getAsArray())
+    for (const Value &Element : *A)
+      if (auto Err = checkEntityIds(Element, Read))
+        return Err;
+  return llvm::Error::success();
+}
+
 llvm::Expected<std::pair<EntityId, std::unique_ptr<EntitySummaryEncoding>>>
 JSONFormat::encodingDataMapEntryFromJSON(const Object &EntityDataMapEntryObject,
                                          const RawMembers &Raw) const {
@@ -1686,29 +1712,31 @@ JSONFormat::encodingDataMapEntryFromJSON(const Object &EntityDataMapEntryObject,
 
   // A summary kept as text is kept as it is if it is already the compact
   // text that printing it gives, as in the files JSONFormat writes.
-  std::unique_ptr<EntitySummaryEncoding> Encoding;
+  const Object *Summary = EntityDataMapEntryObject.getObject("entity_summary");
+  std::optional<Value> Parsed;
   auto RawIt = Raw.Members.find("entity_summary");
   if (RawIt != Raw.Members.end()) {
     llvm::StringRef Text = RawIt->second;
     if (!Text.starts_with("{"))
       return NotObject();
     if (isCanonicalJSON(Text)) {
-      Encoding.reset(new JSONEntitySummaryEncoding(Text.str()));
-    } else {
-      auto Parsed = parseJSONSlice(Text, Raw.Base);
-      if (!Parsed)
-        return Parsed.takeError();
-      Encoding.reset(new JSONEntitySummaryEncoding(*Parsed->getAsObject()));
+      return std::make_pair(EI, std::unique_ptr<EntitySummaryEncoding>(
+                                    new JSONEntitySummaryEncoding(Text.str())));
     }
-  } else {
-    const Object *OptEntitySummaryObject =
-        EntityDataMapEntryObject.getObject("entity_summary");
-    if (!OptEntitySummaryObject)
-      return NotObject();
-    Encoding.reset(new JSONEntitySummaryEncoding(*OptEntitySummaryObject));
+    auto ExpectedParsed = parseJSONSlice(Text, Raw.Base);
+    if (!ExpectedParsed)
+      return ExpectedParsed.takeError();
+    Parsed = std::move(*ExpectedParsed);
+    Summary = Parsed->getAsObject();
   }
-
-  return std::make_pair(std::move(EI), std::move(Encoding));
+  if (!Summary)
+    return NotObject();
+  // Printed, an entity id such as 2.0, which reading a summary rejects,
+  // would be an integer.
+  if (auto Err = checkEntityIds(*Summary, &entityIdFromJSONObject))
+    return std::move(Err);
+  return std::make_pair(EI, std::unique_ptr<EntitySummaryEncoding>(
+                                new JSONEntitySummaryEncoding(*Summary)));
 }
 
 void JSONFormat::encodingDataMapEntryToJSON(
