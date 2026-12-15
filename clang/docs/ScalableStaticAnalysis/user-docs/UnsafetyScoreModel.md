@@ -1326,8 +1326,8 @@ caller-only categories are:
 - A downcast of `this` is told by its cast kind: `static_cast<D *>(this)`
   is charged at each call, `reinterpret_cast<D *>(this)` (or through `void
   *`) once in the body.
-- A member function storing what it is given into a member of an object of
-  its own (`void escapeViaSetter(int *q) { G.set(q); }` for a global `G`)
+- A function storing what it is given through a member function of another
+  object (`void escapeViaSetter(int *q) { G.set(q); }` for a global `G`)
   exports nothing: `Holder::set` exports an escape into its object, which
   is charged once at the call in `escapeViaSetter`, not at each call of it.
 - A field of class type assigned with `operator=` (`m_box = b;`) is not
