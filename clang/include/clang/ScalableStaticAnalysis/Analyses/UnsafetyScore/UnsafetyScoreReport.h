@@ -387,9 +387,7 @@ constexpr unsigned NumObligationCategories =
 /// may pass a pointer, and an argument naming several forwards each
 /// (CallArgument::ForwardsAlso); parts that cannot hold a pointer add nothing
 /// to what a value depends on.
-/// Version 20: Objective-C++ summaries change (not comparable with version
-/// 19 there; C and C++ code only where webkit-retained decides a Core
-/// Foundation pointer). Objective-C object pointers
+/// Version 20 (not comparable with version 19): Objective-C object pointers
 /// are scored as pointers without Bounds (`p->ivar`, stores, what a callee
 /// that is not known may do: CallArgument::IfUnknown `object`, also for a
 /// holder of object pointers only). Under ARC, ARC retains every object and
@@ -401,7 +399,18 @@ constexpr unsigned NumObligationCategories =
 /// protect Core Foundation pointers, and Objective-C objects without ARC
 /// (Mechanism::WebKitRetained, conditional). A message (CallKind::Message)
 /// charges its receiver one Lifetime obligation and gives its arguments to a
-/// method that is not known.
+/// method that is not known. All summaries change too (new keys "pk", "vw"):
+/// a Mixed value is only exported for, and forwarded to, a parameter that
+/// may pass a pointer, and costs a call one obligation with the parameter's
+/// Argument export (ExportCounts::foldMixed); a call (or a fallback) is
+/// charged each Bounds, Cast and Union slot once for the parameters of an
+/// expanded pack (FunctionDefinition::PackSize) and those it forwards into
+/// one; an integer variable of the function's own adds nothing to what a
+/// value depends on; a view parameter's Bounds are its function's, charged
+/// once at its definition (CallArgument::ForwardsView), and a static storage
+/// wrapper's casts its own; a closure capturing by reference given as a
+/// callable wrapper to a parameter taking it over escapes what it captures;
+/// under the WebKit rules, the argument of a pointer conversion is decided.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 20;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
