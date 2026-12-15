@@ -13,6 +13,7 @@
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/Basic/Builtins.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
@@ -44,6 +45,7 @@ template <> struct MappingTraits<RawExtractionConfig> {
     IO.mapOptional("allocators", R.C.Allocators);
     IO.mapOptional("boundary_functions", R.C.BoundaryFunctions);
     IO.mapOptional("extent_views", R.C.ExtentViews);
+    IO.mapOptional("callable_wrappers", R.C.CallableWrappers);
   }
 };
 } // namespace llvm::yaml
@@ -116,6 +118,7 @@ SmartPointerKnowledge::kindOf(const CXXRecordDecl *RD) const {
     It->second.Trapped = llvm::is_contained(C->Trapped, Name);
     It->second.Nullable = llvm::is_contained(C->Nullable, Name);
     It->second.ExtentView = llvm::is_contained(C->ExtentViews, Name);
+    It->second.CallableWrapper = llvm::is_contained(C->CallableWrappers, Name);
   }
   return It->second;
 }
@@ -125,6 +128,11 @@ bool SmartPointerKnowledge::knowsExtent(QualType T) const {
   return RD && (llvm::is_contained({"span", "basic_string_view"},
                                    getStdClassName(RD)) ||
                 kindOf(RD).ExtentView);
+}
+
+bool SmartPointerKnowledge::isCallableWrapper(const CXXRecordDecl *RD) const {
+  return RD && (lifetimes::isStdCallableWrapperType(RD) ||
+                kindOf(RD).CallableWrapper);
 }
 
 bool SmartPointerKnowledge::isFollowed(QualType T) const {

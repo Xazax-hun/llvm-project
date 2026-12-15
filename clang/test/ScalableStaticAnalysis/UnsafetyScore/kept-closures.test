@@ -1,8 +1,11 @@
 // A closure capturing by reference, given as a callable wrapper to a
 // parameter that takes it over (`std::function &&`), may be kept past the
 // call: what it captures by reference escapes, an escape of the reference
-// parameter `v` charged at each call of `alloc`. Given to a parameter that
-// only calls it (`const std::function &`), it does not escape.
+// parameter `v` charged at each call. So does one given through a local
+// variable (`named`: the lambda; `wrapped`: a std::function constructed from
+// it, moved), and, with the configuration naming it a callable wrapper, one
+// given as a `MyFn` (`mine`, moved by a function of the project's own). Given to a parameter that only calls it
+// (`const std::function &`), it does not escape.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -14,19 +17,43 @@
 // RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
 // RUN: clang-ssaf-unsafety-report %t/wpa.json --text --top=0 -o %t/report.txt
 // RUN: FileCheck %s --input-file=%t/report.txt
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/sys \
+// RUN:   --ssaf-unsafety-system-root=%t/sys %t/a.cpp \
+// RUN:   --ssaf-unsafety-config=%t/config.yaml \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/c.json
+// RUN: clang-ssaf-linker %t/c.json -o %t/c-lu.json
+// RUN: clang-ssaf-analyzer %t/c-lu.json -o %t/c-wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/c-wpa.json --text --top=0 \
+// RUN:   -o %t/c-report.txt
+// RUN: FileCheck %s --check-prefix=CONFIG --input-file=%t/c-report.txt
 
-// CHECK:      Top functions
-// CHECK-NEXT: Checker::decl [(unassigned)] 2.000 (2 unsafe)
-// CHECK-NOT:  Checker::run [
+// The escapes of `a` through `alloc`, `named` and `wrapped`; through
+// `mine` too with the configuration; not through `run`.
+// CHECK:       Top functions
+// CHECK-NEXT:  Checker::decl [(unassigned)] 3.000 (3 unsafe)
+// CHECK-NOT:   Checker::run [
+// CONFIG:      Top functions
+// CONFIG-NEXT: Checker::decl [(unassigned)] 4.000 (4 unsafe)
+
+//--- config.yaml
+version: 1
+callable_wrappers: [ MyFn ]
 
 //--- sys/functional
 namespace std {
+template <class T> struct remove_reference { using type = T; };
+template <class T> struct remove_reference<T &> { using type = T; };
+template <class T> typename remove_reference<T>::type &&move(T &&t) noexcept {
+  return static_cast<typename remove_reference<T>::type &&>(t);
+}
 template <class> class function;
 template <class R, class... A> class function<R(A...)> {
   void *f;
 
 public:
   template <class F> function(F) {}
+  function(const function &);
   function(function &&);
   function &operator=(function &&);
   R operator()(A...) const;
@@ -36,22 +63,43 @@ public:
 //--- a.cpp
 #include <functional>
 using Fn = std::function<int(int)>;
+template <class T> T &&myMove(T &t) { return static_cast<T &&>(t); }
+struct MyFn {
+  void *f;
+  template <class F> MyFn(F) {}
+  MyFn(MyFn &&);
+};
 struct Store {
   Fn fs[4];
+  MyFn *m;
   int n;
   void add(Fn &&f) { fs[n++] = static_cast<Fn &&>(f); }
+  void addMine(MyFn &&f) { n = 0; }
   void call(const Fn &f) { n = f(1); }
 };
 struct Checker {
   Store &m_types;
   void alloc(const int &v) { m_types.add([&v](int x) { return x + v; }); }
+  void named(const int &v) {
+    auto l = [&v](int x) { return x + v; };
+    m_types.add(l);
+  }
+  void wrapped(const int &v) {
+    Fn f = [&v](int x) { return x + v; };
+    m_types.add(std::move(f));
+  }
+  void mine(const int &v) {
+    MyFn f = [&v](int x) { return x + v; };
+    m_types.addMine(myMove(f));
+  }
   void run(const int &v) { m_types.call([&v](int x) { return x + v; }); }
   void decl() {
-    int a = 1, b = 2;
+    int a = 1;
     alloc(a);
-    alloc(b);
+    named(a);
+    wrapped(a);
+    mine(a);
     run(a);
-    run(b);
   }
 };
 void use(Store &s) {

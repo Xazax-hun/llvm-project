@@ -3136,30 +3136,67 @@ private:
   }
 
   /// Adds the Escape obligation of the objects a closure captures by
-  /// reference, for each callable wrapper (`std::function`) the call \p Call of
-  /// \p Callee gives a parameter that takes it over (by value or by rvalue
-  /// reference, not `noescape`): the callee may keep the wrapper, and the
-  /// closure in it, past the call (`m_types.add([&validate] { ... })`), as
-  /// storing it would. One that only calls it takes it by const reference.
+  /// reference, for each callable wrapper (`std::function`, or one of the
+  /// configuration: SmartPointerKnowledge::isCallableWrapper) the call \p
+  /// Call of \p Callee gives a parameter that takes it over (by value or by
+  /// rvalue reference, not `noescape`): the callee may keep the wrapper, and
+  /// the closure in it, past the call (`m_types.add([&validate] { ... })`),
+  /// as storing it would. One that only calls it takes it by const
+  /// reference.
   void addKeptClosureEscapes(const CallExpr *Call, const FunctionDecl &Callee) {
     lifetimes::FunctionCallInfo Info(Call);
     for (auto [I, Arg] : llvm::enumerate(Info.Args)) {
       const ParmVarDecl *P = lifetimes::getParamForArg(Callee, I);
       if (!P || P->hasAttr<NoEscapeAttr>() ||
-          P->getType()->isLValueReferenceType())
+          P->getType()->isLValueReferenceType() ||
+          !Pointers.isCallableWrapper(
+              P->getType().getNonReferenceType()->getAsCXXRecordDecl()))
         continue;
-      const auto *RD = P->getType().getNonReferenceType()->getAsCXXRecordDecl();
-      if (!RD || !lifetimes::isStdCallableWrapperType(RD))
+      const LambdaExpr *L = getClosure(Arg);
+      if (!L)
         continue;
       llvm::SmallVector<Stored, 2> Kept;
-      for (const Expr *V : escapedValues(Arg))
-        if (const auto *L = dyn_cast<LambdaExpr>(V->IgnoreImplicit()))
-          for (auto [C, Init] : llvm::zip(L->captures(), L->capture_inits()))
-            if (C.capturesVariable() && C.getCaptureKind() == LCK_ByRef && Init)
-              Kept.push_back({Init, /*ByReference=*/true});
+      for (auto [C, Init] : llvm::zip(L->captures(), L->capture_inits()))
+        if (C.capturesVariable() && C.getCaptureKind() == LCK_ByRef && Init)
+          Kept.push_back({Init, /*ByReference=*/true});
       if (!Kept.empty())
         addEscapes(Kept, Arg->getExprLoc());
     }
+  }
+
+  /// \returns the lambda \p E is the closure of: the lambda itself, a
+  /// callable wrapper constructed from (or a copy of) one, a move of one (a
+  /// call giving its argument as an xvalue of its type: `std::move`,
+  /// `std::forward`, a project's own), or a local variable initialized from
+  /// one (`auto l = [&v] { ... }; m.add(l)`, `Fn f = [&v] { ... };
+  /// m.add(std::move(f))`).
+  const LambdaExpr *getClosure(const Expr *E) const {
+    for (unsigned Depth = 0; Depth < 8; ++Depth) {
+      E = E->IgnoreImplicit()->IgnoreParens();
+      if (const auto *L = dyn_cast<LambdaExpr>(E))
+        return L;
+      if (const auto *Construct = dyn_cast<CXXConstructExpr>(E);
+          Construct && Construct->getNumArgs() &&
+          llvm::all_of(llvm::drop_begin(Construct->arguments()),
+                       llvm::IsaPred<CXXDefaultArgExpr>))
+        E = Construct->getArg(0);
+      else if (const auto *Cast = dyn_cast<CXXFunctionalCastExpr>(E))
+        E = Cast->getSubExpr();
+      else if (const auto *Call = dyn_cast<CallExpr>(E);
+               Call && Call->getNumArgs() == 1 && Call->isXValue() &&
+               Ctx.hasSameUnqualifiedType(Call->getType(),
+                                          Call->getArg(0)->getType()))
+        E = Call->getArg(0);
+      else if (const auto *Ref = dyn_cast<DeclRefExpr>(E)) {
+        const auto *VD = dyn_cast<VarDecl>(Ref->getDecl());
+        if (!VD || isa<ParmVarDecl>(VD) || !VD->hasLocalStorage() ||
+            !VD->getInit())
+          return nullptr;
+        E = VD->getInit();
+      } else
+        return nullptr;
+    }
+    return nullptr;
   }
 
   /// Adds the Escape obligations of what the new-expression \p E stores in
@@ -4190,9 +4227,9 @@ private:
           if (Arg.Part)
             From.downgrade();
           ForwardOpaquely(From, Arg.Arg, A);
-          A.ForwardsView = A.Forwards && *A.Forwards != ImplicitObjectParam &&
-                           Pointers.knowsExtent(
-                               FD->getParamDecl(*A.Forwards)->getType());
+          A.ForwardsView =
+              A.Forwards && *A.Forwards != ImplicitObjectParam &&
+              Pointers.knowsExtent(FD->getParamDecl(*A.Forwards)->getType());
         }
         // What proves an escape harmless is preferred to an annotation.
         if (Call.Unknown)

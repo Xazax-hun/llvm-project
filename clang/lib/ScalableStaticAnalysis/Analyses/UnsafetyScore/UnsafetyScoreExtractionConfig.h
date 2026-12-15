@@ -28,6 +28,8 @@
 //                                           # its body, not at its calls
 //   extent_views: [ "WTF::StringView" ]     # a view that knows its extent,
 //                                           # as std::span does
+//   callable_wrappers: [ "WTF::Function" ]  # holds a closure, as
+//                                           # std::function does
 //
 // Names are qualified, without template arguments, as clang prints them
 // (`WTF::Ref`, `(anonymous namespace)::Ptr` for a class of an anonymous
@@ -83,6 +85,9 @@ struct ExtractionConfig {
   /// Classes that view elements they know the extent of, as `std::span`
   /// does (knowsExtent).
   std::vector<std::string> ExtentViews;
+  /// Classes that hold a closure they are constructed from, as
+  /// `std::function` does (isCallableWrapper).
+  std::vector<std::string> CallableWrappers;
   /// The first 16 hexadecimal digits of the SHA-256 of the file.
   std::string Fingerprint;
 
@@ -109,8 +114,9 @@ public:
     bool NeverNull = false;
     bool Trapped = false;
     bool Nullable = false;
-    /// An extent view (not a smart pointer).
+    /// An extent view, a callable wrapper (not smart pointers).
     bool ExtentView = false;
+    bool CallableWrapper = false;
     bool any() const { return NeverNull || Trapped || Nullable; }
   };
   Kind kindOf(const CXXRecordDecl *RD) const;
@@ -120,6 +126,11 @@ public:
   /// `std::basic_string_view`, or an extent view of the configuration. Who
   /// is given one can keep what it indexes through it in bounds.
   bool knowsExtent(QualType T) const;
+
+  /// \returns whether \p RD holds a closure it is constructed from: a
+  /// standard callable wrapper (`std::function`), or a callable wrapper of
+  /// the configuration.
+  bool isCallableWrapper(const CXXRecordDecl *RD) const;
 
   /// \returns whether known-non-null follows the null checks of \p T or \p
   /// RD: a nullable pointer of the configuration.

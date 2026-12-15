@@ -906,11 +906,15 @@ caller's own nor its `this` (`m_types->add([&validate] { ... })`,
 `globalMap().ensure(key, [&] { ... })`) is charged once at that call, as an
 escape, whatever it may store: the call does not say which argument is
 stored. A closure capturing by reference given, as a callable wrapper
-(`std::function`), to a parameter of a function of the link unit that takes
+(`std::function`, or a `callable_wrappers` class of the extraction
+configuration, as `WTF::Function`), to a parameter of a function of the link unit that takes
 it over (by value or by rvalue reference, not `noescape`) may be kept past
 the call too: it is an escape of what it captures, as storing it would be
 (`[&validate]` costs an escape of the parameter `validate` at each call).
-A parameter that only calls it takes it by const reference.
+The closure is followed through local variables: a lambda kept in one
+(`auto l = [&v] { ... }; m.add(l)`) or a wrapper constructed from one and
+moved (`Fn f = [&v] { ... }; m.add(std::move(f))`). A parameter that only
+calls it takes it by const reference.
 
 The system function models are deliberately coarse:
 
@@ -1022,6 +1026,7 @@ static_storage_wrappers: [ "WTF::StringLiterals::operator\"\"_s", "WTF::unsafeSp
 allocators: [ "WTF::fastMalloc", "WTF::FastMalloc::malloc" ]
 boundary_functions: [ "bmalloc::*", "pas_*", "WTF::fastFree" ]
 extent_views: [ "WTF::StringView", "WTF::ASCIILiteral" ]
+callable_wrappers: [ "WTF::Function", "WTF::CompletionHandler" ]
 ```
 
 Names are qualified class (or class template) and function names, without
@@ -1574,7 +1579,7 @@ baseline, which lists the configuration sections that changed (see
 | `webkit-retained` in force (RetainPtr protectors, `retainPtr(p)`, `adoptNS`, the files the Unretained checkers' expectations list) | `discharged:webkit-retained` in the category breakdown, its counterfactual, the changed section `conditional`; like the other families, the argument of a guardian is decided whatever it is |
 | Compiling with ARC (`-fobjc-arc`) | `discharged:objc-arc` in the category breakdown; each read of `__unsafe_unretained` storage and `__bridge` of a C pointer stays unsafe |
 | System roots | The `system roots` line, warnings |
-| The extraction configuration (`--ssaf-unsafety-config`): `never_null_pointers`, `trapped_pointers`, `nullable_pointers`, `guardians`, `static_storage_wrappers`, `allocators`, `extent_views` | `extraction configuration <fingerprint>` in the header, a warning if translation units differ, `extraction_config_changed` in a delta; what its entries decide as `configured` or `configured-trap` in "Trusted annotations" and the `unchecked_annotation` credit |
+| The extraction configuration (`--ssaf-unsafety-config`): `never_null_pointers`, `trapped_pointers`, `nullable_pointers`, `guardians`, `static_storage_wrappers`, `allocators`, `extent_views`, `callable_wrappers` | `extraction configuration <fingerprint>` in the header, a warning if translation units differ, `extraction_config_changed` in a delta; what its entries decide as `configured` or `configured-trap` in "Trusted annotations" and the `unchecked_annotation` credit |
 | `boundary_functions` of the extraction configuration | The "Boundary functions" section (what is charged in them), a warning when a pattern matches more than a tenth of the functions |
 | `-fwrapv` | `-fwrapv: signed overflow is defined in N of M translation units` in the header |
 | Analysis version | "the analysis changed (version N)", a warning |
