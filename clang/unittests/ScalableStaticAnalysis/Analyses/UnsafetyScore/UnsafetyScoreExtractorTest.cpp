@@ -332,7 +332,8 @@ struct UnsafetyScoreExtractorTest : TestFixture {
   /// the facts are a comma-separated list of "non-null" or "null-trapped",
   /// "live", "if:mechanism", "static" and
   /// "forwards=k" (with "this" for the implicit object), or "opaque=k" for
-  /// an argument only computed from parameter k (CallArgument::ForwardsOpaque).
+  /// an argument only computed from parameter k (CallArgument::ForwardsOpaque),
+  /// or "mixed=k" for one that may also be another value (ForwardsMixed).
   std::vector<std::string> callsOf(StringRef Name) {
     std::vector<std::string> Result;
     const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name));
@@ -370,7 +371,9 @@ struct UnsafetyScoreExtractorTest : TestFixture {
     if (A.Into == Mechanism::OwnStorage)
       Facts.push_back("own");
     if (A.Forwards)
-      Facts.push_back((A.ForwardsOpaque ? "opaque=" : "forwards=") +
+      Facts.push_back((A.ForwardsMixed    ? "mixed="
+                       : A.ForwardsOpaque ? "opaque="
+                                          : "forwards=") +
                       paramString(*A.Forwards));
     return Facts;
   }
@@ -1427,7 +1430,7 @@ unsigned aliased(S *p, S *q, S *r) {
 )cpp");
   // Each pointer may have changed through an alias since it was checked.
   EXPECT_THAT(obligationsOf("aliased"),
-              UnorderedElementsAre("null@9:12", "lifetime@9:12=mixed:0",
+              UnorderedElementsAre("null@9:12", "lifetime@9:12=opaque:0",
                                    "null@12:12", "lifetime@12:12=mixed:1",
                                    "null@14:15", "lifetime@14:15=opaque:2",
                                    "null@14:24", "lifetime@14:24=opaque:2"));
@@ -2821,7 +2824,7 @@ void forwarded(void *a) { use(as<Foo>(a)); }
               ElementsAre("lifetime@7:43=exported:0"));
   EXPECT_THAT(trustsOf("annotated"), IsEmpty());
   EXPECT_THAT(lifetimes(obligationsOf("unannotated")),
-              ElementsAre("lifetime@8:47=mixed:0"));
+              ElementsAre("lifetime@8:47=opaque:0"));
   // What the call returns forwards the parameter, as the parameter would.
   EXPECT_THAT(callsOf("forwarded"),
               ElementsAre("direct:use@10:27 0:forwards=0",
@@ -2946,14 +2949,14 @@ int callers(int *p) {
   // A view of a live local array is credited, one of static storage decides
   // it too; a parameter forwards it. (The local array is used in an
   // expression with `p`, which it may therefore depend on, among other
-  // values: the calls are charged what they do not decide.)
+  // values: what the calls do not decide is exported as Mixed exports.)
   EXPECT_THAT(callsOf("forward"),
               ElementsAre("direct:param@34:40 0:forwards=0"));
   EXPECT_THAT(callsOf("callers"),
-              ElementsAre("direct:param@38:10 0:live",
-                          "direct:param@38:21 0:live:static",
+              ElementsAre("direct:param@38:10 0:live,mixed=0",
+                          "direct:param@38:21 0:live:static,static,mixed=0",
                           "direct:param@38:32 0:forwards=0",
-                          "direct:forward@38:62 0:live"));
+                          "direct:forward@38:62 0:live,mixed=0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, RangeForOverViewsHasLifetime) {
@@ -3468,22 +3471,21 @@ int ended(Obj *o) { Borrow b(o->vector()); int *p = b->data(); b.~Borrow(); retu
           LifetimeSafetyArgs);
   // What only borrows a live Borrow of a class implementing CanBorrow (a
   // local or a temporary) is trapped, as is an argument, whatever the
-  // callee. (`o->` is exported; what `use` exports is charged at it, as
-  // what `span()` returns may not be reached through `o`.)
+  // callee. (`o->` is exported.)
   EXPECT_THAT(lifetimes(obligationsOf("local")),
               ElementsAre("lifetime@72:33=exported:0",
                           "lifetime@72:50=webkit-borrow",
                           "lifetime@72:71=webkit-borrow",
                           "lifetime@72:88=webkit-borrow"));
   EXPECT_THAT(callsOf("local"),
-              testing::Contains("direct:use@72:45 0:live:borrow"));
+              testing::Contains("direct:use@72:45 0:live:borrow,mixed=0"));
   EXPECT_THAT(
       lifetimes(obligationsOf("temporary")),
       ElementsAre("lifetime@73:48=webkit-borrow", "lifetime@73:37=exported:0",
                   "lifetime@73:66=webkit-borrow",
                   "lifetime@73:86=webkit-borrow", "lifetime@73:75=exported:0"));
   EXPECT_THAT(callsOf("temporary"),
-              testing::Contains("direct:use@73:25 0:live:borrow"));
+              testing::Contains("direct:use@73:25 0:live:borrow,opaque=0"));
   // Not a Borrow of a class without the protocol (Borrow would not compile
   // with it), nor what a reference to the container borrows.
   for (const char *Name : {"plain", "unborrowed"})
@@ -4133,7 +4135,7 @@ int member(int *p) { struct L { int *q; } l{p}; return *l.q; }
               ElementsAre("bounds@6:27=exported:0", "null@6:39",
                           "lifetime@6:39=exported:0"));
   EXPECT_THAT(obligationsOf("escaped"),
-              ElementsAre("null@7:40", "lifetime@7:40=mixed:0"));
+              ElementsAre("null@7:40", "lifetime@7:40=opaque:0"));
   // A capture is provided by whoever calls the lambda.
   EXPECT_THAT(obligationsOf("operator()"),
               ElementsAre("null@8:44", "lifetime@8:44=opaque:this"));
@@ -4456,7 +4458,7 @@ int use(int *a, int *b, int *c) { return all(a) + one(b) + *make(c); }
   EXPECT_THAT(obligationsOf("make"), ElementsAre("null@5:61"));
   EXPECT_THAT(obligationsOf("use"),
               UnorderedElementsAre("null@6:46", "null@6:55", "overflow@6:49",
-                                   "overflow@6:58", "lifetime@6:60=mixed:2"));
+                                   "overflow@6:58", "lifetime@6:60=opaque:2"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NonNullCastsAndAliases) {
@@ -4513,7 +4515,7 @@ int box(Box<int *_Nonnull> &b, Plain &pl) { return *b.get() + *b.v + *pl.p; }
   // The library may store null in what only became non-null by
   // instantiating its template.
   EXPECT_THAT(obligationsOf("box"),
-              UnorderedElementsAre("null@9:52", "lifetime@9:52=mixed:0",
+              UnorderedElementsAre("null@9:52", "lifetime@9:52=opaque:0",
                                    "overflow@9:61", "null@9:63",
                                    "lifetime@9:63=opaque:0", "overflow@9:68",
                                    "lifetime@9:70=opaque:1"));
@@ -5157,9 +5159,9 @@ int byRvalueReference() { int x = 0; return moved(&x); }
               ElementsAre("direct:deref@16:44 0:live"));
   EXPECT_THAT(callsOf("byRvalueReference"),
               ElementsAre("direct:moved@17:45 0:live"));
-  // Passing `q` by non-const reference lets the callee change it to
-  // anything, so the call does not forward it.
-  EXPECT_THAT(callsOf("parameter"), ElementsAre("direct:fwd@15:32"));
+  // Passing `q` by non-const reference lets the callee change it, so the
+  // call does not forward it as it is: only what it is computed from.
+  EXPECT_THAT(callsOf("parameter"), ElementsAre("direct:fwd@15:32 0:opaque=0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, CallablesEscapingToSystemCode) {

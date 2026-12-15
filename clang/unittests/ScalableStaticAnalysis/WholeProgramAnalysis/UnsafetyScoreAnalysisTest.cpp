@@ -539,6 +539,29 @@ TEST_F(UnsafetyScoreAnalysisTest, ForwardingChains) {
   EXPECT_EQ(calleeOf("call@4#0 [lifetime=1,cast=1]"), entity("top"));
 }
 
+TEST_F(UnsafetyScoreAnalysisTest, StaticStorageDoesNotDecideMixedExports) {
+  // load(W w) { return *w.p; }
+  exported("load", Lifetime, 1, 0, ExportKind::Opaque);
+  // pick(W w, bool c) { return *w.p + *(c ? w.q : heap()); }
+  exported("pick", Lifetime, 2, 0, ExportKind::Opaque);
+  exported("pick", Lifetime, 3, 0, ExportKind::Mixed);
+  // mid(W w, bool c) { return load(c ? w : other()); }
+  CallArgument Mixed = forwards(0, 0);
+  Mixed.ForwardsOpaque = Mixed.ForwardsMixed = true;
+  call("mid", "load", 4, {Mixed});
+  // use() { load("a"_s); pick("a"_s, c); mid("a"_s, c); }
+  CallArgument Literal{0};
+  Literal.Opaque = Mechanism::StaticStorage;
+  call("use", "load", 10, {Literal});
+  call("use", "pick", 11, {Literal});
+  call("use", "mid", 12, {Literal});
+  // Only `load`'s export is decided; `pick` exports one obligation, not two.
+  EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime-opaque=1]",
+                                "call@11#0 [lifetime-mixed=1]",
+                                "call@12#0 [lifetime-mixed=1]"}));
+  EXPECT_EQ(unsafe(Lifetime, AtCall), 2u);
+}
+
 TEST_F(UnsafetyScoreAnalysisTest, ChargesRecordTheRootsOfUndecidedExports) {
   // check(p) { return static_cast<D *>(p); }, a checked downcast;
   // mid(p) { return check(p); } top(p) { return mid(p); }

@@ -562,6 +562,17 @@ void ExportCounts::max(const ExportCounts &Other) {
 void ExportCounts::capPerSlot() {
   for (uint64_t &N : Counts)
     N = N != 0;
+  foldMixed();
+}
+
+void ExportCounts::foldMixed() {
+  for (auto [Opaque, Mixed] : {std::pair(LifetimeOpaque, LifetimeMixed),
+                               std::pair(EscapeOpaque, EscapeMixed)}) {
+    if (!Counts[Mixed])
+      continue;
+    Counts[Mixed] = std::max(Counts[Mixed], Counts[Opaque]);
+    Counts[Opaque] = 0;
+  }
 }
 
 std::optional<EntityId> ssaf::mergeTrusts(Mechanism By, Mechanism IntoBy,
@@ -704,6 +715,8 @@ void mergeArgument(CallArgument &Into, const CallArgument *From) {
     Into.Forwards = std::nullopt;
   Into.ForwardsOpaque =
       Into.Forwards && (Into.ForwardsOpaque || Other.ForwardsOpaque);
+  Into.ForwardsMixed =
+      Into.Forwards && (Into.ForwardsMixed || Other.ForwardsMixed);
   // What a copy that does not see the callee's definition records of what
   // the argument passes is kept (a copy that sees it records nothing): the
   // more severe (a pointer, charged more than a reference), for a

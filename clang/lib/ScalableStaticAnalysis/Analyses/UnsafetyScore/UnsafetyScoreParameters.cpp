@@ -473,8 +473,8 @@ private:
     E = stripValuePreserving(E);
     // A temporary is an object of its own, computed from what it mentions
     // when it is of class type: a copy of a parameter, or a construction
-    // from one (`W(param)`); Mixed if it is given anything else, or what a
-    // call returns (`W(param, heap())`, `JSValue::decode(param)`).
+    // from one (`W(param)`, `JSValue::decode(param)`); Mixed if it is also
+    // given something else (`W(param, heap())`).
     if (E->isPRValue())
       return E->getType()->isRecordType() ? mentions(E)
                                           : ParameterOrigin::independent();
@@ -504,9 +504,29 @@ private:
     return mentions(E);
   }
 
+  /// \returns whether some variable \p S reads, or `this`, depends on what
+  /// the caller provides.
+  bool mentionsCaller(const Stmt *S) const {
+    llvm::SmallVector<const Stmt *, 8> Worklist{S};
+    while (!Worklist.empty()) {
+      S = Worklist.pop_back_val();
+      if (!S || isa<LambdaExpr, CXXDefaultArgExpr, CXXDefaultInitExpr>(S))
+        continue;
+      if (const auto *DRE = dyn_cast<DeclRefExpr>(S);
+          DRE && traceVar(DRE).dependsOnCaller())
+        return true;
+      if (isa<CXXThisExpr>(S) && traceThis().dependsOnCaller())
+        return true;
+      llvm::append_range(Worklist, S->children());
+    }
+    return false;
+  }
+
   /// \returns what anything in \p E depends on, at most Derived: Mixed
   /// unless every variable it reads (but integers the caller does not
-  /// provide, as an index) is of the same parameters, and it calls nothing.
+  /// provide, as an index) is of the same parameters, and it calls nothing
+  /// that is given none of them (`heap()`; what a call given one returns,
+  /// `lookup(p)`, `p->get()`, is taken to be reached through it).
   ParameterOrigin mentions(const Expr *E) const {
     ParameterOrigin O;
     llvm::SmallVector<const Stmt *, 8> Worklist{E};
@@ -524,7 +544,10 @@ private:
       }
       if (isa<CXXThisExpr>(S))
         O.join(traceThis());
-      if (isa<CallExpr, CXXNewExpr, ObjCMessageExpr>(S))
+      // What `new` gives is the function's own; so is what a call returns
+      // unless the caller provides some of what it is given.
+      if (isa<CXXNewExpr>(S) ||
+          (isa<CallExpr, ObjCMessageExpr>(S) && !mentionsCaller(S)))
         O.join(ParameterOrigin::independent());
       // The body of a lambda in it is code of another function.
       if (const auto *L = dyn_cast<LambdaExpr>(S)) {

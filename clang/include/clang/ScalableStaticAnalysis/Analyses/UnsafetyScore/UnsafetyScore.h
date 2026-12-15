@@ -290,7 +290,7 @@ enum class ExportKind : uint8_t {
   Into,
   /// A Lifetime or Escape obligation exported as Opaque would be, of a value
   /// that may also be one the caller does not provide, or another
-  /// parameter's (ParameterOrigin::Mixed: `c ? p : heap()`, `lookup(p)`):
+  /// parameter's (ParameterOrigin::Mixed: `c ? p : heap()`, `W(p, heap())`):
   /// nothing a call knows about the argument decides it, not even that
   /// nothing reached through it ends (CallArgument::Opaque). A call is
   /// charged it unless it forwards that parameter.
@@ -558,9 +558,12 @@ struct CallArgument {
   /// decide is exported by the caller for it. With ForwardsOpaque, the
   /// argument is only computed from it (a field of it, what it points to,
   /// `s.p`, `*pp`): the caller exports what the call does not decide as
-  /// Opaque exports.
+  /// Opaque exports. With ForwardsMixed too, it may also be another value
+  /// (ParameterOrigin::Mixed: chosen among it and other values, or returned
+  /// by a call): they are Mixed exports (ExportKind::Mixed).
   std::optional<unsigned> Forwards = std::nullopt;
   bool ForwardsOpaque = false;
+  bool ForwardsMixed = false;
   /// For a call whose callee may not be known, what the argument passes, if
   /// a callee may do anything with it that only the caller can make safe.
   std::optional<UnknownArgument> IfUnknown = std::nullopt;
@@ -575,10 +578,12 @@ struct CallArgument {
 
   bool operator==(const CallArgument &Other) const {
     return std::tie(Param, Lifetime, Conditional, Escape, Opaque, Into,
-                    Forwards, ForwardsOpaque, IfUnknown, NoEscape) ==
+                    Forwards, ForwardsOpaque, ForwardsMixed, IfUnknown,
+                    NoEscape) ==
            std::tie(Other.Param, Other.Lifetime, Other.Conditional,
                     Other.Escape, Other.Opaque, Other.Into, Other.Forwards,
-                    Other.ForwardsOpaque, Other.IfUnknown, Other.NoEscape);
+                    Other.ForwardsOpaque, Other.ForwardsMixed, Other.IfUnknown,
+                    Other.NoEscape);
   }
 };
 
@@ -631,7 +636,8 @@ struct ExportCounts {
     /// a call forwarding it is made on.
     EscapeInto,
     /// Lifetime and Escape exports of ExportKind::Mixed, which no call
-    /// decides.
+    /// decides; a row with one has none in the Opaque slot of its category
+    /// (foldMixed).
     LifetimeMixed,
     EscapeMixed,
     NumSlots
@@ -662,6 +668,11 @@ struct ExportCounts {
   /// chains of calls (model: Where obligations are charged). The slots of a
   /// category are kept apart, as a call decides them differently.
   void capPerSlot();
+  /// Moves an Opaque Lifetime (or Escape) count into the Mixed slot if that
+  /// has one: both are charged at the same calls, and a call deciding the
+  /// Opaque ones does not decide the Mixed ones, so a parameter with either
+  /// costs a call one obligation, as one of each would before.
+  void foldMixed();
 
   bool operator==(const ExportCounts &O) const { return Counts == O.Counts; }
   bool operator<(const ExportCounts &O) const { return Counts < O.Counts; }

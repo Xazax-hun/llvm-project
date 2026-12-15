@@ -3,8 +3,8 @@
 // summary) are given parts of its argument: copying a parameter three times
 // exports one Opaque obligation per slot for it, charged at the callers. So
 // does a construction by placement `new` of the forwarded parameter of a
-// container's `append`, but not a temporary a call returns
-// (`V::decode(p)`), which may be computed from anything.
+// container's `append`, and a temporary computed from a parameter
+// (`V::decode(p)`) bound to a reference.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -18,8 +18,8 @@
 // RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.json
 
 // `copies` forwards its parameter to the copy constructors of Str (opaquely:
-// they copy members of it), `append` its own to them; `get` does not
-// forward its own to `downcast`.
+// they copy members of it), `append` its own to them, `get` its own to
+// `downcast`.
 // SUMMARY: "a":[{"fw":0,"op":true}],"c":7,"f":{"@":{{[0-9]+}}},"l":11
 // SUMMARY: "a":[{"fw":0,"op":true}],"c":7,"f":{"@":{{[0-9]+}}},"l":11
 // SUMMARY: "a":[{"fw":0,"op":true}],"c":12,"f":{"@":{{[0-9]+}}},"l":12
@@ -28,22 +28,21 @@
 // SUMMARY: "a":[{"fw":0,"op":true}],"c":7,"f":{"@":{{[0-9]+}}},"l":13
 // SUMMARY: "a":[{"fw":0,"op":true}],"c":53,"f":{"@":{{[0-9]+}}},"l":21
 // SUMMARY: "a":[{"fw":0,"op":true}],"c":53,"f":{"@":{{[0-9]+}}},"l":21
-// SUMMARY: {"c":35,"f":{"@":{{[0-9]+}}},"l":30}
+// SUMMARY: "a":[{"fw":0,"op":true}],"c":35,"f":{"@":{{[0-9]+}}},"l":30
 
-// `copies` charges nothing: its callers pay the Lifetime and Escape Opaque
-// obligations of the copies of `*global()` once (`caller`, `appends`,
-// besides their own dereference of it); `get` pays the cast `downcast`
-// exports.
+// `copies` and `get` charge nothing: their callers pay the Lifetime and
+// Escape Opaque obligations of the copies of `*global()` once (`caller`,
+// `appends`, besides their own dereference of it); the cast `downcast`
+// exports reaches the uncalled `getter`, whose API is not counted.
 // CHECK:      Total
-// CHECK-NEXT:   penalty 12.000 points: 12 of 20 obligations cost, 0 indirect calls
+// CHECK-NEXT:   penalty 11.000 points: 11 of 21 obligations cost, 0 indirect calls
 // CHECK-NEXT:   by category (penalty, and obligations by outcome):
-// CHECK-NEXT:     cast                                            1.000  (1 unsafe)
+// CHECK-NEXT:     cast                                            0.000  (0 unsafe)
 // CHECK:      Top functions
 // CHECK-NEXT:   appends [(unassigned)]                          4.000  (4 unsafe)
 // CHECK-NEXT:   caller [(unassigned)]                           4.000  (4 unsafe)
 // CHECK-NEXT:   Vec::append [(unassigned)]                      2.000  (2 unsafe)
 // CHECK-NEXT:   Str::Str [(unassigned)]                         1.000  (1 unsafe)
-// CHECK-NEXT:   get [(unassigned)]                              1.000  (1 unsafe)
 // CHECK-EMPTY:
 
 //--- a.cpp

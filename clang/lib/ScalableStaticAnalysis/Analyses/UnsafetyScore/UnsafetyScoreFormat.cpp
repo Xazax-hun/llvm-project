@@ -169,7 +169,8 @@
 // "if", escape, "oq" (what decides its Opaque exports, CallArgument::Opaque;
 // a charge of a call has it too, ChargedObligation::OpaqueBy), into,
 // forwards (with opaque: true if it is only computed
-// from the parameter) and unknown (CallArgument::IfUnknown, what
+// from the parameter, and "mx": true if it may also be another value,
+// CallArgument::ForwardsMixed) and unknown (CallArgument::IfUnknown, what
 // it passes a callee that may not be known: "pointer" or "reference"; with
 // it, noescape names the declaration whose `noescape` is
 // trusted, CallArgument::NoEscape). The arguments of a call are sorted by
@@ -232,6 +233,7 @@ constexpr llvm::StringLiteral Args = "a";
 constexpr llvm::StringLiteral This = "t";
 constexpr llvm::StringLiteral Forwards = "fw";
 constexpr llvm::StringLiteral Opaque = "op";
+constexpr llvm::StringLiteral Mixed = "mx";
 constexpr llvm::StringLiteral Unknown = "u";
 constexpr llvm::StringLiteral Lifetime = "lt";
 constexpr llvm::StringLiteral Escape = "es";
@@ -455,6 +457,8 @@ static Object serializeArgument(const CallArgument &A,
     Arg[keys::Forwards] = serializeParam(*A.Forwards);
   if (A.ForwardsOpaque)
     Arg[keys::Opaque] = true;
+  if (A.ForwardsMixed)
+    Arg[keys::Mixed] = true;
   if (A.IfUnknown)
     Arg[keys::Unknown] = toString(*A.IfUnknown);
   if (A.NoEscape)
@@ -1082,6 +1086,12 @@ readArgument(const llvm::json::Value &V, unsigned Position,
       return makeSawButExpectedError(*Opaque,
                                      "true at key 'op', with a key 'fw'");
     A.ForwardsOpaque = true;
+  }
+  if (const llvm::json::Value *Mixed = Obj->get(keys::Mixed)) {
+    if (Mixed->getAsBoolean() != true || !A.ForwardsOpaque)
+      return makeSawButExpectedError(*Mixed,
+                                     "true at key 'mx', with a key 'op'");
+    A.ForwardsMixed = true;
   }
   if (const llvm::json::Value *Unknown = Obj->get(keys::Unknown)) {
     std::optional<llvm::StringRef> Name = Unknown->getAsString();

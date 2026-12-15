@@ -515,7 +515,7 @@ a pointer. Obligations that depend only on other parameters (`bool`, `int`,
 |---|---|
 | `argument` | The operand is exactly the parameter's value: possibly copied, offset, or chosen by `?:`; a view parameter, or a copy of it (see [Views](#views)); or what a call returns for a `lifetimebound` parameter given exactly the parameter (see [Lifetimebound](#lifetimebound)). |
 | `opaque` | The operand is computed from the parameter in some other way. |
-| `mixed` | A Lifetime or Escape obligation of an operand that may also be something other than what is reached through the parameter: chosen among it and other values (`c ? p : heap()`, another parameter), or what a call returns (`lookup(p)`, `p->get()`). |
+| `mixed` | A Lifetime or Escape obligation of an operand that may also be something other than what is reached through the parameter: chosen among it and other values (`c ? p : heap()`, another parameter, `W(p, heap())`). What a call given the parameter returns (`lookup(p)`, `p->get()`) is taken to be reached through it. |
 | `into` | A store into `this` (fields, or what fields hold by value), from setters and member initializers. |
 
 What a call can decide about each kind:
@@ -548,17 +548,18 @@ When the argument of a call *forwards* a parameter of the caller, whatever the
 call does not decide is exported by the caller in turn. A copy forwards what
 it copies: an argument constructed by placement `new`
 (`new (p) T(std::forward<U>(v))`) forwards `v`; a temporary of class type
-constructed from a parameter alone (a copy of it, `W(param)`) bound to a
-reference forwards it opaquely, unlike one a call returns
-(`JSValue::decode(param)`) or one given other values too; and the copies of
-the bases and members an implicit copy (or move) constructor makes, which are charged where it is
-called (it has no summary), are given parts of its argument, so that
-`Request{request}` forwards the parameter `request` opaquely to them:
-copying a parameter three times exports one obligation per slot.
+computed from a parameter (a copy of it, `JSValue::decode(param)`) bound to
+a reference forwards it opaquely (as `mixed` exports if it may be another
+value too, `W(param, heap())`, as any such argument does); and the copies of
+the bases and members an implicit copy (or move) constructor makes, which
+are charged where it is called (it has no summary), are given parts of its
+argument, so that `Request{request}` forwards the parameter `request`
+opaquely to them: copying a parameter three times exports one obligation per
+slot.
 
 A function exports **at most one obligation of each kind** (each category,
-`argument`, `opaque`, `mixed` or `into`) for each parameter (`this` included), what it
-forwards from its calls included. The kinds of a category are kept apart, as
+`argument`, `opaque`, `mixed` or `into`) for each parameter (`this`
+included), what it forwards from its calls included. The kinds of a category are kept apart, as
 a call decides them differently: `f(S *s) { return deref(s->p); }` exports
 both the `argument` dereference of `s` and the `opaque` one of `s->p`, and
 passing `&global` decides only the first. So

@@ -359,8 +359,11 @@ constexpr unsigned NumObligationCategories =
 /// Lifetime and Escape exports of an argument (CallArgument::Opaque,
 /// ChargedObligation::OpaqueBy), but not the Mixed ones (ExportKind::Mixed,
 /// of values that may be others than what is reached through the parameter:
-/// chosen among it and other values, or returned by a call), which forward
-/// nothing either.
+/// chosen among it and other values, or a call given none of them returns),
+/// which an
+/// argument that may be another value too forwards
+/// (CallArgument::ForwardsMixed); a parameter with both costs a call one
+/// obligation (ExportCounts::foldMixed).
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

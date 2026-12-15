@@ -602,6 +602,9 @@ private:
     /// (CallArgument::ForwardsOpaque): what it does not decide is exported
     /// as Opaque exports, the Argument ones among them.
     bool Opaque = false;
+    /// It may also be another value (CallArgument::ForwardsMixed): the
+    /// Opaque exports it brings are Mixed ones.
+    bool Mixed = false;
     /// Lifetime safety credits the argument (Mechanism::LifetimeSafety): it
     /// decides the Lifetime Argument exports only if the analysis vouches
     /// for the callee, which propagate computes before it needs it.
@@ -829,6 +832,7 @@ void Charger::mergeCharge(ChargedObligation &Into,
     if (*Into.Roots[I] != *From.Roots[I])
       Into.Roots[I] = Owners.unite({*Into.Roots[I], *From.Roots[I]}, MaxRoots);
   }
+  Row.foldMixed();
   Into.Counts = addRow(Row);
 }
 
@@ -1123,7 +1127,8 @@ void Charger::buildParameterGraph() {
              EscapeBy != Mechanism::None ||
                  (!A.ForwardsOpaque && keepsEscapes(Fn, *A.Forwards)),
              A.Into != Mechanism::None, *A.Forwards == ImplicitObjectParam,
-             A.ForwardsOpaque, A.Lifetime == Mechanism::LifetimeSafety});
+             A.ForwardsOpaque, A.ForwardsMixed,
+             A.Lifetime == Mechanism::LifetimeSafety});
       }
     }
   }
@@ -1223,17 +1228,25 @@ void Charger::propagate() {
               Max[S] = std::max(Max[S], To[S]);
             continue;
           }
+          // What a Mixed edge brings as Opaque is Mixed.
+          ExportCounts::Slot LifetimeOpaque =
+              E->Mixed ? ExportCounts::LifetimeMixed
+                       : ExportCounts::LifetimeOpaque;
+          ExportCounts::Slot EscapeOpaque =
+              E->Mixed ? ExportCounts::EscapeMixed : ExportCounts::EscapeOpaque;
           for (ExportCounts::Slot S : K.Slots)
-            Add(S, To[S]);
+            Add(S == ExportCounts::LifetimeOpaque ? LifetimeOpaque
+                : S == ExportCounts::EscapeOpaque ? EscapeOpaque
+                                                  : S,
+                To[S]);
           if (!OpaqueClass || !E->Opaque)
             continue;
           if (!LifetimeDecidedBy(*E))
-            Add(ExportCounts::LifetimeOpaque,
-                To[ExportCounts::LifetimeArgument]);
+            Add(LifetimeOpaque, To[ExportCounts::LifetimeArgument]);
           if (!E->EscapeDecided)
-            Add(ExportCounts::EscapeOpaque, To[ExportCounts::EscapeArgument]);
+            Add(EscapeOpaque, To[ExportCounts::EscapeArgument]);
           if (!E->IntoDecided)
-            Add(ExportCounts::EscapeOpaque, To[ExportCounts::EscapeInto]);
+            Add(EscapeOpaque, To[ExportCounts::EscapeInto]);
         }
         for (ExportCounts::Slot S : K.Slots)
           Add(S, Max[S]);
@@ -1242,6 +1255,7 @@ void Charger::propagate() {
         // At most one obligation in each slot (ExportCounts::capPerSlot).
         for (ExportCounts::Slot S : K.Slots)
           Rows[N][S] = Total[S] != 0;
+        Rows[N].foldMixed();
         if (LifetimeClass)
           Vouched[N] = AllVouched || !Total[ExportCounts::LifetimeArgument];
       }

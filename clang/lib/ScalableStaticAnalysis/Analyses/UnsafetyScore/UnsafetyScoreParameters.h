@@ -82,7 +82,9 @@ struct ParameterOrigin {
   bool Closure = false;
   /// For Derived, whether a value may be other than one reached through the
   /// one parameter it depends on: one of several parameters (or captures),
-  /// a value the caller does not provide, or what a call returns. Only what
+  /// a value the caller does not provide, or what a call given none of them
+  /// returns (what a call given one returns is taken to be reached through
+  /// it, an approximation). Only what
   /// the caller knows of everything reached through an argument
   /// (CallArgument::Opaque) holds of a value that is not Mixed.
   bool Mixed = false;

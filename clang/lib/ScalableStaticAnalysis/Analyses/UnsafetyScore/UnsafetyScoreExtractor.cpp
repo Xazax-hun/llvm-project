@@ -4246,14 +4246,14 @@ private:
       return Param;
     };
     // Likewise, also for a value computed from one explicit parameter (a
-    // field of it, what it points to) and nothing else (not Mixed), with
-    // whether it is only computed from it (CallArgument::ForwardsOpaque).
+    // field of it, what it points to), with whether it is only computed
+    // from it (CallArgument::ForwardsOpaque).
     auto ForwardedOpaquely = [&](const ParameterOrigin &From)
         -> std::pair<std::optional<unsigned>, bool> {
       if (std::optional<unsigned> Param = Forwarded(From))
         return {Param, false};
       if (FD && From.K == ParameterOrigin::Derived && !From.Closure &&
-          !From.Mixed && From.Params.count() == 1) {
+          From.Params.count() == 1) {
         unsigned I = From.Params.find_first();
         if (I < FD->getNumParams() && mayExportFor(*FD, I, std::nullopt))
           return {I, true};
@@ -4326,6 +4326,7 @@ private:
           if (Arg.Part)
             From.downgrade();
           std::tie(A.Forwards, A.ForwardsOpaque) = ForwardedOpaquely(From);
+          A.ForwardsMixed = A.ForwardsOpaque && From.Mixed;
         }
         // What proves an escape harmless is preferred to an annotation.
         if (Call.Unknown)
@@ -4957,6 +4958,7 @@ void dropCallsCarryingNothing(
     unsigned From;
     unsigned To;
     bool Opaque;
+    bool Mixed;
   };
   std::vector<llvm::SmallVector<Forwarding, 2>> ForwardingCallers(
       Summaries.size() + 1);
@@ -4987,9 +4989,9 @@ void dropCallsCarryingNothing(
         if (!A.Forwards)
           continue;
         if (Callee)
-          ForwardingCallers[*Callee].push_back({static_cast<unsigned>(I),
-                                                *A.Forwards, A.Param,
-                                                A.ForwardsOpaque});
+          ForwardingCallers[*Callee].push_back(
+              {static_cast<unsigned>(I), *A.Forwards, A.Param, A.ForwardsOpaque,
+               A.ForwardsMixed});
         else
           Carry(I, *A.Forwards, All);
       }
@@ -4998,7 +5000,7 @@ void dropCallsCarryingNothing(
   // What a forwarding argument brings its caller of what the callee carries:
   // as Charger::propagate does, less precisely (a decided
   // argument, or `this` taking only some, still brings all).
-  auto Brings = [&](Slots S, bool Opaque) {
+  auto Brings = [&](Slots S, bool Opaque, bool Mixed) {
     if (!Opaque)
       return S;
     Slots R = S;
@@ -5008,13 +5010,17 @@ void dropCallsCarryingNothing(
       R.reset(ExportCounts::EscapeArgument)
           .reset(ExportCounts::EscapeInto)
           .set(ExportCounts::EscapeOpaque);
+    if (Mixed && R[ExportCounts::LifetimeOpaque])
+      R.reset(ExportCounts::LifetimeOpaque).set(ExportCounts::LifetimeMixed);
+    if (Mixed && R[ExportCounts::EscapeOpaque])
+      R.reset(ExportCounts::EscapeOpaque).set(ExportCounts::EscapeMixed);
     return R;
   };
   while (!Worklist.empty()) {
     unsigned Callee = Worklist.pop_back_val();
     for (const Forwarding &F : ForwardingCallers[Callee])
       if (Slots S = CarriedFor(Callee, F.To); S.any())
-        Carry(F.Caller, F.From, Brings(S, F.Opaque));
+        Carry(F.Caller, F.From, Brings(S, F.Opaque, F.Mixed));
   }
   for (auto [Id, S] : Summaries)
     llvm::erase_if(S->Calls, [&](CallSite &C) {
