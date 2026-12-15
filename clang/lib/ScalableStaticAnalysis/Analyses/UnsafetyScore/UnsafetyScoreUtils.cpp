@@ -128,13 +128,23 @@ bool PointerHolders::holds(QualType T) {
       T->isBlockPointerType())
     return true;
   if (T->isObjCObjectPointerType())
-    return !ARC || T.getObjCLifetime() == Qualifiers::OCL_ExplicitNone;
+    return Counted == Objects::All ||
+           (Counted == Objects::Unretained &&
+            T.getObjCLifetime() == Qualifiers::OCL_ExplicitNone);
   while (const ArrayType *AT = T->getAsArrayTypeUnsafe())
     T = AT->getElementType().getCanonicalType();
   if (lifetimes::isGslPointerType(T))
     return true;
   const auto *RD = T->getAsRecordDecl();
   return RD && holds(cast<RecordDecl>(RD->getCanonicalDecl()));
+}
+
+bool PointerHolders::holdsBesidesObjects(QualType T) {
+  if (Counted == Objects::None)
+    return holds(T);
+  if (!WithoutObjects)
+    WithoutObjects.reset(new PointerHolders(Objects::None));
+  return WithoutObjects->holds(T);
 }
 
 bool PointerHolders::holds(const RecordDecl *RD) {

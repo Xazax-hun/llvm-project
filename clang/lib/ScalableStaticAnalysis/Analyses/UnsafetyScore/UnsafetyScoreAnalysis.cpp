@@ -1027,8 +1027,9 @@ void Charger::resolveCalls() {
   for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
     for (const Call &C : F.Calls) {
       Target &T = Targets[Fn].emplace_back();
-      if (C.Kind == CallKind::Indirect) {
-        T.Indirect = T.Unknown = true;
+      if (C.Kind == CallKind::Indirect || C.Kind == CallKind::Message) {
+        T.Indirect = C.Kind == CallKind::Indirect;
+        T.Unknown = true;
         continue;
       }
       if (C.Kind == CallKind::Virtual) {

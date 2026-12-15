@@ -8407,19 +8407,24 @@ void pass(void (^b)(void)) { sink(make()); sinkBlock(b); sinkCF(makeCF()); }
   // Into what a C pointer points to.
   EXPECT_THAT(withoutLocations(obligationsOf("out")),
               ElementsAre("escape=objc-arc", "null", "lifetime=exported:0"));
-  // `__unsafe_unretained` is a raw pointer: exported to the callers.
+  // `__unsafe_unretained` storage is not retained: what is stored escapes,
+  // and a read of it is charged (here exported to the callers), but not
+  // the dereference of what ARC then holds.
   EXPECT_THAT(withoutLocations(obligationsOf("storeRaw")),
               ElementsAre("escape=exported:0"));
   EXPECT_THAT(withoutLocations(obligationsOf("raw")),
-              ElementsAre("null", "lifetime=exported:0"));
+              ElementsAre("null", "lifetime=objc-arc", "lifetime=exported:0"));
   // What a callee that is not known may do with an object, a block and a
   // Core Foundation pointer: ARC keeps the object and the block alive.
   EXPECT_THAT(unresolvedOf("pass"),
               ElementsAre("sink:0=object,live:objc-arc",
                           "sinkBlock:0=pointer,live:objc-arc",
                           "sinkCF:0=pointer,if:webkit-retained"));
-  // `__bridge` retains nothing.
-  EXPECT_THAT(unresolvedOf("bridged"), ElementsAre("sink:0=object"));
+  // `__bridge` of a C pointer is charged; ARC retains what it makes.
+  EXPECT_THAT(withoutLocations(obligationsOf("bridged")),
+              ElementsAre("lifetime"));
+  EXPECT_THAT(unresolvedOf("bridged"),
+              ElementsAre("sink:0=object,live:objc-arc"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ObjCWithoutArc) {
@@ -8470,13 +8475,14 @@ void cf() { sinkCF(makeCF()); }
 )cpp",
           objCArgs(/*ARC=*/false));
   // The argument of a guardian (the constructor, `retainPtr`), what a
-  // RetainPtr local variable holds. A RetainPtr holds a raw pointer.
+  // RetainPtr local variable holds. A RetainPtr holds a raw pointer, an
+  // object (no Bounds).
   EXPECT_THAT(unresolvedOf("guarded"),
               ElementsAre("RetainPtr<Foo *>::RetainPtr:0=object,if:webkit-"
                           "retained",
                           "RetainPtr<Foo *>::RetainPtr:this=reference,own",
                           "sink:0=object,if:webkit-retained",
-                          "sinkRetained:0=pointer",
+                          "sinkRetained:0=object",
                           "retainPtr:0=object,if:webkit-retained"));
   EXPECT_THAT(unresolvedOf("cf"),
               ElementsAre("sinkCF:0=pointer,if:webkit-retained"));

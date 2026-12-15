@@ -2,15 +2,15 @@
 // pointers: `p->ivar` dereferences one (Null and Lifetime), storing one where
 // it outlives the function is an Escape, and a callee that is not known may
 // dereference and store one (but not index it: the language forbids
-// arithmetic on them). Under ARC (-fobjc-arc), a pointer ARC retains (read
-// from `__strong` storage, the default, or `__weak` storage, or returned by a
-// call) keeps its object alive: the Lifetime obligations of dereferencing and
-// passing it are discharged by "objc-arc", and so are the Escapes of storing
-// it anywhere but in `__unsafe_unretained` storage. A pointer read from
-// `__unsafe_unretained` storage, or that `__bridge` makes of a C pointer, is
-// a raw pointer, as is every pointer without ARC. Null obligations do not
-// change. A block ARC retains is alive during a call too, but storing it
-// lets what it captures escape.
+// arithmetic on them). Under ARC (-fobjc-arc), ARC retains every object
+// pointer it has: the Lifetime obligations of dereferencing and passing it
+// are discharged by "objc-arc", and so are the Escapes of storing it into
+// storage of an object pointer type that is not `__unsafe_unretained`. What
+// ARC does not retain is charged where ARC gets it: a read of
+// `__unsafe_unretained` storage, and a `__bridge` conversion of a C pointer,
+// are a Lifetime obligation each (objc-unretained.test). Every pointer is
+// raw without ARC. Null obligations do not change. A block ARC retains is
+// alive during a call too, but storing it lets what it captures escape.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -46,23 +46,24 @@
 // ARC-SUMMARY-DAG: "a":[{"lt":"objc-arc","u":"object"}],"c":30,"f":{"@":{{[0-9]+}}},"l":6
 // A block is alive during the call.
 // ARC-SUMMARY-DAG: "a":[{"fw":0,"lt":"objc-arc","u":"pointer"}],"c":35,"f":{"@":{{[0-9]+}}},"l":7
-// The `__bridge` conversion of a C pointer is not retained.
-// ARC-SUMMARY-DAG: "a":[{"u":"object"}],"c":3,"f":{"@":{{[0-9]+}}},"l":13
-// The `__unsafe_unretained` parameter is the callers' to keep alive: a
-// retained argument does.
+// The `__bridge` conversion of a C pointer is charged; ARC retains what it
+// makes.
+// ARC-SUMMARY-DAG: "o":[{"c":8,"k":"lifetime","l":13}],"x":[{"a":[{"lt":"objc-arc","u":"object"}],"c":3,"f":{"@":{{[0-9]+}}},"l":13}]
+// The read of the `__unsafe_unretained` parameter is the callers' to keep
+// alive: a retained argument does.
 // ARC-SUMMARY-DAG: "ec":[{"lifetime":1,"p":0}]
 // ARC-SUMMARY-DAG: "a":[{"lt":"objc-arc"}],"c":3,"f":{"@":{{[0-9]+}}},"l":20
 
 // Unsafe: the escapes into `__unsafe_unretained` storage and of the block
-// (at the calls), and the escape and lifetime of the bridged pointer and the
-// escape of `make()` in what `sink` may do.
+// (at the calls), the bridge conversion, and the escapes of the bridged
+// pointer and of `make()` in what `sink` may do.
 // ARC:      Total
 // ARC:        escape {{.*}}4.000  (4 unsafe)
 // ARC-NEXT:     discharged:objc-arc{{ +}}2
 // ARC-NEXT:     not-counted{{ +}}4
 // ARC-NEXT:     unsafe{{ +}}4
 // ARC:        lifetime {{.*}}1.000  (1 unsafe)
-// ARC-NEXT:     discharged:objc-arc{{ +}}6
+// ARC-NEXT:     discharged:objc-arc{{ +}}8
 // ARC-NEXT:     not-counted{{ +}}1
 // ARC-NEXT:     unsafe{{ +}}1
 // ARC:        null {{.*}}2.000  (2 unsafe)

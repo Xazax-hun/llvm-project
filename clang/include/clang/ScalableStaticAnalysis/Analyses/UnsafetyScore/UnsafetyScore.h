@@ -482,6 +482,9 @@ enum class CallKind : uint8_t {
   /// block, or a type-erased callable (`std::function` and the like): the
   /// callee is not known.
   Indirect,
+  /// An Objective-C message: the method is not known (methods are not
+  /// scored), but it is not an indirect call.
+  Message,
 };
 
 llvm::StringRef toString(CallKind K);

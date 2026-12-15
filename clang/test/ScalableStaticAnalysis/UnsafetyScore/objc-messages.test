@@ -1,0 +1,56 @@
+// A message sends its arguments to a method that is not known (methods are
+// not scored), as an indirect call does: a pointer may be dereferenced,
+// indexed and stored, an object dereferenced and stored, so wrapping a use
+// in a message does not lower the score. It is not an indirect call (no
+// indirect call penalty). The receiver is used: one Lifetime obligation
+// (messaging nil does nothing: no Null), decided as any other (objc-arc
+// under ARC, exported to the callers for a parameter without it), but for
+// `self`, `super`, a class, and the object `alloc` returns. A property
+// access is a message. Without ARC, a holder of object pointers only passes
+// an object (no Bounds) to a callee that is not known.
+
+// RUN: rm -rf %t
+// RUN: split-file --leading-lines %s %t
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 \
+// DEFINE:   -triple arm64-apple-macosx14.0 -fobjc-runtime=macosx-14.0 \
+// DEFINE:   -fblocks -x objective-c++ %t/a.mm \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore
+// RUN: %{extract} -fobjc-arc --ssaf-compilation-unit-id=arc \
+// RUN:   --ssaf-tu-summary-file=%t/arc.json
+// RUN: FileCheck %s --check-prefixes=CHECK,ARC --input-file=%t/arc.json
+// RUN: %{extract} --ssaf-compilation-unit-id=mrr \
+// RUN:   --ssaf-tu-summary-file=%t/mrr.json
+// RUN: FileCheck %s --check-prefixes=CHECK,MRR --input-file=%t/mrr.json
+// RUN: FileCheck %s --check-prefix=NONE --input-file=%t/arc.json
+// RUN: FileCheck %s --check-prefix=NONE --input-file=%t/mrr.json
+
+//--- a.mm
+@interface NSObject
++ (instancetype)alloc;
+- (instancetype)init;
+@end
+@interface Foo : NSObject
+- (void)take:(int *)p obj:(Foo *)o;
++ (void)cls:(int *)p;
+@property int value;
+@end
+struct OnlyObj { Foo *o; };
+void sinkObj(OnlyObj);
+void sink(int *);
+// ARC-DAG: "l":[[@LINE+3]],"visibility":"external"},"o":[{"by":"objc-arc","c":28,"k":"lifetime","l":[[@LINE+3]]}],"x":[{"a":[{"fw":1,"u":"pointer"},{"fw":0,"lt":"objc-arc","u":"object"}],"c":28,"kind":"message","l":[[@LINE+3]]}]
+// MRR-DAG: "l":[[@LINE+2]],"visibility":"external"},"ec":[{"lifetime":1,"p":0}],"x":[{"a":[{"fw":1,"u":"pointer"},{"fw":0,"if":{"webkit-retained":"discharged"},"u":"object"}],"c":28,"kind":"message","l":[[@LINE+2]]}]
+// As the call of a function that is not known:
+void msg(Foo *o, int *p) { [o take:p obj:o]; }
+// CHECK-DAG: "l":[[@LINE+1]],"visibility":"external"},"x":[{"a":[{"fw":0,"u":"pointer"}],"c":19,"f":
+void fn(int *p) { sink(p); }
+// CHECK-DAG: "l":[[@LINE+1]],"visibility":"external"},"x":[{"a":[{"fw":0,"u":"pointer"}],"c":20,"kind":"message","l":[[@LINE+1]]}]
+void cls(int *p) { [Foo cls:p]; }
+// Nothing for the receivers of `alloc` and `init`.
+// NONE-NOT: "l":[[@LINE+1]],"visibility"
+Foo *fresh() { return [[Foo alloc] init]; }
+// ARC-DAG: "l":[[@LINE+2]],"visibility":"external"},"o":[{"by":"objc-arc","c":29,"k":"lifetime","l":[[@LINE+2]]}]
+// MRR-DAG: "l":[[@LINE+1]],"visibility":"external"},"ec":[{"lifetime":1,"p":0}]
+int prop(Foo *o) { return o.value; }
+// ARC-DAG: "l":[[@LINE+2]],"visibility":"external"},"x":[{"a":[{"fw":0,"op":true}],"c":23,
+// MRR-DAG: "l":[[@LINE+1]],"visibility":"external"},"x":[{"a":[{"fw":0,"op":true,"u":"object"}],"c":23,
+void holder(Foo *o) { sinkObj(OnlyObj{o}); }

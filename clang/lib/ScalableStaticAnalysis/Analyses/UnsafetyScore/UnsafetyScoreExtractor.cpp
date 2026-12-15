@@ -83,6 +83,13 @@ bool isThis(const Expr *E) {
   return isa<CXXThisExpr>(E->IgnoreParenBaseCasts());
 }
 
+/// \returns whether \p E is `self` (in a block), which nothing but the
+/// method it is in can free.
+bool isSelf(const Expr *E) {
+  const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
+  return DRE && isa<ImplicitParamDecl>(DRE->getDecl());
+}
+
 /// \returns whether \p E is `p->` for an `operator->` of the library whose
 /// precondition is charged, as that of `*` is; any other merely returns a
 /// pointer, which the member access dereferences.
@@ -1144,10 +1151,8 @@ public:
       noteUnionWrite(LHS);
       StoreTarget Target = classifyStorage(LHS);
       if (Target != StoreTarget::Own && !storesOffsetOf(LHS, RHS))
-        addEscapes(RHS, QualType(), BO->getOperatorLoc(),
-                   Target == StoreTarget::This, /*Constant=*/false,
-                   LHS->getType().getObjCLifetime() ==
-                       Qualifiers::OCL_ExplicitNone);
+        addEscapes(RHS, LHS->isTypeDependent() ? QualType() : LHS->getType(),
+                   BO->getOperatorLoc(), Target == StoreTarget::This);
       // Code generation checks a built-in assignment to a pointer declared
       // non-null, unless Objective-C ownership manages it.
       addStoreConversions(RHS, LHS->getType(), isNonNullPointer(LHS->getType()),
@@ -1295,13 +1300,43 @@ public:
     return true;
   }
 
-  // `p->ivar` dereferences the Objective-C object pointer p, but `self`
-  // (in a block), which nothing but the method it is in can free.
+  // `p->ivar` dereferences the Objective-C object pointer p, but `self`.
   bool VisitObjCIvarRefExpr(const ObjCIvarRefExpr *E) override {
-    const Expr *Base = E->getBase();
-    const auto *Self = dyn_cast<DeclRefExpr>(Base->IgnoreParenImpCasts());
-    if (E->isArrow() && !(Self && isa<ImplicitParamDecl>(Self->getDecl())))
-      addDereference(E, Base, E->getOpLoc(), /*Trapped=*/false);
+    if (E->isArrow() && !isSelf(E->getBase()))
+      addDereference(E, E->getBase(), E->getOpLoc(), /*Trapped=*/false);
+    return true;
+  }
+
+  // A message uses its receiver (but `self`, `super` or a class, and what
+  // `alloc` just allocated): messaging nil does nothing. The method it
+  // calls is not known (methods are not scored), as that of an indirect
+  // call. (A property access is a message whose receiver is bound to an
+  // opaque value.)
+  bool VisitObjCMessageExpr(const ObjCMessageExpr *E) override {
+    auto Bound = [](const Expr *Arg) {
+      const auto *OVE = dyn_cast<OpaqueValueExpr>(Arg->IgnoreParenImpCasts());
+      return OVE && OVE->getSourceExpr() ? OVE->getSourceExpr() : Arg;
+    };
+    if (const Expr *Receiver = E->getInstanceReceiver()) {
+      Receiver = Bound(Receiver);
+      const auto *Allocation =
+          dyn_cast<ObjCMessageExpr>(Receiver->IgnoreParenImpCasts());
+      if (!isSelf(Receiver) &&
+          !(Allocation && Allocation->getMethodFamily() == OMF_alloc))
+        addLifetime(E, Receiver, E->getExprLoc());
+    }
+    PendingCall Pending;
+    Pending.Call = E;
+    Pending.Unknown = true;
+    const ObjCMethodDecl *Method = E->getMethodDecl();
+    for (auto [I, Arg] : llvm::enumerate(E->arguments()))
+      Pending.Args.push_back({Bound(Arg), static_cast<unsigned>(I),
+                              Method && I < Method->param_size()
+                                  ? Method->parameters()[I]->getType()
+                                  : Arg->getType()});
+    if (passesUnknown(Pending))
+      addCallSite(CallKind::Message, nullptr, E->getExprLoc(),
+                  std::move(Pending));
     return true;
   }
 
@@ -1396,6 +1431,8 @@ public:
       addConversion(CE->getExprLoc());
     if (CE->getCastKind() == CK_LValueToRValue)
       addUnionRead(CE);
+    if (Ctx.getLangOpts().ObjCAutoRefCount)
+      addUnretainedUse(CE);
     // In C, a `void *` converts to any object pointer implicitly, as
     // `static_cast` converts it in C++.
     if (isa<ImplicitCastExpr>(CE) && !ExplicitCastSteps.contains(CE) &&
@@ -2243,11 +2280,17 @@ private:
         lifetimes::isStdCallableWrapperType(
             Construct->getConstructor()->getParent()))
       return llvm::any_of(escapedValues(Value),
-                          [&](const Expr *E) { return storesPointer(E); })
+                          [&](const Expr *E) {
+                            return storesPointer(withoutErasure(E));
+                          })
                  ? std::optional(UnknownArgument::Pointer)
                  : std::nullopt;
+    // A holder of Objective-C object pointers only passes objects.
     if (storesPointer(Value))
-      return UnknownArgument::Pointer;
+      return Value->getType()->isRecordType() &&
+                     !Holders.holdsBesidesObjects(Value->getType())
+                 ? UnknownArgument::Object
+                 : UnknownArgument::Pointer;
     return std::nullopt;
   }
 
@@ -2392,36 +2435,41 @@ private:
   /// reference bound to \p Init. It is about the outer level of a single
   /// pointer stored, decided if that only points to static storage, or if
   /// \p Constant (a constant initializer), as all it stores then does.
-  /// \p Unretained if what is initialized (or assigned) is
-  /// `__unsafe_unretained`, which ARC does not retain.
   void addEscapes(const Expr *Init, QualType Target, SourceLocation Loc,
-                  bool IntoThis = false, bool Constant = false,
-                  bool Unretained = false) {
+                  bool IntoThis = false, bool Constant = false) {
     if (!Target.isNull() && Target->isDependentType())
       return;
-    addEscapes({{Init, !Target.isNull() && Target->isReferenceType()}}, Loc,
-               IntoThis, Constant,
-               Unretained ||
-                   (!Target.isNull() &&
-                    Target.getObjCLifetime() == Qualifiers::OCL_ExplicitNone));
+    bool Reference = !Target.isNull() && Target->isReferenceType();
+    addEscapes({{Init, Reference,
+                 Reference || Target.isNull() || Target->isRecordType() ||
+                         Target->isArrayType()
+                     ? QualType()
+                     : Target}},
+               Loc, IntoThis, Constant);
   }
 
   /// What a store stores: a value, or the object a reference bound to it
-  /// designates.
+  /// designates, and the type of the storage it is stored in, if known (a
+  /// variable or member of a scalar type).
   struct Stored {
     const Expr *Init;
     bool ByReference = false;
+    QualType Into = QualType();
   };
 
   /// As above, for one store of all of \p Inits (the arguments a container
   /// is given to store, say): one Escape obligation for them all. Under ARC,
-  /// storing Objective-C object pointers, unless \p Unretained, retains them
-  /// (Mechanism::ObjCArc): what is stored into is of their type, which ARC
-  /// infers `__strong` (or is `__weak`), also as a template argument.
+  /// an Objective-C object pointer stored into storage of an Objective-C
+  /// object pointer type that is not `__unsafe_unretained` is retained
+  /// (Mechanism::ObjCArc): the storage's type, or, where it is not known
+  /// (an element of an aggregate, of a container), the type of what is
+  /// stored before conversions to `void *` or integers (ARC infers
+  /// `__strong` for it, also as a template argument). Each value decides on
+  /// its own: the obligation is about those ARC does not retain, if any.
   void addEscapes(llvm::ArrayRef<Stored> Inits, SourceLocation Loc,
-                  bool IntoThis = false, bool Constant = false,
-                  bool Unretained = false) {
+                  bool IntoThis = false, bool Constant = false) {
     llvm::SmallVector<const Expr *, 1> Values;
+    llvm::SmallVector<const Expr *, 1> Retained;
     ValueLevel Level = ValueLevel::Inner;
     bool Static = true;
     // Whether each value is static storage or a fresh allocation, which is
@@ -2429,7 +2477,6 @@ private:
     // the allocator of the configuration trusted to return one.
     bool StaticOrFresh = true;
     const FunctionDecl *Allocator = nullptr;
-    bool Retained = Ctx.getLangOpts().ObjCAutoRefCount && !Unretained;
     for (const Stored &S : Inits) {
       if (S.Init->isInstantiationDependent())
         continue;
@@ -2451,13 +2498,20 @@ private:
             Static && !staticStorageOf(Reference, ValueLevel::Object).isNull();
         StaticOrFresh = StaticOrFresh && Static;
       }
-      for (const Expr *Value : Escaped) {
+      for (const Expr *Kept : Escaped) {
+        const Expr *Value = withoutErasure(Kept);
         if (!storesPointer(Value))
           continue;
+        QualType Into = S.Into.isNull() ? Kept->getType() : S.Into;
+        if (Ctx.getLangOpts().ObjCAutoRefCount &&
+            Into->isObjCObjectPointerType() &&
+            Into.getObjCLifetime() != Qualifiers::OCL_ExplicitNone) {
+          Retained.push_back(Value);
+          continue;
+        }
         Values.push_back(Value);
         bool Pointer = isDataPointerType(Value->getType());
         Level = Pointer ? ValueLevel::Pointer : ValueLevel::Inner;
-        Retained = Retained && Value->getType()->isObjCObjectPointerType();
         bool StaticValue =
             Pointer && !staticStorageOf(Value, ValueLevel::Pointer).isNull();
         Static = Static && StaticValue;
@@ -2468,14 +2522,16 @@ private:
                                                     &Allocator)));
       }
     }
-    if (Values.empty())
+    if (Values.empty()) {
+      if (!Retained.empty())
+        addValueObligation(ObligationCategory::Escape, Loc, Retained,
+                           ValueLevel::Pointer, Mechanism::ObjCArc, IntoThis);
       return;
+    }
     Mechanism By = Constant || Static ? Mechanism::StaticStorage
-                   : Retained && Level == ValueLevel::Pointer
-                       ? Mechanism::ObjCArc
-                   : !StaticOrFresh ? Mechanism::None
-                   : Allocator      ? Mechanism::Configured
-                                    : Mechanism::FreshAllocation;
+                   : !StaticOrFresh   ? Mechanism::None
+                   : Allocator        ? Mechanism::Configured
+                                      : Mechanism::FreshAllocation;
     if (addValueObligation(ObligationCategory::Escape, Loc, Values, Level, By,
                            IntoThis) &&
         By == Mechanism::Configured) {
@@ -2486,7 +2542,8 @@ private:
   }
 
   /// \returns what initializing (or assigning) an object with \p E stores
-  /// in it: the value of \p E (withoutErasure), nothing for a null pointer
+  /// in it: the value of \p E (as written: withoutErasure gives the pointer
+  /// it may erase), nothing for a null pointer
   /// constant or a value-initialization (zero), the elements of a braced
   /// list (or of a parenthesized aggregate initialization), what a default
   /// member initializer or argument stores, or, for a construction, what it
@@ -2560,7 +2617,7 @@ private:
       return escapedValues(Loop->getCommonExpr()->getSourceExpr(), References);
     const auto *Construct = dyn_cast<CXXConstructExpr>(E);
     if (!Construct)
-      return {withoutErasure(E)};
+      return {E};
     const CXXConstructorDecl *Ctor = getConstructorCalled(Construct);
     if (!Ctor)
       return {E};
@@ -4422,6 +4479,14 @@ private:
       }
       NullObligations.push_back({Site, Pointer, Out.Obligations.size() - 1});
     }
+    addLifetime(Site, Pointer, Loc, Owned);
+  }
+
+  /// Adds the Lifetime obligation of \p Site using what \p Pointer points
+  /// to: an Objective-C object or block ARC retains discharges it, the
+  /// invariant of an owner (\p Owned) does unless something else proves it.
+  void addLifetime(const Expr *Site, const Expr *Pointer, SourceLocation Loc,
+                   bool Owned = false) {
     if (isRetainedByARC(Pointer)) {
       add(ObligationCategory::Lifetime, Loc, Mechanism::ObjCArc);
       return;
@@ -4439,39 +4504,35 @@ private:
   }
 
   /// \returns whether ARC keeps alive what the value \p E points to, an
-  /// Objective-C object or a block (Mechanism::ObjCArc): it is read from
-  /// storage that is not `__unsafe_unretained` (a `__weak` one gives a
-  /// retained value or nil), or the result of a call or message, which ARC
-  /// retains (or autoreleases) for the caller, but not a C pointer `__bridge`
-  /// converts.
+  /// Objective-C object or a block (Mechanism::ObjCArc). Where it comes from
+  /// storage ARC does not retain, the read of it is charged instead
+  /// (addUnretainedUse).
   bool isRetainedByARC(const Expr *E) const {
-    if (!Ctx.getLangOpts().ObjCAutoRefCount ||
-        !(E->getType()->isObjCObjectPointerType() ||
-          E->getType()->isBlockPointerType()))
-      return false;
-    while (true) {
-      E = E->IgnoreParens();
-      const auto *CE = dyn_cast<CastExpr>(E);
-      if (!CE)
-        break;
-      switch (CE->getCastKind()) {
-      case CK_CPointerToObjCPointerCast:
-      case CK_AnyPointerToBlockPointerCast:
-      case CK_IntegralToPointer:
-        return false;
-      case CK_ARCConsumeObject:
-      case CK_ARCProduceObject:
-      case CK_ARCReclaimReturnedObject:
-      case CK_ARCExtendBlockObject:
-      case CK_CopyAndAutoreleaseBlockObject:
-        return true;
-      default:
-        E = CE->getSubExpr();
-        continue;
-      }
-    }
-    return !E->isGLValue() ||
-           E->getType().getObjCLifetime() != Qualifiers::OCL_ExplicitNone;
+    return Ctx.getLangOpts().ObjCAutoRefCount &&
+           (E->getType()->isObjCObjectPointerType() ||
+            E->getType()->isBlockPointerType());
+  }
+
+  /// Under ARC, adds the Lifetime obligation of a value ARC does not retain
+  /// where it gets it: of reading `__unsafe_unretained` storage (but `self`),
+  /// and of converting a C pointer to an Objective-C object or block pointer
+  /// (`__bridge`, `__bridge_transfer`) about the C pointer. What it reads or
+  /// converts may be gone; once it has the value, ARC retains it.
+  void addUnretainedUse(const CastExpr *CE) {
+    const Expr *Sub = CE->getSubExpr();
+    bool Read =
+        CE->getCastKind() == CK_LValueToRValue &&
+        Sub->getType().getObjCLifetime() == Qualifiers::OCL_ExplicitNone &&
+        !isSelf(Sub);
+    bool Bridged = (CE->getCastKind() == CK_CPointerToObjCPointerCast ||
+                    CE->getCastKind() == CK_AnyPointerToBlockPointerCast) &&
+                   Sub->getType()->isPointerType() && !isNullPointer(Sub);
+    if (!Read && !Bridged)
+      return;
+    if (add(ObligationCategory::Lifetime, CE->getExprLoc(), Mechanism::None) &&
+        !EmittedElsewhere)
+      LifetimeObligations.push_back(
+          {CE, Bridged ? Sub : CE, Out.Obligations.size() - 1});
   }
 
   /// Adds the Lifetime obligation of the range-based for \p S iterating over

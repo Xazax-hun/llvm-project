@@ -32,10 +32,9 @@ void ssaf::dropCallsCarryingNothing(
   // last for a function with an empty summary.
   unsigned Empty = Summaries.size();
   auto CalleeOf = [&](const CallSite &C) -> std::optional<unsigned> {
-    if (C.Kind == CallKind::Virtual || C.Kind == CallKind::Indirect ||
-        !C.Callee || llvm::any_of(C.Arguments, [](const CallArgument &A) {
-          return A.IfUnknown;
-        }))
+    if (C.Kind != CallKind::Direct || !C.Callee ||
+        llvm::any_of(C.Arguments,
+                     [](const CallArgument &A) { return A.IfUnknown; }))
       return std::nullopt;
     auto It = IndexOf.find(*C.Callee);
     if (It == IndexOf.end())

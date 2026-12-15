@@ -282,6 +282,8 @@ llvm::StringRef ssaf::toString(CallKind K) {
     return "virtual";
   case CallKind::Indirect:
     return "indirect";
+  case CallKind::Message:
+    return "message";
   }
   llvm_unreachable("unknown CallKind");
 }
@@ -291,6 +293,7 @@ std::optional<CallKind> ssaf::callKindFromString(llvm::StringRef Name) {
       .Case("direct", CallKind::Direct)
       .Case("virtual", CallKind::Virtual)
       .Case("indirect", CallKind::Indirect)
+      .Case("message", CallKind::Message)
       .Default(std::nullopt);
 }
 

@@ -23,6 +23,7 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstdint>
+#include <memory>
 
 namespace clang {
 class CXXRecordDecl;
@@ -112,15 +113,26 @@ void forEachTypeArgument(const ClassTemplateSpecializationDecl *Spec,
 /// incomplete class. Shared by the contributors of a translation unit.
 class PointerHolders {
 public:
+  /// Which Objective-C object pointers hold one.
+  enum class Objects { All, Unretained, None };
+
   /// \p ARC if the translation unit uses automatic reference counting.
-  explicit PointerHolders(bool ARC = false) : ARC(ARC) {}
+  explicit PointerHolders(bool ARC = false)
+      : Counted(ARC ? Objects::Unretained : Objects::All) {}
 
   bool holds(QualType T);
 
+  /// \returns whether a value of type \p T holds pointers other than
+  /// Objective-C object pointers (which have no Bounds).
+  bool holdsBesidesObjects(QualType T);
+
 private:
+  explicit PointerHolders(Objects Counted) : Counted(Counted) {}
+
   bool holds(const RecordDecl *RD);
 
-  bool ARC;
+  Objects Counted;
+  std::unique_ptr<PointerHolders> WithoutObjects;
   unsigned Cycles = 0;
   llvm::DenseMap<const RecordDecl *, bool> Memo;
   llvm::SmallPtrSet<const RecordDecl *, 8> Visiting;

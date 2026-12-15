@@ -1184,8 +1184,9 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
 
   const llvm::json::Value *Callee = Obj->get(keys::Callee);
   if (Callee) {
-    if (Kind == CallKind::Indirect)
-      return makeSawButExpectedError(*Callee, "no key 'f' in an indirect call");
+    if (Kind == CallKind::Indirect || Kind == CallKind::Message)
+      return makeSawButExpectedError(
+          *Callee, "no key 'f' in an indirect call or message");
     const Object *CalleeObj = Callee->getAsObject();
     if (!CalleeObj)
       return makeSawButExpectedError(*Callee, "an entity id at key 'f'");
@@ -1193,7 +1194,7 @@ readCall(const llvm::json::Value &V, const UnsafetyScoreEntitySummary &Summary,
     if (!Id)
       return Id.takeError();
     C.Callee = *Id;
-  } else if (Kind != CallKind::Indirect) {
+  } else if (Kind != CallKind::Indirect && Kind != CallKind::Message) {
     return makeSawButExpectedError(*Obj, "an object with a key 'f'");
   }
 

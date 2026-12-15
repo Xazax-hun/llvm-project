@@ -16,6 +16,7 @@
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/AST/ExprObjC.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
@@ -135,6 +136,11 @@ public:
       if (!callArgsCheckerVisitsCall(CE))
         return;
       Callee = CE->getDirectCallee();
+    } else if (const auto *Message = dyn_cast<ObjCMessageExpr>(Call)) {
+      // The checker checks every argument of a message whose method is
+      // known.
+      if (!Message->getMethodDecl())
+        return;
     } else {
       Callee = cast<CXXConstructExpr>(Call)->getConstructor();
     }
@@ -143,7 +149,7 @@ public:
     if (fileOf(Arg->getBeginLoc()) != fileOf(Call->getExprLoc()))
       return;
     for (const Family *F : Applicable)
-      if (guards(Callee, *F, Configured) ||
+      if (isa<ObjCMessageExpr>(Call) || guards(Callee, *F, Configured) ||
           !shouldSkipCallArgs(Call, argumentsOf(Call).size(), Callee, *F->Model,
                               TFA, SM))
         addConditionalVerdict(A.Conditional, F->By);
