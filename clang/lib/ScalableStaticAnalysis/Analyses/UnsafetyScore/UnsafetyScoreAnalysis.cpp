@@ -27,6 +27,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
+#include <bitset>
 #include <map>
 #include <utility>
 
@@ -600,20 +601,15 @@ private:
   /// parameter of the source node to that of \c To, deciding its Lifetime
   /// and Escape Argument and Into exports or not; or the source node is that
   /// of a parameter of an override family, and \c To that of a method.
+  using Slots = std::bitset<ExportCounts::NumSlots>;
   struct Edge {
     unsigned To;
     bool LifetimeDecided = false;
     bool EscapeDecided = false;
     bool IntoDecided = false;
-    /// The source node is the implicit object parameter of the caller, which
-    /// only takes the exports that ExportCounts::isForObject: the others are
-    /// charged at the call.
-    bool FromObject = false;
     /// The argument is only computed from the parameter of the source node
-    /// (CallArgument::ForwardsOpaque): what it does not decide is exported
-    /// as Opaque exports, the Argument ones among them. From the implicit
-    /// object parameter, it is a part of the object, which takes only the
-    /// escapes into it.
+    /// (CallArgument::ForwardsOpaque): what it does not decide of the
+    /// Argument and Into exports is brought as Opaque exports.
     bool Opaque = false;
     /// It may also be another value (CallArgument::ForwardsMixed): the
     /// Opaque exports it brings are Mixed ones.
@@ -622,11 +618,38 @@ private:
     /// decides the Lifetime Argument exports only if the analysis vouches
     /// for the callee, which propagate computes before it needs it.
     bool LifetimeSafety = false;
-    /// The argument may be computed from the parameter of the source node
-    /// among others (CallArgument::ForwardsAlso): it takes the Lifetime and
-    /// Escape exports only.
-    bool LifetimeAndEscapeOnly = false;
+    /// The slots of what \c To exports that the edge brings as they are
+    /// (bringsOf), unless the argument decides them.
+    Slots Brings = Slots().set();
   };
+
+  /// \returns the slots an edge brings as they are: from the implicit object
+  /// parameter of the caller (\p FromObject), only the exports that
+  /// ExportCounts::isForObject (the others are charged at the call), and
+  /// only the escapes into it for a part of the object (\p Opaque); from a
+  /// parameter the argument may be computed from among others (\p Also,
+  /// CallArgument::ForwardsAlso), only the Lifetime and Escape exports; for
+  /// an Opaque edge, not the Argument and Into exports, brought as Opaque
+  /// ones instead.
+  static Slots bringsOf(bool FromObject, bool Opaque, bool Also) {
+    Slots S;
+    if (FromObject) {
+      S.set(ExportCounts::EscapeInto);
+      if (!Opaque && !Also)
+        S.set(ExportCounts::Cast);
+      return S;
+    }
+    S.set();
+    if (Also)
+      S.reset(ExportCounts::Bounds)
+          .reset(ExportCounts::Cast)
+          .reset(ExportCounts::Union);
+    if (Opaque)
+      S.reset(ExportCounts::LifetimeArgument)
+          .reset(ExportCounts::EscapeArgument)
+          .reset(ExportCounts::EscapeInto);
+    return S;
+  }
 
   enum class Fallback { None, Dead, Body, Api };
 
@@ -1154,22 +1177,26 @@ void Charger::buildParameterGraph() {
         Mechanism EscapeBy = T.Unknown ? unknownEscapeBy(A) : A.Escape;
         // A trusted `noescape` parameter keeps what escapes through the
         // callee: it is charged at the call (chargeCalls).
+        bool FromObject = *A.Forwards == ImplicitObjectParam;
         Edge E{*To,
                A.Lifetime == Mechanism::StaticStorage ||
                    A.Lifetime == Mechanism::WebKitBorrow,
                EscapeBy != Mechanism::None ||
                    (!A.ForwardsOpaque && keepsEscapes(Fn, *A.Forwards)),
                A.Into != Mechanism::None,
-               *A.Forwards == ImplicitObjectParam,
-               A.ForwardsOpaque,
+               A.ForwardsOpaque && !FromObject,
                A.ForwardsMixed,
-               A.Lifetime == Mechanism::LifetimeSafety};
+               A.Lifetime == Mechanism::LifetimeSafety,
+               bringsOf(FromObject, A.ForwardsOpaque, /*Also=*/false)};
         Edges[From].push_back(E);
         // The other parameters the argument may be computed from take its
         // Lifetime and Escape exports.
-        E.LifetimeAndEscapeOnly = true;
-        for (unsigned P : A.ForwardsAlso)
+        for (unsigned P : A.ForwardsAlso) {
+          bool AlsoObject = P == ImplicitObjectParam;
+          E.Opaque = A.ForwardsOpaque && !AlsoObject;
+          E.Brings = bringsOf(AlsoObject, A.ForwardsOpaque, /*Also=*/true);
           Edges[paramNode(Fn, P)].push_back(E);
+        }
       }
     }
   }
@@ -1184,29 +1211,23 @@ void Charger::propagate() {
   struct Class {
     llvm::SmallVector<ExportCounts::Slot, 4> Slots;
     bool Edge::*DecidedBy;
-    bool ForObject;
   };
   const Class Classes[] = {
-      {{ExportCounts::LifetimeArgument}, &Edge::LifetimeDecided, false},
-      {{ExportCounts::EscapeArgument}, &Edge::EscapeDecided, false},
-      {{ExportCounts::EscapeInto}, &Edge::IntoDecided, true},
+      {{ExportCounts::LifetimeArgument}, &Edge::LifetimeDecided},
+      {{ExportCounts::EscapeArgument}, &Edge::EscapeDecided},
+      {{ExportCounts::EscapeInto}, &Edge::IntoDecided},
       {{ExportCounts::LifetimeOpaque, ExportCounts::Bounds,
         ExportCounts::EscapeOpaque, ExportCounts::Union,
         ExportCounts::LifetimeMixed, ExportCounts::EscapeMixed},
-       nullptr,
-       false},
-      {{ExportCounts::Cast}, nullptr, true},
+       nullptr},
+      {{ExportCounts::Cast}, nullptr},
   };
-  // Whether the class \p K propagates over the edge \p E. An edge from the
-  // caller's `this` that is only a part of the object (Edge::Opaque) brings
-  // the escapes into it, not the casts, which are about the part.
+  // Whether the class \p K propagates over the edge \p E: the argument
+  // does not decide it, and the edge brings some of its slots.
   auto takes = [](const Class &K, const Edge &E) {
-    // Neither brings Cast exports.
-    if (E.LifetimeAndEscapeOnly && K.ForObject && !K.DecidedBy)
-      return false;
-    if (E.FromObject)
-      return K.ForObject && (K.DecidedBy ? !(E.*K.DecidedBy) : !E.Opaque);
-    return !K.DecidedBy || (!(E.*K.DecidedBy) && !E.Opaque);
+    return (!K.DecidedBy || !(E.*K.DecidedBy)) &&
+           llvm::any_of(K.Slots,
+                        [&](ExportCounts::Slot S) { return E.Brings[S]; });
   };
   Rows.assign(Own.size(), ExportCounts());
   NodeRoots.assign(Own.size(), {});
@@ -1270,8 +1291,7 @@ void Charger::propagate() {
             continue;
           const ExportCounts &To = Rows[E->To];
           for (auto [I, S] : llvm::enumerate(RootedSlots))
-            if (To[S] && llvm::is_contained(K.Slots, S) &&
-                !E->LifetimeAndEscapeOnly)
+            if (To[S] && llvm::is_contained(K.Slots, S) && E->Brings[S])
               AddRoots(S, NodeRoots[E->To][I]);
           // A callee that brings no Lifetime Argument export needs nothing.
           AllVouched &= Vouched[E->To] || !To[ExportCounts::LifetimeArgument];
@@ -1287,8 +1307,7 @@ void Charger::propagate() {
           ExportCounts::Slot EscapeOpaque =
               E->Mixed ? ExportCounts::EscapeMixed : ExportCounts::EscapeOpaque;
           for (ExportCounts::Slot S : K.Slots)
-            if (!E->LifetimeAndEscapeOnly ||
-                (S != ExportCounts::Bounds && S != ExportCounts::Union))
+            if (E->Brings[S])
               Add(S == ExportCounts::LifetimeOpaque ? LifetimeOpaque
                   : S == ExportCounts::EscapeOpaque ? EscapeOpaque
                                                     : S,
