@@ -1661,9 +1661,9 @@ TEST_F(UnsafetyScoreAnalysisTest, CopiesOfAFunctionLocalToItsTranslationUnit) {
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, FallbackWithoutDefinition) {
-  // A function without a definition is charged in the first by path of the
-  // files its summary refers to; it has no file of its own. Without a
-  // location, its fallback is keyed by the function.
+  // A function without a definition (a global variable) is charged, and
+  // located, in the first by path of the files its summary refers to.
+  // Without a location, its fallback is keyed by the function.
   for (llvm::StringRef Fn : {"f", "g"}) {
     exported(Fn, Cast, 1, 0);
     summary(Fn).Definition.reset();
@@ -1675,7 +1675,7 @@ TEST_F(UnsafetyScoreAnalysisTest, FallbackWithoutDefinition) {
   EXPECT_EQ(R.Files[R.Charges[0].At.File], "a.cpp");
   EXPECT_NE(R.Charges[0].Callee, R.Charges[1].Callee);
   ASSERT_TRUE(R.getEntity(entity("f")));
-  EXPECT_FALSE(R.getEntity(entity("f"))->File);
+  EXPECT_EQ(R.getEntity(entity("f"))->File, R.Charges[0].At.File);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, FilesAreNotContributors) {

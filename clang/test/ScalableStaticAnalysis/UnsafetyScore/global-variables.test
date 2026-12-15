@@ -1,0 +1,43 @@
+// A global variable is located in the file its summary refers to first: a
+// static one (internal linkage) is named with its file and matched by an
+// allowlist entry naming that file, apart from its namesake in another file.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/b.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/b.json
+// RUN: clang-ssaf-linker %t/a.json %t/b.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   --text --top=0 -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+
+// CHECK:      Top functions
+// CHECK-NEXT:   g ({{.*}}b.cpp) [(unassigned)] {{.*}}2.000  (2 unsafe)
+// CHECK:      Allowlist
+// CHECK-NEXT:   g @ a.cpp [test] {{.*}}2.000  (2 discharged)
+// CHECK-NEXT:     matches 1 entities in 1 files: g ({{.*}}a.cpp)
+
+//--- config.yaml
+version: 1
+root: .
+allowlist:
+  - name: g
+    file: a.cpp
+    discharges: [ null, lifetime ]
+    justification: j
+    owner: test
+
+//--- a.cpp
+int *getPtr();
+static int g = *getPtr();
+int ua() { return g; }
+
+//--- b.cpp
+int *getPtr();
+static int g = *getPtr();
+int ub() { return g; }

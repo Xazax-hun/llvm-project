@@ -991,8 +991,9 @@ void Charger::run(UnsafetyScoreResult &Out) {
     std::optional<ChargedEntity> E;
     if (auto It = FunctionIndex.find(Id); It != FunctionIndex.end()) {
       const Function &F = Graph.Functions[It->second];
-      // Named by reports, from the USR. Its file is that of its definition.
-      std::optional<unsigned> File;
+      // Named by reports, from the USR. Its file is that of its definition,
+      // or else the first its summary refers to (a global variable's).
+      std::optional<unsigned> File = F.FirstFile;
       if (F.Definition)
         File = F.Definition->File;
       else if (F.OwnerInvariant)
