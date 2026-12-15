@@ -2,16 +2,17 @@
 // several parameters, are exported for every parameter they come from:
 // - `f` stores a closure capturing its reference parameter `l` by
 //   reference in a global `std::function`: an escape of `l`, at each call;
-// - `alloc` gives a closure capturing `validate` by reference to a setter
-//   storing it in an object `alloc` does not own: what the setter stores is
-//   charged once, at that call in `alloc`, not as an escape of `validate`
-//   at each call of `alloc` (the object may store any of its arguments);
+// - `alloc` gives a closure capturing `validate` by reference, as a
+//   `std::function &&` the setter takes over, to a setter storing it in an
+//   object `alloc` does not own: what the setter stores is charged once, at
+//   that call in `alloc`, and the closure the wrapper may keep past the call
+//   is an escape of `validate`, at each call of `alloc`;
 // - `branch` packs its parameters into temporaries (`Edge(taken, w.k())`)
 //   given to a setter that stores them, and passes `c ? taken : notTaken`
 //   to `jump`: escapes of both `taken` and `notTaken` (a size or flag
 //   computed from another parameter holds no pointer);
-// - a local captured by reference into the setter's object is charged once,
-//   where it is stored;
+// - a local captured by reference into the setter's object is charged where
+//   it is stored, and as the closure the setter takes over;
 // - `get` gives `ensure` a key it stores in a map `get` does not own, and a
 //   closure capturing `n` it only calls: what `ensure` stores is charged at
 //   that call, not as an escape of `n` at the calls of `get`.
@@ -33,9 +34,10 @@
 // CHECK-DAG:  useF [(unassigned)] {{.*}}2.000  (2 unsafe)
 // CHECK-DAG:  TC::alloc ({{.*}}) [(unassigned)] {{.*}}3.000  (3 unsafe)
 // CHECK-DAG:  useBranch [(unassigned)] {{.*}}4.000  (4 unsafe)
-// CHECK-DAG:  local [(unassigned)] {{.*}}1.000  (1 unsafe)
+// CHECK-DAG:  TC::useAlloc [(unassigned)] {{.*}}2.000  (2 unsafe)
+// CHECK-DAG:  local [(unassigned)] {{.*}}2.000  (2 unsafe)
 // CHECK-DAG:  get [(unassigned)] {{.*}}1.000  (1 unsafe)
-// CHECK-NOT:  use{{Alloc|Get}}
+// CHECK-NOT:  useGet
 
 // `jump`'s argument forwards both parameters.
 // SUMMARY:      "fa": [

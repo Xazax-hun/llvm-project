@@ -912,7 +912,12 @@ What a member function stores in an object that is neither storage of the
 caller's own nor its `this` (`m_types->add([&validate] { ... })`,
 `globalMap().ensure(key, [&] { ... })`) is charged once at that call, as an
 escape, whatever it may store: the call does not say which argument is
-stored.
+stored. A closure capturing by reference given, as a callable wrapper
+(`std::function`), to a parameter of a function of the link unit that takes
+it over (by value or by rvalue reference, not `noescape`) may be kept past
+the call too: it is an escape of what it captures, as storing it would be
+(`[&validate]` costs an escape of the parameter `validate` at each call).
+A parameter that only calls it takes it by const reference.
 
 The system function models are deliberately coarse:
 

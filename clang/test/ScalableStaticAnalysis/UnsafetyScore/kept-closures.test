@@ -1,0 +1,60 @@
+// A closure capturing by reference, given as a callable wrapper to a
+// parameter that takes it over (`std::function &&`), may be kept past the
+// call: what it captures by reference escapes, an escape of the reference
+// parameter `v` charged at each call of `alloc`. Given to a parameter that
+// only calls it (`const std::function &`), it does not escape.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/sys \
+// RUN:   --ssaf-unsafety-system-root=%t/sys %t/a.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --text --top=0 -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+
+// CHECK:      Top functions
+// CHECK-NEXT: Checker::decl [(unassigned)] 2.000 (2 unsafe)
+// CHECK-NOT:  Checker::run [
+
+//--- sys/functional
+namespace std {
+template <class> class function;
+template <class R, class... A> class function<R(A...)> {
+  void *f;
+
+public:
+  template <class F> function(F) {}
+  function(function &&);
+  function &operator=(function &&);
+  R operator()(A...) const;
+};
+} // namespace std
+
+//--- a.cpp
+#include <functional>
+using Fn = std::function<int(int)>;
+struct Store {
+  Fn fs[4];
+  int n;
+  void add(Fn &&f) { fs[n++] = static_cast<Fn &&>(f); }
+  void call(const Fn &f) { n = f(1); }
+};
+struct Checker {
+  Store &m_types;
+  void alloc(const int &v) { m_types.add([&v](int x) { return x + v; }); }
+  void run(const int &v) { m_types.call([&v](int x) { return x + v; }); }
+  void decl() {
+    int a = 1, b = 2;
+    alloc(a);
+    alloc(b);
+    run(a);
+    run(b);
+  }
+};
+void use(Store &s) {
+  Checker c{s};
+  c.decl();
+}

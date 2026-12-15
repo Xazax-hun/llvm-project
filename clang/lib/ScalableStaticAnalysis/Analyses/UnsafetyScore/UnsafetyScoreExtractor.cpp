@@ -3107,7 +3107,9 @@ private:
   ///    header, of what it assigns, if the object it assigns is not storage
   ///    of the contributor's own (a user-provided one exports what it
   ///    stores in its `this`, ExportKind::Into);
-  ///  - another function of a system header (addSystemStoreEscapes).
+  ///  - another function of a system header (addSystemStoreEscapes);
+  ///  - a function of the link unit given a callable wrapper it may keep
+  ///    (addKeptClosureEscapes).
   void addCallEscapes(const CallExpr *Call) {
     const FunctionDecl *Callee = Call->getDirectCallee();
     if (!Callee || Call->isInstantiationDependent())
@@ -3129,6 +3131,35 @@ private:
     }
     if (IsSystem)
       addSystemStoreEscapes(Call, *Callee);
+    else
+      addKeptClosureEscapes(Call, *Callee);
+  }
+
+  /// Adds the Escape obligation of the objects a closure captures by
+  /// reference, for each callable wrapper (`std::function`) the call \p Call of
+  /// \p Callee gives a parameter that takes it over (by value or by rvalue
+  /// reference, not `noescape`): the callee may keep the wrapper, and the
+  /// closure in it, past the call (`m_types.add([&validate] { ... })`), as
+  /// storing it would. One that only calls it takes it by const reference.
+  void addKeptClosureEscapes(const CallExpr *Call, const FunctionDecl &Callee) {
+    lifetimes::FunctionCallInfo Info(Call);
+    for (auto [I, Arg] : llvm::enumerate(Info.Args)) {
+      const ParmVarDecl *P = lifetimes::getParamForArg(Callee, I);
+      if (!P || P->hasAttr<NoEscapeAttr>() ||
+          P->getType()->isLValueReferenceType())
+        continue;
+      const auto *RD = P->getType().getNonReferenceType()->getAsCXXRecordDecl();
+      if (!RD || !lifetimes::isStdCallableWrapperType(RD))
+        continue;
+      llvm::SmallVector<Stored, 2> Kept;
+      for (const Expr *V : escapedValues(Arg))
+        if (const auto *L = dyn_cast<LambdaExpr>(V->IgnoreImplicit()))
+          for (auto [C, Init] : llvm::zip(L->captures(), L->capture_inits()))
+            if (C.capturesVariable() && C.getCaptureKind() == LCK_ByRef && Init)
+              Kept.push_back({Init, /*ByReference=*/true});
+      if (!Kept.empty())
+        addEscapes(Kept, Arg->getExprLoc());
+    }
   }
 
   /// Adds the Escape obligations of what the new-expression \p E stores in
