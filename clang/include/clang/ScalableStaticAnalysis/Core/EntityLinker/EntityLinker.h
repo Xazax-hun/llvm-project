@@ -127,11 +127,6 @@ private:
   /// \returns A map from TU EntityIds to their corresponding LU EntityIds.
   std::map<EntityId, EntityId> resolve(const TUSummaryEncoding &Summary);
 
-  /// Merges all summary data from a TU summary into the LU Summary.
-  ///
-  /// \param Summary The TU summary whose data is being merged.
-  /// \param EntityResolutionTable Map from TU EntityIds to LU EntityIds.
-  /// \returns Pointers to each EntitySummaryEncoding successfully merged.
   /// The summary of an entity with External linkage that an earlier
   /// translation unit has a summary for too.
   struct Duplicate {
@@ -140,6 +135,13 @@ private:
     std::unique_ptr<EntitySummaryEncoding> From;
   };
 
+  /// Merges all summary data from a TU summary into the LU Summary.
+  ///
+  /// \param Summary The TU summary whose data is being merged.
+  /// \param EntityResolutionTable Map from TU EntityIds to LU EntityIds.
+  /// \param Duplicates Receives the summaries of entities the LU summary has
+  /// a summary for already, to merge once patched.
+  /// \returns Pointers to each EntitySummaryEncoding successfully merged.
   std::vector<EntitySummaryEncoding *>
   merge(TUSummaryEncoding &Summary,
         const std::map<EntityId, EntityId> &EntityResolutionTable,

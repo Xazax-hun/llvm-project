@@ -75,25 +75,26 @@ public:
                                      llvm::StringRef Path) = 0;
 
   /// Generic read entry point. Inspects the file's self-describing type
-  /// field and dispatches to \c readTUSummary or \c readLUSummary
-  /// accordingly. Returns an error if the type field is missing or names
-  /// an unrecognized artifact kind.
+  /// field and reads a TUSummary, an LUSummary or a WPASuite accordingly.
+  /// Returns an error if the type field is missing or names an unrecognized
+  /// artifact kind.
   virtual llvm::Expected<Artifact> readArtifact(llvm::StringRef Path) = 0;
 
-  /// Generic write entry point. Dispatches to \c writeTUSummary or
-  /// \c writeLUSummary based on the active variant alternative.
+  /// Generic write entry point. Dispatches to \c writeTUSummary,
+  /// \c writeLUSummary or \c writeWPASuite based on the active variant
+  /// alternative.
   virtual llvm::Error writeArtifact(const Artifact &A,
                                     llvm::StringRef Path) = 0;
 
   /// Encoding-flavored counterpart of \c readArtifact. Inspects the
-  /// self-describing type field and dispatches to
-  /// \c readTUSummaryEncoding or \c readLUSummaryEncoding accordingly.
+  /// self-describing type field and reads a TUSummaryEncoding, an
+  /// LUSummaryEncoding, a StaticLibrary, a MultiArchStaticLibrary or a
+  /// MultiArchSharedLibrary accordingly.
   virtual llvm::Expected<ArtifactEncoding>
   readArtifactEncoding(llvm::StringRef Path) = 0;
 
-  /// Encoding-flavored counterpart of \c writeArtifact. Dispatches to
-  /// \c writeTUSummaryEncoding or \c writeLUSummaryEncoding based on the
-  /// active variant alternative.
+  /// Encoding-flavored counterpart of \c writeArtifact. Dispatches to the
+  /// writer of the active variant alternative.
   virtual llvm::Error writeArtifactEncoding(const ArtifactEncoding &E,
                                             llvm::StringRef Path) = 0;
 

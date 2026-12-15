@@ -11,10 +11,8 @@
 //  input that cannot be accepted is the one reported.
 //
 //  The target triple is fixed from the first input (or from --target-triple)
-//  before the linker is constructed. Validating every later input against it
-//  happens here rather than in EntityLinker: choosing which inputs belong to
-//  a target is a command line concern, and EntityLinker treats a mismatch as
-//  a fatal precondition violation.
+//  before the linker is constructed. EntityLinker reports every later input
+//  whose triple differs; this adds the input's path to the error.
 //
 //===----------------------------------------------------------------------===//
 
