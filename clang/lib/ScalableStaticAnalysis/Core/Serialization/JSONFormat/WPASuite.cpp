@@ -9,6 +9,7 @@
 #include "JSONFormatImpl.h"
 
 #include "clang/ScalableStaticAnalysis/Core/WholeProgramAnalysis/WPASuite.h"
+#include "llvm/ADT/DenseSet.h"
 
 namespace clang::ssaf {
 
@@ -81,20 +82,6 @@ JSONFormat::analysisResultMapEntryFromJSON(const Object &Entry,
   return std::make_pair(std::move(Name), std::move(*ExpectedResult));
 }
 
-llvm::Expected<Object> JSONFormat::analysisResultMapEntryToJSON(
-    const AnalysisName &Name, const std::unique_ptr<AnalysisResult> &Result,
-    EntityIdToJSONFn ToJSON) const {
-  auto ExpectedCodec = AnalysisResultRegistry::instantiate(Name);
-  if (!ExpectedCodec) {
-    return ExpectedCodec.takeError();
-  }
-
-  Object Entry;
-  Entry["analysis_name"] = analysisNameToJSON(Name);
-  Entry["result"] = (*ExpectedCodec)->serialize(*Result, ToJSON);
-  return Entry;
-}
-
 //----------------------------------------------------------------------------
 // AnalysisResultMap
 //----------------------------------------------------------------------------
@@ -142,21 +129,15 @@ llvm::Error JSONFormat::analysisResultMapToJSON(
       J.arrayEnd();
       return ExpectedCodec.takeError();
     }
-    if (auto *Write = (*ExpectedCodec)->hooks().Write) {
-      J.object([&] {
-        J.attribute("analysis_name", analysisNameToJSON(Name));
-        J.attributeBegin("result");
+    J.object([&] {
+      J.attribute("analysis_name", analysisNameToJSON(Name));
+      J.attributeBegin("result");
+      if (auto *Write = (*ExpectedCodec)->hooks().Write)
         Write(*Result, J, ToJSON);
-        J.attributeEnd();
-      });
-      continue;
-    }
-    auto ExpectedEntry = analysisResultMapEntryToJSON(Name, Result, ToJSON);
-    if (!ExpectedEntry) {
-      J.arrayEnd();
-      return ExpectedEntry.takeError();
-    }
-    J.value(std::move(*ExpectedEntry));
+      else
+        J.value((*ExpectedCodec)->serialize(*Result, ToJSON));
+      J.attributeEnd();
+    });
   }
   J.arrayEnd();
   return llvm::Error::success();
@@ -247,7 +228,7 @@ llvm::Error JSONFormat::writeWPASuite(const WPASuite &Suite,
   // Only the entities the results refer to are written: the id table of the
   // whole link unit would be most of the file. They are found by writing the
   // results to nowhere first, which serializes the results twice.
-  std::set<EntityId> Referenced;
+  llvm::DenseSet<EntityId> Referenced;
   {
     llvm::raw_null_ostream Nowhere;
     OStream J(Nowhere);
@@ -255,8 +236,11 @@ llvm::Error JSONFormat::writeWPASuite(const WPASuite &Suite,
       Referenced.insert(EI);
       return entityIdToJSONObject(EI);
     };
-    // An error is returned by the write below.
-    llvm::consumeError(analysisResultMapToJSON(J, getData(Suite), Record));
+    if (auto Err = analysisResultMapToJSON(J, getData(Suite), Record)) {
+      return ErrorBuilder::wrap(std::move(Err))
+          .context(ErrorMessages::WritingToFile, "WPASuite", Path)
+          .build();
+    }
   }
 
   auto Emit = [&](OStream &J) -> llvm::Error {
