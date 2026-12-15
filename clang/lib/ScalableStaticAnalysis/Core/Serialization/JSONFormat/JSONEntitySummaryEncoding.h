@@ -37,11 +37,6 @@ public:
   llvm::Error merge(const SummaryName &Name, EntitySummaryEncoding &Other,
                     EntityIdTable &IdTable) override;
 
-  llvm::Error
-  patchAndMerge(const SummaryName &Name, EntitySummaryEncoding &Other,
-                const std::map<EntityId, EntityId> &EntityResolutionTable,
-                EntityIdTable &IdTable) override;
-
 private:
   /// Prints \p Summary as the compact text that writing it as a JSON value
   /// gives.
@@ -55,30 +50,13 @@ private:
   /// Parses the stored text back into a JSON value.
   llvm::Expected<llvm::json::Value> parse() const;
 
-  /// Merges \p FromData, a summary \p Name as a JSON value, into this one
-  /// with \p Merger.
-  llvm::Error mergeValue(const SummaryName &Name,
-                         const EntitySummaryMerger &Merger,
-                         const llvm::json::Value &FromData,
-                         EntityIdTable &IdTable);
-
-  llvm::Error patchEntityIdObject(llvm::json::Object &Obj,
-                                  const std::map<EntityId, EntityId> &Table,
-                                  llvm::json::Value *AtVal);
-  llvm::Error patchRegularObject(llvm::json::Object &Obj,
-                                 const std::map<EntityId, EntityId> &Table);
-  llvm::Error patchObject(llvm::json::Object &Obj,
-                          const std::map<EntityId, EntityId> &Table);
-  llvm::Error patchValue(llvm::json::Value &V,
-                         const std::map<EntityId, EntityId> &Table);
-
-  /// Patches \p Text, the compact text printing a JSON value gives (as Text
-  /// is), as patchValue patches the value, into \p Out: the text printing
-  /// the patched value gives, without building the value. \returns false if
-  /// an entity id object is not one patchValue patches (it tells the error).
-  static bool patchCompactText(llvm::StringRef Text,
-                               const std::map<EntityId, EntityId> &Table,
-                               std::string &Out);
+  /// Writes into \p Out \p Text, the compact text printing a JSON value gives
+  /// (as Text is), with each entity id object in it replaced as \p Table
+  /// tells, without building the value. An error if an entity id object is
+  /// not one reading a summary reads or its id is not in \p Table.
+  static llvm::Error patchCompactText(llvm::StringRef Text,
+                                      const std::map<EntityId, EntityId> &Table,
+                                      std::string &Out);
 
   /// The summary object, as compact JSON text.
   std::string Text;
