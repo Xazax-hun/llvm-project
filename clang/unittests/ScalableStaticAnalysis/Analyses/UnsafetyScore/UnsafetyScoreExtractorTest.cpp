@@ -7985,6 +7985,49 @@ int checkedFirst(lib::Checked<N> c) { if (!c.get()) return 0; return c->x; }
   EXPECT_EQ(TU->ExtractionConfig.size(), 16u);
 }
 
+TEST_F(UnsafetyScoreExtractorTest, AllocatorsAndBoundariesOfTheConfig) {
+  llvm::SmallString<128> Path;
+  int FD;
+  ASSERT_FALSE(
+      llvm::sys::fs::createTemporaryFile("unsafety-config", "yaml", FD, Path));
+  {
+    llvm::raw_fd_ostream OS(FD, /*shouldClose=*/true);
+    OS << "version: 1\n"
+          "allocators: [ \"lib::allocate\" ]\n"
+          "boundary_functions: [ \"lib::heap::*\" ]\n";
+  }
+  Opts.UnsafetyConfig = std::string(Path);
+  extract(R"cpp(
+namespace lib {
+void *allocate(unsigned long);
+void *other(unsigned long);
+namespace heap {
+int release(void *p) { return *static_cast<int *>(p); }
+int free(void *p) { return release(p); }
+}
+}
+int *a(unsigned long n) { return static_cast<int *>(lib::allocate(n)); }
+int *b(unsigned long n) { return static_cast<int *>(lib::other(n)); }
+int c(void *p) { return lib::heap::free(p); }
+)cpp");
+  llvm::sys::fs::remove(Path);
+  // A cast of what an allocator returns is charged in the body.
+  EXPECT_THAT(ofCategory(obligationsOf("a"), "cast"),
+              ElementsAre(testing::Not(testing::HasSubstr("="))));
+  EXPECT_THAT(ofCategory(obligationsOf("b"), "cast"),
+              ElementsAre(testing::HasSubstr("=opaque:0")));
+  // A boundary is summarized as any function, and noted as one: the
+  // whole-program step charges its exports at its definition.
+  EXPECT_THAT(obligationsOf("lib::heap::release"),
+              UnorderedElementsAre("cast@6:32=exported:0", "null@6:31",
+                                   "lifetime@6:31=exported:0"));
+  EXPECT_THAT(callsOf("c"), ElementsAre("direct:lib::heap::free@12:25 "
+                                        "0:forwards=0"));
+  EXPECT_THAT(annotationsOf("lib::heap::release"),
+              ElementsAre("boundary:this=trusted"));
+  EXPECT_THAT(annotationsOf("c"), IsEmpty());
+}
+
 TEST_F(UnsafetyScoreExtractorTest,
        FunctionsSystemCodeDeclaresAndTheProjectDefines) {
   // `/sys/lib.h` declares `libfn`, which the project defines: it is the

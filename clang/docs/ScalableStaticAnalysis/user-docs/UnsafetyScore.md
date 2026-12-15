@@ -56,7 +56,8 @@ project's own library: smart pointers that are never null, that trap on a
 null dereference or whose null checks are followed, functions returning
 a guardian of their argument, functions (literal operators among them)
 whose result points into what their argument does, and functions that
-return a fresh allocation (`allocators`, see
+return a fresh allocation (`allocators`) or are a boundary, charged at
+their definition rather than at their calls (`boundary_functions`, see
 [The project's library](UnsafetyScoreModel.md#the-projects-library)). Use the
 same file for every translation unit: the report shows its fingerprint and
 the entries it trusted, and warns if the translation units differ.
@@ -194,7 +195,9 @@ the report fails: the `prefix` is probably wrong.
   **Untrusted annotations (credit withdrawn)**: the review surface for trust.
   Annotations of code outside the link unit, trusted unchecked, and the
   never-null and trapped smart pointers of the extraction configuration are
-  listed among the trusted ones with what they discharge.
+  listed among the trusted ones with what they discharge; its boundary
+  functions with what is charged in them (`boundary`, the JSON's
+  `obligations` and `penalty`), as their callers are not charged it.
 - **Excluded**: what `exclude` removed.
 - **Warnings**: configuration patterns that match nothing, differing
   system root sets, files outside the root, and amounts saturated at

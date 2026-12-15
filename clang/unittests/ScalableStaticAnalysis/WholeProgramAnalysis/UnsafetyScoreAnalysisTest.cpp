@@ -854,6 +854,27 @@ TEST_F(UnsafetyScoreAnalysisTest, CallsOfFallbackFunctionsAreCharged) {
             (Charges{"call@2#0 [cast=1]", "body-fallback@50#0 [cast=1]"}));
 }
 
+TEST_F(UnsafetyScoreAnalysisTest, BoundariesAreChargedAtTheirDefinition) {
+  // release(p) { *(T *)p; }, a boundary, internal.
+  exported("release", Cast, 1, 0);
+  exported("release", Lifetime, 1, 0);
+  define("release", 50, FunctionVisibility::Internal);
+  summary("release").Definition->Annotations.push_back(
+      {AnnotationKind::Boundary, ImplicitObjectParam});
+  // free(p) { release(p); } (a boundary too), destroy(p) { free(p); },
+  // use() { destroy(x); destroy(y); }
+  call("free", "release", 2, {forwards(0, 0)});
+  define("free", 51, FunctionVisibility::Internal);
+  summary("free").Definition->Annotations.push_back(
+      {AnnotationKind::Boundary, ImplicitObjectParam});
+  call("destroy", "free", 3, {forwards(0, 0)});
+  call("use", "destroy", 10);
+  call("use", "destroy", 11);
+  // What a boundary exports is charged once, at its definition, as if its
+  // callers were not known; its calls charge nothing and forward nothing.
+  EXPECT_EQ(charges(), (Charges{"body-fallback@50#0 [lifetime=1,cast=1]"}));
+}
+
 TEST_F(UnsafetyScoreAnalysisTest, ExternalFunctionsHaveAnApiCopy) {
   exported("api", Cast, 1, 0);
   define("api", 50, FunctionVisibility::External);

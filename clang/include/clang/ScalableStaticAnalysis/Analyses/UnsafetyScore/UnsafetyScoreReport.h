@@ -371,7 +371,9 @@ constexpr unsigned NumObligationCategories =
 /// the extraction configuration) does not depend on the callers, and
 /// storing it, or what is only reached through the object into the object,
 /// is own-storage; a field the function assigns from a parameter has the
-/// parameter's value where it reads it.
+/// parameter's value where it reads it. A boundary function of the
+/// extraction configuration (AnnotationKind::Boundary) is charged what it
+/// exports at its definition, not at its calls; reports list it.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
@@ -602,7 +604,8 @@ struct UnsafetyScoreReport {
     /// call invalidates a borrow; one obligation per use it invalidates),
     /// "owner" for an owner class, or "never_null" and "trapped" for a smart
     /// pointer of the extraction configuration (one obligation per
-    /// dereference it decides).
+    /// dereference it decides), or "boundary" for a boundary function of the
+    /// extraction configuration.
     std::string Kind;
     /// The readable name of the function (with its file if it has internal
     /// linkage), of the owner class, or of the declaration outside the link
@@ -628,12 +631,14 @@ struct UnsafetyScoreReport {
     /// "outside-link-unit" (a function the link unit does not define) or
     /// "callee-unknown" (the type of a pointer to a function or block),
     /// "not-checked" for a `NODELETE`, wherever the function is, and
-    /// "configured" for an entry of the extraction configuration.
+    /// "configured" for an entry of the extraction configuration, and
+    /// "boundary" for a boundary function.
     std::string Check;
     /// For an annotation outside the link unit, a `NODELETE` and an entry
     /// of the extraction configuration: the
     /// obligations outside excluded files it discharges, and what they would
-    /// cost otherwise.
+    /// cost otherwise. For a boundary function, the unsafe obligations
+    /// charged in it and their penalty.
     uint64_t Obligations = 0;
     uint64_t Credit = 0;
   };

@@ -362,6 +362,14 @@ getTrustedNoEscape(const std::optional<FunctionDefinition> &D) {
   return Params;
 }
 
+/// \returns whether the definition \p D is that of a boundary function of
+/// the extraction configuration (AnnotationKind::Boundary).
+bool isBoundary(const std::optional<FunctionDefinition> &D) {
+  return D && llvm::any_of(D->Annotations, [](const CheckedAnnotation &A) {
+           return A.Kind == AnnotationKind::Boundary;
+         });
+}
+
 /// Charges in the body the Escape obligation \p O, if its function exports
 /// it as the very value of a parameter declared `noescape` whose annotation
 /// is trusted (\p NoEscape): it promises the callers that it does not
@@ -581,6 +589,9 @@ private:
     /// virtual call, every method of the family with a summary, which it is
     /// charged the per-slot maximum of (see propagate).
     llvm::SmallVector<unsigned, 1> Functions;
+    /// The boundary function it calls, if any (AnnotationKind::Boundary),
+    /// which is not in Functions: the call charges and brings nothing.
+    std::optional<unsigned> Boundary;
     /// For a virtual call, the override family.
     std::optional<EntityId> Family;
   };
@@ -996,8 +1007,15 @@ void Charger::resolveCalls() {
         T.Functions.append(It->second);
         continue;
       }
-      if (auto It = FunctionIndex.find(*C.Callee); It != FunctionIndex.end())
+      if (auto It = FunctionIndex.find(*C.Callee); It != FunctionIndex.end()) {
+        // A boundary function is charged what it exports once, at its
+        // definition (findFallbacks): its calls charge and bring nothing.
+        if (isBoundary(Graph.Functions[It->second].Definition)) {
+          T.Boundary = It->second;
+          continue;
+        }
         T.Functions.push_back(It->second);
+      }
       T.Unknown = llvm::none_of(T.Functions, [&](unsigned Callee) {
         return Graph.Functions[Callee].Definition.has_value();
       });
@@ -1009,8 +1027,11 @@ void Charger::findFallbacks() {
   size_t N = Graph.Functions.size();
   std::vector<std::vector<unsigned>> Callees(N);
   for (size_t Caller = 0; Caller < N; ++Caller) {
-    for (const Target &T : Targets[Caller])
+    for (const Target &T : Targets[Caller]) {
       llvm::append_range(Callees[Caller], T.Functions);
+      if (T.Boundary)
+        Callees[Caller].push_back(*T.Boundary);
+    }
     llvm::sort(Callees[Caller]);
     Callees[Caller].erase(llvm::unique(Callees[Caller]), Callees[Caller].end());
   }
@@ -1039,7 +1060,10 @@ void Charger::findFallbacks() {
     const Function &F = Graph.Functions[Fn];
     FunctionVisibility Vis =
         F.Definition ? F.Definition->Vis : FunctionVisibility::External;
-    if (AddressTaken.contains(F.Id))
+    // A boundary function is charged what it exports at its definition if
+    // it is called (its calls charge nothing).
+    if (AddressTaken.contains(F.Id) ||
+        (isBoundary(F.Definition) && Entered[Of[Fn]]))
       Fallbacks[Fn] = Fallback::Body;
     else if (Vis == FunctionVisibility::External)
       Fallbacks[Fn] = Fallback::Api;

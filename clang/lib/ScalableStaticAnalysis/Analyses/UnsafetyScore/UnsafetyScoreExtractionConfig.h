@@ -24,6 +24,8 @@
 //     [ "WTF::unsafeSpan", "WTF::operator\"\"_s" ]
 //   allocators: [ "WTF::fastMalloc" ]       # f(...) returns a fresh
 //                                           # allocation
+//   boundary_functions: [ "bmalloc::*" ]    # exports nothing: charged in
+//                                           # its body, not at its calls
 //
 // Names are qualified, without template arguments, as clang prints them
 // (`WTF::Ref`, `(anonymous namespace)::Ptr` for a class of an anonymous
@@ -41,6 +43,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/GlobPattern.h"
 #include <string>
 #include <vector>
 
@@ -65,6 +68,12 @@ struct ExtractionConfig {
   std::vector<std::string> StaticStorageWrappers;
   /// Functions that return a fresh allocation, as `malloc` does.
   std::vector<std::string> Allocators;
+  /// Patterns (llvm::GlobPattern, `*` matching any characters, `::`
+  /// included) of the functions that export nothing to their callers: what
+  /// they do is charged in their bodies, as if their callers were not
+  /// known, and their calls charge nothing (the project's allocator, say).
+  std::vector<std::string> BoundaryFunctions;
+  std::vector<llvm::GlobPattern> BoundaryPatterns;
   /// The first 16 hexadecimal digits of the SHA-256 of the file.
   std::string Fingerprint;
 
@@ -137,6 +146,9 @@ public:
   /// what the callers provide, and storing it lets nothing escape.
   bool isFreshAllocation(const Expr *E) const;
 
+  /// \returns whether the configuration names \p FD a boundary function.
+  bool isBoundary(const FunctionDecl *FD) const;
+
 private:
   /// \returns the class \p Pointer is got from by an observer, with it.
   const CXXRecordDecl *observedClass(const Expr *Pointer,
@@ -147,6 +159,7 @@ private:
     bool StaticStorageWrapper = false;
     bool Guardian = false;
     bool Allocator = false;
+    bool Boundary = false;
   };
   Role roleOf(const FunctionDecl *FD) const;
 

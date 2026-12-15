@@ -726,6 +726,10 @@ enum class AnnotationKind : uint8_t {
   /// (CheckedAnnotation::Param is ImplicitObjectParam then), trusted
   /// unchecked (model: Lifetimebound).
   LifetimeBound,
+  /// The function is a boundary function of the extraction configuration
+  /// (on the implicit object parameter, ImplicitObjectParam): it exports
+  /// nothing, its obligations are charged in its body. Reports list it.
+  Boundary,
 };
 
 llvm::StringRef toString(AnnotationKind K);

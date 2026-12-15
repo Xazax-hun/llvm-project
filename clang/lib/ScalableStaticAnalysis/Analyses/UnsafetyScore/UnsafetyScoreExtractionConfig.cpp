@@ -40,6 +40,7 @@ template <> struct MappingTraits<RawExtractionConfig> {
     IO.mapOptional("pointer_accessors", R.C.PointerAccessors);
     IO.mapOptional("static_storage_wrappers", R.C.StaticStorageWrappers);
     IO.mapOptional("allocators", R.C.Allocators);
+    IO.mapOptional("boundary_functions", R.C.BoundaryFunctions);
   }
 };
 } // namespace llvm::yaml
@@ -65,6 +66,14 @@ llvm::Expected<ExtractionConfig> ExtractionConfig::parse(llvm::StringRef Text,
         "(expected 1)",
         Path.str().c_str(), Raw.Version);
   ExtractionConfig C = std::move(Raw.C);
+  for (const std::string &P : C.BoundaryFunctions) {
+    llvm::Expected<llvm::GlobPattern> Pattern = llvm::GlobPattern::create(P);
+    if (!Pattern)
+      return llvm::createStringError(
+          "%s: invalid boundary_functions pattern '%s': %s", Path.str().c_str(),
+          P.c_str(), llvm::toString(Pattern.takeError()).c_str());
+    C.BoundaryPatterns.push_back(std::move(*Pattern));
+  }
   C.Fingerprint =
       llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(Text)),
                   /*LowerCase=*/true)
@@ -177,7 +186,7 @@ SmartPointerKnowledge::Role
 SmartPointerKnowledge::roleOf(const FunctionDecl *FD) const {
   if (!C || !FD ||
       (C->StaticStorageWrappers.empty() && C->Guardians.empty() &&
-       C->Allocators.empty()))
+       C->Allocators.empty() && C->BoundaryPatterns.empty()))
     return {};
   auto [It, Inserted] = Roles.try_emplace(FD->getCanonicalDecl());
   if (Inserted) {
@@ -186,6 +195,9 @@ SmartPointerKnowledge::roleOf(const FunctionDecl *FD) const {
         llvm::is_contained(C->StaticStorageWrappers, Name);
     It->second.Guardian = llvm::is_contained(C->Guardians, Name);
     It->second.Allocator = llvm::is_contained(C->Allocators, Name);
+    It->second.Boundary =
+        llvm::any_of(C->BoundaryPatterns,
+                     [&](const llvm::GlobPattern &P) { return P.match(Name); });
   }
   return It->second;
 }
@@ -231,6 +243,10 @@ bool SmartPointerKnowledge::isFreshAllocation(const Expr *E) const {
       MD->getName() == "allocate")
     return true;
   return roleOf(FD).Allocator;
+}
+
+bool SmartPointerKnowledge::isBoundary(const FunctionDecl *FD) const {
+  return roleOf(FD).Boundary;
 }
 
 const Expr *SmartPointerKnowledge::getGuarded(const Expr *E) const {

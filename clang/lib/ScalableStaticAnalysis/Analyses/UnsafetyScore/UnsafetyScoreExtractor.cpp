@@ -1220,6 +1220,7 @@ public:
                         Out.Obligations[Index]);
     finishCalls(FD, &Proven, Origins);
     addAnnotations(*FD);
+    addBoundary(*FD);
   }
 
   bool TraverseDecl(const Decl *D) override {
@@ -3877,6 +3878,16 @@ private:
         MD && lifetimes::getImplicitObjectParamLifetimeBoundAttr(MD))
       insertAnnotation(Annotations,
                        {AnnotationKind::LifetimeBound, ImplicitObjectParam});
+  }
+
+  /// Notes on the definition of \p FD that it is a boundary function of
+  /// the extraction configuration (AnnotationKind::Boundary): the
+  /// whole-program step charges what it exports once at its definition,
+  /// not at its calls, and reports list it.
+  void addBoundary(const FunctionDecl &FD) {
+    if (Out.Definition && Pointers.isBoundary(&FD))
+      insertAnnotation(Out.Definition->Annotations,
+                       {AnnotationKind::Boundary, ImplicitObjectParam});
   }
 
   static void insertAnnotation(std::vector<CheckedAnnotation> &Annotations,

@@ -1,0 +1,82 @@
+// A boundary function of the extraction configuration (`boundary_functions`,
+// glob patterns on qualified names: the project's allocator, say) exports
+// nothing to its callers: its casts and dereferences of what it is given are
+// charged once at its definition, as if its callers were not known (if it
+// is called at all), and its calls charge and forward nothing. A container
+// freeing its buffer through it is not charged the allocator's internals at
+// every call, while the same code outside the boundary (`other`) is charged
+// at each call of `destroyOther`. Reports list
+// each boundary charged something with what is charged in it (here not
+// `alloc::free`, which only calls `release`).
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+// RUN: %{extract} --ssaf-unsafety-config=%t/config.yaml \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --text --top=0 -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+// RUN: clang-ssaf-unsafety-report %t/wpa.json -o %t/report.json
+// RUN: FileCheck %s --check-prefix=JSON --input-file=%t/report.json
+
+// CHECK:      Top functions
+// CHECK-NEXT:   alloc::release [(unassigned)] {{.*}}3.000  (3 unsafe)
+// CHECK-NEXT:   Buffer::destroyOther [(unassigned)] {{.*}}2.000  (2 unsafe)
+// CHECK-NEXT:   other [(unassigned)] {{.*}}1.000  (1 unsafe)
+// CHECK-EMPTY:
+// CHECK-NEXT: Trusted annotations
+// CHECK-NEXT:   boundary alloc::release at {{.*}}a.cpp:3:6: charged in its body, not at its calls (extraction configuration), 3.000 points (3 unsafe)
+// CHECK-EMPTY:
+// JSON:       "check": "boundary"
+// JSON:       "kind": "boundary"
+// JSON-NEXT:  "line": 3
+// JSON-NEXT:  "name": "alloc::release"
+// JSON-NEXT:  "obligations": "3"
+// JSON-NEXT:  "penalty": "3000"
+
+// Without the configuration, `destroy` is charged what `release` does.
+// RUN: %{extract} --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/b.json
+// RUN: clang-ssaf-linker %t/b.json -o %t/b-lu.json
+// RUN: clang-ssaf-analyzer %t/b-lu.json -o %t/b-wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/b-wpa.json --text --top=0 \
+// RUN:   -o %t/b-report.txt
+// RUN: FileCheck %s --check-prefix=NONE --input-file=%t/b-report.txt
+// NONE:       Buffer::destroy [(unassigned)] {{.*}}2.000  (2 unsafe)
+// NONE-NOT:   boundary
+
+// An invalid pattern stops the extraction.
+// RUN: not %{extract} --ssaf-unsafety-config=%t/bad.yaml \
+// RUN:   --ssaf-compilation-unit-id=c --ssaf-tu-summary-file=%t/c.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=BAD
+// BAD: invalid boundary_functions pattern '[]'
+
+//--- config.yaml
+version: 1
+boundary_functions: [ "alloc::*" ]
+
+//--- bad.yaml
+version: 1
+boundary_functions: [ "[]" ]
+
+//--- a.cpp
+namespace alloc {
+struct Page { int used; };
+void release(void *p) {
+  Page *page = reinterpret_cast<Page *>(p);
+  page->used = 0;
+}
+void free(void *p) { release(p); }
+} // namespace alloc
+void other(void *p) { reinterpret_cast<alloc::Page *>(p)->used = 0; }
+struct Buffer {
+  int *m_data;
+  void destroy() { alloc::free(m_data); }
+  void destroyOther() { other(m_data); }
+};
+void use(Buffer &a, Buffer &b) {
+  a.destroy(), b.destroy(), a.destroy();
+  a.destroyOther(), b.destroyOther(), a.destroyOther();
+}

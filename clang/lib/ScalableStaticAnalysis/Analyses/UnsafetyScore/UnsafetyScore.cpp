@@ -398,6 +398,8 @@ llvm::StringRef ssaf::toString(AnnotationKind K) {
     return "noescape";
   case AnnotationKind::LifetimeBound:
     return "lifetimebound";
+  case AnnotationKind::Boundary:
+    return "boundary";
   }
   llvm_unreachable("unknown AnnotationKind");
 }
@@ -407,6 +409,7 @@ ssaf::annotationKindFromString(llvm::StringRef Name) {
   return llvm::StringSwitch<std::optional<AnnotationKind>>(Name)
       .Case("noescape", AnnotationKind::NoEscape)
       .Case("lifetimebound", AnnotationKind::LifetimeBound)
+      .Case("boundary", AnnotationKind::Boundary)
       .Default(std::nullopt);
 }
 

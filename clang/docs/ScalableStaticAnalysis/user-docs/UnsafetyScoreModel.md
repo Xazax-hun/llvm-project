@@ -888,6 +888,7 @@ guardians: [ "WTF::protect" ]
 pointer_accessors: [ get, ptr ]   # the default is [ get ]
 static_storage_wrappers: [ "WTF::StringLiterals::operator\"\"_s", "WTF::unsafeSpan" ]
 allocators: [ "WTF::fastMalloc", "WTF::FastMalloc::malloc" ]
+boundary_functions: [ "bmalloc::*", "pas_*", "WTF::fastFree" ]
 ```
 
 Names are qualified class (or class template) and function names, without
@@ -923,6 +924,18 @@ An `allocators` function returns a fresh allocation, as `malloc` does (for
 functions not declared `__attribute__((malloc))` or `alloc_size`): a cast of
 what it returns is charged where it is written, and storing it is
 `own-storage` (see [Export kinds](#export-kinds) and [Escapes](#escapes)).
+
+A `boundary_functions` pattern (a glob on the qualified name, `*` matching
+any characters, `::` included) names functions that are a boundary, as
+system code is, but still scored: the project's allocator, whose internals
+(casting addresses, walking its own pages) no caller can do anything about.
+What a boundary function exports is charged once at its definition (a
+`body-fallback`, if anything calls it), with what its own calls bring, and
+not at its calls, which charge and forward nothing: `Vector::append`
+reaching `fastFree` is not charged libpas' casts. Reports list each
+boundary function charged something with what is charged in it
+(`boundary bmalloc::api::free at ...: charged in its body, not at its calls
+(extraction configuration), N points`).
 
 The entries are trusted unchecked: what they say of a class is the
 configuration's responsibility. A `configured` or `configured-trap`

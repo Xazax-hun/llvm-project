@@ -40,6 +40,10 @@ static constexpr llvm::StringLiteral NotChecked = "not-checked";
 /// Of an entry of the extraction configuration (Mechanism::Configured,
 /// ConfiguredTrap), which nothing checks.
 static constexpr llvm::StringLiteral Configured = "configured";
+/// Of a boundary function of the extraction configuration
+/// (AnnotationKind::Boundary): what its callers are not charged is charged in
+/// its body; it lists those charges, not a credit.
+static constexpr llvm::StringLiteral Boundary = "boundary";
 
 /// \returns how text reports say the check \p Check of an annotation trusted
 /// unchecked, if it is one.
@@ -258,7 +262,15 @@ private:
       A.Line = Rec.At.Line;
       A.Column = Rec.At.Column;
       A.Trusted = CA.Trusted;
-      if (CA.Kind == AnnotationKind::LifetimeBound)
+      if (CA.Kind == AnnotationKind::Boundary) {
+        // One charged nothing hides nothing.
+        auto It = FunctionCosts.find(A.Name);
+        if (It == FunctionCosts.end() || !It->second.Unsafe)
+          continue;
+        A.Check = Boundary;
+        A.Obligations = It->second.Unsafe;
+        A.Credit = It->second.Penalty;
+      } else if (CA.Kind == AnnotationKind::LifetimeBound)
         A.Check = "unchecked";
       else if (CA.Trusted)
         A.Check = "checked";
@@ -1043,6 +1055,9 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
       addTo(UncheckedCredit, A.Credit);
       Obj["obligations"] = amount(A.Obligations);
       Obj["credit"] = amount(A.Credit);
+    } else if (A.Check == Boundary) {
+      Obj["obligations"] = amount(A.Obligations);
+      Obj["penalty"] = amount(A.Credit);
     }
     (A.Trusted ? Trusted : Untrusted).push_back(std::move(Obj));
   }
@@ -1461,6 +1476,10 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
       if (std::optional<llvm::StringRef> Label = uncheckedLabel(A.Check))
         OS << *Label << ", " << Points{A.Credit} << " points (" << A.Obligations
            << (A.Obligations == 1 ? " obligation)" : " obligations)");
+      else if (A.Check == Boundary)
+        OS << "charged in its body, not at its calls (extraction "
+              "configuration), "
+           << Points{A.Credit} << " points (" << A.Obligations << " unsafe)";
       else
         OS << A.Check;
       OS << "\n";
