@@ -1,0 +1,60 @@
+// A recursive function is one inlined body: a recursive call forwarding a
+// value computed from the parameter (`p->next`) exports what the parameter
+// exports as Opaque exports, which a caller passing a static object does not
+// decide; one that may forward another value too, as Mixed exports. A
+// parameter the recursive call only forwards among others takes only its
+// Lifetime and Escape exports, not its Bounds ones.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{variant} = opaque
+// DEFINE: %{score} = \
+// DEFINE:   %clang_cc1 -fsyntax-only -std=c++20 \
+// DEFINE:     --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// DEFINE:     %t/%{variant}.cpp --ssaf-compilation-unit-id=%{variant} \
+// DEFINE:     --ssaf-tu-summary-file=%t/%{variant}.summary.json && \
+// DEFINE:   clang-ssaf-linker %t/%{variant}.summary.json \
+// DEFINE:     -o %t/%{variant}.lu.json && \
+// DEFINE:   clang-ssaf-analyzer %t/%{variant}.lu.json \
+// DEFINE:     -o %t/%{variant}.wpa.json -a UnsafetyScoreResult && \
+// DEFINE:   clang-ssaf-unsafety-report %t/%{variant}.wpa.json \
+// DEFINE:     --text -o %t/%{variant}.txt
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=OPAQUE --input-file=%t/opaque.txt
+// REDEFINE: %{variant} = mixed
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=MIXED --input-file=%t/mixed.txt
+// REDEFINE: %{variant} = also
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=ALSO --input-file=%t/also.txt
+
+// The static object is discharged, what the walk loads from it is not.
+// OPAQUE:      lifetime                                        1.000  (1 unsafe)
+// OPAQUE-NEXT:   discharged:static-storage               1  credit 1.000
+// OPAQUE-NEXT:   unsafe                                  1
+
+//--- opaque.cpp
+struct Node { Node *next; int val; };
+static int sum(Node *p) { return p ? p->val + sum(p->next) : 0; }
+static Node g{nullptr, 1};
+int caller() { return sum(&g); }
+
+// MIXED:      lifetime                                        1.000  (1 unsafe)
+// MIXED-NEXT:   discharged:static-storage               1  credit 1.000
+// MIXED-NEXT:   unsafe                                  1
+
+//--- mixed.cpp
+int *heap();
+static int f(int *p, bool c) { return c ? f(c ? p : heap(), false) : *p; }
+int caller() { return f(nullptr, true); }
+
+// `r[1]` costs a Bounds obligation where `p` is passed, in `caller` and for
+// `nullptr` in `g`, not where `q` is.
+// ALSO:      bounds                                          2.000  (2 unsafe)
+
+//--- also.cpp
+static int f(int *p, int *q, bool c);
+static int g(int *r, bool c) { int v = r[1]; return c ? v + f(nullptr, r, false) : v; }
+static int f(int *p, int *q, bool c) { return g(c ? p : q, c); }
+static int a[2], b[2];
+int caller(bool c) { return f(a, b, c); }

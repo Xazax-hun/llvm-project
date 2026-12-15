@@ -25,7 +25,6 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ErrorHandling.h"
-#include "llvm/Support/MathExtras.h"
 #include <algorithm>
 #include <bitset>
 #include <map>
@@ -1194,31 +1193,30 @@ void Charger::buildParameterGraph() {
 }
 
 void Charger::propagate() {
-  // The obligations of a class are decided by the same forwarding
-  // arguments, and taken by the same parameters, so they propagate over the
-  // same edges. An edge forwarding a value only computed from the parameter
-  // (Edge::Opaque) brings no Argument exports as such: what the call does
-  // not decide of them is brought as Opaque exports.
+  // Each slot propagates over the edges that bring it as it is and whose
+  // argument does not decide it. An edge may also bring an export of
+  // another slot as one of this (Edge::forwarded: an Argument export as an
+  // Opaque one, an Opaque one as a Mixed one); those slots come first, so
+  // they are done, inside a component too.
   struct Class {
-    llvm::SmallVector<ExportCounts::Slot, 4> Slots;
-    bool Edge::*DecidedBy;
+    ExportCounts::Slot Slot;
+    bool Edge::*DecidedBy = nullptr;
   };
   const Class Classes[] = {
-      {{ExportCounts::LifetimeArgument}, &Edge::LifetimeDecided},
-      {{ExportCounts::EscapeArgument}, &Edge::EscapeDecided},
-      {{ExportCounts::EscapeInto}, &Edge::IntoDecided},
-      {{ExportCounts::LifetimeOpaque, ExportCounts::Bounds,
-        ExportCounts::EscapeOpaque, ExportCounts::Union,
-        ExportCounts::LifetimeMixed, ExportCounts::EscapeMixed},
-       nullptr},
-      {{ExportCounts::Cast}, nullptr},
+      {ExportCounts::LifetimeArgument, &Edge::LifetimeDecided},
+      {ExportCounts::EscapeArgument, &Edge::EscapeDecided},
+      {ExportCounts::EscapeInto, &Edge::IntoDecided},
+      {ExportCounts::LifetimeOpaque},
+      {ExportCounts::EscapeOpaque},
+      {ExportCounts::LifetimeMixed},
+      {ExportCounts::EscapeMixed},
+      {ExportCounts::Bounds},
+      {ExportCounts::Cast},
+      {ExportCounts::Union},
   };
-  // Whether the class \p K propagates over the edge \p E: the argument
-  // does not decide it, and the edge brings some of its slots.
+  // Whether the class \p K propagates over the edge \p E.
   auto takes = [](const Class &K, const Edge &E) {
-    return (!K.DecidedBy || !(E.*K.DecidedBy)) &&
-           llvm::any_of(K.Slots,
-                        [&](ExportCounts::Slot S) { return E.Brings[S]; });
+    return (!K.DecidedBy || !(E.*K.DecidedBy)) && E.Brings[K.Slot];
   };
   Rows.assign(Own.size(), ExportCounts());
   NodeRoots.assign(Own.size(), {});
@@ -1236,8 +1234,8 @@ void Charger::propagate() {
           Taken[N].push_back(&E);
         }
     }
-    bool LifetimeClass =
-        llvm::is_contained(K.Slots, ExportCounts::LifetimeArgument);
+    ExportCounts::Slot T = K.Slot;
+    bool LifetimeClass = T == ExportCounts::LifetimeArgument;
     // Whether the argument of the edge \p E decides the Lifetime Argument
     // exports of the node it reaches, once that is done.
     auto LifetimeDecidedBy = [&](const Edge &E) {
@@ -1252,78 +1250,72 @@ void Charger::propagate() {
                                                  : false;
     };
     // Gives each node of Component, one inlined body, what all of them
-    // export and what all the edges leaving it bring: the sum of what the
-    // calls bring, and, for the node of a parameter of an override family,
-    // the per-slot maximum of what the methods outside the component bring;
-    // then at most one in each slot.
+    // export and what all the edges leaving it bring: what the calls bring,
+    // and, for the node of a parameter of an override family, what the
+    // methods outside the component bring; then at most one.
     auto Sum = [&](llvm::ArrayRef<unsigned> Component) {
-      ExportCounts Total;
+      bool Total = false;
       bool AllVouched = true;
-      // The roots of each of RootedSlots, and whether some are not known.
-      std::array<llvm::SmallVector<unsigned, 4>, NumRootedSlots> Roots;
-      std::array<bool, NumRootedSlots> Unrooted = {};
-      auto AddRoots = [&](ExportCounts::Slot S, std::optional<unsigned> Set) {
-        if (std::optional<unsigned> I = getRootedSlot(S)) {
-          if (Set)
-            Roots[*I].push_back(*Set);
-          else
-            Unrooted[*I] = true;
-        }
-      };
-      auto Add = [&](ExportCounts::Slot S, uint64_t N) {
-        Total[S] = llvm::SaturatingAdd(Total[S], N);
+      // The roots, and whether some are not known.
+      std::optional<unsigned> Rooted = getRootedSlot(T);
+      llvm::SmallVector<unsigned, 4> Roots;
+      bool Unrooted = false;
+      auto AddRoots = [&](std::optional<unsigned> Set) {
+        if (!Rooted)
+          return;
+        if (Set)
+          Roots.push_back(*Set);
+        else
+          Unrooted = true;
       };
       unsigned C = Of[Component.front()];
       for (unsigned N : Component) {
-        for (ExportCounts::Slot S : K.Slots) {
-          Add(S, Own[N][S]);
-          // The set of a function alone has its index (Graph.Owners).
-          if (Own[N][S])
-            AddRoots(S, NodeFunction[N]);
+        // The set of a function alone has its index (Graph.Owners).
+        if (Own[N][T]) {
+          Total = true;
+          AddRoots(NodeFunction[N]);
         }
         AllVouched &= OwnVouched[N];
-        ExportCounts Max;
         for (const Edge *E : Taken[N]) {
-          if (Of[E->To] == C || (LifetimeClass && LifetimeDecidedBy(*E)))
+          bool Inside = Of[E->To] == C;
+          if (!Inside && LifetimeClass && LifetimeDecidedBy(*E))
             continue;
           const ExportCounts &To = Rows[E->To];
-          for (auto [I, S] : llvm::enumerate(RootedSlots))
-            if (To[S] && llvm::is_contained(K.Slots, S) && E->Brings[S])
-              AddRoots(S, NodeRoots[E->To][I]);
-          // A callee that brings no Lifetime Argument export needs nothing.
-          AllVouched &= Vouched[E->To] || !To[ExportCounts::LifetimeArgument];
+          if (!Inside) {
+            if (Rooted && To[T] && E->Brings[T])
+              AddRoots(NodeRoots[E->To][*Rooted]);
+            // A callee that brings no Lifetime Argument export needs
+            // nothing.
+            AllVouched &= Vouched[E->To] || !To[ExportCounts::LifetimeArgument];
+          }
           if (IsFamily[N]) {
-            for (ExportCounts::Slot S : K.Slots)
-              Max[S] = std::max(Max[S], To[S]);
+            Total |= !Inside && To[T];
             continue;
           }
+          // Inside the component, only what the edge brings of the slots
+          // that are done.
           for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
             auto S = ExportCounts::Slot(I);
-            if (std::optional<ExportCounts::Slot> Mine = E->forwarded(S);
-                Mine && llvm::is_contained(K.Slots, *Mine) && !DecidedBy(*E, S))
-              Add(*Mine, To[S]);
+            if (To[S] && (!Inside || S != T) && E->forwarded(S) == T &&
+                !DecidedBy(*E, S))
+              Total = true;
           }
         }
-        for (ExportCounts::Slot S : K.Slots)
-          Add(S, Max[S]);
       }
       for (unsigned N : Component) {
         // At most one obligation in each slot (ExportCounts::capPerSlot).
-        for (ExportCounts::Slot S : K.Slots)
-          Rows[N][S] = Total[S] != 0;
+        Rows[N][T] = Total;
         Rows[N].foldMixed();
         if (LifetimeClass)
-          Vouched[N] = AllVouched || !Total[ExportCounts::LifetimeArgument];
+          Vouched[N] = AllVouched || !Total;
       }
-      for (auto [I, S] : llvm::enumerate(RootedSlots)) {
-        if (!Total[S] || Unrooted[I] || Roots[I].empty())
-          continue;
-        llvm::sort(Roots[I]);
-        Roots[I].erase(llvm::unique(Roots[I]), Roots[I].end());
-        std::optional<unsigned> Set = Owners.unite(Roots[I], MaxRoots);
-        for (unsigned N : Component)
-          NodeRoots[N][I] = Set;
-      }
+      if (!Total || Unrooted || Roots.empty())
+        return;
+      llvm::sort(Roots);
+      Roots.erase(llvm::unique(Roots), Roots.end());
+      std::optional<unsigned> Set = Owners.unite(Roots, MaxRoots);
+      for (unsigned N : Component)
+        NodeRoots[N][*Rooted] = Set;
     };
     // Callees first, so every edge leaving a component reaches a component
     // that is done. A component is one inlined body; one through a virtual
