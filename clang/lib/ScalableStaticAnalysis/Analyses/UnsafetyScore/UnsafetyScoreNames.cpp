@@ -223,8 +223,7 @@ private:
         chain(/*Nested=*/true, nullptr);
       else if (peek() == 't')
         type();
-      for (unsigned N = count(); N && !eof(); --N)
-        templateArgument();
+      templateArguments(count());
       return;
     }
     case '^':
@@ -241,6 +240,16 @@ private:
       if (C && isBuiltin(C))
         ++I;
       return;
+    }
+  }
+
+  /// \p N template arguments, or those up to what is not understood.
+  void templateArguments(unsigned N) {
+    for (; N && !eof(); --N) {
+      size_t Before = I;
+      templateArgument();
+      if (I == Before)
+        return;
     }
   }
 
@@ -262,8 +271,7 @@ private:
     }
     if (C == 'p' && llvm::isDigit(peek(1))) {
       ++I;
-      for (unsigned N = count(); N && !eof(); --N)
-        templateArgument();
+      templateArguments(count());
       return;
     }
     if (C == '@') {
@@ -275,7 +283,8 @@ private:
 
   /// A template parameter list: ">" count ("#" parameter)*.
   void templateParameters() {
-    if (peek() != '>')
+    DepthGuard G(Depth);
+    if (peek() != '>' || Depth > MaxDepth)
       return;
     ++I;
     for (unsigned N = count(); N && peek() == '#'; --N) {
@@ -325,8 +334,9 @@ private:
     I += strlen("operator");
     if (peek() == ' ') {
       llvm::StringRef Word = Rest.drop_front();
-      for (llvm::StringRef W :
-           {"new[]", "delete[]", "new", "delete", "co_await"}) {
+      static constexpr llvm::StringLiteral Words[] = {
+          "new[]", "delete[]", "new", "delete", "co_await"};
+      for (llvm::StringRef W : Words) {
         if (Word.starts_with(W) &&
             (Word.size() == W.size() ||
              llvm::StringRef("#<@").contains(Word[W.size()]))) {
@@ -343,7 +353,7 @@ private:
                 return !llvm::StringRef("#<@").contains(C);
               }))
           .str();
-    static const char *const Operators[] = {
+    static constexpr llvm::StringLiteral Operators[] = {
         "<=>", "->*", "<<=", ">>=", "()", "[]", "->", "++", "--", "<<",
         ">>",  "<=",  ">=",  "==",  "!=", "&&", "||", "+=", "-=", "*=",
         "/=",  "%=",  "&=",  "|=",  "^=", "+",  "-",  "*",  "/",  "%",

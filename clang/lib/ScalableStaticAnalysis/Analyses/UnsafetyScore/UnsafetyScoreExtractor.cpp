@@ -1086,8 +1086,8 @@ public:
         Owner = MD->getParent();
     if (const auto *Ctor = dyn_cast_or_null<CXXConstructorDecl>(FD))
       for (const CXXCtorInitializer *Init : Ctor->inits())
-        if (const auto *Construct =
-                dyn_cast<CXXConstructExpr>(Init->getInit()->IgnoreImplicit()))
+        if (const auto *Construct = dyn_cast_if_present<CXXConstructExpr>(
+                Init->getInit() ? Init->getInit()->IgnoreImplicit() : nullptr))
           ThisConstructions.insert(Construct);
     size_t FirstObligation = Out.Obligations.size();
     TraverseDecl(Contributor);
@@ -1114,7 +1114,8 @@ public:
           Target = F->getType();
         else if (Init->isBaseInitializer())
           Target = QualType(Init->getBaseClass(), 0);
-        if (!Target.isNull() && !isa<CXXDefaultInitExpr>(Init->getInit()))
+        if (!Target.isNull() && Init->getInit() &&
+            !isa<CXXDefaultInitExpr>(Init->getInit()))
           addEscapes(Init->getInit(), Target,
                      Init->isWritten() ? Init->getSourceLocation()
                                        : Ctor->getLocation(),
@@ -2190,7 +2191,8 @@ private:
       return;
     for (const CXXCtorInitializer *Init : Ctor.inits()) {
       const FieldDecl *F = Init->getAnyMember();
-      if (!F || !isNonNullPointer(F->getType().getNonReferenceType()) ||
+      if (!F || !Init->getInit() ||
+          !isNonNullPointer(F->getType().getNonReferenceType()) ||
           isa<CXXDefaultInitExpr>(Init->getInit()))
         continue;
       // A constant evaluation of a constexpr constructor checks nothing; a
@@ -3506,6 +3508,8 @@ private:
   /// construct escapes (ExportKind::Into). \p Static if the object is of
   /// static storage duration (not thread-local), outliving anything.
   void noteNotOwnConstructions(const Expr *E, bool Static = false) {
+    if (!E)
+      return;
     E = ignoreTemporaries(E);
     if (const auto *Construct = dyn_cast<CXXConstructExpr>(E)) {
       NotOwnConstructions.insert(Construct);
@@ -3515,13 +3519,13 @@ private:
       if (const InitListExpr *Semantic = ILE->getSemanticForm())
         ILE = Semantic;
       for (const Expr *Init : ILE->inits())
-        if (Init)
-          noteNotOwnConstructions(Init, Static);
+        noteNotOwnConstructions(Init, Static);
       if (ILE->hasArrayFiller())
         noteNotOwnConstructions(ILE->getArrayFiller(), Static);
     } else if (const auto *PLE = dyn_cast<CXXParenListInitExpr>(E)) {
       for (const Expr *Init : PLE->getInitExprs())
         noteNotOwnConstructions(Init, Static);
+      noteNotOwnConstructions(PLE->getArrayFiller(), Static);
     } else if (const auto *PLE = dyn_cast<ParenListExpr>(E)) {
       for (const Expr *Init : PLE->exprs())
         noteNotOwnConstructions(Init, Static);

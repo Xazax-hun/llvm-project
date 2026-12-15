@@ -1635,6 +1635,17 @@ TEST(UnsafetyScoreNamesTest, NamesFromUSRs) {
     EXPECT_EQ(getReadableNameFromUSR(USR), Name) << USR;
 }
 
+TEST(UnsafetyScoreNamesTest, MalformedUSRsEndQuickly) {
+  // A huge count of template arguments that are not there, and deeply
+  // nested template template parameters, are not followed for long.
+  (void)getReadableNameFromUSR("c:@ST>4294967295?@S@A");
+  std::string Nested = "c:@ST";
+  for (int I = 0; I < 100000; ++I)
+    Nested += ">1#t";
+  Nested += "@S@B";
+  (void)getReadableNameFromUSR(Nested);
+}
+
 TEST(UnsafetyScoreNamesTest, NamesEntitiesWithoutNames) {
   UnsafetyScoreResult R;
   EntityIdTable Ids;
