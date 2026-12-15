@@ -69,6 +69,32 @@
 // RUN:   | FileCheck %s --check-prefix=BAD
 // BAD: invalid boundary_functions pattern '[]'
 
+// A boundary function called only from a callback it calls back is called:
+// the callback is called from elsewhere, so the boundary function is charged
+// what it exports at its definition.
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/cb.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-unsafety-config=%t/cb.yaml \
+// RUN:   --ssaf-compilation-unit-id=cb --ssaf-tu-summary-file=%t/cb.json
+// RUN: clang-ssaf-linker %t/cb.json -o %t/cb-lu.json
+// RUN: clang-ssaf-analyzer %t/cb-lu.json -o %t/cb-wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/cb-wpa.json --text --top=0 \
+// RUN:   -o %t/cb-report.txt 2> /dev/null
+// RUN: FileCheck %s --check-prefix=CB --input-file=%t/cb-report.txt
+// CB:         lifetime {{.*}}1.000  (1 unsafe)
+// CB:         body-fallback {{.*}}1.000  (1 obligations)
+
+//--- cb.yaml
+version: 1
+boundary_functions: [ "b_func" ]
+
+//--- cb.cpp
+static int b_func(int *p, bool c);
+static int cb(int *p, bool c) { return b_func(p, c); }
+static int b_func(int *p, bool c) { return c ? cb(p, false) : *p; }
+void register_cb(int (*)(int *, bool));
+void init() { register_cb(&cb); }
+
 //--- config.yaml
 version: 1
 boundary_functions: [ "alloc::*" ]

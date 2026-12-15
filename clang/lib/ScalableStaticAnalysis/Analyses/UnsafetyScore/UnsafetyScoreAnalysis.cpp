@@ -1106,11 +1106,23 @@ void Charger::findFallbacks() {
         AddressTaken.insert(Graph.Functions[Method].Id);
   }
 
+  auto VisibilityOf = [&](const Function &F) {
+    return F.Definition ? F.Definition->Vis : FunctionVisibility::External;
+  };
+  // A component is entered too through a function that may be called from
+  // elsewhere, but for an exported boundary function alone (charged as API).
+  for (size_t Fn = 0; Fn < N; ++Fn) {
+    const Function &F = Graph.Functions[Fn];
+    if (AddressTaken.contains(F.Id) ||
+        (VisibilityOf(F) == FunctionVisibility::External &&
+         !isBoundary(F.Definition)))
+      Entered[Of[Fn]] = true;
+  }
+
   Fallbacks.assign(N, Fallback::None);
   for (size_t Fn = 0; Fn < N; ++Fn) {
     const Function &F = Graph.Functions[Fn];
-    FunctionVisibility Vis =
-        F.Definition ? F.Definition->Vis : FunctionVisibility::External;
+    FunctionVisibility Vis = VisibilityOf(F);
     // A boundary function is charged what it exports at its definition if
     // it is called (its calls charge nothing).
     if (AddressTaken.contains(F.Id) ||
