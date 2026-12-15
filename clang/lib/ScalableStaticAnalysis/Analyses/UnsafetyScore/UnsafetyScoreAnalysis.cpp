@@ -362,17 +362,6 @@ getTrustedNoEscape(const std::optional<FunctionDefinition> &D) {
   return Params;
 }
 
-/// \returns whether what the callee of the call \p C stores in its object is
-/// decided at the call, or is the caller's: the object is storage of the
-/// caller's own (CallArgument::Into), or a parameter (`this`) of the caller
-/// forwarded.
-bool storesIntoDecided(const Call &C) {
-  return llvm::any_of(C.Arguments, [](const CallArgument &A) {
-    return A.Param == ImplicitObjectParam &&
-           (A.Into != Mechanism::None || A.Forwards);
-  });
-}
-
 /// \returns whether the definition \p D is that of a boundary function of
 /// the extraction configuration (AnnotationKind::Boundary).
 bool isBoundary(const std::optional<FunctionDefinition> &D) {
@@ -637,10 +626,6 @@ private:
     /// among others (CallArgument::ForwardsAlso): it takes the Lifetime and
     /// Escape exports only.
     bool LifetimeAndEscapeOnly = false;
-    /// \c To is the object of the call, which may store the argument
-    /// (CallArgument::StoredInObject): the edge brings only its escapes into
-    /// the object, as Mixed escapes.
-    bool IntoAsEscape = false;
   };
 
   enum class Fallback { None, Dead, Body, Api };
@@ -1185,19 +1170,6 @@ void Charger::buildParameterGraph() {
         E.LifetimeAndEscapeOnly = true;
         for (unsigned P : A.ForwardsAlso)
           Edges[paramNode(Fn, P)].push_back(E);
-        // What the callee stores in its object may be the argument: the
-        // parameters it forwards take those escapes, unless the object
-        // decides them or is the caller's own `this`, which takes them.
-        if (!A.StoredInObject || T.Unknown || storesIntoDecided(C))
-          continue;
-        std::optional<unsigned> Object = calleeNode(T, ImplicitObjectParam);
-        if (!Object)
-          continue;
-        Edge Stored{*Object};
-        Stored.Opaque = Stored.Mixed = Stored.IntoAsEscape = true;
-        Edges[From].push_back(Stored);
-        for (unsigned P : A.ForwardsAlso)
-          Edges[paramNode(Fn, P)].push_back(Stored);
       }
     }
   }
@@ -1230,8 +1202,7 @@ void Charger::propagate() {
   // the escapes into it, not the casts, which are about the part.
   auto takes = [](const Class &K, const Edge &E) {
     // Neither brings Cast exports.
-    if ((E.LifetimeAndEscapeOnly || E.IntoAsEscape) && K.ForObject &&
-        !K.DecidedBy)
+    if (E.LifetimeAndEscapeOnly && K.ForObject && !K.DecidedBy)
       return false;
     if (E.FromObject)
       return K.ForObject && (K.DecidedBy ? !(E.*K.DecidedBy) : !E.Opaque);
@@ -1298,13 +1269,6 @@ void Charger::propagate() {
           if (Of[E->To] == C || (LifetimeClass && LifetimeDecidedBy(*E)))
             continue;
           const ExportCounts &To = Rows[E->To];
-          // What the object of a call stores, as escapes of what it may
-          // store.
-          if (E->IntoAsEscape) {
-            if (OpaqueClass)
-              Add(ExportCounts::EscapeMixed, To[ExportCounts::EscapeInto]);
-            continue;
-          }
           for (auto [I, S] : llvm::enumerate(RootedSlots))
             if (To[S] && llvm::is_contained(K.Slots, S) &&
                 !E->LifetimeAndEscapeOnly)
@@ -1502,24 +1466,6 @@ void Charger::chargeCalls() {
             A != C.Arguments.end()) {
           Knows(Charge, *A);
           Opaque = A->ForwardsOpaque;
-        }
-        // What the callee stores in the object is exported for the
-        // parameters an argument it may store forwards
-        // (CallArgument::StoredInObject), not charged here.
-        if (Param == ImplicitObjectParam &&
-            Rows[*Node][ExportCounts::EscapeInto] && !storesIntoDecided(C) &&
-            llvm::any_of(C.Arguments, [](const CallArgument &A) {
-              return A.StoredInObject && A.Forwards;
-            })) {
-          ExportCounts Row = Rows[*Node];
-          Row[ExportCounts::EscapeInto] = 0;
-          if (Row.empty())
-            continue;
-          Node = addRow(Row);
-          NodeRoots.resize(Rows.size());
-          NodeRoots[*Node] = NodeRoots[*calleeNode(T, Param)];
-          Vouched.resize(Rows.size());
-          Vouched[*Node] = Vouched[*calleeNode(T, Param)];
         }
         ChargeArgument(Fn, std::move(Charge), *Node, Opaque);
       }

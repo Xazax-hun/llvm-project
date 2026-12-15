@@ -4,14 +4,17 @@
 //   reference in a global `std::function`: an escape of `l`, at each call;
 // - `alloc` gives a closure capturing `validate` by reference to a setter
 //   storing it in an object `alloc` does not own: what the setter stores is
-//   an escape of `validate` (charged at each call of `alloc`), not one
-//   charged once in `alloc`;
+//   charged once, at that call in `alloc`, not as an escape of `validate`
+//   at each call of `alloc` (the object may store any of its arguments);
 // - `branch` packs its parameters into temporaries (`Edge(taken, w.k())`)
 //   given to a setter that stores them, and passes `c ? taken : notTaken`
 //   to `jump`: escapes of both `taken` and `notTaken` (a size or flag
 //   computed from another parameter holds no pointer);
 // - a local captured by reference into the setter's object is charged once,
-//   where it is stored.
+//   where it is stored;
+// - `get` gives `ensure` a key it stores in a map `get` does not own, and a
+//   closure capturing `n` it only calls: what `ensure` stores is charged at
+//   that call, not as an escape of `n` at the calls of `get`.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -28,16 +31,13 @@
 
 // CHECK:      Top functions
 // CHECK-DAG:  useF [(unassigned)] {{.*}}2.000  (2 unsafe)
-// CHECK-DAG:  useAlloc [(unassigned)] {{.*}}2.000  (2 unsafe)
+// CHECK-DAG:  TC::alloc ({{.*}}) [(unassigned)] {{.*}}3.000  (3 unsafe)
 // CHECK-DAG:  useBranch [(unassigned)] {{.*}}4.000  (4 unsafe)
 // CHECK-DAG:  local [(unassigned)] {{.*}}1.000  (1 unsafe)
+// CHECK-DAG:  get [(unassigned)] {{.*}}1.000  (1 unsafe)
+// CHECK-NOT:  use{{Alloc|Get}}
 
-// The closure argument of the setter forwards `validate` (mixed), and may be
-// what the setter stores; `jump`'s argument forwards both parameters.
-// SUMMARY:      "fw": 0,
-// SUMMARY-NEXT: "mx": true,
-// SUMMARY-NEXT: "op": true,
-// SUMMARY-NEXT: "si": true
+// `jump`'s argument forwards both parameters.
 // SUMMARY:      "fa": [
 // SUMMARY-NEXT:   3
 // SUMMARY-NEXT: ],
@@ -115,4 +115,22 @@ void useBranch(Output &o, Weight w) {
   Block a, b;
   o.branch(true, &a, w, &b, w);
   o.branch(false, &b, w, &a, w);
+}
+
+struct Map {
+  const int *m_keys[4];
+  template <class F> void ensure(const int &key, F f) {
+    m_keys[0] = &key;
+    f();
+  }
+};
+Map &globalMap();
+int compute(int);
+void get(const int &key, int n) {
+  globalMap().ensure(key, [&] { return compute(n); });
+}
+void useGet() {
+  int k = 1;
+  get(k, 2);
+  get(k, 3);
 }

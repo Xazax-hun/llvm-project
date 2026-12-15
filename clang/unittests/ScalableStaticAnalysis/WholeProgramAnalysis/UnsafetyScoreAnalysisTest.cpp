@@ -872,25 +872,25 @@ TEST_F(UnsafetyScoreAnalysisTest, ArgumentsOfSeveralParameters) {
                      "call@10#2 [lifetime-mixed=1,escape-mixed=1]"}));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, ClosuresStoredInTheObject) {
-  // Store::add(F f) { m_f = move(f); }
-  exported("add", Escape, 1, ImplicitObjectParam, ExportKind::Into);
-  // alloc(V &v) { store->add([&v] {...}); }, the store not its own;
-  // own(V &v) { Store s; s.add([&v] {...}); }
-  CallArgument Closure = forwards(0, 0);
+TEST_F(UnsafetyScoreAnalysisTest, ClosuresGivenToAnObjectChargeTheCall) {
+  // Map::ensure(const K &k, F f) { m_keys.add(k); f(); }
+  exported("ensure", Escape, 1, ImplicitObjectParam, ExportKind::Into);
+  // get(const K &key, int &n) { map().ensure(key, [&] { compute(n); }); },
+  // the map not its own; own(...) { Map m; m.ensure(key, [&] {...}); }
+  CallArgument Closure = forwards(1, 1);
   Closure.ForwardsOpaque = Closure.ForwardsMixed = true;
-  Closure.StoredInObject = true;
-  call("alloc", "add", 2, {Closure});
+  call("get", "ensure", 2, {forwards(0, 0), Closure});
   CallArgument Own{ImplicitObjectParam};
   Own.Into = Mechanism::OwnStorage;
-  call("own", "add", 3, {Closure, Own});
-  call("use", "alloc", 10);
+  call("own", "ensure", 3, {forwards(0, 0), Closure, Own});
+  call("use", "get", 10);
   call("use", "own", 11);
-  // What add stores is an escape of v, charged at the call of alloc, not at
-  // the call of add; storage of the caller's own decides it at the call.
+  // What ensure stores in the map is charged at its call, not taken by the
+  // parameters the closure captures; storage of the caller's own decides
+  // it at the call.
   EXPECT_EQ(charges(),
-            (Charges{"call@3#4294967295 [escape-into=1] into=own-storage",
-                     "call@10#0 [escape-mixed=1]"}));
+            (Charges{"call@2#4294967295 [escape-into=1]",
+                     "call@3#4294967295 [escape-into=1] into=own-storage"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, BoundariesAreChargedAtTheirDefinition) {

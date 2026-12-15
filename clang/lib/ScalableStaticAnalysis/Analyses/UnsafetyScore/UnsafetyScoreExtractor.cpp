@@ -4460,8 +4460,6 @@ private:
           if (Arg.Part)
             From.downgrade();
           ForwardOpaquely(From, Arg.Arg, A);
-          A.StoredInObject = A.Forwards && (Call.Object || Call.Constructs) &&
-                             capturesByReference(Arg.Arg);
         }
         // What proves an escape harmless is preferred to an annotation.
         if (Call.Unknown)
@@ -4557,24 +4555,6 @@ private:
       llvm::append_range(Worklist, S->children());
     }
     return Named;
-  }
-
-  /// \returns whether \p E is a closure that captures by reference, or a
-  /// temporary constructed from one (a `std::function` wrapping it).
-  static bool capturesByReference(const Expr *E) {
-    while (true) {
-      E = ignoreTemporaries(E)->IgnoreImplicit();
-      if (const auto *Construct = dyn_cast<CXXConstructExpr>(E);
-          Construct && Construct->getNumArgs() >= 1) {
-        E = Construct->getArg(0);
-        continue;
-      }
-      break;
-    }
-    const auto *L = dyn_cast<LambdaExpr>(E);
-    return L && llvm::any_of(L->captures(), [](const LambdaCapture &C) {
-             return C.capturesVariable() && C.getCaptureKind() == LCK_ByRef;
-           });
   }
 
   /// Records in \p A what WebKit's rules decide about the argument \p Arg of
@@ -5197,10 +5177,6 @@ void dropCallsCarryingNothing(
           ForwardingCallers[*Callee].push_back({static_cast<unsigned>(I), P,
                                                 A.Param, A.ForwardsOpaque,
                                                 A.ForwardsMixed});
-          // What the callee stores in its object may be the argument.
-          if (A.StoredInObject)
-            ForwardingCallers[*Callee].push_back(
-                {static_cast<unsigned>(I), P, ImplicitObjectParam, true, true});
         }
       }
     }
@@ -5240,10 +5216,7 @@ void dropCallsCarryingNothing(
         return true;
       llvm::erase_if(C.Arguments, [&](CallArgument &A) {
         Slots S = CarriedFor(*Callee, A.Param);
-        if (A.StoredInObject &&
-            !CarriedFor(*Callee, ImplicitObjectParam)[ExportCounts::EscapeInto])
-          A.StoredInObject = false;
-        if (S.none() && !A.StoredInObject)
+        if (S.none())
           return true;
         if (!S[ExportCounts::EscapeInto])
           A.Into = Mechanism::None;

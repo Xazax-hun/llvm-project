@@ -727,8 +727,6 @@ void mergeArgument(CallArgument &Into, const CallArgument *From) {
       Into.Forwards && (Into.ForwardsMixed || Other.ForwardsMixed);
   if (!Into.Forwards)
     Into.ForwardsAlso.clear();
-  Into.StoredInObject =
-      Into.Forwards && Into.StoredInObject && Other.StoredInObject;
   // What a copy that does not see the callee's definition records of what
   // the argument passes is kept (a copy that sees it records nothing): the
   // more severe (a pointer, charged more than a reference), for a

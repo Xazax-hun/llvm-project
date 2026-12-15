@@ -801,14 +801,11 @@ construction); storing it, if its class holds pointers, stores what the
 constructor was given, as for a braced list: `G = Holder(&local)`, `*out = Holder(&local)` and
 `gv.push_back(Holder(&local))` cost one escape each.
 
-A closure capturing by reference a parameter (a `const Validator &`) and
-given to a member function of an object that is neither storage of the
-caller's own nor its `this` (`m_types->add([&validate] { ... })`) may be
-what the callee stores in that object: what it stores (its `into` exports)
-is exported as `mixed` escapes of the captured parameters, charged at each
-call of the caller, rather than charged once at that call. A closure
-capturing only locals by reference is charged there, as any store into such
-an object is.
+What a member function stores in an object that is neither storage of the
+caller's own nor its `this` (`m_types->add([&validate] { ... })`,
+`globalMap().ensure(key, [&] { ... })`) is charged once at that call, as an
+escape, whatever it may store: the call does not say which argument is
+stored.
 
 The system function models are deliberately coarse:
 

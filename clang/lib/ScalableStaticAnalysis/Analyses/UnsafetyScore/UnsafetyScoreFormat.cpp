@@ -172,8 +172,7 @@
 // from the parameter, or, forwarding "this", if it is a part of the object;
 // "mx": true if it may also be another value,
 // CallArgument::ForwardsMixed, with "fa" the other parameters it may be
-// computed from, CallArgument::ForwardsAlso; and "si": true if the object of
-// the call may store it, CallArgument::StoredInObject) and unknown
+// computed from, CallArgument::ForwardsAlso) and unknown
 // (CallArgument::IfUnknown, what it passes a callee that may not be known:
 // "pointer" or "reference"; with it, noescape names the declaration whose
 // `noescape` is trusted, CallArgument::NoEscape). The arguments of a call are
@@ -238,7 +237,6 @@ constexpr llvm::StringLiteral Forwards = "fw";
 constexpr llvm::StringLiteral Opaque = "op";
 constexpr llvm::StringLiteral Mixed = "mx";
 constexpr llvm::StringLiteral ForwardsAlso = "fa";
-constexpr llvm::StringLiteral StoredInObject = "si";
 constexpr llvm::StringLiteral Unknown = "u";
 constexpr llvm::StringLiteral Lifetime = "lt";
 constexpr llvm::StringLiteral Escape = "es";
@@ -470,8 +468,6 @@ static Object serializeArgument(const CallArgument &A,
       Also.push_back(serializeParam(P));
     Arg[keys::ForwardsAlso] = std::move(Also);
   }
-  if (A.StoredInObject)
-    Arg[keys::StoredInObject] = true;
   if (A.IfUnknown)
     Arg[keys::Unknown] = toString(*A.IfUnknown);
   if (A.NoEscape)
@@ -1122,12 +1118,6 @@ readArgument(const llvm::json::Value &V, unsigned Position,
             V, "parameters after the one at key 'fw', sorted and unique");
       A.ForwardsAlso.push_back(*P);
     }
-  }
-  if (const llvm::json::Value *Stored = Obj->get(keys::StoredInObject)) {
-    if (Stored->getAsBoolean() != true || !A.Forwards)
-      return makeSawButExpectedError(*Stored,
-                                     "true at key 'si', with a key 'fw'");
-    A.StoredInObject = true;
   }
   if (const llvm::json::Value *Unknown = Obj->get(keys::Unknown)) {
     std::optional<llvm::StringRef> Name = Unknown->getAsString();

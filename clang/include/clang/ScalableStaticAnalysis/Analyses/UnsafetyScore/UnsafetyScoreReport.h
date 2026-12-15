@@ -377,10 +377,7 @@ constexpr unsigned NumObligationCategories =
 /// that may come from several parameters exports its Lifetime and Escape
 /// obligations for each that may pass a pointer, and an argument naming
 /// several forwards each (CallArgument::ForwardsAlso); parts that cannot
-/// hold a pointer add nothing to what a value depends on. A closure
-/// capturing parameters by reference given to an object that may store it
-/// exports what the callee stores as their escapes
-/// (CallArgument::StoredInObject).
+/// hold a pointer add nothing to what a value depends on.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 18;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
