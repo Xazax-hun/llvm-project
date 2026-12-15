@@ -4183,7 +4183,7 @@ private:
       if (!Ctor->isTrivial())
         addImplicitConstructorCalls(
             Ctor, Construct, 0,
-            Construct->getNumArgs() ? Construct->getArg(0) : nullptr);
+            Ctor->isCopyOrMoveConstructor() ? Construct->getArg(0) : nullptr);
       return;
     }
     if (Ctor->isTrivial())
@@ -4209,15 +4209,14 @@ private:
   /// the object \p Outer constructs), but not those of default member
   /// initializers, which are the class's. What they are given is not known
   /// here, but for a copy (or move) constructor copying the bases and members
-  /// of \p Source with theirs: each is given a part of \p Source.
+  /// of \p Source (the object it copies) with theirs: each is given a part
+  /// of \p Source.
   void addImplicitConstructorCalls(const CXXConstructorDecl *Ctor,
                                    const CXXConstructExpr *Outer,
                                    unsigned Depth,
                                    const Expr *Source = nullptr) {
     if (Depth > 8)
       return;
-    if (!Ctor->isCopyOrMoveConstructor())
-      Source = nullptr;
     SourceLocation Loc = Outer->getExprLoc();
     for (const CXXCtorInitializer *Init : Ctor->inits()) {
       llvm::SmallVector<const Stmt *, 4> Worklist{Init->getInit()};
