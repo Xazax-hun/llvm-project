@@ -184,10 +184,10 @@ private:
         [&](const Decl *D) { return M.isSafeDecl(D, SM); },
         [&](const Expr *Origin, bool IsSafe, bool /*FullExpressionTemporary*/,
             bool LifetimeBound) {
-          return classifyCallArgOrigin(Origin, IsSafe, LifetimeBound, SinkType,
-                                       M, EFA, [&](const Expr *Object) {
-                                         return accepts(Object, QualType(), F);
-                                       }) != CallArgOriginKind::Unsafe;
+          return isCallArgOriginSafe(Origin, IsSafe, LifetimeBound, SinkType, M,
+                                     EFA, [&](const Expr *Object) {
+                                       return accepts(Object, QualType(), F);
+                                     });
         });
   }
 

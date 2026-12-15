@@ -294,11 +294,10 @@ public:
         [&](const clang::Expr *ArgOrigin, bool IsSafe,
             bool /*OriginDependsOnFullExpressionTemporary*/,
             bool PtrIsLifetimeBoundToOrigin) {
-          if (classifyCallArgOrigin(ArgOrigin, IsSafe,
-                                    PtrIsLifetimeBoundToOrigin, SinkType,
-                                    *Model, EFA, [&](const Expr *Object) {
-                                      return isPtrOriginSafe(Object);
-                                    }) != CallArgOriginKind::Unsafe)
+          if (isCallArgOriginSafe(
+                  ArgOrigin, IsSafe, PtrIsLifetimeBoundToOrigin, SinkType,
+                  *Model, EFA,
+                  [&](const Expr *Object) { return isPtrOriginSafe(Object); }))
             return true;
           if (Origin && !*Origin)
             *Origin = ArgOrigin;
