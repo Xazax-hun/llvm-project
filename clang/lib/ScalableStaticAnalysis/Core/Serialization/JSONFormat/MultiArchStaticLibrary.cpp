@@ -20,30 +20,25 @@ namespace clang::ssaf {
 
 llvm::Expected<MultiArchStaticLibrary>
 JSONFormat::readMultiArchStaticLibrary(llvm::StringRef Path) {
-  auto ExpectedJSON = readJSON(Path);
-  if (!ExpectedJSON) {
-    return ErrorBuilder::wrap(ExpectedJSON.takeError())
+  // The members are read one at a time from the text.
+  Object RootObject;
+  RawMembers Raw;
+  auto ExpectedBuffer = readJSONObject(Path, "MultiArchStaticLibrary",
+                                       LibraryRawKeys, RootObject, Raw);
+  if (!ExpectedBuffer) {
+    return ErrorBuilder::wrap(ExpectedBuffer.takeError())
         .context(ErrorMessages::ReadingFromFile, "MultiArchStaticLibrary", Path)
         .build();
   }
 
-  Object *RootObjectPtr = ExpectedJSON->getAsObject();
-  if (!RootObjectPtr) {
-    return ErrorBuilder::create(std::errc::invalid_argument,
-                                ErrorMessages::FailedToReadObject,
-                                "MultiArchStaticLibrary", "object")
-        .context(ErrorMessages::ReadingFromFile, "MultiArchStaticLibrary", Path)
-        .build();
-  }
-
-  if (auto Err = checkSummaryType(*RootObjectPtr,
-                                  JSONTypeValueMultiArchStaticLibrary)) {
+  if (auto Err =
+          checkSummaryType(RootObject, JSONTypeValueMultiArchStaticLibrary)) {
     return ErrorBuilder::wrap(std::move(Err))
         .context(ErrorMessages::ReadingFromFile, "MultiArchStaticLibrary", Path)
         .build();
   }
 
-  auto ExpectedM = readMultiArchStaticLibraryFromObject(*RootObjectPtr);
+  auto ExpectedM = readMultiArchStaticLibraryFromObject(RootObject, Raw);
   if (!ExpectedM) {
     return ErrorBuilder::wrap(ExpectedM.takeError())
         .context(ErrorMessages::ReadingFromFile, "MultiArchStaticLibrary", Path)
@@ -54,7 +49,8 @@ JSONFormat::readMultiArchStaticLibrary(llvm::StringRef Path) {
 }
 
 llvm::Expected<MultiArchStaticLibrary>
-JSONFormat::readMultiArchStaticLibraryFromObject(const Object &RootObject) {
+JSONFormat::readMultiArchStaticLibraryFromObject(const Object &RootObject,
+                                                 const RawMembers &Raw) {
   const Object *NamespaceObject = RootObject.getObject("namespace");
   if (!NamespaceObject) {
     return ErrorBuilder::create(std::errc::invalid_argument,
@@ -82,7 +78,8 @@ JSONFormat::readMultiArchStaticLibraryFromObject(const Object &RootObject) {
         .build();
   }
 
-  const Array *MembersArray = RootObject.getArray("members");
+  std::optional<LazyArray> MembersArray =
+      LazyArray::get(RootObject, Raw, "members");
   if (!MembersArray) {
     return ErrorBuilder::create(std::errc::invalid_argument,
                                 ErrorMessages::FailedToReadObjectAtField,
@@ -95,53 +92,53 @@ JSONFormat::readMultiArchStaticLibraryFromObject(const Object &RootObject) {
   auto &Members = getMembers(M);
   const auto &ExpectedName = getName(getNamespace(M));
 
-  for (const auto &[Index, MemberValue] : llvm::enumerate(*MembersArray)) {
-    const Object *MemberObject = MemberValue.getAsObject();
-    if (!MemberObject) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedToReadObjectAtIndex,
-                                  "MultiArchStaticLibrary member", Index,
-                                  "object")
-          .build();
-    }
+  auto MembersErr = MembersArray->forEachObject(
+      "MultiArchStaticLibrary member", LibraryRawKeys,
+      [&](size_t Index, const Object &MemberObject,
+          const RawMembers &MemberRaw) -> llvm::Error {
+        if (auto Err =
+                checkSummaryType(MemberObject, JSONTypeValueStaticLibrary)) {
+          return ErrorBuilder::wrap(std::move(Err))
+              .context(ErrorMessages::ReadingFromIndex,
+                       "MultiArchStaticLibrary member", Index)
+              .build();
+        }
 
-    if (auto Err =
-            checkSummaryType(*MemberObject, JSONTypeValueStaticLibrary)) {
-      return ErrorBuilder::wrap(std::move(Err))
-          .context(ErrorMessages::ReadingFromIndex,
-                   "MultiArchStaticLibrary member", Index)
-          .build();
-    }
+        auto ExpectedMember =
+            readStaticLibraryFromObject(MemberObject, MemberRaw);
+        if (!ExpectedMember) {
+          return ErrorBuilder::wrap(ExpectedMember.takeError())
+              .context(ErrorMessages::ReadingFromIndex,
+                       "MultiArchStaticLibrary member", Index)
+              .build();
+        }
 
-    auto ExpectedMember = readStaticLibraryFromObject(*MemberObject);
-    if (!ExpectedMember) {
-      return ErrorBuilder::wrap(ExpectedMember.takeError())
-          .context(ErrorMessages::ReadingFromIndex,
-                   "MultiArchStaticLibrary member", Index)
-          .build();
-    }
+        const auto &MemberName = getName(getNamespace(*ExpectedMember));
+        if (MemberName != ExpectedName) {
+          return ErrorBuilder::create(std::errc::invalid_argument,
+                                      ErrorMessages::MismatchedSummaryType,
+                                      ExpectedName, "namespace.name",
+                                      MemberName)
+              .context(ErrorMessages::ReadingFromIndex,
+                       "MultiArchStaticLibrary member", Index)
+              .build();
+        }
 
-    const auto &MemberName = getName(getNamespace(*ExpectedMember));
-    if (MemberName != ExpectedName) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::MismatchedSummaryType,
-                                  ExpectedName, "namespace.name", MemberName)
-          .context(ErrorMessages::ReadingFromIndex,
-                   "MultiArchStaticLibrary member", Index)
-          .build();
-    }
-
-    auto [It, Inserted] = Members.insert(
-        std::make_unique<StaticLibrary>(std::move(*ExpectedMember)));
-    if (!Inserted) {
-      auto MemberTriple = llvm::Triple::normalize(getTargetTriple(**It).str());
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedInsertionOnDuplication,
-                                  "MultiArchStaticLibrary member", Index,
-                                  MemberTriple)
-          .build();
-    }
-  }
+        auto [It, Inserted] = Members.insert(
+            std::make_unique<StaticLibrary>(std::move(*ExpectedMember)));
+        if (!Inserted) {
+          auto MemberTriple =
+              llvm::Triple::normalize(getTargetTriple(**It).str());
+          return ErrorBuilder::create(
+                     std::errc::invalid_argument,
+                     ErrorMessages::FailedInsertionOnDuplication,
+                     "MultiArchStaticLibrary member", Index, MemberTriple)
+              .build();
+        }
+        return llvm::Error::success();
+      });
+  if (MembersErr)
+    return std::move(MembersErr);
 
   return std::move(M);
 }

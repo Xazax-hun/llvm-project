@@ -302,6 +302,31 @@ TEST_F(JSONScannerFileTest, LargeTruncatedFileIsNotParsedWhole) {
                              HasSubstr("unterminated array or object")));
 }
 
+TEST_F(JSONScannerFileTest, LargeLibrariesAreNotParsedWhole) {
+  // The members of a library are read one at a time from the text, as the
+  // tables and summaries of a TU summary are.
+  for (StringRef Type :
+       {"StaticLibrary", "MultiArchStaticLibrary", "MultiArchSharedLibrary"}) {
+    std::string Text = (R"({"type":")" + Type + R"(","members":[)").str();
+    while (Text.size() < (2u << 20))
+      Text += R"({"data":[{"x":[1,2,3]}]},)";
+    auto Path = writeJSON(Text, (Type + ".json").str());
+    ASSERT_THAT_EXPECTED(Path, Succeeded());
+    JSONFormat Format;
+    llvm::Error Err =
+        Type == "StaticLibrary" ? Format.readStaticLibrary(*Path).takeError()
+        : Type == "MultiArchStaticLibrary"
+            ? Format.readMultiArchStaticLibrary(*Path).takeError()
+            : Format.readMultiArchSharedLibrary(*Path).takeError();
+    EXPECT_THAT(toString(std::move(Err)),
+                HasSubstr("unterminated array or object"))
+        << Type.str();
+    EXPECT_THAT(toString(Format.readArtifactEncoding(*Path).takeError()),
+                HasSubstr("unterminated array or object"))
+        << Type.str();
+  }
+}
+
 TEST_F(JSONScannerFileTest, LargeNonObjectFile) {
   std::string Text = "[";
   while (Text.size() < (2u << 20))

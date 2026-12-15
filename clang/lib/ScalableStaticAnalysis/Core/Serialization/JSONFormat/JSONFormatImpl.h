@@ -184,9 +184,13 @@ llvm::Expected<llvm::StringRef> readSummaryType(const Object &RootObject);
 // JSON Reader and Writer
 //----------------------------------------------------------------------------
 
-llvm::Expected<Value> readJSON(llvm::StringRef Path);
-
 using RawMembers = JSONFormat::RawMembers;
+
+/// The members of a TUSummary or an LUSummary that their readers keep as text.
+inline constexpr llvm::StringRef SummaryRawKeys[] = {"data", "id_table",
+                                                     "linkage_table"};
+/// The member of a library that its readers keep as text.
+inline constexpr llvm::StringRef LibraryRawKeys[] = {"members"};
 
 /// Splits \p Text, a JSON object, into its members. The members named in
 /// \p RawKeys are kept as text in \p Raw; the others are parsed into \p Small.

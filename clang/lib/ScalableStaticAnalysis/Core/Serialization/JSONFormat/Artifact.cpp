@@ -15,9 +15,6 @@
 
 namespace clang::ssaf {
 
-/// The members that the readers of each artifact keep as text.
-static constexpr llvm::StringRef SummaryRawKeys[] = {"data", "id_table",
-                                                     "linkage_table"};
 static constexpr llvm::StringRef WPASuiteRawKeys[] = {"id_table", "results"};
 
 llvm::Expected<Artifact> JSONFormat::readArtifact(llvm::StringRef Path) {
@@ -111,8 +108,9 @@ JSONFormat::readArtifactEncoding(llvm::StringRef Path) {
   // As in readArtifact.
   Object RootObject;
   RawMembers Raw;
-  auto ExpectedBuffer =
-      readJSONObject(Path, "ArtifactEncoding", SummaryRawKeys, RootObject, Raw);
+  auto ExpectedBuffer = readJSONObject(
+      Path, "ArtifactEncoding",
+      {"data", "id_table", "linkage_table", "members"}, RootObject, Raw);
   if (!ExpectedBuffer) {
     return ErrorBuilder::wrap(ExpectedBuffer.takeError())
         .context(ErrorMessages::ReadingFromFile, "ArtifactEncoding", Path)
@@ -125,7 +123,7 @@ JSONFormat::readArtifactEncoding(llvm::StringRef Path) {
         .context(ErrorMessages::ReadingFromFile, "ArtifactEncoding", Path)
         .build();
   }
-  llvm::ArrayRef<llvm::StringRef> Read;
+  llvm::ArrayRef<llvm::StringRef> Read = LibraryRawKeys;
   if (*ExpectedType == JSONTypeValueTUSummary ||
       *ExpectedType == JSONTypeValueLUSummary)
     Read = SummaryRawKeys;
@@ -159,7 +157,7 @@ JSONFormat::readArtifactEncoding(llvm::StringRef Path) {
   }
 
   if (*ExpectedType == JSONTypeValueStaticLibrary) {
-    auto ExpectedStaticLibrary = readStaticLibraryFromObject(RootObject);
+    auto ExpectedStaticLibrary = readStaticLibraryFromObject(RootObject, Raw);
     if (!ExpectedStaticLibrary) {
       return ErrorBuilder::wrap(ExpectedStaticLibrary.takeError())
           .context(ErrorMessages::ReadingFromFile, "ArtifactEncoding", Path)
@@ -169,7 +167,7 @@ JSONFormat::readArtifactEncoding(llvm::StringRef Path) {
   }
 
   if (*ExpectedType == JSONTypeValueMultiArchStaticLibrary) {
-    auto ExpectedM = readMultiArchStaticLibraryFromObject(RootObject);
+    auto ExpectedM = readMultiArchStaticLibraryFromObject(RootObject, Raw);
     if (!ExpectedM) {
       return ErrorBuilder::wrap(ExpectedM.takeError())
           .context(ErrorMessages::ReadingFromFile, "ArtifactEncoding", Path)
@@ -179,7 +177,7 @@ JSONFormat::readArtifactEncoding(llvm::StringRef Path) {
   }
 
   if (*ExpectedType == JSONTypeValueMultiArchSharedLibrary) {
-    auto ExpectedM = readMultiArchSharedLibraryFromObject(RootObject);
+    auto ExpectedM = readMultiArchSharedLibraryFromObject(RootObject, Raw);
     if (!ExpectedM) {
       return ErrorBuilder::wrap(ExpectedM.takeError())
           .context(ErrorMessages::ReadingFromFile, "ArtifactEncoding", Path)

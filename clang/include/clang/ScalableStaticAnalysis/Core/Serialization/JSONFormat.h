@@ -218,18 +218,23 @@ private:
   readLUSummaryEncodingFromObject(const Object &Root, const RawMembers &Raw);
 
   /// Parses a StaticLibrary from an already-validated root JSON object.
-  /// See \c readTUSummaryFromObject for caller responsibilities.
-  llvm::Expected<StaticLibrary> readStaticLibraryFromObject(const Object &Root);
+  /// See \c readTUSummaryFromObject for caller responsibilities and \p Raw.
+  llvm::Expected<StaticLibrary>
+  readStaticLibraryFromObject(const Object &Root, const RawMembers &Raw);
 
   /// Parses a MultiArchStaticLibrary from an already-validated root JSON
-  /// object. See \c readTUSummaryFromObject for caller responsibilities.
+  /// object. See \c readTUSummaryFromObject for caller responsibilities and
+  /// \p Raw.
   llvm::Expected<MultiArchStaticLibrary>
-  readMultiArchStaticLibraryFromObject(const Object &Root);
+  readMultiArchStaticLibraryFromObject(const Object &Root,
+                                       const RawMembers &Raw);
 
   /// Parses a MultiArchSharedLibrary from an already-validated root JSON
-  /// object. See \c readTUSummaryFromObject for caller responsibilities.
+  /// object. See \c readTUSummaryFromObject for caller responsibilities and
+  /// \p Raw.
   llvm::Expected<MultiArchSharedLibrary>
-  readMultiArchSharedLibraryFromObject(const Object &Root);
+  readMultiArchSharedLibraryFromObject(const Object &Root,
+                                       const RawMembers &Raw);
 
   // The writers below stream a document to an OStream piece by piece instead
   // of building it as one JSON value first. Each writes exactly one complete

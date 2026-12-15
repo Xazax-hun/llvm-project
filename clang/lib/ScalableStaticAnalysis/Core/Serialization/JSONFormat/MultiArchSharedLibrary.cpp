@@ -20,30 +20,25 @@ namespace clang::ssaf {
 
 llvm::Expected<MultiArchSharedLibrary>
 JSONFormat::readMultiArchSharedLibrary(llvm::StringRef Path) {
-  auto ExpectedJSON = readJSON(Path);
-  if (!ExpectedJSON) {
-    return ErrorBuilder::wrap(ExpectedJSON.takeError())
+  // The members are read one at a time from the text.
+  Object RootObject;
+  RawMembers Raw;
+  auto ExpectedBuffer = readJSONObject(Path, "MultiArchSharedLibrary",
+                                       LibraryRawKeys, RootObject, Raw);
+  if (!ExpectedBuffer) {
+    return ErrorBuilder::wrap(ExpectedBuffer.takeError())
         .context(ErrorMessages::ReadingFromFile, "MultiArchSharedLibrary", Path)
         .build();
   }
 
-  Object *RootObjectPtr = ExpectedJSON->getAsObject();
-  if (!RootObjectPtr) {
-    return ErrorBuilder::create(std::errc::invalid_argument,
-                                ErrorMessages::FailedToReadObject,
-                                "MultiArchSharedLibrary", "object")
-        .context(ErrorMessages::ReadingFromFile, "MultiArchSharedLibrary", Path)
-        .build();
-  }
-
-  if (auto Err = checkSummaryType(*RootObjectPtr,
-                                  JSONTypeValueMultiArchSharedLibrary)) {
+  if (auto Err =
+          checkSummaryType(RootObject, JSONTypeValueMultiArchSharedLibrary)) {
     return ErrorBuilder::wrap(std::move(Err))
         .context(ErrorMessages::ReadingFromFile, "MultiArchSharedLibrary", Path)
         .build();
   }
 
-  auto ExpectedM = readMultiArchSharedLibraryFromObject(*RootObjectPtr);
+  auto ExpectedM = readMultiArchSharedLibraryFromObject(RootObject, Raw);
   if (!ExpectedM) {
     return ErrorBuilder::wrap(ExpectedM.takeError())
         .context(ErrorMessages::ReadingFromFile, "MultiArchSharedLibrary", Path)
@@ -54,7 +49,8 @@ JSONFormat::readMultiArchSharedLibrary(llvm::StringRef Path) {
 }
 
 llvm::Expected<MultiArchSharedLibrary>
-JSONFormat::readMultiArchSharedLibraryFromObject(const Object &RootObject) {
+JSONFormat::readMultiArchSharedLibraryFromObject(const Object &RootObject,
+                                                 const RawMembers &Raw) {
   const Array *NamespaceArray = RootObject.getArray("namespace");
   if (!NamespaceArray) {
     return ErrorBuilder::create(std::errc::invalid_argument,
@@ -71,7 +67,8 @@ JSONFormat::readMultiArchSharedLibraryFromObject(const Object &RootObject) {
         .build();
   }
 
-  const Array *MembersArray = RootObject.getArray("members");
+  std::optional<LazyArray> MembersArray =
+      LazyArray::get(RootObject, Raw, "members");
   if (!MembersArray) {
     return ErrorBuilder::create(std::errc::invalid_argument,
                                 ErrorMessages::FailedToReadObjectAtField,
@@ -84,54 +81,53 @@ JSONFormat::readMultiArchSharedLibraryFromObject(const Object &RootObject) {
   auto &Members = getMembers(M);
   const auto &WrapperNamespace = getNamespace(M);
 
-  for (const auto &[Index, MemberValue] : llvm::enumerate(*MembersArray)) {
-    const Object *MemberObject = MemberValue.getAsObject();
-    if (!MemberObject) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedToReadObjectAtIndex,
-                                  "MultiArchSharedLibrary member", Index,
-                                  "object")
-          .build();
-    }
+  auto MembersErr = MembersArray->forEachObject(
+      "MultiArchSharedLibrary member", SummaryRawKeys,
+      [&](size_t Index, const Object &MemberObject,
+          const RawMembers &MemberRaw) -> llvm::Error {
+        if (auto Err = checkSummaryType(MemberObject, JSONTypeValueLUSummary)) {
+          return ErrorBuilder::wrap(std::move(Err))
+              .context(ErrorMessages::ReadingFromIndex,
+                       "MultiArchSharedLibrary member", Index)
+              .build();
+        }
 
-    if (auto Err = checkSummaryType(*MemberObject, JSONTypeValueLUSummary)) {
-      return ErrorBuilder::wrap(std::move(Err))
-          .context(ErrorMessages::ReadingFromIndex,
-                   "MultiArchSharedLibrary member", Index)
-          .build();
-    }
+        auto ExpectedMember =
+            readLUSummaryEncodingFromObject(MemberObject, MemberRaw);
+        if (!ExpectedMember) {
+          return ErrorBuilder::wrap(ExpectedMember.takeError())
+              .context(ErrorMessages::ReadingFromIndex,
+                       "MultiArchSharedLibrary member", Index)
+              .build();
+        }
 
-    auto ExpectedMember =
-        readLUSummaryEncodingFromObject(*MemberObject, RawMembers());
-    if (!ExpectedMember) {
-      return ErrorBuilder::wrap(ExpectedMember.takeError())
-          .context(ErrorMessages::ReadingFromIndex,
-                   "MultiArchSharedLibrary member", Index)
-          .build();
-    }
+        // Every per-arch slice must resolve to the same shared-library
+        // identity, so the member's LUNamespace must equal the wrapper's
+        // Namespace.
+        if (WrapperNamespace != getLUNamespace(*ExpectedMember)) {
+          return ErrorBuilder::create(std::errc::invalid_argument,
+                                      ErrorMessages::MismatchedNestedNamespace,
+                                      "lu_namespace")
+              .context(ErrorMessages::ReadingFromIndex,
+                       "MultiArchSharedLibrary member", Index)
+              .build();
+        }
 
-    // Every per-arch slice must resolve to the same shared-library identity,
-    // so the member's LUNamespace must equal the wrapper's Namespace.
-    if (WrapperNamespace != getLUNamespace(*ExpectedMember)) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::MismatchedNestedNamespace,
-                                  "lu_namespace")
-          .context(ErrorMessages::ReadingFromIndex,
-                   "MultiArchSharedLibrary member", Index)
-          .build();
-    }
-
-    auto [It, Inserted] = Members.insert(
-        std::make_unique<LUSummaryEncoding>(std::move(*ExpectedMember)));
-    if (!Inserted) {
-      auto MemberTriple = llvm::Triple::normalize(getTargetTriple(**It).str());
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedInsertionOnDuplication,
-                                  "MultiArchSharedLibrary member", Index,
-                                  MemberTriple)
-          .build();
-    }
-  }
+        auto [It, Inserted] = Members.insert(
+            std::make_unique<LUSummaryEncoding>(std::move(*ExpectedMember)));
+        if (!Inserted) {
+          auto MemberTriple =
+              llvm::Triple::normalize(getTargetTriple(**It).str());
+          return ErrorBuilder::create(
+                     std::errc::invalid_argument,
+                     ErrorMessages::FailedInsertionOnDuplication,
+                     "MultiArchSharedLibrary member", Index, MemberTriple)
+              .build();
+        }
+        return llvm::Error::success();
+      });
+  if (MembersErr)
+    return std::move(MembersErr);
 
   return std::move(M);
 }

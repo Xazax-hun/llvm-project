@@ -20,29 +20,24 @@ namespace clang::ssaf {
 
 llvm::Expected<StaticLibrary>
 JSONFormat::readStaticLibrary(llvm::StringRef Path) {
-  auto ExpectedJSON = readJSON(Path);
-  if (!ExpectedJSON) {
-    return ErrorBuilder::wrap(ExpectedJSON.takeError())
+  // The members are read one at a time from the text.
+  Object RootObject;
+  RawMembers Raw;
+  auto ExpectedBuffer =
+      readJSONObject(Path, "StaticLibrary", LibraryRawKeys, RootObject, Raw);
+  if (!ExpectedBuffer) {
+    return ErrorBuilder::wrap(ExpectedBuffer.takeError())
         .context(ErrorMessages::ReadingFromFile, "StaticLibrary", Path)
         .build();
   }
 
-  Object *RootObjectPtr = ExpectedJSON->getAsObject();
-  if (!RootObjectPtr) {
-    return ErrorBuilder::create(std::errc::invalid_argument,
-                                ErrorMessages::FailedToReadObject,
-                                "StaticLibrary", "object")
-        .context(ErrorMessages::ReadingFromFile, "StaticLibrary", Path)
-        .build();
-  }
-
-  if (auto Err = checkSummaryType(*RootObjectPtr, JSONTypeValueStaticLibrary)) {
+  if (auto Err = checkSummaryType(RootObject, JSONTypeValueStaticLibrary)) {
     return ErrorBuilder::wrap(std::move(Err))
         .context(ErrorMessages::ReadingFromFile, "StaticLibrary", Path)
         .build();
   }
 
-  auto ExpectedStaticLibrary = readStaticLibraryFromObject(*RootObjectPtr);
+  auto ExpectedStaticLibrary = readStaticLibraryFromObject(RootObject, Raw);
   if (!ExpectedStaticLibrary) {
     return ErrorBuilder::wrap(ExpectedStaticLibrary.takeError())
         .context(ErrorMessages::ReadingFromFile, "StaticLibrary", Path)
@@ -53,7 +48,8 @@ JSONFormat::readStaticLibrary(llvm::StringRef Path) {
 }
 
 llvm::Expected<StaticLibrary>
-JSONFormat::readStaticLibraryFromObject(const Object &RootObject) {
+JSONFormat::readStaticLibraryFromObject(const Object &RootObject,
+                                        const RawMembers &Raw) {
   auto OptTargetTriple = RootObject.getString("target_triple");
   if (!OptTargetTriple) {
     return ErrorBuilder::create(std::errc::invalid_argument,
@@ -98,7 +94,8 @@ JSONFormat::readStaticLibraryFromObject(const Object &RootObject) {
 
   StaticLibrary S(std::move(T), std::move(*ExpectedNamespace));
 
-  const Array *MembersArray = RootObject.getArray("members");
+  std::optional<LazyArray> MembersArray =
+      LazyArray::get(RootObject, Raw, "members");
   if (!MembersArray) {
     return ErrorBuilder::create(std::errc::invalid_argument,
                                 ErrorMessages::FailedToReadObjectAtField,
@@ -109,56 +106,54 @@ JSONFormat::readStaticLibraryFromObject(const Object &RootObject) {
   auto &Members = getMembers(S);
   const auto &StaticLibraryTriple = getTargetTriple(S);
 
-  for (const auto &[Index, MemberValue] : llvm::enumerate(*MembersArray)) {
-    const Object *MemberObject = MemberValue.getAsObject();
-    if (!MemberObject) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedToReadObjectAtIndex,
-                                  "StaticLibrary member", Index, "object")
-          .build();
-    }
+  auto MembersErr = MembersArray->forEachObject(
+      "StaticLibrary member", SummaryRawKeys,
+      [&](size_t Index, const Object &MemberObject,
+          const RawMembers &MemberRaw) -> llvm::Error {
+        if (auto Err = checkSummaryType(MemberObject, JSONTypeValueTUSummary)) {
+          return ErrorBuilder::wrap(std::move(Err))
+              .context(ErrorMessages::ReadingFromIndex, "StaticLibrary member",
+                       Index)
+              .build();
+        }
 
-    if (auto Err = checkSummaryType(*MemberObject, JSONTypeValueTUSummary)) {
-      return ErrorBuilder::wrap(std::move(Err))
-          .context(ErrorMessages::ReadingFromIndex, "StaticLibrary member",
-                   Index)
-          .build();
-    }
+        auto ExpectedMember =
+            readTUSummaryEncodingFromObject(MemberObject, MemberRaw);
+        if (!ExpectedMember) {
+          return ErrorBuilder::wrap(ExpectedMember.takeError())
+              .context(ErrorMessages::ReadingFromIndex, "StaticLibrary member",
+                       Index)
+              .build();
+        }
 
-    auto ExpectedMember =
-        readTUSummaryEncodingFromObject(*MemberObject, RawMembers());
-    if (!ExpectedMember) {
-      return ErrorBuilder::wrap(ExpectedMember.takeError())
-          .context(ErrorMessages::ReadingFromIndex, "StaticLibrary member",
-                   Index)
-          .build();
-    }
+        if (ExpectedMember->getTargetTriple() != StaticLibraryTriple) {
+          return ErrorBuilder::create(
+                     std::errc::invalid_argument,
+                     ErrorMessages::MismatchedSummaryType,
+                     llvm::Triple::normalize(StaticLibraryTriple.str()),
+                     "target_triple",
+                     llvm::Triple::normalize(
+                         ExpectedMember->getTargetTriple().str()))
+              .context(ErrorMessages::ReadingFromIndex, "StaticLibrary member",
+                       Index)
+              .build();
+        }
 
-    if (ExpectedMember->getTargetTriple() != StaticLibraryTriple) {
-      return ErrorBuilder::create(
-                 std::errc::invalid_argument,
-                 ErrorMessages::MismatchedSummaryType,
-                 llvm::Triple::normalize(StaticLibraryTriple.str()),
-                 "target_triple",
-                 llvm::Triple::normalize(
-                     ExpectedMember->getTargetTriple().str()))
-          .context(ErrorMessages::ReadingFromIndex, "StaticLibrary member",
-                   Index)
-          .build();
-    }
-
-    auto MemberNamespace = getTUNamespace(*ExpectedMember);
-    auto Owned =
-        std::make_unique<TUSummaryEncoding>(std::move(*ExpectedMember));
-    auto [It, Inserted] = Members.insert(std::move(Owned));
-    if (!Inserted) {
-      return ErrorBuilder::create(std::errc::invalid_argument,
-                                  ErrorMessages::FailedInsertionOnDuplication,
-                                  "StaticLibrary member", Index,
-                                  MemberNamespace)
-          .build();
-    }
-  }
+        auto MemberNamespace = getTUNamespace(*ExpectedMember);
+        auto Owned =
+            std::make_unique<TUSummaryEncoding>(std::move(*ExpectedMember));
+        auto [It, Inserted] = Members.insert(std::move(Owned));
+        if (!Inserted) {
+          return ErrorBuilder::create(
+                     std::errc::invalid_argument,
+                     ErrorMessages::FailedInsertionOnDuplication,
+                     "StaticLibrary member", Index, MemberNamespace)
+              .build();
+        }
+        return llvm::Error::success();
+      });
+  if (MembersErr)
+    return std::move(MembersErr);
 
   return std::move(S);
 }

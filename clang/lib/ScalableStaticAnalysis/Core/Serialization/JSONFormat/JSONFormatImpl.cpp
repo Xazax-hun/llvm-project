@@ -67,13 +67,6 @@ readJSONBuffer(llvm::StringRef Path) {
   return std::move(*BufferOrError);
 }
 
-llvm::Expected<Value> readJSON(llvm::StringRef Path) {
-  auto Buffer = readJSONBuffer(Path);
-  if (!Buffer)
-    return Buffer.takeError();
-  return llvm::json::parse((*Buffer)->getBuffer());
-}
-
 //----------------------------------------------------------------------------
 // JSON Scanner
 //----------------------------------------------------------------------------
