@@ -356,6 +356,9 @@ annotations it needs. A dereference (or an access through a
   returns, a load through another pointer) holds none, so
   `int *p = c ? &x : unknown();` is not credited, nor is a pointer assigned
   such a value anywhere in the function, before or after the dereference.
+  An uninitialized pointer has no value flowing into it: `int *p; if (c)
+  p = &x; return *p;` is credited, as the analysis leaves reading an
+  uninitialized variable to `-Wuninitialized`.
 
 A call argument is credited the same way where the call evaluates it, which
 decides the Lifetime obligations the callee exports for it, if the analysis
@@ -919,8 +922,9 @@ boundary_functions: [ "bmalloc::*", "pas_*", "WTF::fastFree" ]
 
 Names are qualified class (or class template) and function names, without
 template arguments, spelled as clang prints them: `WTF::Ref`,
-`Outer::Inner` for a nested class, `(anonymous namespace)::Ptr` for a class
-of an anonymous namespace. For the Null obligation of dereferencing what
+`Outer::Inner` for a nested class (of a class template too),
+`(anonymous namespace)::Ptr` for a class of an anonymous namespace,
+`Alloc::alloc` for a member of a class template. For the Null obligation of dereferencing what
 such a smart pointer gives (`r->m`, `r.ptr()->m`):
 
 - a `never_null_pointers` class gives non-null pointers from `operator->` and
@@ -931,7 +935,9 @@ such a smart pointer gives (`r->m`, `r.ptr()->m`):
 - the null checks of a `nullable_pointers` class (`if (p)`, `if (!p)`,
   `p.get()`, comparisons with `nullptr`) and its assignments are followed as
   those of a `std::shared_ptr` are (`known-non-null`), including one
-  constructed from a never-null pointer;
+  constructed from a never-null pointer (`RefPtr x = ref;`). That trust in
+  the never-null class is credited `known-non-null`, and is not listed
+  under it in the report's trusted annotations;
 - a `guardians` function given a pointer (`protect(p)`) returns a smart
   pointer as null as `p`: `protect(p)->m` is non-null where `p` is, and
   makes `p` known to be non-null after it. Where a WebKit family is in force,
@@ -952,8 +958,9 @@ of what it returns is charged where it is written, and storing it is
 `configured`, naming the allocator (see [Export kinds](#export-kinds) and
 [Escapes](#escapes)).
 
-A `boundary_functions` pattern (a glob on the qualified name, `*` matching
-any characters, `::` included) names functions that are a boundary, as
+A `boundary_functions` pattern (an `llvm::GlobPattern` on the qualified
+name: `*` matches any characters, `::` included, and `?`, `[`, `]`, `{`,
+`}` are metacharacters, unlike in the report's patterns) names functions that are a boundary, as
 system code is, but still scored: the project's allocator, whose internals
 (casting addresses, walking its own pages) no caller can do anything about.
 What a boundary function exports is charged once at its definition (a
