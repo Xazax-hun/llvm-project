@@ -212,9 +212,18 @@ private:
   }
 
   /// Records that the result of \p E is used, if it is an assignment's
-  /// lvalue (in C, it is a value).
+  /// lvalue (in C, it is a value), maybe as the right operand of a comma.
   void useResult(const Expr *E) {
-    E = E->IgnoreParens();
+    while (true) {
+      E = E->IgnoreParens();
+      if (const auto *Full = dyn_cast<FullExpr>(E))
+        E = Full->getSubExpr();
+      else if (const auto *Comma = dyn_cast<BinaryOperator>(E);
+               Comma && Comma->getOpcode() == BO_Comma)
+        E = Comma->getRHS();
+      else
+        break;
+    }
     if (!E->isGLValue())
       return;
     const auto *BO = dyn_cast<BinaryOperator>(E);
