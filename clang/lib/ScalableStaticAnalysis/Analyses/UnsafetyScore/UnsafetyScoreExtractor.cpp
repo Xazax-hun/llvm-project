@@ -3222,15 +3222,19 @@ private:
       if (From.Params.none() && !From.Closure)
         return;
       // Of several, those that may pass a pointer (not a `Weight` of
-      // floats), as for a call forwarding them (finishCalls).
-      if (From.Params.count() > 1) {
+      // floats), as for a call forwarding them (finishCalls); only those for
+      // a value that may be another too (Mixed): a variable used with a
+      // parameter that holds no pointer is not reached through it.
+      if (From.Mixed || From.Params.count() > 1) {
         llvm::SmallBitVector Holding = From.Params;
         for (unsigned I : From.Params.set_bits())
           if (I < FD.getNumParams() &&
               !holdsPointers(FD.getParamDecl(I)->getType()))
             Holding.reset(I);
-        if (Holding.any())
+        if (Holding.any() || From.Mixed)
           From.Params = std::move(Holding);
+        if (From.Params.none() && !From.Closure)
+          return;
       }
       O.By = Mechanism::Exported;
       O.Param = getParam(From, FD);
@@ -4041,7 +4045,8 @@ private:
       }
       if (!FD || From.K != ParameterOrigin::Derived || From.Closure)
         return;
-      // Of several, those holding pointers (not a `Weight` of floats).
+      // Of several, those holding pointers (not a `Weight` of floats); only
+      // those for a value that may be another too, as for an export.
       llvm::SmallVector<unsigned, 2> Params, Holding;
       for (unsigned I : From.Params.set_bits())
         if (I < FD->getNumParams() && mayExportFor(*FD, I, std::nullopt)) {
@@ -4049,7 +4054,7 @@ private:
           if (holdsPointers(FD->getParamDecl(I)->getType()))
             Holding.push_back(I);
         }
-      if (Params.size() > 1 && !Holding.empty())
+      if (From.Mixed || (Params.size() > 1 && !Holding.empty()))
         Params = std::move(Holding);
       // Several only if the argument names each (`c ? p : q`, `W(p, q)`, a
       // closure capturing them), not if a variable it names may be any of

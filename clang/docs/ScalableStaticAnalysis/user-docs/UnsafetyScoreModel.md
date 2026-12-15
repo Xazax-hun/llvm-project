@@ -637,7 +637,13 @@ What a call can decide about each kind:
 - `mixed`: nothing. The call is charged unless it forwards the parameter:
   what the argument holds says nothing of the other values, so passing a
   literal does not decide a function's choice between the parameter and a
-  value of its own.
+  value of its own. A parameter with a `mixed` export of a category and an
+  `argument` or `opaque` one costs a call one obligation, in `mixed`. Only a
+  parameter that may pass a pointer (a pointer, a reference, a class holding
+  one; not a struct of integers) takes `mixed` exports, and only such a
+  parameter is forwarded by an argument that may be another value: a value
+  that may be other than what is reached through a parameter holding no
+  pointer is the function's, charged in its body.
 - `into`: `own-storage`, when the call's object is a local or a temporary.
 
 When the argument of a call *forwards* a parameter of the caller, whatever the

@@ -370,8 +370,9 @@ constexpr unsigned NumObligationCategories =
 /// but not the Mixed ones (ExportKind::Mixed, of values that may be others than
 /// what is reached through the parameter: chosen among it and other values, or
 /// a call given none of them returns), which an argument that may be another
-/// value too forwards (CallArgument::ForwardsMixed); a parameter with both
-/// costs a call one obligation (ExportCounts::foldMixed). What a member
+/// value too forwards (CallArgument::ForwardsMixed); a parameter with a Mixed
+/// one and an Argument or Opaque one costs a call one obligation
+/// (ExportCounts::foldMixed). What a member
 /// function does with the object's own storage is charged in its body: a call
 /// passing a part of the object (`helper(&m_x)`, CallArgument::ForwardsOpaque
 /// for `this`) forwards only the escapes into it, and its casts are charged at

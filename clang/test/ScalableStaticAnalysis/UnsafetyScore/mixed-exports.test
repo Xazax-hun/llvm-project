@@ -1,0 +1,82 @@
+// What depends on a parameter holding no pointer (a struct of integers) and
+// on a value of the function's own (ParameterOrigin::Mixed) is the
+// function's: it is neither exported nor forwarded for that parameter, but
+// charged once in the function. A parameter with an Argument and a Mixed
+// export of a category costs a call one obligation.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{variant} = holds-no-pointer
+// DEFINE: %{score} = \
+// DEFINE:   %clang_cc1 -fsyntax-only -std=c++20 \
+// DEFINE:     --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// DEFINE:     %t/%{variant}.cpp --ssaf-compilation-unit-id=%{variant} \
+// DEFINE:     --ssaf-tu-summary-file=%t/%{variant}.summary.json && \
+// DEFINE:   clang-ssaf-linker %t/%{variant}.summary.json \
+// DEFINE:     -o %t/%{variant}.lu.json && \
+// DEFINE:   clang-ssaf-analyzer %t/%{variant}.lu.json \
+// DEFINE:     -o %t/%{variant}.wpa.json -a UnsafetyScoreResult && \
+// DEFINE:   clang-ssaf-unsafety-report %t/%{variant}.wpa.json \
+// DEFINE:     --text -o %t/%{variant}.txt
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=NO-POINTER \
+// RUN:   --input-file=%t/holds-no-pointer.txt
+// REDEFINE: %{variant} = holds-pointer
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=POINTER --input-file=%t/holds-pointer.txt
+// REDEFINE: %{variant} = argument-and-mixed
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=FOLD \
+// RUN:   --input-file=%t/argument-and-mixed.txt
+
+// `lhs` is used with `rel` and `heap()` in one call, so the flow-insensitive
+// analysis takes it to be Mixed from `rel`, which holds no pointer: the
+// dereference in `use` is charged once, at its call in `simd`, not at each
+// of the three calls of `simd`.
+// NO-POINTER:      lifetime 1.000 (1 unsafe)
+// NO-POINTER-NEXT:   unsafe 1
+
+//--- holds-no-pointer.cpp
+struct Arg { long offset; int kind; };
+struct Value { int *p; };
+int *heap();
+static void pop(Value &, Arg, int *) {}
+static int use(Value v) { return *v.p; }
+static int simd(int op, Arg rel = {}) {
+  Value lhs;
+  pop(lhs, rel, heap());
+  return use(lhs);
+}
+int caller() { return simd(1) + simd(2) + simd(3, Arg{4, 5}); }
+
+// With a parameter that may pass a pointer, the Mixed export is its: each
+// call pays one.
+// POINTER:      lifetime 3.000 (3 unsafe)
+// POINTER-NEXT:   unsafe 3
+
+//--- holds-pointer.cpp
+struct Arg { long offset; int *base; };
+struct Value { int *p; };
+int *heap();
+static void pop(Value &, Arg, int *) {}
+static int use(Value v) { return *v.p; }
+static int simd(int op, Arg rel = {}) {
+  Value lhs;
+  pop(lhs, rel, heap());
+  return use(lhs);
+}
+int caller() { return simd(1) + simd(2) + simd(3, Arg{4, nullptr}); }
+
+// `f` dereferences `p` (an Argument export) and may pass it or `heap()` to
+// `g` (a Mixed one): each call of `f` pays one Lifetime obligation, not two.
+// FOLD:      lifetime 3.000 (3 unsafe)
+// FOLD-NEXT:   unsafe 3
+
+//--- argument-and-mixed.cpp
+int *heap();
+static int g(int *q) { return *q; }
+static int f(int *p, bool c) { return *p + g(c ? p : heap()); }
+int caller() {
+  int a = 1, b = 2, c = 3;
+  return f(&a, true) + f(&b, false) + f(&c, true);
+}

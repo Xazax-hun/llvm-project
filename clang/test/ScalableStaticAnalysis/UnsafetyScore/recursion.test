@@ -39,8 +39,9 @@ static int sum(Node *p) { return p ? p->val + sum(p->next) : 0; }
 static Node g{nullptr, 1};
 int caller() { return sum(&g); }
 
+// The Argument export of `*p` and the Mixed one of the recursion are one
+// obligation at the call, which `nullptr` does not decide.
 // MIXED:      lifetime                                        1.000  (1 unsafe)
-// MIXED-NEXT:   discharged:static-storage               1  credit 1.000
 // MIXED-NEXT:   unsafe                                  1
 
 //--- mixed.cpp

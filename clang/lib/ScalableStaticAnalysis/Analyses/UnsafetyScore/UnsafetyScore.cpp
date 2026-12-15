@@ -590,12 +590,13 @@ void ExportCounts::capPerSlot() {
 }
 
 void ExportCounts::foldMixed() {
-  for (auto [Opaque, Mixed] : {std::pair(LifetimeOpaque, LifetimeMixed),
-                               std::pair(EscapeOpaque, EscapeMixed)}) {
+  const Slot Folds[][3] = {{LifetimeMixed, LifetimeArgument, LifetimeOpaque},
+                           {EscapeMixed, EscapeArgument, EscapeOpaque}};
+  for (auto [Mixed, Argument, Opaque] : Folds) {
     if (!Counts[Mixed])
       continue;
-    Counts[Mixed] = std::max(Counts[Mixed], Counts[Opaque]);
-    Counts[Opaque] = 0;
+    Counts[Mixed] = std::max({Counts[Mixed], Counts[Argument], Counts[Opaque]});
+    Counts[Argument] = Counts[Opaque] = 0;
   }
 }
 

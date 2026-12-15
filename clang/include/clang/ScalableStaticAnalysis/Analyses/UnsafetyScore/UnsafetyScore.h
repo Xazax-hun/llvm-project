@@ -679,8 +679,8 @@ struct ExportCounts {
     /// a call forwarding it is made on.
     EscapeInto,
     /// Lifetime and Escape exports of ExportKind::Mixed, which no call
-    /// decides; a row with one has none in the Opaque slot of its category
-    /// (foldMixed).
+    /// decides; a row with one has none in the Argument and Opaque slots of
+    /// its category (foldMixed).
     LifetimeMixed,
     EscapeMixed,
     NumSlots
@@ -728,10 +728,10 @@ struct ExportCounts {
   /// chains of calls (model: Where obligations are charged). The slots of a
   /// category are kept apart, as a call decides them differently.
   void capPerSlot();
-  /// Moves an Opaque Lifetime (or Escape) count into the Mixed slot if that
-  /// has one: both are charged at the same calls, and a call deciding the
-  /// Opaque ones does not decide the Mixed ones, so a parameter with either
-  /// costs a call one obligation, as one of each would before.
+  /// Moves an Argument and an Opaque Lifetime (or Escape) count into the
+  /// Mixed slot if that has one: they are charged at the same calls, and a
+  /// call deciding them does not decide the Mixed ones, so a parameter with
+  /// several costs a call one obligation, as one of them would.
   void foldMixed();
 
   bool operator==(const ExportCounts &O) const { return Counts == O.Counts; }

@@ -1282,13 +1282,15 @@ int mp(S *p, S &r, int S::*field, int (S::*method)()) {
 TEST_F(UnsafetyScoreExtractorTest, OverloadedArrowAndStaticMembers) {
   extract(R"cpp(
 struct T { int m; static int s; };
-struct Ptr { T *operator->(); };
+struct Ptr { T *Raw; T *operator->(); };
 int arrow(Ptr p, T *t) {
   return p->m + t->s;
 }
 )cpp");
   // The overloaded `->` only returns a pointer, which `p->m` dereferences;
   // naming a static member through a pointer does not access the object.
+  // (A Ptr holding no pointer would export nothing: what its `->` returns
+  // would be the function's.)
   EXPECT_THAT(obligationsOf("arrow"),
               UnorderedElementsAre("overflow@5:15", "null@5:11",
                                    "lifetime@5:11=mixed:0"));
