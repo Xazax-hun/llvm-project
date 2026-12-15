@@ -144,11 +144,14 @@ llvm::Error JSONEntitySummaryEncoding::merge(const SummaryName &Name,
   if (!MergedObj)
     return MergedObj.takeError();
   std::string MergedText = JSONEntitySummaryEncoding(*MergedObj).Text;
-  // Until the text first changes, it is what the summary started from.
-  if (Original.empty() && MergedText != Text)
-    Original = std::move(Text);
+  // Until the text first changes, it is what the summary started from; only
+  // an idempotent merger looks at either.
+  if (Merger->isIdempotent()) {
+    if (Original.empty() && MergedText != Text)
+      Original = std::move(Text);
+    Merged = true;
+  }
   Text = std::move(MergedText);
-  Merged = true;
   return llvm::Error::success();
 }
 

@@ -327,6 +327,23 @@ TEST_F(JSONScannerFileTest, LargeLibrariesAreNotParsedWhole) {
   }
 }
 
+TEST_F(JSONScannerFileTest, LargeFileChecksReplacedDuplicates) {
+  // Too large to be parsed whole: the scanner itself checks the value a
+  // duplicate key replaces.
+  std::string Text = R"({"data":[NOT JSON],"data":[)";
+  while (Text.size() < (2u << 20))
+    Text += R"({"x":[1,2,3]},)";
+  Text += "{}]}";
+  auto Path = writeJSON(Text, "duplicate.json");
+  ASSERT_THAT_EXPECTED(Path, Succeeded());
+  json::Object Root;
+  RawMembers Raw;
+  auto Buffer = readJSONObject(*Path, "Thing", {"data"}, Root, Raw);
+  ASSERT_FALSE(Buffer);
+  EXPECT_THAT(toString(Buffer.takeError()),
+              HasSubstr("parsing the JSON value at byte 8"));
+}
+
 TEST_F(JSONScannerFileTest, LargeNonObjectFile) {
   std::string Text = "[";
   while (Text.size() < (2u << 20))

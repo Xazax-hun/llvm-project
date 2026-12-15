@@ -350,6 +350,16 @@ bool isCanonicalJSON(llvm::StringRef Text) {
   return CanonicalJSONChecker(Text).check();
 }
 
+/// Checks that \p Text, a slice of the text at \p Base, is valid JSON,
+/// without building the value if it is canonical, as written.
+static llvm::Error checkJSONSlice(llvm::StringRef Text, const char *Base) {
+  if (isCanonicalJSON(Text))
+    return llvm::Error::success();
+  if (auto V = parseJSONSlice(Text, Base); !V)
+    return V.takeError();
+  return llvm::Error::success();
+}
+
 llvm::Error scanJSONObject(llvm::StringRef Text,
                            llvm::ArrayRef<llvm::StringRef> RawKeys,
                            Object &Small, RawMembers &Raw, const char *Base) {
@@ -385,8 +395,8 @@ llvm::Error scanJSONObject(llvm::StringRef Text,
       if (llvm::is_contained(RawKeys, KeyStr)) {
         auto [It, Inserted] = Raw.Members.try_emplace(KeyStr, *ValueText);
         if (!Inserted) {
-          if (auto Replaced = parseJSONSlice(It->second, Base); !Replaced)
-            return Replaced.takeError();
+          if (auto Err = checkJSONSlice(It->second, Base))
+            return Err;
           It->second = *ValueText;
         }
         continue;
@@ -407,10 +417,17 @@ llvm::Error scanJSONObject(llvm::StringRef Text,
 
 llvm::Error checkUnreadMembers(const RawMembers &Raw,
                                llvm::ArrayRef<llvm::StringRef> Read) {
+  // In file order, so that the error is the first.
+  llvm::SmallVector<llvm::StringRef, 4> Unread;
   for (const auto &Member : Raw.Members)
     if (!llvm::is_contained(Read, Member.getKey()))
-      if (auto V = parseJSONSlice(Member.getValue(), Raw.Base); !V)
-        return V.takeError();
+      Unread.push_back(Member.getValue());
+  llvm::sort(Unread, [](llvm::StringRef L, llvm::StringRef R) {
+    return L.data() < R.data();
+  });
+  for (llvm::StringRef Text : Unread)
+    if (auto Err = checkJSONSlice(Text, Raw.Base))
+      return Err;
   return llvm::Error::success();
 }
 

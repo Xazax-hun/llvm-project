@@ -248,6 +248,14 @@ TEST_F(JSONFormatOutputLayoutTest, StaticLibrary) {
   EXPECT_EQ(Members->size(), 2u);
   ASSERT_THAT_EXPECTED(JSONFormat().readStaticLibrary(makePath("lib.json")),
                        Succeeded());
+
+  // A library too large to report errors as parsing it whole would, read
+  // member by member.
+  std::string Large = readFile("lib.json");
+  Large.insert(1, std::string(2u << 20, ' '));
+  ASSERT_THAT_EXPECTED(writeJSON(Large, "large.json"), Succeeded());
+  EXPECT_THAT_EXPECTED(JSONFormat().readStaticLibrary(makePath("large.json")),
+                       Succeeded());
 }
 
 TEST_F(JSONFormatOutputLayoutTest, MultiArchStaticLibrary) {
@@ -328,7 +336,7 @@ TEST_F(JSONFormatOutputLayoutTest, FailedTUSummaryWriteRemovesFile) {
 
 struct UnregisteredResultForJSONFormatTest final : AnalysisResult {};
 
-TEST_F(JSONFormatOutputLayoutTest, FailedWPASuiteWriteRemovesFile) {
+TEST_F(JSONFormatOutputLayoutTest, WPASuiteWithUnregisteredResultWritesNoFile) {
   WPASuite Suite = makeWPASuite();
   getData(Suite)[AnalysisName("UnregisteredResultForJSONFormatTest")] =
       std::make_unique<UnregisteredResultForJSONFormatTest>();

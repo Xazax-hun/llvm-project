@@ -55,8 +55,9 @@ JSONFormat::analysisResultMapEntryFromJSON(const Object &Entry,
     if (Hooks.Read) {
       Object Small;
       RawMembers ResultRaw;
-      if (auto Err =
-              scanJSONObject(Text, Hooks.RawKeys, Small, ResultRaw, Raw.Base))
+      llvm::SmallVector<llvm::StringRef, 8> Keys(Hooks.RawKeys.begin(),
+                                                 Hooks.RawKeys.end());
+      if (auto Err = scanJSONObject(Text, Keys, Small, ResultRaw, Raw.Base))
         return std::move(Err);
       auto ExpectedResult =
           Hooks.Read(Small, ResultRaw, &entityIdFromJSONObject);

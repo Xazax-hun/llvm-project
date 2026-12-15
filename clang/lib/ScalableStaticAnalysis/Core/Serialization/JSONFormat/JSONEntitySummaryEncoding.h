@@ -61,9 +61,9 @@ private:
   /// The summary object, as compact JSON text.
   std::string Text;
 
-  /// Whether a duplicate is merged into this summary.
+  /// Whether a duplicate is merged into this summary by an idempotent merger.
   bool Merged = false;
-  /// The text this summary started from, once a merge changed it.
+  /// The text this summary started from, once such a merge changed it.
   std::string Original;
 };
 
