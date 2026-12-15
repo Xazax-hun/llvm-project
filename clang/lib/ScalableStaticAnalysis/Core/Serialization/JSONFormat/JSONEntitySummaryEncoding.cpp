@@ -10,6 +10,7 @@
 #include "JSONFormatImpl.h"
 #include "clang/ScalableStaticAnalysis/Core/EntityLinker/EntitySummaryMerger.h"
 #include "clang/ScalableStaticAnalysis/Core/Model/EntityIdTable.h"
+#include <optional>
 
 namespace clang::ssaf {
 
@@ -80,6 +81,52 @@ llvm::Error JSONEntitySummaryEncoding::patchValue(
   return llvm::Error::success();
 }
 
+bool JSONEntitySummaryEncoding::patchCompactText(
+    llvm::StringRef Text, const std::map<EntityId, EntityId> &Table,
+    std::string &Out) {
+  const std::string Key = std::string("\"") + JSONEntityIdKey + "\":";
+  Out.clear();
+  Out.reserve(Text.size());
+  size_t Copied = 0;
+  bool InString = false;
+  for (size_t I = 0; I < Text.size(); ++I) {
+    char C = Text[I];
+    if (InString) {
+      if (C == '\\')
+        ++I;
+      else if (C == '"')
+        InString = false;
+      continue;
+    }
+    if (C == '"') {
+      InString = true;
+      continue;
+    }
+    if ((C != '{' && C != ',') || !Text.substr(I + 1).starts_with(Key))
+      continue;
+    // Keys are sorted: an entity id object is one with its only key first.
+    if (C == ',')
+      return false;
+    size_t Begin = I + 1 + Key.size();
+    size_t End = Begin;
+    while (End < Text.size() && llvm::isDigit(Text[End]))
+      ++End;
+    uint64_t Index;
+    if (End == Text.size() || Text[End] != '}' ||
+        Text.slice(Begin, End).getAsInteger(10, Index))
+      return false;
+    auto It = Table.find(JSONFormat::makeEntityId(Index));
+    if (It == Table.end())
+      return false;
+    Out.append(Text.data() + Copied, Begin - Copied);
+    Out += std::to_string(JSONFormat::getIndex(It->second));
+    Copied = End;
+    I = End;
+  }
+  Out.append(Text.data() + Copied, Text.size() - Copied);
+  return true;
+}
+
 JSONEntitySummaryEncoding::JSONEntitySummaryEncoding(
     const llvm::json::Object &Summary) {
   llvm::raw_string_ostream OS(Text);
@@ -98,6 +145,11 @@ llvm::Expected<llvm::json::Value> JSONEntitySummaryEncoding::parse() const {
 
 llvm::Error JSONEntitySummaryEncoding::patch(
     const std::map<EntityId, EntityId> &EntityResolutionTable) {
+  std::string Patched;
+  if (patchCompactText(Text, EntityResolutionTable, Patched)) {
+    Text = std::move(Patched);
+    return llvm::Error::success();
+  }
   auto Data = parse();
   if (!Data)
     return Data.takeError();
@@ -159,29 +211,49 @@ llvm::Error JSONEntitySummaryEncoding::patchAndMerge(
     const SummaryName &Name, EntitySummaryEncoding &Other,
     const std::map<EntityId, EntityId> &EntityResolutionTable,
     EntityIdTable &IdTable) {
-  // Other is patched as a JSON value and merged from it: not printed and
-  // parsed again.
-  auto FromData = static_cast<JSONEntitySummaryEncoding &>(Other).parse();
-  if (!FromData)
-    return FromData.takeError();
-  if (auto Err = patchValue(*FromData, EntityResolutionTable))
-    return Err;
+  // Other is patched as text, not parsed and printed: most duplicates are
+  // only compared. If the text does not patch, its value tells the error.
+  auto &OtherText = static_cast<JSONEntitySummaryEncoding &>(Other).Text;
+  std::string FromText;
+  std::optional<llvm::json::Value> FromData;
+  if (!patchCompactText(OtherText, EntityResolutionTable, FromText)) {
+    auto Parsed = static_cast<JSONEntitySummaryEncoding &>(Other).parse();
+    if (!Parsed)
+      return Parsed.takeError();
+    if (auto Err = patchValue(*Parsed, EntityResolutionTable))
+      return Err;
+    FromText.clear();
+    llvm::raw_string_ostream(FromText) << *Parsed;
+    FromData = std::move(*Parsed);
+  }
+  auto GetFromData = [&]() -> llvm::Error {
+    if (FromData)
+      return llvm::Error::success();
+    auto Parsed = llvm::json::parse(FromText);
+    if (!Parsed)
+      return Parsed.takeError();
+    FromData = std::move(*Parsed);
+    return llvm::Error::success();
+  };
 
   std::unique_ptr<EntitySummaryMerger> Merger =
       makeEntitySummaryMerger(Name.str());
   if (!Merger)
     return llvm::Error::success();
-  if (!Merger->isIdempotent())
+  if (!Merger->isIdempotent()) {
+    if (auto Err = GetFromData())
+      return Err;
     return mergeValue(Name, *Merger, *FromData, IdTable);
+  }
 
   // Most duplicates are copies of the same summary, from a header many
   // translation units include. Once this summary is merged, a copy of what
   // it started from or of what it is now changes nothing. (Before the first
   // merge it may: a merge also rewrites a summary into a normal form.)
-  std::string FromText;
-  llvm::raw_string_ostream(FromText) << *FromData;
   if (Merged && (FromText == Text || FromText == Original))
     return llvm::Error::success();
+  if (auto Err = GetFromData())
+    return Err;
   std::string Before = Text;
   if (auto Err = mergeValue(Name, *Merger, *FromData, IdTable))
     return Err;

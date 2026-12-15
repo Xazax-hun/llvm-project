@@ -72,6 +72,14 @@ private:
   llvm::Error patchValue(llvm::json::Value &V,
                          const std::map<EntityId, EntityId> &Table);
 
+  /// Patches \p Text, the compact text printing a JSON value gives (as Text
+  /// is), as patchValue patches the value, into \p Out: the text printing
+  /// the patched value gives, without building the value. \returns false if
+  /// an entity id object is not one patchValue patches (it tells the error).
+  static bool patchCompactText(llvm::StringRef Text,
+                               const std::map<EntityId, EntityId> &Table,
+                               std::string &Out);
+
   /// The summary object, as compact JSON text.
   std::string Text;
 

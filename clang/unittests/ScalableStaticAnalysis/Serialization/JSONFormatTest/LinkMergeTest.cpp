@@ -166,4 +166,60 @@ TEST_F(LinkMergeTest, MergesOnceEvenIfTheSame) {
   EXPECT_EQ(CountingMerger::Merges, 1u);
 }
 
+TEST_F(LinkMergeTest, PatchesNoTextInStrings) {
+  // Text that reads as an entity id inside a string is not one: the ids of
+  // tu2 are patched (0 is g there, 1 in the link unit), its strings not.
+  auto Write = [&](StringRef Name, StringRef Ids, unsigned F) {
+    std::string Text = formatv(
+        R"({{"data":[{{"summary_data":[{{"entity_id":{0},"entity_summary":)"
+        R"({{"tags":["{{\"@\":0}","a\\\"{{\"@\":0}"]}}],)"
+        R"("summary_name":"{1}"}],"id_table":[{2}],)"
+        R"("linkage_table":[{{"id":0,"linkage":{{"type":"External"}},)"
+        R"({{"id":1,"linkage":{{"type":"External"}}],)"
+        R"("target_triple":"arm64-apple-macosx",)"
+        R"("tu_namespace":{{"kind":"CompilationUnit","name":"{3}"},)"
+        R"("type":"TUSummary"})",
+        F, MergeSummaryName, Ids, Name);
+    auto Path = writeJSON(Text, (Name + ".json").str());
+    EXPECT_THAT_EXPECTED(Path, Succeeded());
+    return Path ? Path->str().str() : "";
+  };
+  JSONFormat Format;
+  EntityLinker Linker(
+      Triple("arm64-apple-macosx"),
+      NestedBuildNamespace(BuildNamespace(BuildNamespaceKind::LinkUnit, "lu")));
+  std::string TU1 = Write("tu1",
+                          R"({"id":0,"name":{"suffix":"","usr":"c:@F@f"}},)"
+                          R"({"id":1,"name":{"suffix":"","usr":"c:@F@g"}})",
+                          0);
+  std::string TU2 = Write("tu2",
+                          R"({"id":0,"name":{"suffix":"","usr":"c:@F@g"}},)"
+                          R"({"id":1,"name":{"suffix":"","usr":"c:@F@f"}})",
+                          1);
+  for (const std::string &Path : {TU1, TU2}) {
+    auto TU = Format.readTUSummaryEncoding(Path);
+    ASSERT_THAT_EXPECTED(TU, Succeeded());
+    ASSERT_THAT_ERROR(
+        Linker.link(std::make_unique<TUSummaryEncoding>(std::move(*TU))),
+        Succeeded());
+  }
+  // The copy of tu2 is the same as the summary of tu1: not merged again
+  // after its first merge, and nothing in it changes.
+  EXPECT_EQ(CountingMerger::Merges, 1u);
+  std::string Path = makePath("lu.json").str().str();
+  ASSERT_THAT_ERROR(
+      Format.writeLUSummaryEncoding(std::move(Linker).takeOutput(), Path),
+      Succeeded());
+  auto LU = readJSONFromFile("lu.json");
+  ASSERT_THAT_EXPECTED(LU, Succeeded());
+  std::string Out;
+  raw_string_ostream(Out)
+      << (*(*LU->getAsObject()->getArray("data"))[0].getAsObject()->getArray(
+             "summary_data"))[0]
+             .getAsObject()
+             ->getObject("entity_summary")
+             ->operator[]("tags");
+  EXPECT_EQ(Out, R"(["a\\\"{\"@\":0}","{\"@\":0}"])");
+}
+
 } // namespace
