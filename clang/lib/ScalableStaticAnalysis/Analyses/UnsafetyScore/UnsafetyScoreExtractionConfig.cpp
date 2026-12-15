@@ -93,7 +93,8 @@ llvm::Expected<ExtractionConfig> ExtractionConfig::load(llvm::StringRef Path) {
 }
 
 /// \returns the qualified name of \p RD, as entries name it: that of the
-/// template a specialization, or a member of one, is instantiated from.
+/// template a specialization (explicit or not), or a member of one, is
+/// instantiated from.
 static std::string className(const CXXRecordDecl *RD) {
   if (const CXXRecordDecl *Pattern = RD->getTemplateInstantiationPattern())
     RD = Pattern;
@@ -192,12 +193,16 @@ SmartPointerKnowledge::roleOf(const FunctionDecl *FD) const {
     return {};
   auto [It, Inserted] = Roles.try_emplace(FD->getCanonicalDecl());
   if (Inserted) {
-    // A member of a class template is named as in the template.
+    // A member of a class template, or of an explicit specialization of
+    // one, is named as in the template.
     const FunctionDecl *Named = FD;
     if (const FunctionDecl *Pattern =
             FD->getTemplateInstantiationPattern(/*ForDefinition=*/false))
       Named = Pattern;
-    std::string Name = Named->getQualifiedNameAsString();
+    const auto *Class = dyn_cast<CXXRecordDecl>(Named->getDeclContext());
+    std::string Name = Class
+                           ? className(Class) + "::" + Named->getNameAsString()
+                           : Named->getQualifiedNameAsString();
     It->second.StaticStorageWrapper =
         llvm::is_contained(C->StaticStorageWrappers, Name);
     It->second.Guardian = llvm::is_contained(C->Guardians, Name);

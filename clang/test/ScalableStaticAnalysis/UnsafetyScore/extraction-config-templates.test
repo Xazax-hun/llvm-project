@@ -1,9 +1,11 @@
 // The extraction configuration names the members of a class template, and
 // the classes nested in one, without template arguments, as it does class
 // templates: `Alloc::alloc` is the allocator of every `Alloc<T>`, and
-// `Outer::Inner` the never-null pointer of every `Outer<T>::Inner<U>`. The
-// builtins clang declares (`__builtin_malloc`) allocate like the functions
-// of system code.
+// `Outer::Inner` the never-null pointer of every `Outer<T>::Inner<U>`, and
+// so on for guardians (`G::protect`) and static storage wrappers
+// (`W::wrap`). A member of an explicit specialization (`Alloc<char>`) is
+// named as one of the template. The builtins clang declares
+// (`__builtin_malloc`) allocate like the functions of system code.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -13,6 +15,21 @@
 // RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
 // RUN: clang-ssaf-format --encoding --pretty %t/a.json -o %t/a.pretty.json
 // RUN: FileCheck %s --input-file=%t/a.pretty.json
+// RUN: FileCheck %s --check-prefix=CALLS --input-file=%t/a.json
+
+// A configuration of another version, or empty, is rejected.
+// RUN: not %clang_cc1 -fsyntax-only %t/a.cpp \
+// RUN:   --ssaf-unsafety-config=%t/v2.yaml \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore \
+// RUN:   --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/b.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=V2
+// V2: unsupported unsafety score extraction configuration version 2 (expected 1)
+// RUN: not %clang_cc1 -fsyntax-only %t/a.cpp \
+// RUN:   --ssaf-unsafety-config=%t/empty.yaml \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore \
+// RUN:   --ssaf-compilation-unit-id=c --ssaf-tu-summary-file=%t/c.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=EMPTY
+// EMPTY: unsafety score extraction configuration
 
 // CHECK:      "by": "configured",
 // CHECK-NEXT: "c": 22,
@@ -26,6 +43,12 @@
 // CHECK-NEXT: "c": 46,
 // CHECK-NEXT: "k": "null",
 // CHECK-NEXT: "l": 9,
+// CHECK:      "by": "configured",
+// CHECK-NEXT: "c": 25,
+// CHECK-NEXT: "k": "escape",
+// CHECK-NEXT: "l": 11,
+// CALLS: "a":[{"if":{"webkit-ref-counted":"discharged"},"u":"pointer"}],"c":25,"f":{"@":{{[0-9]+}}},"l":24
+// CALLS: "a":[{"lt":"static-storage"}],"c":24,"f":{"@":{{[0-9]+}}},"l":27
 
 //--- a.cpp
 template <class T> struct Alloc { static void *alloc(unsigned long); };
@@ -37,8 +60,33 @@ template <class T> struct Outer {
 };
 struct S { int v; };
 int nested(Outer<int>::Inner<S> p) { return p->v; }
+template <> struct Alloc<char> { static void *alloc(unsigned long); };
+void explicitSpec() { g = static_cast<int *>(Alloc<char>::alloc(4)); }
+struct Node {
+  void ref() const;
+  void deref() const;
+  int x;
+};
+template <class T> struct RefPtr {
+  RefPtr(T *p);
+  ~RefPtr();
+  T *operator->() const;
+};
+template <class T> struct G { static RefPtr<T> protect(T *p); };
+Node *getNode();
+int guardian() { return G<Node>::protect(getNode())->x; }
+template <class T> struct W { static const char *wrap(const char *s); };
+int take(const char *p) { return *p; }
+int wrapper() { return take(W<int>::wrap("x")); }
 
 //--- config.yaml
 version: 1
 allocators: [ "Alloc::alloc" ]
 never_null_pointers: [ "Outer::Inner" ]
+guardians: [ "G::protect" ]
+static_storage_wrappers: [ "W::wrap" ]
+
+//--- v2.yaml
+version: 2
+
+//--- empty.yaml
