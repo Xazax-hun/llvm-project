@@ -1,0 +1,44 @@
+// The extraction configuration names the members of a class template, and
+// the classes nested in one, without template arguments, as it does class
+// templates: `Alloc::alloc` is the allocator of every `Alloc<T>`, and
+// `Outer::Inner` the never-null pointer of every `Outer<T>::Inner<U>`. The
+// builtins clang declares (`__builtin_malloc`) allocate like the functions
+// of system code.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp \
+// RUN:   --ssaf-unsafety-config=%t/config.yaml \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-format --encoding --pretty %t/a.json -o %t/a.pretty.json
+// RUN: FileCheck %s --input-file=%t/a.pretty.json
+
+// CHECK:      "by": "configured",
+// CHECK-NEXT: "c": 22,
+// CHECK-NEXT: "k": "escape",
+// CHECK-NEXT: "l": 3,
+// CHECK:      "by": "fresh-allocation",
+// CHECK-NEXT: "c": 20,
+// CHECK-NEXT: "k": "escape",
+// CHECK-NEXT: "l": 4
+// CHECK:      "by": "configured",
+// CHECK-NEXT: "c": 46,
+// CHECK-NEXT: "k": "null",
+// CHECK-NEXT: "l": 9,
+
+//--- a.cpp
+template <class T> struct Alloc { static void *alloc(unsigned long); };
+int *g;
+void templated() { g = static_cast<int *>(Alloc<int>::alloc(4)); }
+void builtin() { g = static_cast<int *>(__builtin_malloc(4)); }
+template <class T> struct Outer {
+  template <class U> struct Inner { U *operator->() const; };
+};
+struct S { int v; };
+int nested(Outer<int>::Inner<S> p) { return p->v; }
+
+//--- config.yaml
+version: 1
+allocators: [ "Alloc::alloc" ]
+never_null_pointers: [ "Outer::Inner" ]

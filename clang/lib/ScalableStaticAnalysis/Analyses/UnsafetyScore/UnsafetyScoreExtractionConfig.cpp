@@ -92,9 +92,11 @@ llvm::Expected<ExtractionConfig> ExtractionConfig::load(llvm::StringRef Path) {
   return parse((*Buffer)->getBuffer(), Path);
 }
 
-/// \returns the qualified name of \p RD, of its template for a
-/// specialization, as entries name it.
+/// \returns the qualified name of \p RD, as entries name it: that of the
+/// template a specialization, or a member of one, is instantiated from.
 static std::string className(const CXXRecordDecl *RD) {
+  if (const CXXRecordDecl *Pattern = RD->getTemplateInstantiationPattern())
+    RD = Pattern;
   if (const auto *Spec = dyn_cast<ClassTemplateSpecializationDecl>(RD))
     return Spec->getSpecializedTemplate()->getQualifiedNameAsString();
   return RD->getQualifiedNameAsString();
@@ -119,7 +121,7 @@ bool SmartPointerKnowledge::isFollowed(QualType T) const {
 }
 
 bool SmartPointerKnowledge::isObserver(const CXXMethodDecl *MD) const {
-  if (!MD || !kindOf(MD->getParent()).any())
+  if (!MD || !MD->isInstance() || !kindOf(MD->getParent()).any())
     return false;
   if (const auto *Conversion = dyn_cast<CXXConversionDecl>(MD))
     return Conversion->getConversionType()->isBooleanType();
@@ -190,7 +192,12 @@ SmartPointerKnowledge::roleOf(const FunctionDecl *FD) const {
     return {};
   auto [It, Inserted] = Roles.try_emplace(FD->getCanonicalDecl());
   if (Inserted) {
-    std::string Name = FD->getQualifiedNameAsString();
+    // A member of a class template is named as in the template.
+    const FunctionDecl *Named = FD;
+    if (const FunctionDecl *Pattern =
+            FD->getTemplateInstantiationPattern(/*ForDefinition=*/false))
+      Named = Pattern;
+    std::string Name = Named->getQualifiedNameAsString();
     It->second.StaticStorageWrapper =
         llvm::is_contained(C->StaticStorageWrappers, Name);
     It->second.Guardian = llvm::is_contained(C->Guardians, Name);
@@ -224,7 +231,11 @@ bool SmartPointerKnowledge::isFreshAllocation(
   const FunctionDecl *FD = Call ? Call->getDirectCallee() : nullptr;
   if (!FD)
     return false;
-  if (FD->getBuiltinID() == Builtin::BI__builtin_operator_new ||
+  // Not declared in a file, but by clang.
+  if (llvm::is_contained(
+          {Builtin::BI__builtin_operator_new, Builtin::BI__builtin_malloc,
+           Builtin::BI__builtin_calloc, Builtin::BI__builtin_realloc},
+          FD->getBuiltinID()) ||
       FD->isReplaceableGlobalAllocationFunction())
     return true;
   if (roleOf(FD).Allocator) {

@@ -29,9 +29,11 @@
 //
 // Names are qualified, without template arguments, as clang prints them
 // (`WTF::Ref`, `(anonymous namespace)::Ptr` for a class of an anonymous
-// namespace, `Outer::Inner` for a nested class). Each translation unit
-// records the fingerprint of the file (TranslationUnitFacts); the Null
-// obligations a never-null or trapped pointer decides name its class
+// namespace, `Outer::Inner` for a nested class, `Alloc::alloc` for a member
+// of a class template). boundary_functions are llvm::GlobPattern patterns:
+// `*` matches `::` too, and `?`, `[`, `]`, `{`, `}` are metacharacters. Each
+// translation unit records the fingerprint of the file (TranslationUnitFacts);
+// the Null obligations a never-null or trapped pointer decides name its class
 // (Mechanism::Configured, ConfiguredTrap), which reports list with what each
 // decides.
 //
@@ -143,7 +145,8 @@ public:
   /// allocation: a `new` that is not given a pointer to construct in (as
   /// placement `new` is; `new (std::nothrow)` allocates, and so does one
   /// given an arena by reference), a call of a replaceable global
-  /// `operator new` or of `__builtin_operator_new`, of a function of system
+  /// `operator new`, of `__builtin_operator_new` or `__builtin_malloc`
+  /// (`calloc`, `realloc`), of a function of system
   /// code declared `__attribute__((malloc))` or `alloc_size` (as clang
   /// declares `malloc`, `calloc`, `realloc` and `aligned_alloc`) or `strdup`
   /// (not `alloca`), of the `allocate` of a standard class
