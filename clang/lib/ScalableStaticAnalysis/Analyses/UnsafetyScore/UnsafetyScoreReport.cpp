@@ -984,6 +984,9 @@ using llvm::json::Value;
 /// fresh-allocation mechanisms; the trusted configured entries with what each
 /// decides; the boundaries section and its header line; the extraction
 /// configuration fingerprint with a warning for mixed configurations; roots.
+/// (Analysis version 20 adds the objc-arc mechanism and the webkit-retained
+/// family: values of existing keys, which no reader parses, so version 3
+/// reports stay comparable and tell the analysis changed.)
 constexpr int64_t ReportVersion = 3;
 
 static Value amount(uint64_t N) { return std::to_string(N); }

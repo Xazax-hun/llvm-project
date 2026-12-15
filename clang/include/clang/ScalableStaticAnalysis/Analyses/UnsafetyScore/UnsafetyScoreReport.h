@@ -379,19 +379,29 @@ constexpr unsigned NumObligationCategories =
 /// the extraction configuration) does not depend on the callers, and storing
 /// it, or what is only reached through the object into the object, is
 /// own-storage; a field the function assigns from a parameter has the
-/// parameter's value where it reads it. In Objective-C++ code (no other score
-/// changes), Objective-C object pointers are pointers (`p->ivar`, stores, what
-/// a callee that is not known may do: CallArgument::IfUnknown `object`), which
-/// ARC keeps alive (Mechanism::ObjCArc) and the WebKit RetainPtr rules
-/// protect, as they do Core Foundation pointers (Mechanism::WebKitRetained,
-/// conditional). A boundary function of the extraction
+/// parameter's value where it reads it. A boundary function of the extraction
 /// configuration (AnnotationKind::Boundary) is charged what it exports at its
 /// definition, not at its calls; reports list it. A value that may come from
 /// several parameters exports its Lifetime and Escape obligations for each that
 /// may pass a pointer, and an argument naming several forwards each
 /// (CallArgument::ForwardsAlso); parts that cannot hold a pointer add nothing
 /// to what a value depends on.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 19;
+/// Version 20: Objective-C++ summaries change (not comparable with version
+/// 19 there; C and C++ code only where webkit-retained decides a Core
+/// Foundation pointer). Objective-C object pointers
+/// are scored as pointers without Bounds (`p->ivar`, stores, what a callee
+/// that is not known may do: CallArgument::IfUnknown `object`, also for a
+/// holder of object pointers only). Under ARC, ARC retains every object and
+/// block pointer the code has (Mechanism::ObjCArc), and what it does not
+/// retain is charged where ARC gets it: each read of `__unsafe_unretained`
+/// storage and each `__bridge` of a C pointer is a Lifetime obligation; a
+/// store is retained into storage of an object pointer type that is not
+/// `__unsafe_unretained`, each value on its own. The WebKit RetainPtr rules
+/// protect Core Foundation pointers, and Objective-C objects without ARC
+/// (Mechanism::WebKitRetained, conditional). A message (CallKind::Message)
+/// charges its receiver one Lifetime obligation and gives its arguments to a
+/// method that is not known.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 20;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {
