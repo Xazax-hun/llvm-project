@@ -666,6 +666,10 @@ private:
   /// Together, compute what each parameter exports and brings, for the calls as
   /// Targets charges them.
   void buildParameterGraph();
+  /// Groups the nodes of the parameters of an expanded pack
+  /// (FunctionDefinition::PackSize), and of the parameters of a caller that
+  /// one call forwards into one group.
+  void findPacks();
   void propagate();
   void chargeCalls();
   void chargeFallbacks();
@@ -681,6 +685,7 @@ private:
   }
 
   unsigned newNode() {
+    Pack.push_back(Own.size());
     Own.emplace_back();
     Edges.emplace_back();
     OwnVouched.push_back(true);
@@ -740,6 +745,37 @@ private:
 
   void mergeCharge(ChargedObligation &Into, const ChargedObligation &From);
 
+  unsigned packOf(unsigned Node) {
+    while (Pack[Node] != Node)
+      Node = Pack[Node] = Pack[Pack[Node]];
+    return Node;
+  }
+  /// \returns whether \p A and \p B were in different groups.
+  bool unitePacks(unsigned A, unsigned B) {
+    A = packOf(A);
+    B = packOf(B);
+    if (A == B)
+      return false;
+    Pack[std::max(A, B)] = std::min(A, B);
+    return true;
+  }
+
+  /// The obligations of RootedSlots already charged for each group of
+  /// parameter nodes (Pack) by one call, or one fallback.
+  using PacksCharged =
+      llvm::SmallDenseMap<unsigned, std::array<bool, NumRootedSlots>, 4>;
+  /// Drops from \p Row, what the parameter node \p Node brings, the
+  /// obligations of RootedSlots another parameter of its group brought:
+  /// one value passed element by element costs one cast.
+  void dropCharged(ExportCounts &Row, unsigned Node, PacksCharged &Charged) {
+    if (!NodeFunction[Node])
+      return;
+    std::array<bool, NumRootedSlots> &Done = Charged[packOf(Node)];
+    for (auto [I, S] : llvm::enumerate(RootedSlots))
+      if (Row[S] && std::exchange(Done[I], true))
+        Row[S] = 0;
+  }
+
   const UnsafetyScoreGraphResult &Graph;
   const VirtualMethodFamilyAnalysisResult &Families;
 
@@ -764,6 +800,8 @@ private:
   /// What each node of the parameter graph exports itself, and its edges.
   std::vector<ExportCounts> Own;
   std::vector<std::vector<Edge>> Edges;
+  /// The group of each node: a node of it, the lowest at its root (packOf).
+  std::vector<unsigned> Pack;
   /// Whether each node is one of FamilyNodes.
   std::vector<bool> IsFamily;
   /// The function of each node of a parameter, none for the others.
@@ -895,6 +933,7 @@ void Charger::run(UnsafetyScoreResult &Out) {
   resolveCalls();
   findFallbacks();
   buildParameterGraph();
+  findPacks();
   propagate();
 
   Charges = Graph.Body;
@@ -1224,6 +1263,45 @@ void Charger::buildParameterGraph() {
   }
 }
 
+void Charger::findPacks() {
+  for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
+    if (!F.Definition || !F.Definition->PackSize)
+      continue;
+    std::optional<unsigned> First;
+    for (unsigned P = F.Definition->PackBegin, E = P + F.Definition->PackSize;
+         P < E; ++P)
+      if (auto It = ParamNodes.find({Fn, P}); It != ParamNodes.end()) {
+        if (First)
+          unitePacks(*First, It->second);
+        else
+          First = It->second;
+      }
+  }
+  // Until no call forwards two parameters into one group that are not in
+  // one.
+  for (bool Changed = true; Changed;) {
+    Changed = false;
+    for (auto [Fn, F] : llvm::enumerate(Graph.Functions))
+      for (auto [C, T] : llvm::zip_equal(F.Calls, Targets[Fn])) {
+        if (T.Unknown || T.Family || T.Functions.size() != 1)
+          continue;
+        llvm::SmallDenseMap<unsigned, unsigned, 4> Forwarder;
+        for (const CallArgument &A : C.Arguments) {
+          if (!A.Forwards || *A.Forwards == ImplicitObjectParam ||
+              A.Param == ImplicitObjectParam)
+            continue;
+          std::optional<unsigned> To = calleeNode(T, A.Param);
+          if (!To)
+            continue;
+          unsigned From = paramNode(Fn, *A.Forwards);
+          auto [It, Inserted] = Forwarder.try_emplace(packOf(*To), From);
+          if (!Inserted)
+            Changed |= unitePacks(It->second, From);
+        }
+      }
+  }
+}
+
 void Charger::propagate() {
   // Each slot propagates over the edges that bring it as it is and whose
   // argument does not decide it. An edge may also bring an export of
@@ -1360,6 +1438,7 @@ void Charger::chargeCalls() {
   // which says what the argument knows: what it decides, and the rest unless
   // the argument forwards a parameter of the caller \p Fn, whose it is
   // (as Opaque exports if \p Opaque, CallArgument::ForwardsOpaque).
+  PacksCharged Charged;
   auto ChargeArgument = [&](unsigned Fn, ChargedObligation Charge,
                             unsigned Node, bool Opaque) {
     // What lifetime safety credits of the argument decides nothing for a
@@ -1401,6 +1480,8 @@ void Charger::chargeCalls() {
           Row[S] = Rows[Node][S];
       Charge.Forwards = std::nullopt;
     }
+    if (!Charge.Forwards)
+      dropCharged(Row, Node, Charged);
     if (Row.empty())
       return;
     // Nor does what decides Into exports where there are none (what a
@@ -1438,6 +1519,7 @@ void Charger::chargeCalls() {
   };
   for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
     for (auto [C, T] : llvm::zip_equal(F.Calls, Targets[Fn])) {
+      Charged.clear();
       ChargedObligation Call;
       Call.Origin = ChargeOrigin::Call;
       Call.At = C.At;
@@ -1522,13 +1604,16 @@ void Charger::chargeFallbacks() {
     } else {
       continue;
     }
+    PacksCharged Charged;
     for (auto It = ParamNodes.lower_bound({Fn, 0});
          It != ParamNodes.end() && It->first.first == Fn; ++It) {
-      if (Rows[It->second].empty())
+      ExportCounts Row = Rows[It->second];
+      dropCharged(Row, It->second, Charged);
+      if (Row.empty())
         continue;
       ChargedObligation ParamCharge = Charge;
       ParamCharge.Param = It->first.second;
-      ParamCharge.Counts = It->second;
+      ParamCharge.Counts = Row == Rows[It->second] ? It->second : addRow(Row);
       setRoots(ParamCharge, It->second);
       Charges.push_back(std::move(ParamCharge));
     }

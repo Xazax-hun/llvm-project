@@ -853,6 +853,10 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
     I.Vis = std::max(I.Vis, D.Vis);
     I.Virtual |= D.Virtual;
     I.NonNullReturn |= D.NonNullReturn;
+    if (!I.PackSize) {
+      I.PackBegin = D.PackBegin;
+      I.PackSize = D.PackSize;
+    }
     // But the analysis vouches for it only where every copy is analyzed, so
     // that enabling it in one translation unit only credits nothing more.
     I.LifetimeVouched &= D.LifetimeVouched;

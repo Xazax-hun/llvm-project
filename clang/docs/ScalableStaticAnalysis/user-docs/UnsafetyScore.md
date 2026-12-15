@@ -261,7 +261,7 @@ mechanisms, kinds) and rare keys keep their names:
 | `c` | column | `ne` | noescape | `es` | escape |
 | `e` | expansion | `lv` | lifetime vouched (of a definition) | `in` | into |
 | `mx` | mixed (may also be another value) | `fa` | forwards also (other parameters forwarded) | `oq` | what decides the Opaque exports |
-| `rp` | reported (which lifetime report a use is) | | | | |
+| `rp` | reported (which lifetime report a use is) | `pk` | pack (first parameter and size, of a definition) | | |
 
 A summary does not name its entity: the id table of the summary file has
 its USR, from which reports decode the name. What a function exports to its

@@ -692,6 +692,17 @@ others are charged once in the function's body. A function that casts its
 parameter a hundred times costs 99 in its body and one per call. What a
 function forwards from its calls is still capped at one.
 
+The elements of an expanded parameter pack (`validationFail(const Args &...
+args)`, `appendNew<T>(proc, Arguments... arguments)`) pass one value element
+by element: a call is charged a Bounds, Cast or Union obligation once for all
+of them, for the first element bringing it. So is a call of a function that
+forwards several of its parameters into one pack by one call
+(`select(v, t, f) { return appendNew<Value>(..., v, t, f); }`), and the
+fallback of such a function. Their Lifetime and Escape obligations stay one
+per element. Separate calls of a helper on different parameters
+(`as<Node>(p) + as<Node>(q)`) stay one per parameter, as the casts written
+inline are.
+
 For `this`, only Into obligations and the Cast obligation of a downcast of
 `this` itself are exported: what type the object really has is up to the code
 naming it, so `static_cast<Derived &>(*this)` (or `static_cast<Derived *>(this)`,
