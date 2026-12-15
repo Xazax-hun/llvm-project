@@ -152,8 +152,8 @@ constexpr size_t MaxExamples = 3;
 class ReportBuilder {
 public:
   ReportBuilder(const UnsafetyScoreResult &R, const UnsafetyScoreConfig &C,
-                UnsafetyScoreHeatMap *Heat)
-      : R(R), C(C), Heat(Heat) {}
+                UnsafetyScoreHeatMap *Heat, llvm::ArrayRef<std::string> Names)
+      : R(R), C(C), Heat(Heat), Names(Names) {}
 
   llvm::Expected<UnsafetyScoreReport> build(unsigned Top);
 
@@ -210,11 +210,17 @@ private:
   /// linkage.
   std::string displayName(EntityId Id) const {
     const ChargedEntity *E = R.getEntity(Id);
-    if (!E || E->Name.empty())
+    if (!E || nameOf(*E).empty())
       return "(unnamed)";
     if (E->Internal && E->File)
-      return E->Name + " (" + Files[*E->File].Rel + ")";
-    return E->Name;
+      return (nameOf(*E) + " (" + Files[*E->File].Rel + ")").str();
+    return nameOf(*E).str();
+  }
+
+  /// The name of \p E, one of R.Entities.
+  llvm::StringRef nameOf(const ChargedEntity &E) const {
+    size_t I = &E - R.Entities.data();
+    return I < Names.size() ? llvm::StringRef(Names[I]) : E.Name;
   }
 
   void matchAllowlist();
@@ -340,7 +346,7 @@ private:
     auto Opens = [&](EntityId Id) {
       const ChargedEntity *E = R.getEntity(Id);
       return E && llvm::any_of(C.Api.Functions, [&](const ScorePattern &P) {
-               return matchesScope(P, E->Name);
+               return matchesScope(P, nameOf(*E));
              });
     };
     if (Ch.Callee)
@@ -441,6 +447,7 @@ private:
   const UnsafetyScoreResult &R;
   const UnsafetyScoreConfig &C;
   UnsafetyScoreHeatMap *Heat;
+  llvm::ArrayRef<std::string> Names;
 
   std::vector<FileInfo> Files;
   std::vector<ScoreSection> FileSections;
@@ -477,7 +484,7 @@ void ReportBuilder::matchAllowlist() {
   // literal prefix.
   llvm::StringMap<llvm::SmallVector<unsigned, 1>> Scopes;
   for (auto [I, E] : llvm::enumerate(R.Entities)) {
-    llvm::StringRef Name = E.Name;
+    llvm::StringRef Name = nameOf(E);
     if (Name.empty())
       continue;
     while (true) {
@@ -958,8 +965,9 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
 llvm::Expected<UnsafetyScoreReport>
 ssaf::computeUnsafetyScoreReport(const UnsafetyScoreResult &Result,
                                  const UnsafetyScoreConfig &Config,
-                                 unsigned Top, UnsafetyScoreHeatMap *HeatMap) {
-  return ReportBuilder(Result, Config, HeatMap).build(Top);
+                                 unsigned Top, UnsafetyScoreHeatMap *HeatMap,
+                                 llvm::ArrayRef<std::string> Names) {
+  return ReportBuilder(Result, Config, HeatMap, Names).build(Top);
 }
 
 //===----------------------------------------------------------------------===//

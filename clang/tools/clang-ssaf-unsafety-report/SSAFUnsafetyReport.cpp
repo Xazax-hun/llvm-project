@@ -32,7 +32,6 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/WithColor.h"
 #include "llvm/Support/raw_ostream.h"
-#include <map>
 #include <string>
 
 using namespace llvm;
@@ -146,23 +145,12 @@ int main(int argc, const char **argv) {
 
   // Summaries do not name their entities: the names are decoded from their
   // USRs.
-  UnsafetyScoreResult Named = *Result;
-  std::map<EntityId, const EntityName *> Names;
-  for (const ChargedEntity &E : Named.Entities)
-    if (E.Name.empty())
-      Names.try_emplace(E.Id, nullptr);
-  Suite->getIdTable().forEach([&](const EntityName &Name, EntityId Id) {
-    if (auto It = Names.find(Id); It != Names.end())
-      It->second = &Name;
-  });
-  nameEntitiesFromUSRs(Named, [&](EntityId Id) -> const EntityName * {
-    auto It = Names.find(Id);
-    return It != Names.end() ? It->second : nullptr;
-  });
+  std::vector<std::string> Names =
+      nameEntitiesFromUSRs(*Result, Suite->getIdTable());
 
   UnsafetyScoreHeatMap HeatMap;
   Expected<UnsafetyScoreReport> Report = computeUnsafetyScoreReport(
-      Named, Config, Top, HeatMapDir.empty() ? nullptr : &HeatMap);
+      *Result, Config, Top, HeatMapDir.empty() ? nullptr : &HeatMap, Names);
   if (!Report)
     fail(Report.takeError());
   Report->LinkUnit = LinkUnitName.empty() ? sys::path::stem(InputPath).str()

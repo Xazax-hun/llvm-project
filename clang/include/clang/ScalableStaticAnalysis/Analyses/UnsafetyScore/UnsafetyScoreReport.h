@@ -168,6 +168,7 @@
 
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreAnalysis.h"
+#include "clang/ScalableStaticAnalysis/Core/Model/EntityIdTable.h"
 #include "clang/ScalableStaticAnalysis/Core/Model/EntityName.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringRef.h"
@@ -770,21 +771,24 @@ struct UnsafetyScoreReport {
 std::string getReadableNameFromUSR(llvm::StringRef USR,
                                    llvm::StringRef Suffix = "");
 
-/// Names the entities of \p Result that have no name (functions, classes and
-/// the declarations trusted unchecked; see ChargedEntity::Name) from their
-/// entity names, \p NameOf (null if not known), with getReadableNameFromUSR.
-void nameEntitiesFromUSRs(
-    UnsafetyScoreResult &Result,
-    llvm::function_ref<const EntityName *(EntityId)> NameOf);
+/// \returns the names of the entities of \p Result, indexed like
+/// Result.Entities: ChargedEntity::Name, or for those that have none
+/// (functions, classes and the declarations trusted unchecked), the name
+/// getReadableNameFromUSR decodes from their entity name in \p Ids.
+std::vector<std::string> nameEntitiesFromUSRs(const UnsafetyScoreResult &Result,
+                                              const EntityIdTable &Ids);
 
-/// Computes the report of \p Result under \p Config. Only the \p Top files
-/// and functions that cost the most are kept, all if 0. Fails if no line of
-/// an expectations file matches a file of the result. Also fills \p HeatMap,
-/// if given (see UnsafetyScoreHeatMap.h).
+/// Computes the report of \p Result under \p Config, its entities named
+/// \p Names (as nameEntitiesFromUSRs names them), or else by
+/// ChargedEntity::Name. Only the \p Top files and functions that cost the
+/// most are kept, all if 0. Fails if no line of an expectations file matches
+/// a file of the result. Also fills \p HeatMap, if given (see
+/// UnsafetyScoreHeatMap.h).
 llvm::Expected<UnsafetyScoreReport>
 computeUnsafetyScoreReport(const UnsafetyScoreResult &Result,
                            const UnsafetyScoreConfig &Config, unsigned Top,
-                           UnsafetyScoreHeatMap *HeatMap = nullptr);
+                           UnsafetyScoreHeatMap *HeatMap = nullptr,
+                           llvm::ArrayRef<std::string> Names = {});
 
 /// Compares \p Report with the report \p Baseline (in JSON, as toJSON writes
 /// it) and records the changes in Report.Compared.

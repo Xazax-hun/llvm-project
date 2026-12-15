@@ -1714,15 +1714,13 @@ TEST(UnsafetyScoreNamesTest, NamesEntitiesWithoutNames) {
   EntityId T = Ids.getId(EntityName("c:@N@ns@F@g#", "", {}));
   R.Entities = {ChargedEntity{F, "", std::nullopt, false},
                 ChargedEntity{T, "trusted", std::nullopt, false}};
-  EntityName FName("c:@N@ns@F@f#", "", {}), GName("c:@N@ns@F@g#", "", {});
   EntityName PName("c:@N@ns@F@f#", "2", {});
   EntityId P = Ids.getId(PName);
   R.Entities.push_back(ChargedEntity{P, "", std::nullopt, false});
-  nameEntitiesFromUSRs(R, [&](EntityId Id) -> const EntityName * {
-    return Id == F ? &FName : Id == P ? &PName : &GName;
-  });
-  EXPECT_EQ(R.Entities[0].Name, "ns::f");
-  EXPECT_EQ(R.Entities[1].Name, "trusted");
+  std::vector<std::string> Names = nameEntitiesFromUSRs(R, Ids);
+  ASSERT_EQ(Names.size(), 3u);
+  EXPECT_EQ(Names[0], "ns::f");
+  EXPECT_EQ(Names[1], "trusted");
   // A parameter is named after its function, by its index from 0.
-  EXPECT_EQ(R.Entities[2].Name, "ns::f::(parameter 1)");
+  EXPECT_EQ(Names[2], "ns::f::(parameter 1)");
 }
