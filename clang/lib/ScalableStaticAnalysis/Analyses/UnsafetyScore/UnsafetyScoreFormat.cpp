@@ -175,11 +175,11 @@
 // CallArgument::ForwardsMixed, with "fa" the other parameters it may be
 // computed from, CallArgument::ForwardsAlso) and unknown
 // (CallArgument::IfUnknown, what it passes a callee that may not be known:
-// "pointer" or "reference"; with it, noescape names the declaration whose
-// `noescape` is trusted, CallArgument::NoEscape). The arguments of a call are
-// sorted by parameter: the args are those of explicit parameters, each with its
-// param unless it is its position in the args (and the reader rejects a param
-// that is), and this that of the implicit object, without param. An
+// "pointer", "object" or "reference"; with it, noescape names the declaration
+// whose `noescape` is trusted, CallArgument::NoEscape). The arguments of a call
+// are sorted by parameter: the args are those of explicit parameters, each with
+// its param unless it is its position in the args (and the reader rejects a
+// param that is), and this that of the implicit object, without param. An
 // argument without param that only forwards a parameter is written as that
 // parameter (`0` for {"fw": 0}, "this" for {"fw": "this"}), and one that
 // only has into "own-storage" as "own"; the reader rejects the objects that
@@ -1041,7 +1041,7 @@ static llvm::Error readKnowledge(const Object &Obj,
   if (llvm::Error Err =
           readMechanism(Obj, keys::Lifetime,
                         {Mechanism::LifetimeSafety, Mechanism::StaticStorage,
-                         Mechanism::WebKitBorrow},
+                         Mechanism::WebKitBorrow, Mechanism::ObjCArc},
                         A.Lifetime))
     return Err;
   if (llvm::Error Err =

@@ -1145,7 +1145,9 @@ public:
       StoreTarget Target = classifyStorage(LHS);
       if (Target != StoreTarget::Own && !storesOffsetOf(LHS, RHS))
         addEscapes(RHS, QualType(), BO->getOperatorLoc(),
-                   Target == StoreTarget::This);
+                   Target == StoreTarget::This, /*Constant=*/false,
+                   LHS->getType().getObjCLifetime() ==
+                       Qualifiers::OCL_ExplicitNone);
       // Code generation checks a built-in assignment to a pointer declared
       // non-null, unless Objective-C ownership manages it.
       addStoreConversions(RHS, LHS->getType(), isNonNullPointer(LHS->getType()),
@@ -1290,6 +1292,16 @@ public:
       SourceLocation Loc = E->getOperatorLoc();
       addDereference(E, Base, Loc, trappedBy(SanitizerKind::Null, Loc));
     }
+    return true;
+  }
+
+  // `p->ivar` dereferences the Objective-C object pointer p, but `self`
+  // (in a block), which nothing but the method it is in can free.
+  bool VisitObjCIvarRefExpr(const ObjCIvarRefExpr *E) override {
+    const Expr *Base = E->getBase();
+    const auto *Self = dyn_cast<DeclRefExpr>(Base->IgnoreParenImpCasts());
+    if (E->isArrow() && !(Self && isa<ImplicitParamDecl>(Self->getDecl())))
+      addDereference(E, Base, E->getOpLoc(), /*Trapped=*/false);
     return true;
   }
 
@@ -2219,6 +2231,8 @@ private:
         if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
             VD && VD->isLocalVarDecl() && VD->getInit())
           Value = withoutErasure(VD->getInit());
+    if (Value->getType()->isObjCObjectPointerType())
+      return UnknownArgument::Object;
     if (Value->getType()->isObjectPointerType())
       return UnknownArgument::Pointer;
     // A type-erased callable constructed here holds what it wraps (whose
@@ -2358,8 +2372,11 @@ private:
   /// capturing what holds one (its type does not show what it captures).
   bool storesPointer(const Expr *E) {
     const auto *Block = dyn_cast<BlockExpr>(E->IgnoreParenImpCasts());
+    // A pointer to an Objective-C object is one, though ARC retains it
+    // (addEscapes).
     if (!Block)
-      return Holders.holds(E->getType());
+      return Holders.holds(E->getType()) ||
+             E->getType()->isObjCObjectPointerType();
     const BlockDecl *BD = Block->getBlockDecl();
     return BD->capturesCXXThis() ||
            llvm::any_of(BD->captures(), [&](const BlockDecl::Capture &C) {
@@ -2375,12 +2392,18 @@ private:
   /// reference bound to \p Init. It is about the outer level of a single
   /// pointer stored, decided if that only points to static storage, or if
   /// \p Constant (a constant initializer), as all it stores then does.
+  /// \p Unretained if what is initialized (or assigned) is
+  /// `__unsafe_unretained`, which ARC does not retain.
   void addEscapes(const Expr *Init, QualType Target, SourceLocation Loc,
-                  bool IntoThis = false, bool Constant = false) {
+                  bool IntoThis = false, bool Constant = false,
+                  bool Unretained = false) {
     if (!Target.isNull() && Target->isDependentType())
       return;
     addEscapes({{Init, !Target.isNull() && Target->isReferenceType()}}, Loc,
-               IntoThis, Constant);
+               IntoThis, Constant,
+               Unretained ||
+                   (!Target.isNull() &&
+                    Target.getObjCLifetime() == Qualifiers::OCL_ExplicitNone));
   }
 
   /// What a store stores: a value, or the object a reference bound to it
@@ -2391,9 +2414,13 @@ private:
   };
 
   /// As above, for one store of all of \p Inits (the arguments a container
-  /// is given to store, say): one Escape obligation for them all.
+  /// is given to store, say): one Escape obligation for them all. Under ARC,
+  /// storing Objective-C object pointers, unless \p Unretained, retains them
+  /// (Mechanism::ObjCArc): what is stored into is of their type, which ARC
+  /// infers `__strong` (or is `__weak`), also as a template argument.
   void addEscapes(llvm::ArrayRef<Stored> Inits, SourceLocation Loc,
-                  bool IntoThis = false, bool Constant = false) {
+                  bool IntoThis = false, bool Constant = false,
+                  bool Unretained = false) {
     llvm::SmallVector<const Expr *, 1> Values;
     ValueLevel Level = ValueLevel::Inner;
     bool Static = true;
@@ -2402,6 +2429,7 @@ private:
     // the allocator of the configuration trusted to return one.
     bool StaticOrFresh = true;
     const FunctionDecl *Allocator = nullptr;
+    bool Retained = Ctx.getLangOpts().ObjCAutoRefCount && !Unretained;
     for (const Stored &S : Inits) {
       if (S.Init->isInstantiationDependent())
         continue;
@@ -2427,8 +2455,9 @@ private:
         if (!storesPointer(Value))
           continue;
         Values.push_back(Value);
-        bool Pointer = Value->getType()->isObjectPointerType();
+        bool Pointer = isDataPointerType(Value->getType());
         Level = Pointer ? ValueLevel::Pointer : ValueLevel::Inner;
+        Retained = Retained && Value->getType()->isObjCObjectPointerType();
         bool StaticValue =
             Pointer && !staticStorageOf(Value, ValueLevel::Pointer).isNull();
         Static = Static && StaticValue;
@@ -2442,9 +2471,11 @@ private:
     if (Values.empty())
       return;
     Mechanism By = Constant || Static ? Mechanism::StaticStorage
-                   : !StaticOrFresh   ? Mechanism::None
-                   : Allocator        ? Mechanism::Configured
-                                      : Mechanism::FreshAllocation;
+                   : Retained && Level == ValueLevel::Pointer
+                       ? Mechanism::ObjCArc
+                   : !StaticOrFresh ? Mechanism::None
+                   : Allocator      ? Mechanism::Configured
+                                    : Mechanism::FreshAllocation;
     if (addValueObligation(ObligationCategory::Escape, Loc, Values, Level, By,
                            IntoThis) &&
         By == Mechanism::Configured) {
@@ -3986,9 +4017,15 @@ private:
       for (const PendingArgument &Arg : Call.Args) {
         CallArgument A{Arg.Param};
         StaticReach Reach = staticReach(Arg.Arg);
-        if (isPointerLike(Arg.ParamType)) {
-          if (Arg.ParamType->isObjectPointerType() &&
-              Reach != StaticReach::None) {
+        // ARC keeps the object (or block) alive during the call. What the
+        // callee stores is its own: its body is charged a store ARC does not
+        // retain, which is exported.
+        if (Reach == StaticReach::None && isRetainedByARC(Arg.Arg) &&
+            (Arg.ParamType->isObjCObjectPointerType() ||
+             Arg.ParamType->isBlockPointerType())) {
+          A.Lifetime = Mechanism::ObjCArc;
+        } else if (isPointerLike(Arg.ParamType)) {
+          if (isDataPointerType(Arg.ParamType) && Reach != StaticReach::None) {
             A.Lifetime = Mechanism::StaticStorage;
           } else if (Proven && Proven->BorrowedArguments.contains(Arg.Arg)) {
             A.Lifetime = Mechanism::WebKitBorrow;
@@ -3998,7 +4035,7 @@ private:
             // WebKit's checkers decide even where the callee's analysis does
             // not vouch for it (FunctionDefinition::LifetimeVouched), which
             // the lifetime safety credit needs.
-            if (Arg.ParamType->isObjectPointerType())
+            if (isDataPointerType(Arg.ParamType))
               decideByWebKit(FD, Call, Arg, A);
           }
         } else if (Arg.ParamType->isReferenceType() &&
@@ -4018,7 +4055,7 @@ private:
         // An object pointer passed, or an object a reference designates,
         // that outlives any storage decides the callee's escapes of it; a
         // pointer a reference designates may change.
-        if (Arg.ParamType->isObjectPointerType()
+        if (isDataPointerType(Arg.ParamType)
                 ? Reach != StaticReach::None
                 : Arg.ParamType->isReferenceType() &&
                       !Arg.ParamType.getNonReferenceType()->isPointerType() &&
@@ -4222,7 +4259,7 @@ private:
     if (E->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull))
       return StaticReach::All;
     QualType Static;
-    if (T->isObjectPointerType())
+    if (isDataPointerType(T))
       Static = staticStorageOf(E, ValueLevel::Pointer);
     else if (Ctx.getAsArrayType(T) && E->isGLValue())
       Static = staticStorageOf(E, ValueLevel::Object);
@@ -4385,6 +4422,10 @@ private:
       }
       NullObligations.push_back({Site, Pointer, Out.Obligations.size() - 1});
     }
+    if (isRetainedByARC(Pointer)) {
+      add(ObligationCategory::Lifetime, Loc, Mechanism::ObjCArc);
+      return;
+    }
     if (add(ObligationCategory::Lifetime, Loc,
             Owned ? Mechanism::OwnerInvariant : Mechanism::None)) {
       if (Owned)
@@ -4395,6 +4436,42 @@ private:
         LifetimeObligations.push_back(
             {Site, Pointer, Out.Obligations.size() - 1});
     }
+  }
+
+  /// \returns whether ARC keeps alive what the value \p E points to, an
+  /// Objective-C object or a block (Mechanism::ObjCArc): it is read from
+  /// storage that is not `__unsafe_unretained` (a `__weak` one gives a
+  /// retained value or nil), or the result of a call or message, which ARC
+  /// retains (or autoreleases) for the caller, but not a C pointer `__bridge`
+  /// converts.
+  bool isRetainedByARC(const Expr *E) const {
+    if (!Ctx.getLangOpts().ObjCAutoRefCount ||
+        !(E->getType()->isObjCObjectPointerType() ||
+          E->getType()->isBlockPointerType()))
+      return false;
+    while (true) {
+      E = E->IgnoreParens();
+      const auto *CE = dyn_cast<CastExpr>(E);
+      if (!CE)
+        break;
+      switch (CE->getCastKind()) {
+      case CK_CPointerToObjCPointerCast:
+      case CK_AnyPointerToBlockPointerCast:
+      case CK_IntegralToPointer:
+        return false;
+      case CK_ARCConsumeObject:
+      case CK_ARCProduceObject:
+      case CK_ARCReclaimReturnedObject:
+      case CK_ARCExtendBlockObject:
+      case CK_CopyAndAutoreleaseBlockObject:
+        return true;
+      default:
+        E = CE->getSubExpr();
+        continue;
+      }
+    }
+    return !E->isGLValue() ||
+           E->getType().getObjCLifetime() != Qualifiers::OCL_ExplicitNone;
   }
 
   /// Adds the Lifetime obligation of the range-based for \p S iterating over
@@ -4702,7 +4779,7 @@ private:
     LifetimeSafetyModel Lifetimes(Ctx);
     SaferCppModel SaferCpp(Ctx);
     const SystemRoots &System = Roots;
-    PointerHolders Holders;
+    PointerHolders Holders(Ctx.getLangOpts().ObjCAutoRefCount);
     SourcePaths Paths(Ctx);
     // As extractAndAddSummaries (SSAFAnalysesCommon.h; keep the two in sync),
     // but for the files each summary refers to.

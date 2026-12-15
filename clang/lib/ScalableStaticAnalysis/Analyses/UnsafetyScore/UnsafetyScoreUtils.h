@@ -44,9 +44,14 @@ const Expr *ignoreParenNoOpCasts(const Expr *E);
 /// that keep the object (qualification and constructor conversions).
 const Expr *ignoreTemporaries(const Expr *E);
 
-/// \returns whether a value of type \p T is a pointer to an object, or a
-/// reference to one.
+/// \returns whether a value of type \p T is a pointer to an object (also an
+/// Objective-C object pointer), or a reference to one.
 bool isPointerLike(QualType T);
+
+/// \returns whether \p T is a pointer to an object: a C or C++ one
+/// (Type::isObjectPointerType) or an Objective-C object pointer, which code
+/// without ARC manages by hand as a raw pointer.
+bool isDataPointerType(QualType T);
 
 /// \returns the variable whose storage \p E designates (a part of: a member,
 /// an element of an array), reached without a pointer or reference.
@@ -96,20 +101,26 @@ void forEachTypeArgument(const ClassTemplateSpecializationDecl *Spec,
 /// Tells whether a value of a type holds pointers, so that storing it where
 /// it outlives the function is an escape, and passing it to a callee that is
 /// not known is charged (UnsafetyScoreModel.md, Escapes): it is a
-/// pointer to an object (`void *` among them), a reference or a block
-/// pointer, or an array, class or union one of whose elements, fields or
-/// bases does; a view (a gsl::Pointer type) and a type-erased callable
+/// pointer to an object (`void *` among them, and an Objective-C object
+/// pointer but under ARC, which retains what is stored, unless it is
+/// `__unsafe_unretained`), a reference or a block pointer, or an array, class
+/// or union one of whose elements, fields or bases does; a view (a gsl::Pointer
+/// type) and a type-erased callable
 /// (`std::function`) do, an owner (a container, a string, a smart pointer)
 /// if one of its type arguments does (what it points to itself lives as long
 /// as it does), or if it is not a template (`std::any`), and so does an
 /// incomplete class. Shared by the contributors of a translation unit.
 class PointerHolders {
 public:
+  /// \p ARC if the translation unit uses automatic reference counting.
+  explicit PointerHolders(bool ARC = false) : ARC(ARC) {}
+
   bool holds(QualType T);
 
 private:
   bool holds(const RecordDecl *RD);
 
+  bool ARC;
   unsigned Cycles = 0;
   llvm::DenseMap<const RecordDecl *, bool> Memo;
   llvm::SmallPtrSet<const RecordDecl *, 8> Visiting;

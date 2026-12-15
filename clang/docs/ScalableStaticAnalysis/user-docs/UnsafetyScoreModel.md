@@ -174,7 +174,9 @@ give the conditions.
 | `configured-trap` | trapped | null (of a trapped smart pointer of the extraction configuration) |
 | `webkit-ref-counted` | discharged, conditional | lifetime |
 | `webkit-checked` | trapped, conditional | lifetime |
+| `webkit-retained` | discharged, conditional | lifetime |
 | `webkit-borrow` | trapped | lifetime |
+| `objc-arc` | discharged | lifetime, escape (of an Objective-C object) |
 | `sanitizer` | trapped | null, bounds, overflow, div-by-zero, shift, conversion, nullability conversions |
 | `trapv` | trapped | overflow |
 | `hardening` | trapped | bounds, precondition, null of smart pointers |
@@ -291,6 +293,16 @@ give the conditions.
   parameter because they check the callers' arguments. What the checkers
   accept is trusted to keep the object alive, and
   `[[clang::suppress]]` changes nothing.
+- `webkit-retained`: likewise for the "Unretained" checkers and RetainPtr
+  (or OSObjectPtr): raw pointers to Core Foundation objects (`CFStringRef`,
+  any typedef of a pointer to a type declared `objc_bridge`), and to
+  Objective-C objects in code without ARC (`*-nonARC.mm`; under ARC,
+  `objc-arc` decides those, see [Objective-C](#objective-c)). Its guardians
+  are the constructors of RetainPtr, `retainPtr`, `adoptNS`, `adoptCF` and
+  the like, and the `guardians` functions returning a RetainPtr.
+- `objc-arc`: automatic reference counting keeps the Objective-C object (or
+  block) alive (see [Objective-C](#objective-c)). A rule of the language, in
+  force wherever the translation unit is compiled with `-fobjc-arc`.
 - `webkit-borrow`: what the pointer (or view) points to is borrowed through
   a live `WTF::Borrow`, whose object stops the program rather than
   reallocating or freeing its buffer (see [Invalidation](#invalidation)). A
@@ -482,6 +494,45 @@ container does, which costs nothing. The Borrow is recognized by name
 it is a check at run time, not a checker. A `NonEscapableBorrow`
 (`wtf/NonEscapableBorrow.h`) lends an object to Swift through a lease the
 analysis does not see into, and is not credited.
+
+### Objective-C
+
+In the C++ functions of an Objective-C++ translation unit (Objective-C
+methods are not scored), an Objective-C object pointer is a pointer:
+
+- `p->ivar` dereferences it: a Null and a Lifetime obligation (but not through
+  `self`, in a block).
+- Storing it where it outlives the function is an Escape, and a callee that
+  is not known may dereference and store it (`object` in the summary), but
+  not index it: arithmetic on an Objective-C object pointer is ill-formed, so
+  it has no Bounds obligation.
+- A parameter exports what is done with it, as a C pointer's does, and a
+  value of a class holding one holds a pointer.
+
+Without ARC it is a raw pointer, which `webkit-retained` may decide. Under ARC
+(`-fobjc-arc`), `objc-arc` discharges:
+
+- the Lifetime obligations of dereferencing and of passing (to any callee) a
+  pointer ARC retains: one read from `__strong` storage (what ARC infers for
+  variables, parameters, fields of C++ classes and template arguments),
+  `__autoreleasing` storage (alive until its autorelease pool drains, which
+  cannot happen within an expression) or `__weak` storage (a load gives a
+  retained value or nil: never a dangling pointer), or the result of a call
+  or message, which ARC retains or autoreleases for the caller;
+- the Escape obligation of storing an Objective-C object pointer anywhere but
+  in `__unsafe_unretained` storage, which retains it (or, `__weak`, becomes
+  nil when the object is freed); a value of a class holding only such
+  pointers holds none.
+
+What is not ARC's stays a raw pointer: one read from `__unsafe_unretained`
+storage, one `__bridge` makes of a C pointer (a `void *` or a Core Foundation
+pointer holding an object is a C pointer), and what a callee whose own
+obligations are exported (an `__unsafe_unretained` parameter it stores, or
+code without ARC) does with it. The Null obligation of `p->ivar` stays:
+accessing an instance variable through nil is a null dereference. A block
+ARC retains is alive during a call (`objc-arc` decides the Lifetime of
+passing it), but storing it lets what it captures escape, as before: ARC
+copies the block and retains the objects it captures, not the C++ pointers.
 
 ### Weights and penalty
 
@@ -1452,6 +1503,8 @@ baseline, which lists the configuration sections that changed (see
 | `noescape` on declarations outside the link unit (undefined functions, function pointer types), and the non-null results they declare (`_Nonnull`, `returns_nonnull`) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit (kind `noescape` or `nonnull`); the `unchecked_annotation` credit in JSON |
 | `NODELETE` on functions that invalidate a borrow | "Trusted annotations" as `unchecked (no checker runs)` with their credit (kind `nodelete`); the `unchecked_annotation` credit in JSON |
 | `WTF::Borrow` of classes implementing CanBorrow | `trapped:webkit-borrow` in the category breakdown |
+| `webkit-retained` in force (RetainPtr protectors, `retainPtr(p)`, `adoptNS`, the files the Unretained checkers' expectations list) | `discharged:webkit-retained` in the category breakdown, its counterfactual, the changed section `conditional`; like the other families, the argument of a guardian is decided whatever it is |
+| Compiling with ARC (`-fobjc-arc`) | `discharged:objc-arc` in the category breakdown; what `__unsafe_unretained` and `__bridge` give stays unsafe |
 | System roots | The `system roots` line, warnings |
 | The extraction configuration (`--ssaf-unsafety-config`): `never_null_pointers`, `trapped_pointers`, `nullable_pointers`, `guardians`, `static_storage_wrappers`, `allocators` | `extraction configuration <fingerprint>` in the header, a warning if translation units differ, `extraction_config_changed` in a delta; what its entries decide as `configured` or `configured-trap` in "Trusted annotations" and the `unchecked_annotation` credit |
 | `boundary_functions` of the extraction configuration | The "Boundary functions" section (what is charged in them), a warning when a pattern matches more than a tenth of the functions |
@@ -1580,10 +1633,15 @@ Notes:
   of the standard containers it models, not those of the project's
   containers (`WTF::Vector::append`), nor a container given by reference to
   a call or mutated by a lambda. `NODELETE` is trusted.
-- **Objective-C**: message sends are not calls, methods export nothing, values
-  read through Objective-C method parameters are not trusted non-null,
-  Objective-C object pointer casts are not Cast obligations, and an
-  Objective-C++ translation unit never checks `noescape`.
+- **Objective-C**: message sends are not calls (the receiver and the
+  arguments of `[p m:q]` are charged nothing, also without ARC), methods are
+  not scored and export nothing, values read through Objective-C method
+  parameters are not trusted non-null, Objective-C object pointer casts are
+  not Cast obligations, and an Objective-C++ translation unit never checks
+  `noescape`, nor gets the lifetime safety credit. ARC is trusted for what
+  it retains (see [Objective-C](#objective-c)); what a callee that is not
+  known may store of a retained object is still charged as an escape at
+  the call.
 - **Nullability** is trusted as each translation unit declares it (see
   [Nullability](#nullability)): what gives a `_Nonnull` pointer null without
   a conversion the translation unit sees is not charged.

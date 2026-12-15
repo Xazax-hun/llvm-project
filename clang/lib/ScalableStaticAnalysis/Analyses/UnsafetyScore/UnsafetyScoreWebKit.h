@@ -41,10 +41,11 @@ struct Dereference {
 };
 
 /// WebKit requires that a raw pointer or reference to a ref-counted (or
-/// CheckedPtr-capable) object is only used while something keeps the object
-/// alive, and enforces it with static analyzer checkers. Each policy of
-/// RawPtrRefSafetyModel (ref-counted, checked) is a family of checkers, and a
-/// conditional mechanism here.
+/// CheckedPtr-capable, or RetainPtr-capable: a Core Foundation object, or an
+/// Objective-C object without ARC) object is only used while something keeps
+/// the object alive, and enforces it with static analyzer checkers. Each
+/// policy of RawPtrRefSafetyModel (ref-counted, checked, retained) is a family
+/// of checkers, and a conditional mechanism here.
 ///
 /// Whether the checkers run is not known when compiling: WebKit runs them in a
 /// separate build, and lists the files with known violations in expectations

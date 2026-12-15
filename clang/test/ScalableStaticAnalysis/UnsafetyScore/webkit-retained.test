@@ -1,0 +1,102 @@
+// WebKit's Unretained checkers keep raw pointers to Objective-C objects (in
+// code without ARC) and to Core Foundation objects (with or without ARC)
+// protected by RetainPtr. Where the checkers would report a dereference or an
+// argument, or accept it, its Lifetime obligation is conditionally decided by
+// "webkit-retained" (discharged): a report knows whether the checkers run on
+// the file and report nothing. The argument of a guardian (`retainPtr`, the
+// constructors of RetainPtr) is decided too. Under ARC, Objective-C objects
+// are ARC's ("objc-arc").
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{flags} = -std=c++20 -triple arm64-apple-macosx14.0 \
+// DEFINE:   -fobjc-runtime=macosx-14.0 -fblocks -x objective-c++
+// RUN: %clang_cc1 -fsyntax-only %{flags} %t/src/a.mm \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=a \
+// RUN:   --ssaf-tu-summary-file=%t/a.json
+// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.json
+// RUN: %clang_cc1 -fsyntax-only %{flags} -fobjc-arc %t/src/b.mm \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=b \
+// RUN:   --ssaf-tu-summary-file=%t/b.json
+// RUN: clang-ssaf-linker %t/a.json %t/b.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/webkit.yaml \
+// RUN:   --text --top=0 -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+// The checkers report exactly where the expected-warnings say.
+// RUN: %clang_analyze_cc1 %{flags} \
+// RUN:   -analyzer-checker=alpha.webkit.UnretainedCallArgsChecker \
+// RUN:   -analyzer-checker=alpha.webkit.UnretainedLocalVarsChecker \
+// RUN:   -verify %t/src/a.mm
+// RUN: %clang_analyze_cc1 %{flags} -fobjc-arc \
+// RUN:   -analyzer-checker=alpha.webkit.UnretainedCallArgsChecker \
+// RUN:   -analyzer-checker=alpha.webkit.UnretainedLocalVarsChecker \
+// RUN:   -verify %t/src/b.mm
+
+// The dereference of a RetainPtr's object, and of a raw local variable the
+// checker would report.
+// SUMMARY-DAG: {"c":17,"if":{"webkit-retained":"discharged"},"k":"lifetime","l":5}
+// SUMMARY-DAG: {"c":11,"if":{"webkit-retained":"discharged"},"k":"lifetime","l":9}
+// The argument of a guardian, what a temporary RetainPtr holds, and an
+// argument the checker reports.
+// SUMMARY-DAG: "a":[{"if":{"webkit-retained":"discharged"},"u":"object"}],"c":8,"f":{"@":{{[0-9]+}}},"l":12
+// SUMMARY-DAG: "a":[{"if":{"webkit-retained":"discharged"},"u":"object"}],"c":3,"f":{"@":{{[0-9]+}}},"l":12
+// SUMMARY-DAG: "a":[{"if":{"webkit-retained":"discharged"},"u":"pointer"}],"c":3,"f":{"@":{{[0-9]+}}},"l":13
+
+// CHECK:      conditional mechanisms in force: webkit-retained
+// CHECK:        lifetime {{.*}}0.000  (0 unsafe)
+// CHECK-NEXT:     discharged:objc-arc{{ +}}1
+// CHECK-NEXT:     discharged:webkit-retained{{ +}}8
+
+//--- webkit.yaml
+version: 1
+root: src
+conditional:
+  - family: webkit-retained
+
+//--- src/a.mm
+#include "mocks.h"
+int guarded() {
+  RetainPtr<Foo *> p = make();
+  sideEffect();
+  return p.get()->ivar;
+}
+int reported() {
+  Foo *f = make(); // expected-warning{{Local variable 'f' is a raw pointer to RetainPtr-capable type 'Foo'}}
+  return f->ivar;
+}
+void calls() {
+  sink(retainPtr(make()).get());
+  sinkCF(makeCF()); // expected-warning{{Function argument 'makeCF()' (to 'sinkCF') is a RetainPtr-capable type 'CFStringRef'}}
+}
+
+//--- src/b.mm
+#include "mocks.h"
+// expected-no-diagnostics
+void arc() {
+  Foo *f = make();
+  sink(f);
+  sinkCF(retainPtr(makeCF()).get());
+}
+
+//--- src/mocks.h
+@interface NSObject
+@end
+@interface Foo : NSObject {
+@public
+  int ivar;
+}
+@end
+typedef const struct __attribute__((objc_bridge(id))) __CFString *CFStringRef;
+template <typename T> struct RetainPtr {
+  RetainPtr(T p);
+  ~RetainPtr();
+  T get() const { return t; }
+  T t;
+};
+template <typename T> RetainPtr<T> retainPtr(T);
+Foo *make();
+CFStringRef makeCF();
+void sink(Foo *);
+void sinkCF(CFStringRef);
+void sideEffect();

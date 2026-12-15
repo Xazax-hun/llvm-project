@@ -379,7 +379,12 @@ constexpr unsigned NumObligationCategories =
 /// the extraction configuration) does not depend on the callers, and storing
 /// it, or what is only reached through the object into the object, is
 /// own-storage; a field the function assigns from a parameter has the
-/// parameter's value where it reads it. A boundary function of the extraction
+/// parameter's value where it reads it. In Objective-C++ code (no other score
+/// changes), Objective-C object pointers are pointers (`p->ivar`, stores, what
+/// a callee that is not known may do: CallArgument::IfUnknown `object`), which
+/// ARC keeps alive (Mechanism::ObjCArc) and the WebKit RetainPtr rules
+/// protect, as they do Core Foundation pointers (Mechanism::WebKitRetained,
+/// conditional). A boundary function of the extraction
 /// configuration (AnnotationKind::Boundary) is charged what it exports at its
 /// definition, not at its calls; reports list it. A value that may come from
 /// several parameters exports its Lifetime and Escape obligations for each that

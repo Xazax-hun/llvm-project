@@ -103,6 +103,8 @@ Verdict ssaf::getVerdict(Mechanism M) {
   case Mechanism::ConstantIndex:
   case Mechanism::LifetimeSafety:
   case Mechanism::WebKitRefCounted:
+  case Mechanism::WebKitRetained:
+  case Mechanism::ObjCArc:
   case Mechanism::OwnerInvariant:
   case Mechanism::StaticStorage:
   case Mechanism::OwnStorage:
@@ -183,8 +185,12 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "webkit-ref-counted";
   case Mechanism::WebKitChecked:
     return "webkit-checked";
+  case Mechanism::WebKitRetained:
+    return "webkit-retained";
   case Mechanism::WebKitBorrow:
     return "webkit-borrow";
+  case Mechanism::ObjCArc:
+    return "objc-arc";
   case Mechanism::OwnerInvariant:
     return "owner-invariant";
   case Mechanism::StaticStorage:
@@ -232,6 +238,8 @@ llvm::StringRef ssaf::toString(UnknownArgument K) {
   switch (K) {
   case UnknownArgument::Pointer:
     return "pointer";
+  case UnknownArgument::Object:
+    return "object";
   case UnknownArgument::Reference:
     return "reference";
   }
@@ -242,6 +250,7 @@ std::optional<UnknownArgument>
 ssaf::unknownArgumentFromString(llvm::StringRef Name) {
   return llvm::StringSwitch<std::optional<UnknownArgument>>(Name)
       .Case("pointer", UnknownArgument::Pointer)
+      .Case("object", UnknownArgument::Object)
       .Case("reference", UnknownArgument::Reference)
       .Default(std::nullopt);
 }
@@ -314,7 +323,9 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("lifetime-safety", Mechanism::LifetimeSafety)
       .Case("webkit-ref-counted", Mechanism::WebKitRefCounted)
       .Case("webkit-checked", Mechanism::WebKitChecked)
+      .Case("webkit-retained", Mechanism::WebKitRetained)
       .Case("webkit-borrow", Mechanism::WebKitBorrow)
+      .Case("objc-arc", Mechanism::ObjCArc)
       .Case("owner-invariant", Mechanism::OwnerInvariant)
       .Case("static-storage", Mechanism::StaticStorage)
       .Case("own-storage", Mechanism::OwnStorage)

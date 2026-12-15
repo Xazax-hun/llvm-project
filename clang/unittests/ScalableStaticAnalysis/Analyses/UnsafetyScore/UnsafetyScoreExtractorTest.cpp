@@ -364,6 +364,8 @@ struct UnsafetyScoreExtractorTest : TestFixture {
       Facts.push_back("live:static");
     else if (A.Lifetime == Mechanism::WebKitBorrow)
       Facts.push_back("live:borrow");
+    else if (A.Lifetime == Mechanism::ObjCArc)
+      Facts.push_back("live:objc-arc");
     for (const ConditionalVerdict &V : A.Conditional)
       Facts.push_back("if:" + toString(V.By).str());
     if (A.Escape == Mechanism::StaticStorage)
@@ -8350,6 +8352,143 @@ void keep(int *p) { g.set(p); }
   EXPECT_THAT(callsOf("after"), ElementsAre("direct:libfn@5:28 0:forwards=0"));
   EXPECT_THAT(obligationsOf("keep"), IsEmpty());
   EXPECT_THAT(callsOf("keep"), IsEmpty());
+}
+
+/// Arguments compiling the code as Objective-C++, with ARC if \p ARC.
+static std::vector<std::string> objCArgs(bool ARC) {
+  std::vector<std::string> Args = {
+      "-std=c++20", "-x", "objective-c++", "-target", "arm64-apple-macosx14.0",
+      "-fblocks"};
+  if (ARC)
+    Args.push_back("-fobjc-arc");
+  return Args;
+}
+
+/// Mocks of Objective-C and Core Foundation declarations.
+constexpr const char *ObjCMocks = R"cpp(
+@interface NSObject
+@end
+@interface Foo : NSObject {
+@public
+  int ivar;
+}
+@end
+typedef const struct __attribute__((objc_bridge(id))) __CFString *CFStringRef;
+Foo *make();
+CFStringRef makeCF();
+void sink(Foo *);
+void sinkCF(CFStringRef);
+void sinkBlock(void (^)(void));
+)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, ObjCArcRetains) {
+  extract(std::string(ObjCMocks) + R"cpp(
+__weak Foo *weakGlobal;
+__unsafe_unretained Foo *rawGlobal;
+struct Holder { Foo *field; };
+int strong(Foo *f) { return f->ivar; }
+int weak() { return weakGlobal ? 1 : 0; }
+void storeWeak(Foo *f) { weakGlobal = f; }
+void storeRaw(Foo *f) { rawGlobal = f; }
+void storeField(Holder &h) { h.field = make(); }
+int raw(__unsafe_unretained Foo *f) { return f->ivar; }
+void out(Foo *__autoreleasing *o) { *o = make(); }
+void bridged() { sink((__bridge Foo *)(const void *)makeCF()); }
+void pass(void (^b)(void)) { sink(make()); sinkBlock(b); sinkCF(makeCF()); }
+)cpp",
+          objCArgs(/*ARC=*/true));
+  // Retained: discharged by ARC; its Null obligation stays.
+  EXPECT_THAT(withoutLocations(obligationsOf("strong")),
+              ElementsAre("null", "lifetime=objc-arc"));
+  EXPECT_THAT(withoutLocations(obligationsOf("storeWeak")),
+              ElementsAre("escape=objc-arc"));
+  EXPECT_THAT(withoutLocations(obligationsOf("storeField")),
+              ElementsAre("escape=objc-arc"));
+  // Into what a C pointer points to.
+  EXPECT_THAT(withoutLocations(obligationsOf("out")),
+              ElementsAre("escape=objc-arc", "null", "lifetime=exported:0"));
+  // `__unsafe_unretained` is a raw pointer: exported to the callers.
+  EXPECT_THAT(withoutLocations(obligationsOf("storeRaw")),
+              ElementsAre("escape=exported:0"));
+  EXPECT_THAT(withoutLocations(obligationsOf("raw")),
+              ElementsAre("null", "lifetime=exported:0"));
+  // What a callee that is not known may do with an object, a block and a
+  // Core Foundation pointer: ARC keeps the object and the block alive.
+  EXPECT_THAT(unresolvedOf("pass"),
+              ElementsAre("sink:0=object,live:objc-arc",
+                          "sinkBlock:0=pointer,live:objc-arc",
+                          "sinkCF:0=pointer,if:webkit-retained"));
+  // `__bridge` retains nothing.
+  EXPECT_THAT(unresolvedOf("bridged"), ElementsAre("sink:0=object"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ObjCWithoutArc) {
+  extract(std::string(ObjCMocks) + R"cpp(
+Foo *global;
+int deref(Foo *f) { return f->ivar; }
+int local() { Foo *f = make(); return f->ivar; }
+void store(Foo *f) { global = f; }
+void pass() { sink(make()); }
+int use(Foo *f) { sink(nullptr); return f->ivar; }
+void caller() { use(make()); }
+)cpp",
+          objCArgs(/*ARC=*/false));
+  // Raw pointers, which WebKit's Unretained checkers would protect.
+  EXPECT_THAT(withoutLocations(obligationsOf("deref")),
+              ElementsAre("null", "lifetime=exported:0"));
+  EXPECT_THAT(withoutLocations(obligationsOf("local")),
+              ElementsAre("null", "lifetime?if:webkit-retained"));
+  EXPECT_THAT(withoutLocations(obligationsOf("store")),
+              ElementsAre("escape=exported:0"));
+  EXPECT_THAT(unresolvedOf("pass"),
+              ElementsAre("sink:0=object,if:webkit-retained"));
+  EXPECT_THAT(callsOf("caller"),
+              ElementsAre("direct:use@22:17 0:if:webkit-retained"));
+}
+
+/// Mocks of WebKit's RetainPtr, as the WebKit checkers recognize it.
+constexpr const char *RetainPtrMocks = R"cpp(
+template <typename T> struct RetainPtr {
+  RetainPtr(T p);
+  ~RetainPtr();
+  T get() const { return t; }
+  T t;
+};
+template <typename T> RetainPtr<T> retainPtr(T);
+template <typename T> RetainPtr<T> adoptNS(T);
+void sinkRetained(RetainPtr<Foo *>);
+)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, WebKitRetained) {
+  extract(std::string(ObjCMocks) + RetainPtrMocks + R"cpp(
+void guarded() {
+  RetainPtr<Foo *> p = make();
+  sink(p.get());
+  sinkRetained(retainPtr(make()));
+}
+void cf() { sinkCF(makeCF()); }
+)cpp",
+          objCArgs(/*ARC=*/false));
+  // The argument of a guardian (the constructor, `retainPtr`), what a
+  // RetainPtr local variable holds. A RetainPtr holds a raw pointer.
+  EXPECT_THAT(unresolvedOf("guarded"),
+              ElementsAre("RetainPtr<Foo *>::RetainPtr:0=object,if:webkit-"
+                          "retained",
+                          "RetainPtr<Foo *>::RetainPtr:this=reference,own",
+                          "sink:0=object,if:webkit-retained",
+                          "sinkRetained:0=pointer",
+                          "retainPtr:0=object,if:webkit-retained"));
+  EXPECT_THAT(unresolvedOf("cf"),
+              ElementsAre("sinkCF:0=pointer,if:webkit-retained"));
+  // Under ARC, the family is about Core Foundation types only.
+  extract(std::string(ObjCMocks) + R"cpp(
+void cf() { sinkCF(makeCF()); }
+void obj() { Foo *f = make(); sink(f); }
+)cpp",
+          objCArgs(/*ARC=*/true));
+  EXPECT_THAT(unresolvedOf("cf"),
+              ElementsAre("sinkCF:0=pointer,if:webkit-retained"));
+  EXPECT_THAT(unresolvedOf("obj"), ElementsAre("sink:0=object,live:objc-arc"));
 }
 
 } // namespace

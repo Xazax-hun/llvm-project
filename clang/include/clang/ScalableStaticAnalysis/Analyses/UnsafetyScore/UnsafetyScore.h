@@ -184,6 +184,12 @@ enum class Mechanism : uint8_t {
   /// reused) when an object is destroyed while CheckedPtrs to it exist, so
   /// the violation is trapped rather than proven impossible.
   WebKitChecked,
+  /// Likewise for objects WebKit keeps alive with RetainPtr (or OSObjectPtr)
+  /// and the "Unretained" checkers: Core Foundation types, and Objective-C
+  /// objects in code without ARC (under ARC, Mechanism::ObjCArc decides
+  /// those). Decides the Lifetime obligations of dereferences (`p->ivar`)
+  /// and of arguments, as WebKitRefCounted does.
+  WebKitRetained,
   /// The pointer (or view) only holds loans, as the lifetime safety analysis
   /// computes them where it is used, of a live `WTF::Borrow` of an object
   /// implementing WebKit's CanBorrow protocol (a local variable, or a
@@ -195,6 +201,18 @@ enum class Mechanism : uint8_t {
   /// lifetime safety analysis reports nothing in (see
   /// UnsafetyScoreLifetime.h).
   WebKitBorrow,
+  /// Automatic reference counting (`-fobjc-arc`) keeps the Objective-C
+  /// object (or block) alive: the pointer is a value ARC retains (one in
+  /// `__strong` storage, the default, or `__autoreleasing`, or the result of
+  /// a call or message), or `__weak` storage, which becomes nil rather than
+  /// dangling. Decides the Lifetime obligations of dereferencing it
+  /// (`p->ivar`) and of passing it (CallArgument::Lifetime), and the Escape
+  /// obligation of storing an object pointer anywhere but in
+  /// `__unsafe_unretained` storage, which retains it. Not a pointer read from
+  /// `__unsafe_unretained` storage, nor one `__bridge` makes of a C pointer;
+  /// nor the escape of a block, whose captured C++ pointers ARC does not keep
+  /// alive. A rule of the language, not conditional.
+  ObjCArc,
   /// The pointer is a pointer field of the object a member function of a
   /// class annotated as owning what its pointer fields point to
   /// (`[[gsl::Owner]]`, or Swift's `SWIFT_SELF_CONTAINED`) is called on: the
@@ -316,7 +334,8 @@ Verdict getVerdict(Mechanism M);
 
 /// The conditional mechanisms: their checkers run in a separate build.
 inline constexpr Mechanism ConditionalMechanisms[] = {
-    Mechanism::WebKitRefCounted, Mechanism::WebKitChecked};
+    Mechanism::WebKitRefCounted, Mechanism::WebKitChecked,
+    Mechanism::WebKitRetained};
 
 /// \returns whether \p M decides by trusting what an annotation (or the
 /// extraction configuration) says, so that the obligations it decides name
@@ -478,6 +497,10 @@ enum class UnknownArgument : uint8_t {
   /// holds pointers), charged as one pointer: the callee may dereference it
   /// (Lifetime), index it (Bounds) and store it (Escape).
   Pointer,
+  /// An Objective-C object pointer: the callee may dereference it
+  /// (Lifetime) and store it (Escape), but not index it, which the language
+  /// forbids.
+  Object,
   /// The object a reference designates (or the object of a member function,
   /// or the one a constructor constructs): the callee may only store its
   /// address (Escape), as a body is charged neither a dereference nor

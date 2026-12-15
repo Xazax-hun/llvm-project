@@ -38,15 +38,41 @@ struct Family {
   std::unique_ptr<PtrRefSafetyModel> Model;
   /// What isUnsafePtr told of each type: looking up the reference counting
   /// methods in the bases of the pointee is slow, and the same types are
-  /// asked about at every call. Both models look at the canonical type only.
+  /// asked about at every call. The ref-counted and checked models look at
+  /// the canonical type only; the retained one at the typedef naming a Core
+  /// Foundation type, so it is asked about the type as written.
   mutable llvm::DenseMap<QualType, bool> UnsafePtrs;
+  /// For the retained model, the translation unit whose typedefs it is yet
+  /// to learn the Core Foundation types from, as the checkers do.
+  mutable const TranslationUnitDecl *Typedefs = nullptr;
 
   bool isUnsafePtr(QualType T) const {
-    T = T.getCanonicalType();
+    if (Typedefs)
+      learnTypedefs();
+    if (!Model->retainTypeChecker())
+      T = T.getCanonicalType();
     auto [It, Inserted] = UnsafePtrs.try_emplace(T, false);
     if (Inserted)
       It->second = Model->isUnsafePtr(T).value_or(false);
     return It->second;
+  }
+
+private:
+  /// Shows the retained model the typedefs of the translation unit, at the
+  /// top level, in `extern "C"` blocks and in namespaces, where the
+  /// frameworks declare their Core Foundation types.
+  void learnTypedefs() const {
+    RetainTypeChecker &RTC = *Model->retainTypeChecker();
+    RTC.visitTranslationUnitDecl(Typedefs);
+    llvm::SmallVector<const DeclContext *, 8> Work{Typedefs};
+    Typedefs = nullptr;
+    while (!Work.empty())
+      for (const Decl *D : Work.pop_back_val()->decls()) {
+        if (const auto *TD = dyn_cast<TypedefDecl>(D))
+          RTC.visitTypedef(TD);
+        else if (isa<LinkageSpecDecl, NamespaceDecl, ExportDecl>(D))
+          Work.push_back(cast<DeclContext>(D));
+      }
   }
 };
 
@@ -59,6 +85,10 @@ public:
         {Mechanism::WebKitRefCounted, makeRefPtrSafetyModel(), {}});
     Families.push_back(
         {Mechanism::WebKitChecked, makeCheckedPtrSafetyModel(), {}});
+    Families.push_back({Mechanism::WebKitRetained,
+                        makeRetainPtrSafetyModel(),
+                        {},
+                        Ctx.getTranslationUnitDecl()});
   }
 
   void decide(const FunctionDecl &FD, const Dereference &D, Obligation &O) {
@@ -66,7 +96,7 @@ public:
     // all the checkers vouch for.
     if (isa<ArraySubscriptExpr>(D.Site))
       return;
-    llvm::SmallVector<const Family *, 2> Applicable;
+    llvm::SmallVector<const Family *, 3> Applicable;
     for (const Family &F : Families)
       if (F.isUnsafePtr(D.Pointer->getType()))
         Applicable.push_back(&F);
@@ -93,7 +123,7 @@ public:
     // declaration of the callee.
     if (isa<CXXDefaultArgExpr>(Arg))
       return;
-    llvm::SmallVector<const Family *, 2> Applicable;
+    llvm::SmallVector<const Family *, 3> Applicable;
     for (const Family &F : Families)
       if (F.isUnsafePtr(ParamType))
         Applicable.push_back(&F);
@@ -121,20 +151,27 @@ public:
 
 private:
   /// \returns whether \p Callee constructs a smart pointer of the family
-  /// \p F (or adopts into one, `adoptRef`), which the checkers do not check
-  /// the argument of: the smart pointer is what keeps the object alive. A
-  /// guardian function of the extraction configuration (\p Configured)
-  /// guards for the family of the smart pointer it returns.
+  /// \p F (or adopts into one, `adoptRef`, `retainPtr`, `adoptNS`), which
+  /// the checkers do not check the argument of: the smart pointer is what
+  /// keeps the object alive. A guardian function of the extraction
+  /// configuration (\p Configured) guards for the family of the smart
+  /// pointer it returns.
   static bool guards(const FunctionDecl *Callee, const Family &F,
                      bool Configured) {
     if (!Callee)
       return false;
-    bool RefCounted = F.By == Mechanism::WebKitRefCounted;
-    if (Configured) {
-      const auto *RD = Callee->getReturnType()->getAsCXXRecordDecl();
-      return RD && (RefCounted ? isRefCounted(RD) : isCheckedPtr(RD));
+    const auto *RD =
+        Configured ? Callee->getReturnType()->getAsCXXRecordDecl() : nullptr;
+    if (Configured && !RD)
+      return false;
+    switch (F.By) {
+    case Mechanism::WebKitRefCounted:
+      return RD ? isRefCounted(RD) : isCtorOfRefCounted(Callee);
+    case Mechanism::WebKitChecked:
+      return RD ? isCheckedPtr(RD) : isCtorOfCheckedPtr(Callee);
+    default:
+      return RD ? isRetainPtrOrOSPtr(RD) : isCtorOfRetainPtrOrOSPtr(Callee);
     }
-    return RefCounted ? isCtorOfRefCounted(Callee) : isCtorOfCheckedPtr(Callee);
   }
 
   static llvm::ArrayRef<const Expr *> argumentsOf(const Expr *Call) {
@@ -195,7 +232,7 @@ private:
 
   const SourceManager &SM;
   ASTContext &Ctx;
-  llvm::SmallVector<Family, 2> Families;
+  llvm::SmallVector<Family, 3> Families;
   TrivialFunctionAnalysis TFA;
   EnsureFunctionAnalysis EFA;
 };

@@ -758,7 +758,7 @@ private:
   /// The nodes of what a callee that is not known may do with a pointer
   /// (one Lifetime, Bounds and Escape obligation) and a reference (an Escape
   /// obligation), by UnknownArgument.
-  std::array<unsigned, 2> UnknownNodes = {};
+  std::array<unsigned, 3> UnknownNodes = {};
   /// The sets of owners, those of the graph first.
   EntitySets Owners;
   /// What each node of the parameter graph exports itself, and its edges.
@@ -1135,15 +1135,26 @@ void Charger::buildParameterGraph() {
       unsigned Node = paramNode(Fn, Param);
       Own[Node] = Counts;
     }
-  // What a callee that is not known may do with what an argument passes.
+  // What a callee that is not known may do with what an argument passes;
+  // Objective-C objects, only if one is passed.
+  bool PassesObjects = llvm::any_of(Graph.Functions, [](const auto &F) {
+    return llvm::any_of(F.Calls, [](const auto &C) {
+      return llvm::any_of(C.Arguments, [](const CallArgument &A) {
+        return A.IfUnknown == UnknownArgument::Object;
+      });
+    });
+  });
   for (UnknownArgument K :
-       {UnknownArgument::Pointer, UnknownArgument::Reference}) {
+       {UnknownArgument::Pointer, UnknownArgument::Reference,
+        UnknownArgument::Object}) {
+    if (K == UnknownArgument::Object && !PassesObjects)
+      continue;
     unsigned Node = UnknownNodes[static_cast<unsigned>(K)] = newNode();
     Own[Node][ExportCounts::EscapeArgument] = 1;
-    if (K == UnknownArgument::Pointer) {
+    if (K != UnknownArgument::Reference)
       Own[Node][ExportCounts::LifetimeArgument] = 1;
+    if (K == UnknownArgument::Pointer)
       Own[Node][ExportCounts::Bounds] = 1;
-    }
   }
   // A parameter may export nothing itself yet forward to another call.
   for (auto [Fn, F] : llvm::enumerate(Graph.Functions))
@@ -1197,7 +1208,8 @@ void Charger::buildParameterGraph() {
         // callee: it is charged at the call (chargeCalls).
         Edge E{*To,
                A.Lifetime == Mechanism::StaticStorage ||
-                   A.Lifetime == Mechanism::WebKitBorrow,
+                   A.Lifetime == Mechanism::WebKitBorrow ||
+                   A.Lifetime == Mechanism::ObjCArc,
                EscapeBy != Mechanism::None ||
                    (!A.ForwardsOpaque && keepsEscapes(Fn, *A.Forwards)),
                A.Into != Mechanism::None,

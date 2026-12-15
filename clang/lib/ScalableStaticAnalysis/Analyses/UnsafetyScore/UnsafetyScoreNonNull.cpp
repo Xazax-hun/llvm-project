@@ -369,7 +369,7 @@ public:
   NonNullResults run() {
     if (FD && FD->doesThisDeclarationHaveABody()) {
       auto IsCandidate = [this](QualType T) {
-        return T->isObjectPointerType() || isFollowedSmartPointer(T, &K);
+        return isDataPointerType(T) || isFollowedSmartPointer(T, &K);
       };
       TrackableVariableFinder Finder(IsCandidate, &K);
       Finder.TraverseDecl(FD);
@@ -557,7 +557,7 @@ private:
     if (const Expr *Guarded = K.getGuarded(E))
       E = Guarded->IgnoreParenImpCasts();
     QualType T = E->getType();
-    if (!(T->isObjectPointerType() || isFollowedSmartPointer(T, &K)) ||
+    if (!(isDataPointerType(T) || isFollowedSmartPointer(T, &K)) ||
         T.isVolatileQualified())
       return std::nullopt;
     Place P;
@@ -749,7 +749,7 @@ private:
             Assigned.push_back(
                 {It->second,
                  VD->getInit() &&
-                     (VD->getType()->isObjectPointerType()
+                     (isDataPointerType(VD->getType())
                           ? isNonNull(VD->getInit(), State)
                           : isNonNullSmartPointer(VD->getInit(), State))});
         }

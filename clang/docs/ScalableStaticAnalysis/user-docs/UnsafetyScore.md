@@ -101,7 +101,7 @@ components:
   - { name: Core, paths: [ "src/core/**" ] }
   - { name: Core/net, paths: [ "src/core/net/**" ] }
 conditional:
-  - family: webkit-ref-counted          # or webkit-checked
+  - family: webkit-ref-counted          # or webkit-checked, webkit-retained
     excluded_files: [ "src/core/legacy/*.cpp" ]
     expectations:
       - { file: tools/checker/RefCountedExpectations, prefix: src/core/ }

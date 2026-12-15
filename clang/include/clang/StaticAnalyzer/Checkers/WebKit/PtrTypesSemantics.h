@@ -159,6 +159,11 @@ bool isCtorOfRefCounted(const clang::FunctionDecl *F);
 /// false if not.
 bool isCtorOfCheckedPtr(const clang::FunctionDecl *F);
 
+/// \returns true if \p F creates a RetainPtr or OSObjectPtr from an unretained
+/// parameter (a constructor, `retainPtr`, `adoptNS`, `adoptCF`, ...), false if
+/// not.
+bool isCtorOfRetainPtrOrOSPtr(const clang::FunctionDecl *F);
+
 /// \returns true if \p F creates ref-countable or checked ptr object from
 /// uncounted parameter, false if not.
 bool isCtorOfSafePtr(const clang::FunctionDecl *F);

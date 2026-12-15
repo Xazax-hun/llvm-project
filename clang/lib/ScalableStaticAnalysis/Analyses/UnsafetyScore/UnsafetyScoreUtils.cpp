@@ -75,7 +75,11 @@ const VarDecl *ssaf::getRootVariable(const Expr *E) {
 bool ssaf::isPointerLike(QualType T) {
   if (const auto *Ref = T->getAs<ReferenceType>())
     T = Ref->getPointeeType();
-  return T->isObjectPointerType();
+  return isDataPointerType(T);
+}
+
+bool ssaf::isDataPointerType(QualType T) {
+  return T->isObjectPointerType() || T->isObjCObjectPointerType();
 }
 
 llvm::StringRef ssaf::getStdClassName(const CXXRecordDecl *RD) {
@@ -123,6 +127,8 @@ bool PointerHolders::holds(QualType T) {
   if (T->isReferenceType() || T->isObjectPointerType() ||
       T->isBlockPointerType())
     return true;
+  if (T->isObjCObjectPointerType())
+    return !ARC || T.getObjCLifetime() == Qualifiers::OCL_ExplicitNone;
   while (const ArrayType *AT = T->getAsArrayTypeUnsafe())
     T = AT->getElementType().getCanonicalType();
   if (lifetimes::isGslPointerType(T))

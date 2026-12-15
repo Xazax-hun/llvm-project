@@ -1,0 +1,127 @@
+// Objective-C object pointers in the C++ code of an Objective-C++ file are
+// pointers: `p->ivar` dereferences one (Null and Lifetime), storing one where
+// it outlives the function is an Escape, and a callee that is not known may
+// dereference and store one (but not index it: the language forbids
+// arithmetic on them). Under ARC (-fobjc-arc), a pointer ARC retains (read
+// from `__strong` storage, the default, or `__weak` storage, or returned by a
+// call) keeps its object alive: the Lifetime obligations of dereferencing and
+// passing it are discharged by "objc-arc", and so are the Escapes of storing
+// it anywhere but in `__unsafe_unretained` storage. A pointer read from
+// `__unsafe_unretained` storage, or that `__bridge` makes of a C pointer, is
+// a raw pointer, as is every pointer without ARC. Null obligations do not
+// change. A block ARC retains is alive during a call too, but storing it
+// lets what it captures escape.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 \
+// DEFINE:   -triple arm64-apple-macosx14.0 -fobjc-runtime=macosx-14.0 \
+// DEFINE:   -fblocks -x objective-c++ %t/a.mm \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore
+// RUN: %{extract} -fobjc-arc --ssaf-compilation-unit-id=arc \
+// RUN:   --ssaf-tu-summary-file=%t/arc.json
+// RUN: FileCheck %s --check-prefix=ARC-SUMMARY --input-file=%t/arc.json
+// RUN: clang-ssaf-linker %t/arc.json -o %t/arc.lu.json
+// RUN: clang-ssaf-analyzer %t/arc.lu.json -o %t/arc.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/arc.wpa.json --text --top=0 \
+// RUN:   -o %t/arc.txt
+// RUN: FileCheck %s --check-prefix=ARC --input-file=%t/arc.txt
+// RUN: %{extract} --ssaf-compilation-unit-id=mrr \
+// RUN:   --ssaf-tu-summary-file=%t/mrr.json
+// RUN: clang-ssaf-linker %t/mrr.json -o %t/mrr.lu.json
+// RUN: clang-ssaf-analyzer %t/mrr.lu.json -o %t/mrr.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/mrr.wpa.json --text --top=0 \
+// RUN:   -o %t/mrr.txt
+// RUN: FileCheck %s --check-prefix=MRR --input-file=%t/mrr.txt
+
+// The dereferences in `deref` and in `local` (whose null check discharges
+// its Null obligation), the escapes into the global and the field.
+// ARC-SUMMARY-DAG: "o":[{"c":29,"k":"null","l":4},{"by":"objc-arc","c":29,"k":"lifetime","l":4}]
+// ARC-SUMMARY-DAG: "o":[{"by":"known-non-null","c":44,"k":"null","l":5},{"by":"objc-arc","c":44,"k":"lifetime","l":5}]
+// ARC-SUMMARY-DAG: "o":[{"by":"objc-arc","c":40,"k":"escape","l":8},{"by":"objc-arc","c":53,"k":"escape","l":8}]
+// What a callee that is not known may do with an object: no Bounds.
+// ARC-SUMMARY-DAG: "a":[{"fw":0,"lt":"objc-arc","u":"object"}],"c":21,"f":{"@":{{[0-9]+}}},"l":6
+// ARC-SUMMARY-DAG: "a":[{"lt":"objc-arc","u":"object"}],"c":30,"f":{"@":{{[0-9]+}}},"l":6
+// A block is alive during the call.
+// ARC-SUMMARY-DAG: "a":[{"fw":0,"lt":"objc-arc","u":"pointer"}],"c":35,"f":{"@":{{[0-9]+}}},"l":7
+// The `__bridge` conversion of a C pointer is not retained.
+// ARC-SUMMARY-DAG: "a":[{"u":"object"}],"c":3,"f":{"@":{{[0-9]+}}},"l":13
+// The `__unsafe_unretained` parameter is the callers' to keep alive: a
+// retained argument does.
+// ARC-SUMMARY-DAG: "ec":[{"lifetime":1,"p":0}]
+// ARC-SUMMARY-DAG: "a":[{"lt":"objc-arc"}],"c":3,"f":{"@":{{[0-9]+}}},"l":20
+
+// Unsafe: the escapes into `__unsafe_unretained` storage and of the block
+// (at the calls), and the escape and lifetime of the bridged pointer and the
+// escape of `make()` in what `sink` may do.
+// ARC:      Total
+// ARC:        escape {{.*}}4.000  (4 unsafe)
+// ARC-NEXT:     discharged:objc-arc{{ +}}2
+// ARC-NEXT:     not-counted{{ +}}4
+// ARC-NEXT:     unsafe{{ +}}4
+// ARC:        lifetime {{.*}}1.000  (1 unsafe)
+// ARC-NEXT:     discharged:objc-arc{{ +}}6
+// ARC-NEXT:     not-counted{{ +}}1
+// ARC-NEXT:     unsafe{{ +}}1
+// ARC:        null {{.*}}2.000  (2 unsafe)
+// ARC-NEXT:     discharged:known-non-null{{ +}}1
+// ARC-NEXT:     unsafe{{ +}}2
+// ARC:      Top functions
+
+// MRR:      Total
+// MRR:        bounds {{.*}}0.000  (0 unsafe)
+// MRR:        escape {{.*}}5.000  (5 unsafe)
+// MRR-NOT:      objc-arc
+// MRR:        lifetime {{.*}}5.000  (5 unsafe)
+// MRR-NOT:      objc-arc
+// MRR:        null {{.*}}2.000  (2 unsafe)
+// MRR:      Top functions
+
+//--- a.mm
+#include "a.h"
+Foo *global;
+UNRETAINED Foo *unretainedGlobal;
+int deref(Foo *f) { return f->ivar; }
+int local() { Foo *f = make(); return f ? f->ivar : 0; }
+void pass(Foo *f) { sink(f); sink(make()); }
+void passBlock(void (^b)(void)) { sinkBlock(b); }
+void store(Foo *f, Holder &h) { global = f; h.field = f; }
+void storeUnretained(Foo *f) { unretainedGlobal = f; }
+void storeBlock(void (^b)(void)) { globalBlock = b; }
+int unretained(UNRETAINED Foo *f) { return f->ivar; }
+void bridged() {
+  sink((__bridge Foo *)opaque());
+}
+void caller(Holder &h) {
+  Foo *f = make();
+  deref(f);
+  store(f, h);
+  storeUnretained(f);
+  unretained(f);
+  storeBlock(^{});
+}
+
+//--- a.h
+@interface NSObject
+@end
+@interface Foo : NSObject {
+@public
+  int ivar;
+}
+@end
+#if __has_feature(objc_arc)
+#define UNRETAINED __unsafe_unretained
+#else
+#define UNRETAINED
+#define __bridge
+#endif
+Foo *make();
+const void *opaque();
+void sink(Foo *);
+void sinkBlock(void (^)(void));
+extern void (^globalBlock)(void);
+struct Holder {
+  Foo *field;
+};
