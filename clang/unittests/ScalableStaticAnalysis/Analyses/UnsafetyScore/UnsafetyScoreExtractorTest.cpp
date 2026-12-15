@@ -6586,12 +6586,20 @@ void designated(void *vp) { Wrap w = {.e = vp}; }
 struct Box { int *p; };
 int boxed(int *p) { Box b{p}; return *p; }
 int listed(int *p, int *q) { int *a[2] = {p, q}; return *p; }
+void kept(void *vp) { static Wrap gw = {vp}; }
+Wrap *made(void *vp) { return new Wrap{vp}; }
 )cpp");
   // The constructor converting an element is called, as in `Evil e(vp)`.
   EXPECT_THAT(callsOf("braced"),
               ElementsAre("direct:Evil::Evil@4:35 0:forwards=0 this:own"));
   EXPECT_THAT(callsOf("designated"),
               ElementsAre("direct:Evil::Evil@5:44 0:forwards=0 this:own"));
+  // Of a static or allocated aggregate, it is not the caller's own: what
+  // the constructor stores in the element escapes.
+  EXPECT_THAT(callsOf("kept"),
+              ElementsAre("direct:Evil::Evil@9:41 0:forwards=0 this:static"));
+  EXPECT_THAT(callsOf("made"),
+              ElementsAre("direct:Evil::Evil@10:40 0:forwards=0"));
   // An element only loads the pointer: what the caller passes is still
   // what is dereferenced.
   EXPECT_THAT(ofCategory(obligationsOf("boxed"), "lifetime"),
