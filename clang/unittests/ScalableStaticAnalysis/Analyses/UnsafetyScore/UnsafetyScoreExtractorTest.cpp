@@ -5297,6 +5297,19 @@ std::string merged(Mechanism By, std::vector<ConditionalVerdict> Conditional,
   return S;
 }
 
+TEST_F(UnsafetyScoreExtractorTest, RedeclarationsAfterTheDefinition) {
+  extract(R"cpp(
+int deref(int *p) { return *p; }
+int deref(int *p);
+)cpp",
+          LifetimeSafetyArgs);
+  // What the analysis vouches for is the definition's, whatever is
+  // declared after it.
+  const UnsafetyScoreEntitySummary *S = summaryOf(declNamed("deref"));
+  ASSERT_TRUE(S && S->Definition);
+  EXPECT_TRUE(S->Definition->LifetimeVouched);
+}
+
 TEST(UnsafetyScoreMergeTest, WorstVerdictWins) {
   ConditionalVerdict RefCounted{Mechanism::WebKitRefCounted};
   std::vector<std::pair<Mechanism, std::vector<ConditionalVerdict>>> Order = {

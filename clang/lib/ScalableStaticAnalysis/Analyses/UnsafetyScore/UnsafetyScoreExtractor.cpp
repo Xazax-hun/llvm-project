@@ -1182,7 +1182,9 @@ public:
       if (!trustsAnnotation(Out.Obligations[I].By))
         Out.Obligations[I].Trusts.reset();
 
-    if (Out.Definition)
+    // A declaration seen after the definition says nothing of its body.
+    bool Defines = FD->doesThisDeclarationHaveABody();
+    if (Out.Definition && Defines)
       Out.Definition->LifetimeVouched = Proven.Vouches;
     exportObligations(*FD, Origins, FirstObligation);
     // What WebKit's checkers would decide matters only for what nothing
@@ -1193,8 +1195,10 @@ public:
         SaferCpp.decide(*FD, {Site, Pointer, CallOn.lookup(Site)},
                         Out.Obligations[Index]);
     finishCalls(FD, &Proven, Origins);
-    addAnnotations(*FD);
-    addBoundary(*FD);
+    if (Defines) {
+      addAnnotations(*FD);
+      addBoundary(*FD);
+    }
   }
 
   bool TraverseDecl(const Decl *D) override {
