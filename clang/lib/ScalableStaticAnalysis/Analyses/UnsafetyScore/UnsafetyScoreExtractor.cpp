@@ -5307,13 +5307,19 @@ private:
     // the functions defined here whose summary is empty.
     llvm::DenseMap<EntityId, const Decl *> EntityDecls;
     llvm::DenseSet<const Decl *> EmptyDefinitions;
+    // The entity of each declaration referred to: naming one builds its
+    // USR, and the same callees are called by many functions.
+    llvm::DenseMap<const NamedDecl *, std::optional<EntityId>> Entities;
     auto AddEntity = [&](const NamedDecl *D) -> std::optional<EntityId> {
+      auto [It, Inserted] = Entities.try_emplace(D);
+      if (!Inserted)
+        return It->second;
       std::optional<EntityName> Name = getEntityName(D);
       if (!Name)
         return std::nullopt;
       EntityId Id = addProvisional(*Name, getLinkageForDecl(D));
       EntityDecls.try_emplace(Id, D->getCanonicalDecl());
-      return Id;
+      return It->second = Id;
     };
     auto AddUnknownCallee =
         [&](llvm::StringRef USR) -> std::optional<EntityId> {
