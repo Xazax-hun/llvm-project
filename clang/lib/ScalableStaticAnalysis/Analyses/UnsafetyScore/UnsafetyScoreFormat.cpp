@@ -1031,6 +1031,34 @@ static llvm::Error readObligations(const llvm::json::Value &V, size_t NumFiles,
 /// Reads the argument \p V: that at \p Position of "args", whose parameter
 /// is \p Position unless "param" (another explicit parameter) says, or, if
 /// \p Position is ImplicitObjectParam, that at "this", without "param".
+/// Reads what the argument \p A knows of what it passes: the mechanisms
+/// at keys "lt", "es" (one of \p Escapes), "oq" and "in", and what
+/// conditional mechanisms decide ("if"), also with a "lt" of lifetime safety
+/// if \p IfWithLifetimeSafety.
+static llvm::Error readKnowledge(const Object &Obj,
+                                 std::initializer_list<Mechanism> Escapes,
+                                 bool IfWithLifetimeSafety, CallArgument &A) {
+  if (llvm::Error Err =
+          readMechanism(Obj, keys::Lifetime,
+                        {Mechanism::LifetimeSafety, Mechanism::StaticStorage,
+                         Mechanism::WebKitBorrow},
+                        A.Lifetime))
+    return Err;
+  if (llvm::Error Err =
+          readConditional(Obj,
+                          A.Lifetime != Mechanism::None &&
+                              !(IfWithLifetimeSafety &&
+                                A.Lifetime == Mechanism::LifetimeSafety),
+                          keys::Lifetime, A.Conditional))
+    return Err;
+  if (llvm::Error Err = readMechanism(Obj, keys::Escape, Escapes, A.Escape))
+    return Err;
+  if (llvm::Error Err = readMechanism(Obj, keys::OpaqueBy,
+                                      {Mechanism::StaticStorage}, A.Opaque))
+    return Err;
+  return readMechanism(Obj, keys::Into, {Mechanism::OwnStorage}, A.Into);
+}
+
 static llvm::Expected<CallArgument>
 readArgument(const llvm::json::Value &V, unsigned Position,
              JSONFormat::EntityIdFromJSONFn FromJSON) {
@@ -1055,28 +1083,10 @@ readArgument(const llvm::json::Value &V, unsigned Position,
                   "at key 'p', in an argument at key 'a'");
     A.Param = static_cast<unsigned>(*Int);
   }
-  if (llvm::Error Err =
-          readMechanism(*Obj, keys::Lifetime,
-                        {Mechanism::LifetimeSafety, Mechanism::StaticStorage,
-                         Mechanism::WebKitBorrow},
-                        A.Lifetime))
-    return std::move(Err);
   // What lifetime safety credits only decides for a callee it vouches for:
   // what conditional mechanisms decide is kept with it.
-  if (llvm::Error Err =
-          readConditional(*Obj,
-                          A.Lifetime != Mechanism::None &&
-                              A.Lifetime != Mechanism::LifetimeSafety,
-                          keys::Lifetime, A.Conditional))
-    return std::move(Err);
-  if (llvm::Error Err = readMechanism(*Obj, keys::Escape,
-                                      {Mechanism::StaticStorage}, A.Escape))
-    return std::move(Err);
-  if (llvm::Error Err = readMechanism(*Obj, keys::OpaqueBy,
-                                      {Mechanism::StaticStorage}, A.Opaque))
-    return std::move(Err);
-  if (llvm::Error Err =
-          readMechanism(*Obj, keys::Into, {Mechanism::OwnStorage}, A.Into))
+  if (llvm::Error Err = readKnowledge(*Obj, {Mechanism::StaticStorage},
+                                      /*IfWithLifetimeSafety=*/true, A))
     return std::move(Err);
   if (llvm::Error Err = readOptionalParam(*Obj, keys::Forwards, A.Forwards))
     return std::move(Err);
@@ -1834,25 +1844,9 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     Allowed.append({keys::Lifetime, "if", keys::Escape, "trusts", keys::Into,
                     keys::OpaqueBy, keys::Forwards});
     CallArgument A{0};
-    if (llvm::Error Err =
-            readMechanism(*Obj, keys::Lifetime,
-                          {Mechanism::LifetimeSafety, Mechanism::StaticStorage,
-                           Mechanism::WebKitBorrow},
-                          A.Lifetime))
-      return std::move(Err);
-    if (llvm::Error Err = readConditional(*Obj, A.Lifetime != Mechanism::None,
-                                          keys::Lifetime, A.Conditional))
-      return std::move(Err);
-    if (llvm::Error Err = readMechanism(
-            *Obj, keys::Escape,
-            {Mechanism::StaticStorage, Mechanism::UncheckedAnnotation},
-            A.Escape))
-      return std::move(Err);
-    if (llvm::Error Err =
-            readMechanism(*Obj, keys::Into, {Mechanism::OwnStorage}, A.Into))
-      return std::move(Err);
-    if (llvm::Error Err = readMechanism(*Obj, keys::OpaqueBy,
-                                        {Mechanism::StaticStorage}, A.Opaque))
+    if (llvm::Error Err = readKnowledge(
+            *Obj, {Mechanism::StaticStorage, Mechanism::UncheckedAnnotation},
+            /*IfWithLifetimeSafety=*/false, A))
       return std::move(Err);
     if (llvm::Error Err =
             readOptionalUnsigned(*Obj, keys::Forwards, A.Forwards))

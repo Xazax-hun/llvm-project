@@ -136,19 +136,6 @@ bool ssaf::isConditional(Mechanism M) {
   return llvm::is_contained(ConditionalMechanisms, M);
 }
 
-Verdict
-Obligation::getVerdict(llvm::function_ref<bool(Mechanism)> InForce) const {
-  Verdict Result = getVerdict();
-  if (By != Mechanism::None)
-    return Result;
-  // A discharged or trapped obligation has no undefined behavior; one
-  // mechanism discharging it is enough.
-  for (const ConditionalVerdict &C : Conditional)
-    if (InForce(C.By) && (Result = C.getVerdict()) == Verdict::Discharged)
-      break;
-  return Result;
-}
-
 void ssaf::addConditionalVerdict(std::vector<ConditionalVerdict> &Conditional,
                                  Mechanism M) {
   auto It = llvm::lower_bound(
@@ -158,14 +145,6 @@ void ssaf::addConditionalVerdict(std::vector<ConditionalVerdict> &Conditional,
   assert((It == Conditional.end() || It->By != M) &&
          "a mechanism decides an obligation once");
   Conditional.insert(It, ConditionalVerdict{M});
-}
-
-void Obligation::addConditional(Mechanism M) {
-  addConditionalVerdict(Conditional, M);
-}
-
-void CallArgument::addConditional(Mechanism M) {
-  addConditionalVerdict(Conditional, M);
 }
 
 llvm::StringRef ssaf::toString(Verdict V) {

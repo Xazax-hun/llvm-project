@@ -3704,28 +3704,15 @@ int nulls() {
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ConditionalVerdicts) {
+  // Kept in the order of the mechanisms (the report applies them, see
+  // UnsafetyScoreReportTest).
   Obligation O{ObligationCategory::Lifetime, 0, 1, 1};
-  auto None = [](Mechanism) { return false; };
-  auto All = [](Mechanism) { return true; };
-  auto Checked = [](Mechanism M) { return M == Mechanism::WebKitChecked; };
-  EXPECT_EQ(O.getVerdict(All), Verdict::Unsafe);
-  O.addConditional(Mechanism::WebKitChecked);
-  EXPECT_EQ(O.getVerdict(Checked), Verdict::Trapped);
-  O.addConditional(Mechanism::WebKitRefCounted);
+  addConditionalVerdict(O.Conditional, Mechanism::WebKitChecked);
+  addConditionalVerdict(O.Conditional, Mechanism::WebKitRefCounted);
   EXPECT_THAT(O.Conditional,
               ElementsAre(ConditionalVerdict{Mechanism::WebKitRefCounted},
                           ConditionalVerdict{Mechanism::WebKitChecked}));
   EXPECT_EQ(O.getVerdict(), Verdict::Unsafe);
-  EXPECT_EQ(O.getVerdict(None), Verdict::Unsafe);
-  EXPECT_EQ(O.getVerdict(Checked), Verdict::Trapped);
-  EXPECT_EQ(O.getVerdict(
-                [](Mechanism M) { return M == Mechanism::WebKitRefCounted; }),
-            Verdict::Discharged);
-  // An unconditional mechanism decides whatever is in force.
-  O.By = Mechanism::Sanitizer;
-  EXPECT_EQ(O.getVerdict(
-                [](Mechanism M) { return M == Mechanism::WebKitRefCounted; }),
-            Verdict::Trapped);
   EXPECT_TRUE(isConditional(Mechanism::WebKitRefCounted));
   EXPECT_FALSE(isConditional(Mechanism::LifetimeSafety));
   EXPECT_EQ(getVerdict(Mechanism::WebKitRefCounted), Verdict::Discharged);
@@ -5704,8 +5691,8 @@ TEST(UnsafetyScoreSummaryMergeTest, LifetimeSafetyKeepsWhatWebKitDecides) {
   CallSite Call{CallKind::Direct, G, 0, 4, 2};
   CallArgument Arg{0};
   Arg.Lifetime = Mechanism::LifetimeSafety;
-  Arg.addConditional(Mechanism::WebKitRefCounted);
-  Arg.addConditional(Mechanism::WebKitChecked);
+  addConditionalVerdict(Arg.Conditional, Mechanism::WebKitRefCounted);
+  addConditionalVerdict(Arg.Conditional, Mechanism::WebKitChecked);
   Call.Arguments = {Arg};
   A.Calls.push_back(Call);
   Call.Arguments[0].Conditional = {{Mechanism::WebKitChecked}};

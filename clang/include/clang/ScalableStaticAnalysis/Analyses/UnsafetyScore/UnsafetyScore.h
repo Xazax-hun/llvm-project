@@ -432,15 +432,6 @@ struct Obligation {
   /// \returns the verdict when no conditional mechanism is in force.
   Verdict getVerdict() const { return ssaf::getVerdict(By); }
 
-  /// \returns the verdict when the conditional mechanisms for which
-  /// \p InForce returns true are in force: the most favorable of what they
-  /// decide, so one mechanism that discharges the obligation is enough.
-  Verdict getVerdict(llvm::function_ref<bool(Mechanism)> InForce) const;
-
-  /// Records what the conditional mechanism \p M, not yet recorded,
-  /// decides, keeping \c Conditional sorted.
-  void addConditional(Mechanism M);
-
   bool operator==(const Obligation &Other) const {
     return std::tie(Category, File, Line, Column, Ordinal, By, Conditional,
                     Export, Param, Expansion, Trusts, Reported) ==
@@ -600,8 +591,6 @@ struct CallArgument {
   /// unknown callee: the function the call names, or what holds the pointer
   /// to the function or block called.
   std::optional<EntityId> NoEscape = std::nullopt;
-
-  void addConditional(Mechanism M);
 
   bool operator==(const CallArgument &Other) const {
     return std::tie(Param, Lifetime, Conditional, Escape, Opaque, Into,

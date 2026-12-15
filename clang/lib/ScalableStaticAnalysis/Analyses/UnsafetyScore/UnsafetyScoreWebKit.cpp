@@ -80,9 +80,9 @@ public:
         // there, in the file of the obligation.
         if (fileOf(MemberCall->getImplicitObjectArgument()->getBeginLoc()) ==
             File)
-          O.addConditional(F->By);
+          addConditionalVerdict(O.Conditional, F->By);
       } else if (accepts(D.Pointer, D.Pointer->getType(), *F)) {
-        O.addConditional(F->By);
+        addConditionalVerdict(O.Conditional, F->By);
       }
     }
   }
@@ -116,7 +116,7 @@ public:
       if (guards(Callee, *F, Configured) ||
           !shouldSkipCallArgs(Call, argumentsOf(Call).size(), Callee, *F->Model,
                               TFA, SM))
-        A.addConditional(F->By);
+        addConditionalVerdict(A.Conditional, F->By);
   }
 
 private:

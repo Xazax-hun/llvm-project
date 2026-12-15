@@ -299,7 +299,8 @@ TEST_F(UnsafetyScoreAnalysisTest, BodyObligationsAreDeduplicated) {
   }
   body("t<int>", Null, 2, Mechanism::KnownNonNull);
   body("t<long>", Null, 2);
-  body("t<int>", Null, 4).addConditional(Mechanism::WebKitRefCounted);
+  addConditionalVerdict(body("t<int>", Null, 4).Conditional,
+                        Mechanism::WebKitRefCounted);
   body("t<long>", Null, 4, Mechanism::KnownNonNull);
   EXPECT_EQ(charges(), (Charges{"body:overflow@1", "body:null@2",
                                 "body:lifetime@3=lifetime-safety",
@@ -378,7 +379,7 @@ TEST_F(UnsafetyScoreAnalysisTest, WhatTheArgumentKnowsDecides) {
   exported("deref", Bounds, 2, 0);
   call("a", "deref", 10, {known(0, Mechanism::LifetimeSafety)});
   CallArgument Guarded = known(0);
-  Guarded.addConditional(Mechanism::WebKitRefCounted);
+  addConditionalVerdict(Guarded.Conditional, Mechanism::WebKitRefCounted);
   call("b", "deref", 20, {Guarded});
   call("c", "deref", 30);
   EXPECT_EQ(charges(),
@@ -445,7 +446,7 @@ TEST_F(UnsafetyScoreAnalysisTest, LifetimeSafetyDecidesForVouchedCallees) {
   // Static storage and WebKit's rules decide whatever the callee.
   call("b", "unvouched", 20, {known(0, Mechanism::StaticStorage)});
   CallArgument Guarded = known(0, Mechanism::LifetimeSafety);
-  Guarded.addConditional(Mechanism::WebKitRefCounted);
+  addConditionalVerdict(Guarded.Conditional, Mechanism::WebKitRefCounted);
   call("c", "unvouched", 30, {Guarded});
   // A forwarder the analysis vouches for brings what it forwards to.
   call("mid", "unvouched", 40, {forwards(0, 0)});
@@ -670,7 +671,7 @@ TEST_F(UnsafetyScoreAnalysisTest, ForwardingArgumentDecidesSome) {
   call("mid", "deref", 2, {Checked});
   // What a forwarding argument conditionally knows is not used.
   CallArgument Guarded = forwards(0, 0);
-  Guarded.addConditional(Mechanism::WebKitRefCounted);
+  addConditionalVerdict(Guarded.Conditional, Mechanism::WebKitRefCounted);
   call("mid", "deref", 4, {Guarded});
   call("use", "mid", 3);
   EXPECT_EQ(charges(),
@@ -1184,7 +1185,7 @@ TEST_F(UnsafetyScoreAnalysisTest, ConditionalMechanismsDecideTheMaximum) {
   exported("B::f", Lifetime, 2, 0);
   exported("D::f", Bounds, 3, 0);
   CallArgument Guarded{0};
-  Guarded.addConditional(Mechanism::WebKitRefCounted);
+  addConditionalVerdict(Guarded.Conditional, Mechanism::WebKitRefCounted);
   call("use", "B::f", 10, {Guarded}, CallKind::Virtual);
   EXPECT_EQ(charges(),
             (Charges{"call@10#0 [lifetime=1,bounds=1] ?webkit-ref-counted"}));
