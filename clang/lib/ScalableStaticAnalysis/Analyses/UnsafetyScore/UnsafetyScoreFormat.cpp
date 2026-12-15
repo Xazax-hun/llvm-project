@@ -1978,11 +1978,6 @@ forEachElement(const Object &Obj, const JSONFormat::RawMembers &Raw,
                                  Key.str().c_str());
 }
 
-/// The members kept as text when a result is read from a file: each is read
-/// one element at a time.
-static const llvm::StringRef LargeResultKeys[] = {
-    "annotations", "charges", "counts", "entities", "files", "owners"};
-
 static llvm::Expected<std::unique_ptr<AnalysisResult>>
 deserializeResult(const Object &Obj, const JSONFormat::RawMembers &Raw,
                   JSONFormat::EntityIdFromJSONFn FromJSON) {
@@ -2205,10 +2200,14 @@ static void writeResultHook(const AnalysisResult &R, llvm::json::OStream &J,
   writeResult(static_cast<const UnsafetyScoreResult &>(R), J, ToJSON);
 }
 
-// A result is written and read one element at a time (see writeResult).
+// A result is written and read one element at a time (see writeResult): the
+// large members are kept as text when it is read from a file.
 static JSONFormat::AnalysisResultRegistry::Add<UnsafetyScoreResult>
     RegisterResult(serializeResult, deserializeResult,
-                   {writeResultHook, deserializeResult, LargeResultKeys});
+                   {writeResultHook,
+                    deserializeResult,
+                    {"annotations", "charges", "counts", "entities", "files",
+                     "owners"}});
 
 namespace clang::ssaf {
 // NOLINTNEXTLINE(misc-use-internal-linkage)

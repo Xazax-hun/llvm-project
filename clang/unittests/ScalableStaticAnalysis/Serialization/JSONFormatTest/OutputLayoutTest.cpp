@@ -17,12 +17,14 @@
 
 #include "clang/ScalableStaticAnalysis/Core/Serialization/JSONFormat.h"
 #include "clang/ScalableStaticAnalysis/Core/WholeProgramAnalysis/AnalysisResult.h"
+#include "clang/ScalableStaticAnalysis/Core/WholeProgramAnalysis/WPASuite.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Testing/Support/Error.h"
 #include "gmock/gmock.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 
 using namespace clang::ssaf;
@@ -338,6 +340,120 @@ TEST_F(JSONFormatOutputLayoutTest, FailedWPASuiteWriteRemovesFile) {
           HasSubstr("no support registered for analysis: "
                     "AnalysisName(UnregisteredResultForJSONFormatTest)"))));
   EXPECT_FALSE(sys::fs::exists(makePath("wpa.json")));
+}
+
+// ============================================================================
+// Results whose codecs have stream hooks
+// ============================================================================
+
+/// A result refering to an entity, with a member "big" a read hook keeps as
+/// text. Hooks<N> chooses which hooks its codec has.
+template <int N> struct HookedResultForJSONFormatTest final : AnalysisResult {
+  static AnalysisName analysisName() {
+    return AnalysisName("HookedResultForJSONFormatTest" + std::to_string(N));
+  }
+  std::optional<EntityId> Ref;
+  /// "raw:" and the text of "big" if it was kept as text, else "parsed:" and
+  /// its value printed.
+  std::string Big;
+};
+
+template <int N>
+json::Object serializeHooked(const HookedResultForJSONFormatTest<N> &R,
+                             JSONFormat::EntityIdToJSONFn ToJSON) {
+  return json::Object{{"big", json::Array{1, 2}}, {"ref", ToJSON(*R.Ref)}};
+}
+
+template <int N>
+void writeHooked(const AnalysisResult &R, json::OStream &J,
+                 JSONFormat::EntityIdToJSONFn ToJSON) {
+  J.object([&] {
+    J.attributeArray("big", [&] {
+      J.value(1);
+      J.value(2);
+    });
+    J.attribute(
+        "ref",
+        ToJSON(*static_cast<const HookedResultForJSONFormatTest<N> &>(R).Ref));
+  });
+}
+
+template <int N>
+Expected<std::unique_ptr<AnalysisResult>>
+readHooked(const json::Object &Obj, const JSONFormat::RawMembers &Raw,
+           JSONFormat::EntityIdFromJSONFn FromJSON) {
+  auto R = std::make_unique<HookedResultForJSONFormatTest<N>>();
+  const json::Object *Ref = Obj.getObject("ref");
+  if (!Ref)
+    return createStringError("no ref");
+  auto Id = FromJSON(*Ref);
+  if (!Id)
+    return Id.takeError();
+  R->Ref = *Id;
+  if (const json::Value *Big = Obj.get("big"))
+    R->Big = formatv("parsed:{0}", *Big).str();
+  else
+    R->Big = ("raw:" + Raw.Members.lookup("big")).str();
+  return std::move(R);
+}
+
+template <int N>
+Expected<std::unique_ptr<AnalysisResult>>
+deserializeHooked(const json::Object &Obj,
+                  JSONFormat::EntityIdFromJSONFn FromJSON) {
+  return readHooked<N>(Obj, JSONFormat::RawMembers(), FromJSON);
+}
+
+// The raw keys are given in a temporary list.
+JSONFormat::AnalysisResultRegistry::Add<HookedResultForJSONFormatTest<0>>
+    RegisterBothHooks(serializeHooked<0>, deserializeHooked<0>,
+                      {writeHooked<0>, readHooked<0>, {"big"}});
+JSONFormat::AnalysisResultRegistry::Add<HookedResultForJSONFormatTest<1>>
+    RegisterWriteHook(serializeHooked<1>, deserializeHooked<1>,
+                      {writeHooked<1>, nullptr, {}});
+JSONFormat::AnalysisResultRegistry::Add<HookedResultForJSONFormatTest<2>>
+    RegisterReadHook(serializeHooked<2>, deserializeHooked<2>,
+                     {nullptr, readHooked<2>, {"big"}});
+
+TEST_F(JSONFormatOutputLayoutTest, StreamHooksAreOptional) {
+  WPASuite Suite = makeWPASuite();
+  auto NS = NestedBuildNamespace::makeLinkUnit("lu");
+  getIdTable(Suite).getId(EntityName{"c:@F@unused", "", NS});
+  EntityId Foo = getIdTable(Suite).getId(EntityName{"c:@F@foo", "", NS});
+  auto Add = [&](auto R) {
+    R->Ref = Foo;
+    getData(Suite)[std::decay_t<decltype(*R)>::analysisName()] = std::move(R);
+  };
+  Add(std::make_unique<HookedResultForJSONFormatTest<0>>());
+  Add(std::make_unique<HookedResultForJSONFormatTest<1>>());
+  Add(std::make_unique<HookedResultForJSONFormatTest<2>>());
+
+  json::Value File = expectLayouts("wpa", [&](JSONFormat &F, StringRef Path) {
+    return F.writeWPASuite(Suite, Path);
+  });
+  // Written by the hook or the serializer alike; only foo is referred to.
+  const json::Array *Results = File.getAsObject()->getArray("results");
+  ASSERT_TRUE(Results);
+  ASSERT_EQ(Results->size(), 3u);
+  for (const json::Value &Entry : *Results)
+    EXPECT_EQ(*Entry.getAsObject()->get("result"),
+              json::Value(json::Object{{"big", json::Array{1, 2}},
+                                       {"ref", json::Object{{"@", 1}}}}));
+  EXPECT_EQ(File.getAsObject()->getArray("id_table")->size(), 1u);
+
+  auto Read = JSONFormat().readWPASuite(makePath("wpa.json"));
+  ASSERT_THAT_EXPECTED(Read, Succeeded());
+  auto BigOf = [&](auto *Tag) {
+    using R = std::remove_pointer_t<decltype(Tag)>;
+    const auto &Result =
+        static_cast<const R &>(*getData(*Read).at(R::analysisName()));
+    EXPECT_EQ(getEntities(getIdTable(*Read)).begin()->second, *Result.Ref);
+    return Result.Big;
+  };
+  // A read hook keeps "big" as text; the deserializer gets it parsed.
+  EXPECT_EQ(BigOf((HookedResultForJSONFormatTest<0> *)nullptr), "raw:[1,2]");
+  EXPECT_EQ(BigOf((HookedResultForJSONFormatTest<1> *)nullptr), "parsed:[1,2]");
+  EXPECT_EQ(BigOf((HookedResultForJSONFormatTest<2> *)nullptr), "raw:[1,2]");
 }
 
 } // anonymous namespace

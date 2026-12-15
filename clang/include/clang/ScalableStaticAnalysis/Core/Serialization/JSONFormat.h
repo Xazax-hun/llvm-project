@@ -22,6 +22,7 @@
 #include "llvm/Support/Registry.h"
 
 #include <set>
+#include <vector>
 
 namespace clang::ssaf {
 
@@ -139,7 +140,9 @@ public:
     /// the others are parsed into the Object.
     llvm::Expected<std::unique_ptr<AnalysisResult>> (*Read)(
         const Object &, const RawMembers &, EntityIdFromJSONFn) = nullptr;
-    llvm::ArrayRef<llvm::StringRef> RawKeys;
+    /// Owned: the hooks outlive the registration that passes them, which may
+    /// list the keys in a temporary.
+    std::vector<llvm::StringRef> RawKeys;
   };
 
   using AnalysisResultRegistry =
