@@ -173,6 +173,39 @@ TEST(JSONScannerTest, DuplicateKeysLastWins) {
   EXPECT_EQ(Raw.Members.size(), 1u);
 }
 
+TEST(JSONScannerTest, ReplacedDuplicatesAreChecked) {
+  // As llvm::json::parse, which rejects these, the value a duplicate key
+  // replaces is checked even if it is kept as text.
+  EXPECT_THAT(splitError(R"({"r":[NOT JSON],"r":[]})", {"r"}),
+              HasSubstr("parsing the JSON value at byte 5"));
+  EXPECT_THAT(splitError("{\"r\":[\"\xff\xfe\"],\"r\":[]}", {"r"}),
+              HasSubstr("parsing the JSON value at byte 5"));
+  EXPECT_THAT(splitError(R"({"r":[1],"r":[2]})", {"r"}), "<success>");
+}
+
+TEST(JSONScannerTest, PrimitiveEndsAtQuoteOrBracket) {
+  EXPECT_THAT(splitError(R"({"r":1"x","s":2})", {"r"}),
+              HasSubstr("invalid JSON at byte 6: expected '}'"));
+  EXPECT_THAT(splitError(R"({"r":1[2]})", {"r"}), HasSubstr("expected '}'"));
+  EXPECT_THAT(arrayError(R"([1"x"])"), HasSubstr("expected ']'"));
+  EXPECT_THAT(arrayError("[1{}]"), HasSubstr("expected ']'"));
+}
+
+TEST(JSONScannerTest, RawMembersWithoutBase) {
+  // Members kept as text made by hand, with no document they are part of.
+  json::Object Small;
+  RawMembers Raw;
+  Raw.Members["a"] = "[1, tru]";
+  auto A = LazyArray::get(Small, Raw, "a");
+  ASSERT_TRUE(A);
+  llvm::Error Err = A->forEach(
+      [](size_t, const json::Value &) { return llvm::Error::success(); });
+  EXPECT_THAT(toString(std::move(Err)),
+              HasSubstr("parsing the JSON value at byte 4"));
+  EXPECT_THAT(toString(parseJSONSlice("[tru]", nullptr).takeError()),
+              HasSubstr("parsing the JSON value at byte 0"));
+}
+
 TEST(JSONScannerTest, EmptyObjectsAndArrays) {
   json::Object Small;
   RawMembers Raw;
@@ -293,6 +326,27 @@ TEST_F(JSONScannerFileTest, SmallMalformedFileReportsParseError) {
   ASSERT_FALSE(Buffer);
   // The error of llvm::json::parse, with line and column.
   EXPECT_THAT(toString(Buffer.takeError()), HasSubstr("[1:"));
+}
+
+TEST_F(JSONScannerFileTest, UnreadMembersOfAnArtifactAreChecked) {
+  // Each artifact reader keeps some members as text; readArtifact and
+  // readArtifactEncoding keep those of every artifact, and check the ones
+  // the artifact read does not read.
+  auto Check = [&](StringRef Name, StringRef Text, bool Encoding) {
+    auto Path = writeJSON(Text, Name);
+    ASSERT_THAT_EXPECTED(Path, Succeeded());
+    JSONFormat Format;
+    llvm::Error Err = Encoding ? Format.readArtifactEncoding(*Path).takeError()
+                               : Format.readArtifact(*Path).takeError();
+    // A parse error, which a small file reports as llvm::json::parse does.
+    EXPECT_THAT(toString(std::move(Err)), HasSubstr("JSON value"))
+        << Text.str();
+  };
+  Check("tu.json", R"({"results":[NOT JSON],"type":"TUSummary"})", false);
+  Check("wpa.json", R"({"data":[NOT JSON],"type":"WPASuite"})", false);
+  Check("tu-enc.json", R"({"results":[NOT JSON],"type":"TUSummary"})", true);
+  Check("lib.json", R"({"data":[NOT JSON],"type":"StaticLibrary"})", true);
+  Check("lu-enc.json", R"({"data":[NOT],"data":[],"type":"LUSummary"})", true);
 }
 
 } // namespace

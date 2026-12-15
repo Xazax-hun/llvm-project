@@ -194,11 +194,17 @@ using RawMembers = JSONFormat::RawMembers;
 /// value: a JSON value takes many times the memory of its text. \p Text is
 /// part of the document that begins at \p Base (\p Text itself if null),
 /// which errors count their offsets from. Of duplicate keys, the last wins,
-/// as with llvm::json::parse.
+/// as with llvm::json::parse, and the values it replaces are checked too.
 llvm::Error scanJSONObject(llvm::StringRef Text,
                            llvm::ArrayRef<llvm::StringRef> RawKeys,
                            Object &Small, RawMembers &Raw,
                            const char *Base = nullptr);
+
+/// Checks that the members of \p Raw not named in \p Read, which a reader
+/// keeps as text but does not read, are valid JSON, as parsing the whole
+/// document would.
+llvm::Error checkUnreadMembers(const RawMembers &Raw,
+                               llvm::ArrayRef<llvm::StringRef> Read);
 
 /// Calls \p F with the index and the text of each element of \p Text, a JSON
 /// array, in order. \p Base is as for \c scanJSONObject.

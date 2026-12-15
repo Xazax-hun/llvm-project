@@ -167,7 +167,7 @@ public:
       }
     } else {
       while (Pos < Text.size() && !isJSONSpace(Text[Pos]) &&
-             !llvm::StringRef(",:]}").contains(Text[Pos]))
+             !llvm::StringRef(",:[]{}\"").contains(Text[Pos]))
         ++Pos;
       if (Pos == Begin) {
         fail("expected a value");
@@ -219,7 +219,8 @@ llvm::Expected<Value> parseJSONSlice(llvm::StringRef Text, const char *Base) {
   auto V = llvm::json::parse(Text);
   if (!V) {
     return ErrorBuilder::wrap(V.takeError())
-        .context("parsing the JSON value at byte {0}", Text.data() - Base)
+        .context("parsing the JSON value at byte {0}",
+                 Base ? Text.data() - Base : 0)
         .build();
   }
   return V;
@@ -385,17 +386,21 @@ llvm::Error scanJSONObject(llvm::StringRef Text,
       std::optional<llvm::StringRef> ValueText = S.value();
       if (!ValueText)
         return S.error();
-      // As llvm::json::parse does, the last of duplicate keys wins.
+      // As llvm::json::parse does, the last of duplicate keys wins, and the
+      // values it replaces must be valid too.
       llvm::StringRef KeyStr = *Key->getAsString();
       if (llvm::is_contained(RawKeys, KeyStr)) {
-        Small.erase(KeyStr);
-        Raw.Members[KeyStr] = *ValueText;
+        auto [It, Inserted] = Raw.Members.try_emplace(KeyStr, *ValueText);
+        if (!Inserted) {
+          if (auto Replaced = parseJSONSlice(It->second, Base); !Replaced)
+            return Replaced.takeError();
+          It->second = *ValueText;
+        }
         continue;
       }
       auto V = parseJSONSlice(*ValueText, Base);
       if (!V)
         return V.takeError();
-      Raw.Members.erase(KeyStr);
       // An ObjectKey made from a StringRef does not own it.
       Small[KeyStr.str()] = std::move(*V);
     } while (S.tryConsume(','));
@@ -404,6 +409,15 @@ llvm::Error scanJSONObject(llvm::StringRef Text,
   }
   if (!S.atEnd())
     return S.error();
+  return llvm::Error::success();
+}
+
+llvm::Error checkUnreadMembers(const RawMembers &Raw,
+                               llvm::ArrayRef<llvm::StringRef> Read) {
+  for (const auto &Member : Raw.Members)
+    if (!llvm::is_contained(Read, Member.getKey()))
+      if (auto V = parseJSONSlice(Member.getValue(), Raw.Base); !V)
+        return V.takeError();
   return llvm::Error::success();
 }
 
@@ -540,7 +554,7 @@ JSONFormat::LazyArray::get(const Object &Small, const RawMembers &Raw,
   if (It != Raw.Members.end()) {
     if (!It->second.starts_with("["))
       return std::nullopt;
-    return LazyArray(It->second, Raw.Base);
+    return LazyArray(It->second, Raw.Base ? Raw.Base : It->second.data());
   }
   if (const Array *A = Small.getArray(Key))
     return LazyArray(*A);

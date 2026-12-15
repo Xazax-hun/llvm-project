@@ -15,9 +15,14 @@
 
 namespace clang::ssaf {
 
+/// The members that the readers of each artifact keep as text.
+static constexpr llvm::StringRef SummaryRawKeys[] = {"data", "id_table",
+                                                     "linkage_table"};
+static constexpr llvm::StringRef WPASuiteRawKeys[] = {"id_table", "results"};
+
 llvm::Expected<Artifact> JSONFormat::readArtifact(llvm::StringRef Path) {
   // As the readers of each artifact, the large members are read one entry at
-  // a time from the text.
+  // a time from the text. Those the artifact does not read are checked.
   Object RootObject;
   RawMembers Raw;
   auto ExpectedBuffer = readJSONObject(
@@ -31,6 +36,14 @@ llvm::Expected<Artifact> JSONFormat::readArtifact(llvm::StringRef Path) {
   auto ExpectedType = readSummaryType(RootObject);
   if (!ExpectedType) {
     return ErrorBuilder::wrap(ExpectedType.takeError())
+        .context(ErrorMessages::ReadingFromFile, "Artifact", Path)
+        .build();
+  }
+  llvm::ArrayRef<llvm::StringRef> Read = SummaryRawKeys;
+  if (*ExpectedType == JSONTypeValueWPASuite)
+    Read = WPASuiteRawKeys;
+  if (auto Err = checkUnreadMembers(Raw, Read)) {
+    return ErrorBuilder::wrap(std::move(Err))
         .context(ErrorMessages::ReadingFromFile, "Artifact", Path)
         .build();
   }
@@ -95,13 +108,11 @@ llvm::Error JSONFormat::writeArtifact(const Artifact &A, llvm::StringRef Path) {
 
 llvm::Expected<ArtifactEncoding>
 JSONFormat::readArtifactEncoding(llvm::StringRef Path) {
-  // As the readers of each artifact, the large members are read one entry at
-  // a time from the text.
+  // As in readArtifact.
   Object RootObject;
   RawMembers Raw;
   auto ExpectedBuffer =
-      readJSONObject(Path, "ArtifactEncoding",
-                     {"data", "id_table", "linkage_table"}, RootObject, Raw);
+      readJSONObject(Path, "ArtifactEncoding", SummaryRawKeys, RootObject, Raw);
   if (!ExpectedBuffer) {
     return ErrorBuilder::wrap(ExpectedBuffer.takeError())
         .context(ErrorMessages::ReadingFromFile, "ArtifactEncoding", Path)
@@ -111,6 +122,15 @@ JSONFormat::readArtifactEncoding(llvm::StringRef Path) {
   auto ExpectedType = readSummaryType(RootObject);
   if (!ExpectedType) {
     return ErrorBuilder::wrap(ExpectedType.takeError())
+        .context(ErrorMessages::ReadingFromFile, "ArtifactEncoding", Path)
+        .build();
+  }
+  llvm::ArrayRef<llvm::StringRef> Read;
+  if (*ExpectedType == JSONTypeValueTUSummary ||
+      *ExpectedType == JSONTypeValueLUSummary)
+    Read = SummaryRawKeys;
+  if (auto Err = checkUnreadMembers(Raw, Read)) {
+    return ErrorBuilder::wrap(std::move(Err))
         .context(ErrorMessages::ReadingFromFile, "ArtifactEncoding", Path)
         .build();
   }
