@@ -1021,6 +1021,7 @@ pointer_accessors: [ get, ptr ]   # the default is [ get ]
 static_storage_wrappers: [ "WTF::StringLiterals::operator\"\"_s", "WTF::unsafeSpan" ]
 allocators: [ "WTF::fastMalloc", "WTF::FastMalloc::malloc" ]
 boundary_functions: [ "bmalloc::*", "pas_*", "WTF::fastFree" ]
+extent_views: [ "WTF::StringView", "WTF::ASCIILiteral" ]
 ```
 
 Names are qualified class (or class template) and function names, without
@@ -1253,12 +1254,17 @@ The Lifetime obligation is decided as for a pointer dereference:
   `static-storage` for a view of a string literal or a global array
   (`at(G, 1)`, `first("abc")`).
 
-A view parameter knows its extent, so keeping what the function indexes
-through it in bounds is the function's own doing: its Bounds obligations
-are not exported for the view (charged in the body), nor are those a callee
-exports for a pointer computed from it (`load(b.data())`, charged once at
-the function's definition, however many calls bring them). In `equal(const T *a, std::span<const T> b)` only the indexing of
-`a` is the callers'.
+A parameter that is a view knowing its extent (a `std::span` or
+`std::basic_string_view`, by value or by reference, or an `extent_views`
+class of the extraction configuration, as `WTF::StringView`) lets the
+function keep what it indexes through it in bounds, so that is the
+function's own doing: its Bounds obligations are not exported for the view
+(charged in the body), nor are those a callee exports for a pointer computed
+from it (`load(b.data())`, charged once at the function's definition,
+however many calls bring them). In `equal(const T *a, std::span<const T> b)`
+only the indexing of `a` is the callers'. Other views (any other
+`[[gsl::Pointer]]` class, the iterators of the standard containers) do not
+tell their extent: their Bounds obligations are exported as a pointer's.
 
 A view of the scored code (a class of the project annotated
 `[[gsl::Pointer]]`) is scored in its member functions. In a const member
@@ -1568,7 +1574,7 @@ baseline, which lists the configuration sections that changed (see
 | `webkit-retained` in force (RetainPtr protectors, `retainPtr(p)`, `adoptNS`, the files the Unretained checkers' expectations list) | `discharged:webkit-retained` in the category breakdown, its counterfactual, the changed section `conditional`; like the other families, the argument of a guardian is decided whatever it is |
 | Compiling with ARC (`-fobjc-arc`) | `discharged:objc-arc` in the category breakdown; each read of `__unsafe_unretained` storage and `__bridge` of a C pointer stays unsafe |
 | System roots | The `system roots` line, warnings |
-| The extraction configuration (`--ssaf-unsafety-config`): `never_null_pointers`, `trapped_pointers`, `nullable_pointers`, `guardians`, `static_storage_wrappers`, `allocators` | `extraction configuration <fingerprint>` in the header, a warning if translation units differ, `extraction_config_changed` in a delta; what its entries decide as `configured` or `configured-trap` in "Trusted annotations" and the `unchecked_annotation` credit |
+| The extraction configuration (`--ssaf-unsafety-config`): `never_null_pointers`, `trapped_pointers`, `nullable_pointers`, `guardians`, `static_storage_wrappers`, `allocators`, `extent_views` | `extraction configuration <fingerprint>` in the header, a warning if translation units differ, `extraction_config_changed` in a delta; what its entries decide as `configured` or `configured-trap` in "Trusted annotations" and the `unchecked_annotation` credit |
 | `boundary_functions` of the extraction configuration | The "Boundary functions" section (what is charged in them), a warning when a pattern matches more than a tenth of the functions |
 | `-fwrapv` | `-fwrapv: signed overflow is defined in N of M translation units` in the header |
 | Analysis version | "the analysis changed (version N)", a warning |

@@ -8,6 +8,7 @@
 
 #include "UnsafetyScoreExtractionConfig.h"
 #include "UnsafetyScoreSystem.h"
+#include "UnsafetyScoreUtils.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclTemplate.h"
@@ -42,6 +43,7 @@ template <> struct MappingTraits<RawExtractionConfig> {
     IO.mapOptional("static_storage_wrappers", R.C.StaticStorageWrappers);
     IO.mapOptional("allocators", R.C.Allocators);
     IO.mapOptional("boundary_functions", R.C.BoundaryFunctions);
+    IO.mapOptional("extent_views", R.C.ExtentViews);
   }
 };
 } // namespace llvm::yaml
@@ -113,8 +115,16 @@ SmartPointerKnowledge::kindOf(const CXXRecordDecl *RD) const {
     It->second.NeverNull = llvm::is_contained(C->NeverNull, Name);
     It->second.Trapped = llvm::is_contained(C->Trapped, Name);
     It->second.Nullable = llvm::is_contained(C->Nullable, Name);
+    It->second.ExtentView = llvm::is_contained(C->ExtentViews, Name);
   }
   return It->second;
+}
+
+bool SmartPointerKnowledge::knowsExtent(QualType T) const {
+  const CXXRecordDecl *RD = T.getNonReferenceType()->getAsCXXRecordDecl();
+  return RD && (llvm::is_contained({"span", "basic_string_view"},
+                                   getStdClassName(RD)) ||
+                kindOf(RD).ExtentView);
 }
 
 bool SmartPointerKnowledge::isFollowed(QualType T) const {

@@ -26,6 +26,8 @@
 //                                           # allocation
 //   boundary_functions: [ "bmalloc::*" ]    # exports nothing: charged in
 //                                           # its body, not at its calls
+//   extent_views: [ "WTF::StringView" ]     # a view that knows its extent,
+//                                           # as std::span does
 //
 // Names are qualified, without template arguments, as clang prints them
 // (`WTF::Ref`, `(anonymous namespace)::Ptr` for a class of an anonymous
@@ -78,6 +80,9 @@ struct ExtractionConfig {
   /// known, and their calls charge nothing (the project's allocator, say).
   std::vector<std::string> BoundaryFunctions;
   std::vector<llvm::GlobPattern> BoundaryPatterns;
+  /// Classes that view elements they know the extent of, as `std::span`
+  /// does (knowsExtent).
+  std::vector<std::string> ExtentViews;
   /// The first 16 hexadecimal digits of the SHA-256 of the file.
   std::string Fingerprint;
 
@@ -104,9 +109,17 @@ public:
     bool NeverNull = false;
     bool Trapped = false;
     bool Nullable = false;
+    /// An extent view (not a smart pointer).
+    bool ExtentView = false;
     bool any() const { return NeverNull || Trapped || Nullable; }
   };
   Kind kindOf(const CXXRecordDecl *RD) const;
+
+  /// \returns whether a value of type \p T (or what it references) views
+  /// elements it knows the extent of: a `std::span`, a
+  /// `std::basic_string_view`, or an extent view of the configuration. Who
+  /// is given one can keep what it indexes through it in bounds.
+  bool knowsExtent(QualType T) const;
 
   /// \returns whether known-non-null follows the null checks of \p T or \p
   /// RD: a nullable pointer of the configuration.

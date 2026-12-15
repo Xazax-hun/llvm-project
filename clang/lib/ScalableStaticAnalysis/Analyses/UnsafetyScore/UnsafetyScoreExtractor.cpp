@@ -3446,8 +3446,8 @@ private:
   /// that depend on the origin \p I of \p FD (a parameter, or `this`
   /// numbered after them; see ParameterOrigin) may be exported for it. For
   /// `this`, Lifetime obligations are only exported by the accessors of a
-  /// view (isViewAccessor). A view knows its extent: what indexes through
-  /// it is the function's to keep in bounds.
+  /// view (isViewAccessor). A view that knows its extent (knowsExtent) lets
+  /// the function keep what it indexes through it in bounds.
   bool mayExportFor(const FunctionDecl &FD, unsigned I,
                     std::optional<ObligationCategory> C) const {
     if (I == FD.getNumParams())
@@ -3457,8 +3457,8 @@ private:
     if (I >= FD.getNumParams())
       return false;
     QualType T = FD.getParamDecl(I)->getType();
-    return mayCarry(T, Ctx) && !(C == ObligationCategory::Bounds &&
-                                 isViewType(T.getNonReferenceType()));
+    return mayCarry(T, Ctx) &&
+           !(C == ObligationCategory::Bounds && Pointers.knowsExtent(T));
   }
 
   /// \returns whether a parameter of type \p T may pass a pointer: it is a
@@ -4191,7 +4191,8 @@ private:
             From.downgrade();
           ForwardOpaquely(From, Arg.Arg, A);
           A.ForwardsView = A.Forwards && *A.Forwards != ImplicitObjectParam &&
-                           isViewType(FD->getParamDecl(*A.Forwards)->getType());
+                           Pointers.knowsExtent(
+                               FD->getParamDecl(*A.Forwards)->getType());
         }
         // What proves an escape harmless is preferred to an annotation.
         if (Call.Unknown)

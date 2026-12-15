@@ -765,8 +765,8 @@ private:
   /// What each node of the parameter graph exports itself, and its edges.
   std::vector<ExportCounts> Own;
   std::vector<std::vector<Edge>> Edges;
-  /// Whether each node is that of a view parameter (passed by value) a call
-  /// forwards (CallArgument::ForwardsView): the view knows its extent, so
+  /// Whether each node is that of a view parameter knowing its extent that
+  /// a call forwards (CallArgument::ForwardsView), so
   /// keeping what is computed from it in bounds is its function's doing.
   /// Its Bounds exports are charged once, at the function's definition
   /// (chargeFallbacks), not at its calls nor to its callers.

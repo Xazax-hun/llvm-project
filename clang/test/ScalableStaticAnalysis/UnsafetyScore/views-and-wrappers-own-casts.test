@@ -1,5 +1,6 @@
-// What a view parameter is indexed by is the function's to keep in bounds,
-// as the view knows its extent: only the Bounds obligations of a raw
+// What a view parameter that knows its extent (std::span, or an
+// extent_views class of the configuration) is indexed by is the function's to
+// keep in bounds: only the Bounds obligations of a raw
 // pointer are exported (`equal(a, b)` indexing both); those a callee brings
 // for a pointer computed from the view are charged once, at the function's
 // definition. And what a static
@@ -16,6 +17,13 @@
 // RUN: clang-ssaf-analyzer %t/a-lu.json -o %t/a-wpa.json -a UnsafetyScoreResult
 // RUN: clang-ssaf-unsafety-report %t/a-wpa.json --text --top=0 -o %t/a.txt
 // RUN: FileCheck %s --input-file=%t/a.txt
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/b.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/b.json
+// RUN: clang-ssaf-linker %t/b.json -o %t/b-lu.json
+// RUN: clang-ssaf-analyzer %t/b-lu.json -o %t/b-wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/b-wpa.json --text --top=0 -o %t/b.txt
+// RUN: FileCheck %s --check-prefix=OTHER --input-file=%t/b.txt
 
 // Of `equal`, the index (and the lifetime) of `a` at each of the three calls,
 // and that of `b` once in its body (with the two null checks); of
@@ -33,8 +41,22 @@
 // CHECK-NEXT: operator""_bytes [(unassigned)] 1.000 (1 unsafe)
 // CHECK-NEXT: operator""_viaHelper [(unassigned)] 1.000 (1 unsafe)
 
+// Other views do not tell their extent: the index through a
+// `[[gsl::Pointer]]` class that is not configured (`r1`), or through what an
+// iterator gives (`r3`), is exported, charged at each of the two calls
+// (two more than `c2`); only std::span's (`r2`) is charged once, in its
+// body.
+// OTHER:      Top functions
+// OTHER-DAG:  c1 [(unassigned)] 5.000 (5 unsafe)
+// OTHER-DAG:  c2 [(unassigned)] 3.000 (3 unsafe)
+// OTHER-DAG:  c3 [(unassigned)] 5.000 (5 unsafe)
+// OTHER-DAG:  r1 ({{.*}}) [(unassigned)] 1.000 (1 unsafe)
+// OTHER-DAG:  r2 ({{.*}}) [(unassigned)] 2.000 (2 unsafe)
+// OTHER-DAG:  r3 ({{.*}}) [(unassigned)] 1.000 (1 unsafe)
+
 //--- config.yaml
 version: 1
+extent_views: [ Span ]
 static_storage_wrappers:
   - operator""_bytes
   - operator""_viaHelper
@@ -66,4 +88,37 @@ bool caller() {
 bool callerVia() {
   return equalVia(get(), "ab"_viaHelper) && equalVia(get(), "cd"_viaHelper) &&
          equalVia(get(), "ef"_viaHelper);
+}
+
+//--- b.cpp
+namespace std {
+template <class T> struct [[gsl::Pointer]] span {
+  T *p;
+  unsigned long n;
+  T *data() const [[clang::lifetimebound]] { return p; }
+};
+template <class T> struct vector {
+  struct [[gsl::Pointer]] iterator {
+    T *p;
+    T &operator*() const { return *p; }
+  };
+};
+} // namespace std
+struct [[gsl::Pointer]] Ptr {
+  int *p;
+};
+static int r1(Ptr r, unsigned long i) { return r.p[i]; }
+static int r2(std::span<int> s, unsigned long i) { return s.data()[i]; }
+static int r3(std::vector<int>::iterator it) {
+  int *p = &*it;
+  return p[5];
+}
+int *get();
+int c1() { return r1(Ptr{get()}, 1) + r1(Ptr{get()}, 2); }
+int c2() {
+  return r2(std::span<int>{get(), 4}, 1) + r2(std::span<int>{get(), 4}, 2);
+}
+int c3() {
+  return r3(std::vector<int>::iterator{get()}) +
+         r3(std::vector<int>::iterator{get()});
 }

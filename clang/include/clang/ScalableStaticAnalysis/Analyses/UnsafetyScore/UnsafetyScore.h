@@ -609,10 +609,11 @@ struct CallArgument {
   /// take its Lifetime and Escape exports too (as Mixed exports), not its
   /// Bounds, Cast and Union exports, which Forwards takes alone.
   std::vector<unsigned> ForwardsAlso = {};
-  /// With Forwards, whether the parameter it forwards is a view (passed by
-  /// value), which knows its extent: keeping what the callee does with it
-  /// (`b.data()`) in bounds is the caller's own doing, so the caller does not
-  /// export the Bounds exports; they are charged once at its definition.
+  /// With Forwards, whether the parameter it forwards is a view that knows
+  /// its extent (a `std::span`, an `extent_views` class): keeping what the
+  /// callee does with it (`b.data()`) in bounds is the caller's own doing, so
+  /// the caller does not export the Bounds exports; they are charged once at
+  /// its definition.
   bool ForwardsView = false;
   /// For a call whose callee may not be known, what the argument passes, if
   /// a callee may do anything with it that only the caller can make safe.
