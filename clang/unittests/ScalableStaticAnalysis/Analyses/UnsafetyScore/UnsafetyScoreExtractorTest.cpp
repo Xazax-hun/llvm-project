@@ -6588,6 +6588,7 @@ int boxed(int *p) { Box b{p}; return *p; }
 int listed(int *p, int *q) { int *a[2] = {p, q}; return *p; }
 void kept(void *vp) { static Wrap gw = {vp}; }
 Wrap *made(void *vp) { return new Wrap{vp}; }
+void ranged(long v) { int *a[3] = {[0 ... 2] = (int *)v}; }
 )cpp");
   // The constructor converting an element is called, as in `Evil e(vp)`.
   EXPECT_THAT(callsOf("braced"),
@@ -6600,6 +6601,8 @@ Wrap *made(void *vp) { return new Wrap{vp}; }
               ElementsAre("direct:Evil::Evil@9:41 0:forwards=0 this:static"));
   EXPECT_THAT(callsOf("made"),
               ElementsAre("direct:Evil::Evil@10:40 0:forwards=0"));
+  // An element initializing a range of them is seen once.
+  EXPECT_THAT(obligationsOf("ranged"), ElementsAre("cast@11:48=opaque:0"));
   // An element only loads the pointer: what the caller passes is still
   // what is dereferenced.
   EXPECT_THAT(ofCategory(obligationsOf("boxed"), "lifetime"),
@@ -6613,11 +6616,15 @@ TEST_F(UnsafetyScoreExtractorTest, ConstantAggregatesConvertTheirElements) {
 struct NN { int *_Nonnull p; };
 constexpr NN nnAggregate = {nullptr};
 constexpr int *_Nonnull nnScalar = nullptr;
+constexpr NN nnBraced = NN{nullptr};
+constexpr NN nnParens = (NN(nullptr));
 )cpp");
   // A constant initializer converts null to a pointer declared non-null as
-  // any initializer does, in an aggregate too.
+  // any initializer does, in an aggregate too, however it is spelled.
   EXPECT_THAT(obligationsOf("nnAggregate"), ElementsAre("null@3:29"));
   EXPECT_THAT(obligationsOf("nnScalar"), ElementsAre("null@4:36"));
+  EXPECT_THAT(obligationsOf("nnBraced"), ElementsAre("null@5:28"));
+  EXPECT_THAT(obligationsOf("nnParens"), ElementsAre("null@6:29"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ErasedLevelsStillEscape) {

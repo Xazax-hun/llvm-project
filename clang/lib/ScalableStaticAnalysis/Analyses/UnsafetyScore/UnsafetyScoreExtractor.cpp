@@ -768,10 +768,17 @@ public:
         // Evaluated at compile time, where undefined behavior is an error.
         VD && (VD->isConstexpr() || VD->hasAttr<ConstInitAttr>())) {
       addVarInitializationConversions(VD);
-      if (const auto *ILE = dyn_cast_if_present<InitListExpr>(
-              VD->getInit() ? VD->getInit()->IgnoreParens() : nullptr))
-        addAggregateConversions(ILE->isSemanticForm() ? ILE
-                                                      : ILE->getSemanticForm());
+      // Of an aggregate, also given as a functional cast (`S{..}`, `S(..)`).
+      if (const Expr *Init = VD->getInit()) {
+        Init = Init->IgnoreParenImpCasts();
+        if (const auto *Cast = dyn_cast<CXXFunctionalCastExpr>(Init))
+          Init = Cast->getSubExpr()->IgnoreParenImpCasts();
+        if (const auto *ILE = dyn_cast<InitListExpr>(Init))
+          VisitInitListExpr(ILE->isSemanticForm() ? ILE
+                                                  : ILE->getSemanticForm());
+        else if (const auto *PLE = dyn_cast<CXXParenListInitExpr>(Init))
+          VisitCXXParenListInitExpr(PLE);
+      }
       return findFunctionReferences(VD->getInit());
     }
     // The Safe Buffers model reports the operations of the contributor, and
@@ -1771,13 +1778,15 @@ private:
   /// aggregate of type \p T (bases first; \p UnionField is the member of a
   /// union initialized), and the type of what it initializes (\p T itself
   /// for a scalar, `int *p{q}`). A list that an error left incomplete may
-  /// have no expression for an element.
+  /// have no expression for an element; one initializing a range of them
+  /// (`[0 ... 9] = E`) is given once.
   void forEachElement(
       QualType T, llvm::ArrayRef<const Expr *> Inits,
       const FieldDecl *UnionField,
       llvm::function_ref<void(const Expr *, QualType)> Element) const {
+    llvm::SmallPtrSet<const Expr *, 8> Seen;
     auto Visit = [&](size_t I, QualType Target) {
-      if (I < Inits.size() && Inits[I])
+      if (I < Inits.size() && Inits[I] && Seen.insert(Inits[I]).second)
         Element(Inits[I], Target);
     };
     if (const ArrayType *AT = Ctx.getAsArrayType(T)) {

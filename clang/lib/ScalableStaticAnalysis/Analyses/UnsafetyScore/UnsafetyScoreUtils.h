@@ -65,20 +65,22 @@ bool isStdSmartPointer(const CXXRecordDecl *RD);
 bool anyFieldOrBaseType(const RecordDecl &RD,
                         llvm::function_ref<bool(QualType)> Pred);
 
-/// Adds \p N to \p Into, saturating.
 /// Traverses with \p V the semantic form of the braced list \p E (\p E if it
 /// has none, in a template), rather than its syntactic form, as a visitor
 /// that does not visit implicit code would: only there are the conversions
 /// and constructions of its elements, and the functions an element naming
-/// an overload set names.
+/// an overload set names. An element initializing a range of them
+/// (`[0 ... 9] = E`) is traversed once.
 template <typename Visitor>
 bool traverseSemanticForm(Visitor &V, const InitListExpr *E) {
   if (const InitListExpr *Semantic = E->getSemanticForm())
     E = Semantic;
   if (!V.WalkUpFromInitListExpr(E))
     return false;
-  return llvm::all_of(E->children(),
-                      [&](const Stmt *S) { return V.TraverseStmt(S); });
+  llvm::SmallPtrSet<const Stmt *, 8> Seen;
+  return llvm::all_of(E->children(), [&](const Stmt *S) {
+    return !Seen.insert(S).second || V.TraverseStmt(S);
+  });
 }
 
 /// \returns whether an object of class \p RD owns what it points to, which
@@ -113,6 +115,7 @@ private:
   llvm::SmallPtrSet<const RecordDecl *, 8> Visiting;
 };
 
+/// Adds \p N to \p Into, saturating.
 inline void addTo(uint64_t &Into, uint64_t N) {
   Into = llvm::SaturatingAdd(Into, N);
 }
