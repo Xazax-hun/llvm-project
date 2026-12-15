@@ -145,11 +145,14 @@ public:
       Callee = cast<CXXConstructExpr>(Call)->getConstructor();
     }
     // The checker reports the argument unless it accepts it, there, in the
-    // file of the call.
+    // file of the call. It checks what a pointer conversion
+    // (`dynamicDowncast`) is given where its result is used, through it:
+    // where that is a guardian, nothing does (`RefPtr x = downcast(p)`).
     if (fileOf(Arg->getBeginLoc()) != fileOf(Call->getExprLoc()))
       return;
     for (const Family *F : Applicable)
       if (isa<ObjCMessageExpr>(Call) || guards(Callee, *F, Configured) ||
+          (Callee && isPtrConversion(Callee)) ||
           !shouldSkipCallArgs(Call, argumentsOf(Call).size(), Callee, *F->Model,
                               TFA, SM))
         addConditionalVerdict(A.Conditional, F->By);

@@ -3,9 +3,10 @@
 // guardian: the argument of a constructor of the family's smart pointers
 // (`RefPtr(T *)`, `Ref(T &)`, `CheckedPtr(T *)`, as the checkers know them)
 // is decided by the family, and so is the argument of a guardian function of
-// the extraction configuration (`protect(p)`). The guardian of a downcast
-// (`RefPtr e = dynamicDowncast<E>(p)`) is decided too, so its pointer is
-// charged once, at the downcast. A guardian function guards for the family
+// the extraction configuration (`protect(p)`). So is the argument of a
+// pointer conversion (`dynamicDowncast<E>(p)`), which the checkers check
+// where its result is used, through it: `RefPtr e = dynamicDowncast<E>(p)`
+// is charged nothing. A guardian function guards for the family
 // of the smart pointer it returns only: `protect(getBoth())` returns a
 // RefPtr, which says nothing of the CheckedPtr rules. This credit does not
 // look at the argument at all, as the checkers do not.
@@ -28,16 +29,15 @@
 // SUMMARY: "a":[{"if":{"webkit-checked":"trapped"}}],"c":23,"f":{"@":{{[0-9]+}}},"l":5,
 // SUMMARY: "a":[{"if":{"webkit-ref-counted":"discharged"}}],"c":25,"f":{"@":{{[0-9]+}}},"l":8}
 // SUMMARY: "a":[{"if":{"webkit-ref-counted":"discharged"}}],"c":23,"f":{"@":{{[0-9]+}}},"l":10,
-// SUMMARY-NOT: "if"
-// SUMMARY-SAME: "c":23,"f":{"@":{{[0-9]+}}},"l":10,"n":1}
+// SUMMARY: "a":[{"if":{"webkit-ref-counted":"discharged"}}],"c":23,"f":{"@":{{[0-9]+}}},"l":10,"n":1}
 // SUMMARY: "a":[{"if":{"webkit-ref-counted":"discharged"}}],"c":21,"f":{"@":{{[0-9]+}}},"l":13}
 
 // The dereference of a Both, of both families, is discharged by
 // webkit-ref-counted rather than trapped by webkit-checked.
-// CHECK:      lifetime                                        5.000  (5 unsafe)
-// CHECK-NEXT:   discharged:webkit-ref-counted           9  credit 9.000
+// CHECK:      lifetime                                        4.000  (4 unsafe)
+// CHECK-NEXT:   discharged:webkit-ref-counted          10  credit 10.000
 // CHECK-NEXT:   trapped:webkit-checked                  2  credit 2.000
-// CHECK-NEXT:   unsafe                                  5
+// CHECK-NEXT:   unsafe                                  4
 
 // Without the configuration, the argument of `protect` is checked as any
 // other: a raw call result, which the checkers do not accept.
