@@ -8,8 +8,10 @@
 
 #include "UnsafetyScoreUtils.h"
 #include "clang/AST/DeclCXX.h"
+#include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 
 using namespace clang;
 using namespace ssaf;
@@ -96,4 +98,68 @@ bool ssaf::anyFieldOrBaseType(const RecordDecl &RD,
   return CRD && llvm::any_of(CRD->bases(), [&](const CXXBaseSpecifier &B) {
            return Pred(B.getType());
          });
+}
+
+bool ssaf::ownsWhatItPointsTo(const CXXRecordDecl *RD) {
+  return lifetimes::isGslOwnerType(RD) || isStdSmartPointer(RD);
+}
+
+void ssaf::forEachTypeArgument(const ClassTemplateSpecializationDecl *Spec,
+                               llvm::function_ref<void(QualType)> Fn) {
+  for (const TemplateArgument &Arg : Spec->getTemplateArgs().asArray()) {
+    if (Arg.getKind() == TemplateArgument::Type)
+      Fn(Arg.getAsType());
+    else if (Arg.getKind() == TemplateArgument::Pack)
+      for (const TemplateArgument &P : Arg.pack_elements())
+        if (P.getKind() == TemplateArgument::Type)
+          Fn(P.getAsType());
+  }
+}
+
+bool PointerHolders::holds(QualType T) {
+  if (T.isNull() || T->isDependentType())
+    return false;
+  T = T.getCanonicalType();
+  if (T->isReferenceType() || T->isObjectPointerType() ||
+      T->isBlockPointerType())
+    return true;
+  while (const ArrayType *AT = T->getAsArrayTypeUnsafe())
+    T = AT->getElementType().getCanonicalType();
+  if (lifetimes::isGslPointerType(T))
+    return true;
+  const auto *RD = T->getAsRecordDecl();
+  return RD && holds(cast<RecordDecl>(RD->getCanonicalDecl()));
+}
+
+bool PointerHolders::holds(const RecordDecl *RD) {
+  if (auto It = Memo.find(RD); It != Memo.end())
+    return It->second;
+  // A class holding itself again does so through an owner; whatever else
+  // it holds decides.
+  if (!Visiting.insert(RD).second) {
+    ++Cycles;
+    return false;
+  }
+  unsigned CyclesBefore = Cycles;
+  bool Holds = false;
+  const auto *CRD = dyn_cast<CXXRecordDecl>(RD);
+  const auto *Spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(CRD);
+  if (CRD && lifetimes::isStdCallableWrapperType(CRD)) {
+    Holds = true;
+  } else if (CRD && ownsWhatItPointsTo(CRD)) {
+    if (!Spec)
+      Holds = true;
+    else
+      forEachTypeArgument(Spec,
+                          [&](QualType Arg) { Holds = Holds || holds(Arg); });
+  } else if (const RecordDecl *Def = RD->getDefinition()) {
+    Holds = anyFieldOrBaseType(*Def, [&](QualType T) { return holds(T); });
+  } else {
+    Holds = true;
+  }
+  Visiting.erase(RD);
+  // What reached a class still being looked at is not known yet.
+  if (Holds || Cycles == CyclesBefore)
+    Memo[RD] = Holds;
+  return Holds;
 }

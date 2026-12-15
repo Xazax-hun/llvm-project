@@ -31,6 +31,8 @@ static_library("Analyses") {
     "UnsafeBufferUsage/UnsafeBufferUsageFormat.cpp",
     "UnsafetyScore/UnsafetyScore.cpp",
     "UnsafetyScore/UnsafetyScoreAnalysis.cpp",
+    "UnsafetyScore/UnsafetyScoreCalls.cpp",
+    "UnsafetyScore/UnsafetyScoreCasts.cpp",
     "UnsafetyScore/UnsafetyScoreConfig.cpp",
     "UnsafetyScore/UnsafetyScoreExtractor.cpp",
     "UnsafetyScore/UnsafetyScoreFormat.cpp",

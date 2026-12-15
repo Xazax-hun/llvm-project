@@ -16,12 +16,15 @@
 
 #include "clang/AST/Expr.h"
 #include "clang/AST/Type.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/MathExtras.h"
 #include <cstdint>
 
 namespace clang {
 class CXXRecordDecl;
+class ClassTemplateSpecializationDecl;
 class Expr;
 class RecordDecl;
 class VarDecl;
@@ -75,6 +78,38 @@ bool traverseSemanticForm(Visitor &V, const InitListExpr *E) {
   return llvm::all_of(E->children(),
                       [&](const Stmt *S) { return V.TraverseStmt(S); });
 }
+
+/// \returns whether an object of class \p RD owns what it points to, which
+/// lives as long as it does: an owner (`[[gsl::Owner]]`, as the standard
+/// containers and strings are), or a standard smart pointer.
+bool ownsWhatItPointsTo(const CXXRecordDecl *RD);
+
+/// Calls \p Fn on each type template argument of \p Spec, those of packs
+/// among them.
+void forEachTypeArgument(const ClassTemplateSpecializationDecl *Spec,
+                         llvm::function_ref<void(QualType)> Fn);
+
+/// Tells whether a value of a type holds pointers, so that storing it where
+/// it outlives the function is an escape, and passing it to a callee that is
+/// not known is charged (UnsafetyScoreModel.md, Escapes): it is a
+/// pointer to an object (`void *` among them), a reference or a block
+/// pointer, or an array, class or union one of whose elements, fields or
+/// bases does; a view (a gsl::Pointer type) and a type-erased callable
+/// (`std::function`) do, an owner (a container, a string, a smart pointer)
+/// if one of its type arguments does (what it points to itself lives as long
+/// as it does), or if it is not a template (`std::any`), and so does an
+/// incomplete class. Shared by the contributors of a translation unit.
+class PointerHolders {
+public:
+  bool holds(QualType T);
+
+private:
+  bool holds(const RecordDecl *RD);
+
+  unsigned Cycles = 0;
+  llvm::DenseMap<const RecordDecl *, bool> Memo;
+  llvm::SmallPtrSet<const RecordDecl *, 8> Visiting;
+};
 
 inline void addTo(uint64_t &Into, uint64_t N) {
   Into = llvm::SaturatingAdd(Into, N);

@@ -22,6 +22,8 @@ add_clang_library(clangScalableStaticAnalysisAnalyses
   UnsafeBufferUsage/UnsafeBufferUsageFormat.cpp
   UnsafetyScore/UnsafetyScore.cpp
   UnsafetyScore/UnsafetyScoreAnalysis.cpp
+  UnsafetyScore/UnsafetyScoreCalls.cpp
+  UnsafetyScore/UnsafetyScoreCasts.cpp
   UnsafetyScore/UnsafetyScoreConfig.cpp
   UnsafetyScore/UnsafetyScoreExtractionConfig.cpp
   UnsafetyScore/UnsafetyScoreExtractor.cpp
