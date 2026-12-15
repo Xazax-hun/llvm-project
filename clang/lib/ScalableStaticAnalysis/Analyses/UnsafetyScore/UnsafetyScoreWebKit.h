@@ -80,13 +80,16 @@ public:
   /// Records in \p A what each WebKit family would decide about the argument
   /// \p Arg, for a parameter of type \p ParamType, of the call or
   /// construction \p Call in the body of \p FD. The argument of a guardian
-  /// (a constructor of the family's smart pointers, `RefPtr(T *)`,
+  /// of a family (a constructor of its smart pointers, `RefPtr(T *)`,
   /// `Ref(T &)`, `CheckedPtr(T *)`, as the checkers know them, or a call of
-  /// a guardian function, \p Guardian) is decided: wrapping it is the
-  /// protection the checkers require, so they do not check it.
+  /// a guardian function of the extraction configuration, \p Configured,
+  /// returning one) is decided for it, whatever the argument is: wrapping
+  /// it is the protection the checkers require, so they do not check it.
+  /// Of the credits, it is the easiest to game, as it mirrors what the
+  /// checkers do not check.
   void decideArgument(const FunctionDecl &FD, const Expr *Call, const Expr *Arg,
                       QualType ParamType, CallArgument &A,
-                      bool Guardian = false);
+                      bool Configured = false);
 
 private:
   class Impl;

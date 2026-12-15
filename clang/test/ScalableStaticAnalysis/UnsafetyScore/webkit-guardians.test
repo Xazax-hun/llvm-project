@@ -5,7 +5,10 @@
 // is decided by the family, and so is the argument of a guardian function of
 // the extraction configuration (`protect(p)`). The guardian of a downcast
 // (`RefPtr e = dynamicDowncast<E>(p)`) is decided too, so its pointer is
-// charged once, at the downcast.
+// charged once, at the downcast. A guardian function guards for the family
+// of the smart pointer it returns only: `protect(getBoth())` returns a
+// RefPtr, which says nothing of the CheckedPtr rules. This credit does not
+// look at the argument at all, as the checkers do not.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -27,10 +30,11 @@
 // SUMMARY: "a":[{"if":{"webkit-ref-counted":"discharged"}}],"c":23,"f":{"@":{{[0-9]+}}},"l":10,
 // SUMMARY-NOT: "if"
 // SUMMARY-SAME: "c":23,"f":{"@":{{[0-9]+}}},"l":10,"n":1}
+// SUMMARY: "a":[{"if":{"webkit-ref-counted":"discharged"}}],"c":21,"f":{"@":{{[0-9]+}}},"l":13}
 
 // CHECK:      lifetime                                        5.000  (5 unsafe)
-// CHECK-NEXT:   discharged:webkit-ref-counted           7  credit 7.000
-// CHECK-NEXT:   trapped:webkit-checked                  2  credit 2.000
+// CHECK-NEXT:   discharged:webkit-ref-counted           8  credit 8.000
+// CHECK-NEXT:   trapped:webkit-checked                  3  credit 3.000
 // CHECK-NEXT:   unsafe                                  5
 
 // Without the configuration, the argument of `protect` is checked as any
@@ -102,6 +106,14 @@ template <class T> T *dynamicDowncast(Node *n) {
 }
 Node *getNode();
 Box *getBox();
+struct Both {
+  void ref() const;
+  void deref() const;
+  void incrementCheckedPtrCount() const;
+  void decrementCheckedPtrCount() const;
+  int w;
+};
+Both *getBoth();
 
 //--- src/a.cpp
 #include "Lib.h"
@@ -116,3 +128,4 @@ int downcast() {
   RefPtr<Element> e = dynamicDowncast<Element>(getNode());
   return e->y;
 }
+int both() { return lib::protect(getBoth())->w; }

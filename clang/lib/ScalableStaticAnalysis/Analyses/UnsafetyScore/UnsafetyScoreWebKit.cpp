@@ -73,7 +73,7 @@ public:
   }
 
   void decideArgument(const FunctionDecl &FD, const Expr *Call, const Expr *Arg,
-                      QualType ParamType, CallArgument &A, bool Guardian) {
+                      QualType ParamType, CallArgument &A, bool Configured) {
     // The checker checks the default argument where it is written, in the
     // declaration of the callee.
     if (isa<CXXDefaultArgExpr>(Arg))
@@ -98,7 +98,7 @@ public:
     if (fileOf(Arg->getBeginLoc()) != fileOf(Call->getExprLoc()))
       return;
     for (const Family *F : Applicable)
-      if (Guardian || guards(Callee, *F) ||
+      if (guards(Callee, *F, Configured) ||
           !shouldSkipCallArgs(Call, argumentsOf(Call).size(), Callee, *F->Model,
                               TFA, SM))
         A.addConditional(F->By);
@@ -107,12 +107,19 @@ public:
 private:
   /// \returns whether \p Callee constructs a smart pointer of the family
   /// \p F (or adopts into one, `adoptRef`), which the checkers do not check
-  /// the argument of: the smart pointer is what keeps the object alive.
-  static bool guards(const FunctionDecl *Callee, const Family &F) {
+  /// the argument of: the smart pointer is what keeps the object alive. A
+  /// guardian function of the extraction configuration (\p Configured)
+  /// guards for the family of the smart pointer it returns.
+  static bool guards(const FunctionDecl *Callee, const Family &F,
+                     bool Configured) {
     if (!Callee)
       return false;
-    return F.By == Mechanism::WebKitRefCounted ? isCtorOfRefCounted(Callee)
-                                               : isCtorOfCheckedPtr(Callee);
+    bool RefCounted = F.By == Mechanism::WebKitRefCounted;
+    if (Configured) {
+      const auto *RD = Callee->getReturnType()->getAsCXXRecordDecl();
+      return RD && (RefCounted ? isRefCounted(RD) : isCheckedPtr(RD));
+    }
+    return RefCounted ? isCtorOfRefCounted(Callee) : isCtorOfCheckedPtr(Callee);
   }
 
   static llvm::ArrayRef<const Expr *> argumentsOf(const Expr *Call) {
@@ -190,8 +197,8 @@ void SaferCppModel::decide(const FunctionDecl &FD, const Dereference &D,
 
 void SaferCppModel::decideArgument(const FunctionDecl &FD, const Expr *Call,
                                    const Expr *Arg, QualType ParamType,
-                                   CallArgument &A, bool Guardian) {
-  I->decideArgument(FD, Call, Arg, ParamType, A, Guardian);
+                                   CallArgument &A, bool Configured) {
+  I->decideArgument(FD, Call, Arg, ParamType, A, Configured);
 }
 
 /// \returns whether \p D is declared in the namespace `WTF` at the top level.

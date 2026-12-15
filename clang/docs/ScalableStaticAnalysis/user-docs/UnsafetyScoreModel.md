@@ -276,8 +276,11 @@ give the conditions.
   constructor of the family's smart pointers as the checkers know them
   (`RefPtr(T *)`, `Ref(T &)`, `adoptRef`; `CheckedPtr(T *)`,
   `CheckedRef(T &)`), or a `guardians` function of the extraction
-  configuration (`protect(p)`, see
-  [The project's library](#the-projects-library)).
+  configuration returning one of them (`protect(p)`, see
+  [The project's library](#the-projects-library)), for that family only.
+  Whatever the argument is: as the credit mirrors what the checkers do not
+  check, it is the easiest one to game (`RefPtr(rawFromAnywhere())`), and
+  the price of trusting the checkers' rules.
   `RefPtr e = dynamicDowncast<E>(p);` is charged the lifetime of `p` once, at
   the downcast. A dereference whose Lifetime obligation is exported (its pointer
   comes from a parameter) is not decided in the body: the checkers accept a
@@ -882,7 +885,8 @@ such a smart pointer gives (`r->m`, `r.ptr()->m`):
   pointer as null as `p`: `protect(p)->m` is non-null where `p` is, and
   makes `p` known to be non-null after it. Where a WebKit family is in force,
   its argument is decided for the Lifetime obligations as a guardian
-  constructor's is (see `webkit-ref-counted`).
+  constructor's is, for the family of the smart pointer it returns (see
+  `webkit-ref-counted`).
 
 For `static-storage`, the result of a `static_storage_wrappers` function
 (a literal operator, a function, or a member function, as clang prints its

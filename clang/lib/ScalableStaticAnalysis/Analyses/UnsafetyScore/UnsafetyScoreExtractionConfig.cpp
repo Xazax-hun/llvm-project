@@ -170,16 +170,27 @@ const FunctionDecl *SmartPointerKnowledge::getGuardian(const Expr *E,
   return Callee;
 }
 
+SmartPointerKnowledge::Role
+SmartPointerKnowledge::roleOf(const FunctionDecl *FD) const {
+  if (!C || !FD || (C->StaticStorageWrappers.empty() && C->Guardians.empty()))
+    return {};
+  auto [It, Inserted] = Roles.try_emplace(FD->getCanonicalDecl());
+  if (Inserted) {
+    std::string Name = FD->getQualifiedNameAsString();
+    It->second.StaticStorageWrapper =
+        llvm::is_contained(C->StaticStorageWrappers, Name);
+    It->second.Guardian = llvm::is_contained(C->Guardians, Name);
+  }
+  return It->second;
+}
+
 bool SmartPointerKnowledge::isStaticStorageWrapper(
     const FunctionDecl *FD) const {
-  return C && FD && !C->StaticStorageWrappers.empty() &&
-         llvm::is_contained(C->StaticStorageWrappers,
-                            FD->getQualifiedNameAsString());
+  return roleOf(FD).StaticStorageWrapper;
 }
 
 bool SmartPointerKnowledge::isGuardian(const FunctionDecl *FD) const {
-  return C && FD && !C->Guardians.empty() &&
-         llvm::is_contained(C->Guardians, FD->getQualifiedNameAsString());
+  return roleOf(FD).Guardian;
 }
 
 const Expr *SmartPointerKnowledge::getGuarded(const Expr *E) const {

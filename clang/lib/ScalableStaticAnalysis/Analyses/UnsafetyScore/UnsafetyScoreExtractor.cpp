@@ -4391,7 +4391,7 @@ private:
       return;
     const auto *CE = dyn_cast<CallExpr>(Call.Call);
     SaferCpp.decideArgument(*FD, Call.Call, Arg.Arg, Arg.ParamType, A,
-                            /*Guardian=*/CE &&
+                            /*Configured=*/CE &&
                                 Pointers.isGuardian(CE->getDirectCallee()));
   }
 

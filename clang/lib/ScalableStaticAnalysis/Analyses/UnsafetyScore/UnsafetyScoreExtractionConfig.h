@@ -126,8 +126,16 @@ private:
   const CXXRecordDecl *observedClass(const Expr *Pointer,
                                      const CXXMethodDecl **MD = nullptr) const;
 
+  /// What the configuration names a function.
+  struct Role {
+    bool StaticStorageWrapper = false;
+    bool Guardian = false;
+  };
+  Role roleOf(const FunctionDecl *FD) const;
+
   const ExtractionConfig *C;
   mutable llvm::DenseMap<const CXXRecordDecl *, Kind> Kinds;
+  mutable llvm::DenseMap<const FunctionDecl *, Role> Roles;
 };
 
 } // namespace ssaf
