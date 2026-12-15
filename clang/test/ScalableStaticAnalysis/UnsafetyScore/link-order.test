@@ -83,6 +83,33 @@
 // ODR-NEXT: "matched": false,
 // ODR-TEXT: Unsafety score: 8.000 points
 
+// A cast exported from two functions, each matched by its own entry, is
+// credited to the first entry of the configuration; a template trusting
+// another never-null class in each specialization trusts the first by
+// path. Both in either order.
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -I %t %t/ra.cpp \
+// RUN:   --ssaf-unsafety-config=%t/ext.yaml --ssaf-extract-summaries=UnsafetyScore \
+// RUN:   --ssaf-compilation-unit-id=ra --ssaf-tu-summary-file=%t/ra.json
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -I %t %t/rb.cpp \
+// RUN:   --ssaf-unsafety-config=%t/ext.yaml --ssaf-extract-summaries=UnsafetyScore \
+// RUN:   --ssaf-compilation-unit-id=rb --ssaf-tu-summary-file=%t/rb.json
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -I %t %t/rc.cpp \
+// RUN:   --ssaf-unsafety-config=%t/ext.yaml --ssaf-extract-summaries=UnsafetyScore \
+// RUN:   --ssaf-compilation-unit-id=rc --ssaf-tu-summary-file=%t/rc.json
+// REDEFINE: %{config} = config-roots
+// REDEFINE: %{lu} = roots1
+// REDEFINE: %{inputs} = %t/ra.json %t/rb.json %t/rc.json
+// RUN: %{link}
+// REDEFINE: %{lu} = roots2
+// REDEFINE: %{inputs} = %t/rb.json %t/ra.json %t/rc.json
+// RUN: %{link}
+// RUN: diff %t/roots1.txt %t/roots2.txt
+// RUN: diff %t/roots1.json %t/roots2.json
+// RUN: FileCheck %s --check-prefix=ROOTS --input-file=%t/roots1.txt
+// ROOTS:      castA [o] {{.*}}1.000  (1 discharged)
+// ROOTS:      castB [o] {{.*}}0.000  (0 discharged)
+// ROOTS:      never_null PtrA at ra.cpp:3:8
+
 //--- x/h.h
 inline int g(int *p) { return *p + 1; }
 
@@ -140,3 +167,38 @@ allowlist:
     discharges: [ null, overflow ]
     justification: j
     owner: o
+
+//--- t.h
+template <typename T> int readVal(const T &x) { return *x.operator->(); }
+
+//--- ra.cpp
+struct N { int x; };
+int castA(void *p) { return static_cast<N *>(p)->x; }
+struct PtrA { int *p; int *operator->() const { return p; } };
+#include "t.h"
+int ra(const PtrA &x) { return readVal(x); }
+
+//--- rb.cpp
+struct N { int x; };
+int castB(void *p) { return static_cast<N *>(p)->x; }
+struct PtrB { int *p; int *operator->() const { return p; } };
+#include "t.h"
+int rb(const PtrB &x) { return readVal(x); }
+
+//--- rc.cpp
+int castA(void *);
+int castB(void *);
+int wrap(void *p) { return castA(p) + castB(p); }
+void *unknown();
+int use() { return wrap(unknown()); }
+
+//--- ext.yaml
+version: 1
+never_null_pointers: [ "PtrA", "PtrB" ]
+
+//--- config-roots.yaml
+version: 1
+root: .
+allowlist:
+  - { name: castA, discharges: [ cast ], justification: j, owner: o }
+  - { name: castB, discharges: [ cast ], justification: j, owner: o }

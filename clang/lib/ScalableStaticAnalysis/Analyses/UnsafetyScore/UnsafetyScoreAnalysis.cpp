@@ -310,12 +310,35 @@ struct UnsafetyScoreGraphResult final : AnalysisResult {
   std::map<EntityId, TrustedDeclaration> Trusted;
 };
 
-void mergeBody(ChargedObligation &Into, const ChargedObligation &From) {
+/// Orders the declarations charges trust by where they are declared (first
+/// by path), then by entity, so that merging copies trusting different ones
+/// keeps the same whatever the link order.
+struct TrustOrder {
+  const UnsafetyScoreGraphResult &Graph;
+
+  std::optional<DeclarationLocation> placeOf(EntityId Id) const {
+    if (auto It = Graph.Trusted.find(Id); It != Graph.Trusted.end())
+      return It->second.At;
+    auto F = llvm::lower_bound(
+        Graph.Functions, Id,
+        [](const Function &F, EntityId Id) { return F.Id < Id; });
+    if (F != Graph.Functions.end() && F->Id == Id)
+      return F->OwnerInvariant;
+    return std::nullopt;
+  }
+  bool operator()(EntityId L, EntityId R) const {
+    return std::pair(placeOf(L), L) < std::pair(placeOf(R), R);
+  }
+};
+
+void mergeBody(ChargedObligation &Into, const ChargedObligation &From,
+               const TrustOrder &Order) {
   Mechanism IntoBy = Into.By;
   Into.Reported = mergeReported(Into.By, Into.Conditional, Into.Reported,
                                 From.By, From.Conditional, From.Reported);
   mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
-  Into.Trusts = mergeTrusts(Into.By, IntoBy, Into.Trusts, From.By, From.Trusts);
+  Into.Trusts =
+      mergeTrusts(Into.By, IntoBy, Into.Trusts, From.By, From.Trusts, Order);
 }
 
 /// Sorts \p Charges by key and merges those with the same key with \p Merge.
@@ -495,14 +518,6 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       if (!Inserted && D < It->second)
         It->second = std::move(D);
     }
-    // Trusting a class or a declaration no summary locates decides nothing.
-    auto Untrusted = [&](const Obligation &O) {
-      if (!O.Trusts)
-        return false;
-      return O.By == Mechanism::OwnerInvariant
-                 ? !OwnerClasses.contains(*O.Trusts)
-                 : !R.Trusted.count(*O.Trusts);
-    };
     for (Obligation O : S->Obligations) {
       if (O.Category == ObligationCategory::Null &&
           O.By == Mechanism::UncheckedAnnotation && O.Trusts &&
@@ -526,11 +541,6 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       C.Conditional = O.Conditional;
       C.Trusts = O.Trusts;
       C.Reported = O.Reported;
-      if (Untrusted(O)) {
-        C.By = Mechanism::None;
-        C.Conditional.clear();
-        C.Trusts.reset();
-      }
       C.Owners = Owner;
       R.Body.push_back(std::move(C));
     }
@@ -546,14 +556,26 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
     }
     llvm::append_range(R.AddressTaken, S->AddressTaken);
   }
-  // Trusting a declaration no summary locates decides nothing.
+  // Trusting a class or a declaration no summary locates decides nothing.
+  for (ChargedObligation &C : R.Body)
+    if (C.Trusts &&
+        (C.By == Mechanism::OwnerInvariant ? !OwnerClasses.contains(*C.Trusts)
+                                           : !R.Trusted.count(*C.Trusts))) {
+      C.By = Mechanism::None;
+      C.Conditional.clear();
+      C.Trusts.reset();
+    }
   for (Function &F : R.Functions)
     for (Call &C : F.Calls)
       for (CallArgument &A : C.Arguments)
         if (A.NoEscape && !R.Trusted.count(*A.NoEscape))
           A.NoEscape.reset();
   EntitySets Unions(&R.Owners);
-  sortAndMerge(R.Body, Unions, mergeBody);
+  TrustOrder Order{R};
+  sortAndMerge(R.Body, Unions,
+               [&](ChargedObligation &Into, const ChargedObligation &From) {
+                 mergeBody(Into, From, Order);
+               });
   for (std::vector<EntityId> &Set : Unions.takeAdded())
     R.Owners.push_back(std::move(Set));
   llvm::sort(R.AddressTaken);
@@ -795,7 +817,7 @@ void Charger::mergeCharge(ChargedObligation &Into,
     Into.Callee = std::nullopt;
   switch (Into.Origin) {
   case ChargeOrigin::Body:
-    mergeBody(Into, From);
+    mergeBody(Into, From, TrustOrder{Graph});
     return;
   case ChargeOrigin::IndirectCall:
     return;
@@ -852,7 +874,7 @@ void Charger::mergeCharge(ChargedObligation &Into,
     Mechanism IntoEscapeBy = Into.EscapeBy;
     mergeVerdict(Into.EscapeBy, None, Other.EscapeBy, None);
     Into.Trusts = mergeTrusts(Into.EscapeBy, IntoEscapeBy, Into.Trusts,
-                              Other.EscapeBy, Other.Trusts);
+                              Other.EscapeBy, Other.Trusts, TrustOrder{Graph});
     mergeVerdict(Into.IntoBy, None, Other.IntoBy, None);
     mergeVerdict(Into.OpaqueBy, None, Other.OpaqueBy, None);
   }

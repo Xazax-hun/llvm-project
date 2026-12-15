@@ -308,8 +308,9 @@ private:
     return std::nullopt;
   }
 
-  /// \returns the entry that covers the first root of the slot of category
-  /// \p Cat of \p Ch, if every root of it is matched by an entry that covers.
+  /// \returns the first entry, in the configuration, covering a root of the
+  /// slot of category \p Cat of \p Ch, if every root of it is matched by an
+  /// entry that covers.
   std::optional<unsigned> rootsEntry(const ChargedObligation &Ch,
                                      ObligationCategory Cat,
                                      Covers Cover) const {
@@ -323,8 +324,7 @@ private:
           Entries, [&](unsigned E) { return Cover(C.Allowlist[E]); });
       if (E == Entries.end())
         return std::nullopt;
-      if (!First)
-        First = *E;
+      First = First ? std::min(*First, *E) : *E;
     }
     return First;
   }

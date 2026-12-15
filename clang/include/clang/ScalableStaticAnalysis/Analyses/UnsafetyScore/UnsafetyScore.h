@@ -1128,11 +1128,11 @@ void mergeVerdict(Mechanism &By, std::vector<ConditionalVerdict> &Conditional,
 /// by \p IntoBy and \p From by \p FromBy: nothing unless \p By trusts an
 /// annotation (trustsAnnotation), otherwise what a copy so decided trusts,
 /// the smaller if both are (the copies of a template's code trust its
-/// specializations).
-std::optional<EntityId> mergeTrusts(Mechanism By, Mechanism IntoBy,
-                                    std::optional<EntityId> Into,
-                                    Mechanism FromBy,
-                                    std::optional<EntityId> From);
+/// specializations), by \p Less if given.
+std::optional<EntityId>
+mergeTrusts(Mechanism By, Mechanism IntoBy, std::optional<EntityId> Into,
+            Mechanism FromBy, std::optional<EntityId> From,
+            llvm::function_ref<bool(EntityId, EntityId)> Less = nullptr);
 
 /// \returns which report the merge of two copies of an obligation is a use
 /// of (Obligation::Reported), given those of the copies before mergeVerdict,

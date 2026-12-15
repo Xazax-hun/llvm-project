@@ -1298,9 +1298,14 @@ TEST_F(UnsafetyScoreAnalysisTest,
   TrustsResult(60, "bare");
   summary("a").TrustedDeclarations.push_back(
       {entity("bare"), "bare", false, {0, 160, 6, 0}});
+  // Located by a summary after the one trusting it.
+  body("a", Null, 70, Mechanism::UncheckedAnnotation).Trusts = entity("later");
+  summary("z").TrustedDeclarations.push_back(
+      {entity("later"), "later", false, {0, 170, 6, 0}});
   EXPECT_EQ(charges(),
             (Charges{"body:escape@30", "body:null@50=unchecked-annotation",
                      "body:null@60=unchecked-annotation",
+                     "body:null@70=unchecked-annotation",
                      "call@5#0 [escape=1] escape=unchecked-annotation",
                      "call@10#0 [escape=1] escape=unchecked-annotation",
                      "call@20#0 [escape=1]", "call@40#0 [escape=1]",

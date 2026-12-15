@@ -606,10 +606,10 @@ void ExportCounts::foldMixed() {
   }
 }
 
-std::optional<EntityId> ssaf::mergeTrusts(Mechanism By, Mechanism IntoBy,
-                                          std::optional<EntityId> Into,
-                                          Mechanism FromBy,
-                                          std::optional<EntityId> From) {
+std::optional<EntityId>
+ssaf::mergeTrusts(Mechanism By, Mechanism IntoBy, std::optional<EntityId> Into,
+                  Mechanism FromBy, std::optional<EntityId> From,
+                  llvm::function_ref<bool(EntityId, EntityId)> Less) {
   if (!trustsAnnotation(By))
     return std::nullopt;
   if (IntoBy != By)
@@ -618,6 +618,8 @@ std::optional<EntityId> ssaf::mergeTrusts(Mechanism By, Mechanism IntoBy,
     From = std::nullopt;
   if (!Into || !From)
     return Into ? Into : From;
+  if (Less)
+    return Less(*From, *Into) ? From : Into;
   return std::min(*Into, *From);
 }
 
