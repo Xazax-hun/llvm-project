@@ -1,6 +1,8 @@
 // What a view parameter is indexed by is the function's to keep in bounds,
 // as the view knows its extent: only the Bounds obligations of a raw
-// pointer are exported (`equal(a, b)` indexing both). And what a static
+// pointer are exported (`equal(a, b)` indexing both); those a callee brings
+// for a pointer computed from the view are charged once, at the function's
+// definition. And what a static
 // storage wrapper converts is its own doing: its casts are charged once in
 // its body, not at its calls.
 
@@ -17,7 +19,7 @@
 
 // Of `equal`, the index (and the lifetime) of `a` at each of the three calls,
 // and that of `b` once in its body (with the two null checks); of
-// `equalVia`, that of `b.data()` in `load` once, at its call. The cast of
+// `equalVia`, that of `b.data()` in `load` once, at its definition. The cast of
 // `_bytes` once in its body, and that of `asBytes` once, at its call in
 // `_viaHelper`.
 // CHECK:      bounds 8.000 (8 unsafe)

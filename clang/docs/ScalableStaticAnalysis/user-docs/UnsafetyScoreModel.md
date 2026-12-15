@@ -1258,8 +1258,8 @@ The Lifetime obligation is decided as for a pointer dereference:
 A view parameter knows its extent, so keeping what the function indexes
 through it in bounds is the function's own doing: its Bounds obligations
 are not exported for the view (charged in the body), nor are those a callee
-exports for a pointer computed from it (`load(b.data())`, charged at the
-call). In `equal(const T *a, std::span<const T> b)` only the indexing of
+exports for a pointer computed from it (`load(b.data())`, charged once at
+the function's definition, however many calls bring them). In `equal(const T *a, std::span<const T> b)` only the indexing of
 `a` is the callers'.
 
 A view of the scored code (a class of the project annotated

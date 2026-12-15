@@ -611,8 +611,8 @@ struct CallArgument {
   std::vector<unsigned> ForwardsAlso = {};
   /// With Forwards, whether the parameter it forwards is a view (passed by
   /// value), which knows its extent: keeping what the callee does with it
-  /// (`b.data()`) in bounds is the caller's own doing, so the call is charged
-  /// the Bounds exports, which the caller does not export.
+  /// (`b.data()`) in bounds is the caller's own doing, so the caller does not
+  /// export the Bounds exports; they are charged once at its definition.
   bool ForwardsView = false;
   /// For a call whose callee may not be known, what the argument passes, if
   /// a callee may do anything with it that only the caller can make safe.

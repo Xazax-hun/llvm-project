@@ -239,7 +239,9 @@ enum class ChargeOrigin : uint8_t {
   /// The exported obligations of the callee charged at a call.
   Call,
   /// The exported obligations of a function whose callers are not all known
-  /// in the link unit, charged at its definition for its unknown callers.
+  /// in the link unit, charged at its definition for its unknown callers;
+  /// also the Bounds obligations its calls bring for a view parameter, which
+  /// are the function's own.
   BodyFallback,
   /// Likewise, for a function that code outside the link unit may call; a
   /// report counts them only if it treats the exported API as open.

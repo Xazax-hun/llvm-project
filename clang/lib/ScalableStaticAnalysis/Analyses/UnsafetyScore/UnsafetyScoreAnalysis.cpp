@@ -686,6 +686,7 @@ private:
 
   unsigned newNode() {
     Pack.push_back(Own.size());
+    IsView.push_back(false);
     Own.emplace_back();
     Edges.emplace_back();
     OwnVouched.push_back(true);
@@ -802,6 +803,12 @@ private:
   std::vector<std::vector<Edge>> Edges;
   /// The group of each node: a node of it, the lowest at its root (packOf).
   std::vector<unsigned> Pack;
+  /// Whether each node is that of a view parameter (passed by value) a call
+  /// forwards (CallArgument::ForwardsView): the view knows its extent, so
+  /// keeping what is computed from it in bounds is its function's doing.
+  /// Its Bounds exports are charged once, at the function's definition
+  /// (chargeFallbacks), not at its calls nor to its callers.
+  std::vector<bool> IsView;
   /// Whether each node is one of FamilyNodes.
   std::vector<bool> IsFamily;
   /// The function of each node of a parameter, none for the others.
@@ -1192,6 +1199,8 @@ void Charger::buildParameterGraph() {
       for (const CallArgument &A : C.Arguments) {
         if (!A.Forwards)
           continue;
+        if (A.ForwardsView)
+          IsView[paramNode(Fn, *A.Forwards)] = true;
         if (unknownNode(T, A)) {
           paramNode(Fn, *A.Forwards);
           for (unsigned P : A.ForwardsAlso)
@@ -1249,9 +1258,8 @@ void Charger::buildParameterGraph() {
                A.ForwardsOpaque,
                A.ForwardsMixed};
         E.setBrings();
-        // A view parameter knows its extent (CallArgument::ForwardsView):
-        // the Bounds exports are charged at the call (chargeCalls).
-        if (A.ForwardsView)
+        // A view parameter's Bounds exports are its function's (IsView).
+        if (IsView[*To])
           E.Brings[ExportCounts::Bounds] = false;
         Edges[From].push_back(E);
         // The other parameters the argument may be computed from take its
@@ -1441,11 +1449,10 @@ void Charger::chargeCalls() {
   // Charges what the node \p Node exports for the argument of \p Charge,
   // which says what the argument knows: what it decides, and the rest unless
   // the argument forwards a parameter of the caller \p Fn, whose it is
-  // (as Opaque exports if \p Opaque, CallArgument::ForwardsOpaque; but the
-  // Bounds exports for a view, \p View, CallArgument::ForwardsView).
+  // (as Opaque exports if \p Opaque, CallArgument::ForwardsOpaque).
   PacksCharged Charged;
   auto ChargeArgument = [&](unsigned Fn, ChargedObligation Charge,
-                            unsigned Node, bool Opaque, bool View) {
+                            unsigned Node, bool Opaque) {
     // What lifetime safety credits of the argument decides nothing for a
     // callee it does not vouch for (or that brings exports of one); the
     // conditional mechanisms then may. Otherwise they are not consulted.
@@ -1471,27 +1478,23 @@ void Charger::chargeCalls() {
       if (Charge.Param != ImplicitObjectParam)
         Row[ExportCounts::LifetimeArgument] = 0;
       Charge.Forwards = std::nullopt;
-    } else if (bool KeepsEscapes = Charge.Forwards && !Opaque &&
-                                   keepsEscapes(Fn, *Charge.Forwards);
-               KeepsEscapes || (Charge.Forwards && View)) {
+    } else if (Charge.Forwards && !Opaque &&
+               keepsEscapes(Fn, *Charge.Forwards)) {
       // The caller's trusted `noescape` parameter does not take what
-      // escapes through the callee, nor a view parameter its Bounds exports
-      // (see buildParameterGraph): they are charged here, as in the
-      // caller's body, with what the argument decides. The rest is the
-      // caller's.
+      // escapes through the callee (see buildParameterGraph): it is charged
+      // here, as in the caller's body, with what the argument decides. The
+      // rest is the caller's.
       Row = ExportCounts();
-      if (View)
-        Row[ExportCounts::Bounds] = Rows[Node][ExportCounts::Bounds];
-      for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
-        auto S = ExportCounts::Slot(I);
-        if ((KeepsEscapes && S == ExportCounts::EscapeArgument) ||
-            ((!KeepsEscapes || S == ExportCounts::LifetimeArgument ||
-              S == ExportCounts::EscapeInto) &&
-             paysSlot(Charge, S)))
+      for (ExportCounts::Slot S :
+           {ExportCounts::EscapeArgument, ExportCounts::LifetimeArgument,
+            ExportCounts::EscapeInto})
+        if (S == ExportCounts::EscapeArgument || paysSlot(Charge, S))
           Row[S] = Rows[Node][S];
-      }
       Charge.Forwards = std::nullopt;
     }
+    // A view parameter's Bounds exports are its function's (IsView).
+    if (IsView[Node])
+      Row[ExportCounts::Bounds] = 0;
     if (!Charge.Forwards)
       dropCharged(Row, Node, Charged);
     if (Row.empty())
@@ -1554,8 +1557,7 @@ void Charger::chargeCalls() {
           Charge.EscapeBy = unknownEscapeBy(A);
           if (Charge.EscapeBy == Mechanism::UncheckedAnnotation)
             Charge.Trusts = A.NoEscape;
-          ChargeArgument(Fn, std::move(Charge), *Node, A.ForwardsOpaque,
-                         A.ForwardsView);
+          ChargeArgument(Fn, std::move(Charge), *Node, A.ForwardsOpaque);
         }
         continue;
       }
@@ -1568,7 +1570,7 @@ void Charger::chargeCalls() {
           continue;
         ChargedObligation Charge = Call;
         Charge.Param = Param;
-        bool Opaque = false, View = false;
+        bool Opaque = false;
         if (auto A = llvm::find_if(C.Arguments,
                                    [Param = Param](const CallArgument &A) {
                                      return A.Param == Param;
@@ -1576,9 +1578,8 @@ void Charger::chargeCalls() {
             A != C.Arguments.end()) {
           Knows(Charge, *A);
           Opaque = A->ForwardsOpaque;
-          View = A->ForwardsView;
         }
-        ChargeArgument(Fn, std::move(Charge), *Node, Opaque, View);
+        ChargeArgument(Fn, std::move(Charge), *Node, Opaque);
       }
     }
   }
@@ -1589,13 +1590,16 @@ void Charger::chargeFallbacks() {
   // (or of a lambda in one), and the copies of a function local to its
   // translation unit in a header (one entity per translation unit including
   // it), are one function, charged once at their definition, with the
-  // per-slot maximum of what each brings (mergeCharge), owned by all.
+  // per-slot maximum of what each brings (mergeCharge), owned by all. The
+  // Bounds exports of a view parameter (IsView) are charged there too,
+  // whatever its fallback, as in its body.
   for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
-    ChargeOrigin Origin;
+    std::optional<ChargeOrigin> Origin;
     switch (Fallbacks[Fn]) {
-    case Fallback::None:
     case Fallback::Dead:
       continue;
+    case Fallback::None:
+      break;
     case Fallback::Body:
       Origin = ChargeOrigin::BodyFallback;
       break;
@@ -1604,7 +1608,6 @@ void Charger::chargeFallbacks() {
       break;
     }
     ChargedObligation Charge;
-    Charge.Origin = Origin;
     // The set of the function alone (UnsafetyScoreGraphResult::Owners).
     Charge.Owners = Fn;
     // A function without a definition (that has no location) is charged in
@@ -1618,18 +1621,31 @@ void Charger::chargeFallbacks() {
     } else {
       continue;
     }
+    auto Add = [&](ChargeOrigin O, unsigned Param, unsigned Node,
+                   const ExportCounts &Row) {
+      ChargedObligation ParamCharge = Charge;
+      ParamCharge.Origin = O;
+      ParamCharge.Param = Param;
+      ParamCharge.Counts = Row == Rows[Node] ? Node : addRow(Row);
+      setRoots(ParamCharge, Node);
+      Charges.push_back(std::move(ParamCharge));
+    };
     PacksCharged Charged;
     for (auto It = ParamNodes.lower_bound({Fn, 0});
          It != ParamNodes.end() && It->first.first == Fn; ++It) {
-      ExportCounts Row = Rows[It->second];
-      dropCharged(Row, It->second, Charged);
-      if (Row.empty())
-        continue;
-      ChargedObligation ParamCharge = Charge;
-      ParamCharge.Param = It->first.second;
-      ParamCharge.Counts = Row == Rows[It->second] ? It->second : addRow(Row);
-      setRoots(ParamCharge, It->second);
-      Charges.push_back(std::move(ParamCharge));
+      unsigned Node = It->second;
+      ExportCounts Row = Origin ? Rows[Node] : ExportCounts();
+      if (IsView[Node] && Origin != ChargeOrigin::BodyFallback) {
+        Row[ExportCounts::Bounds] = 0;
+        if (Rows[Node][ExportCounts::Bounds]) {
+          ExportCounts Bounds;
+          Bounds[ExportCounts::Bounds] = Rows[Node][ExportCounts::Bounds];
+          Add(ChargeOrigin::BodyFallback, It->first.second, Node, Bounds);
+        }
+      }
+      dropCharged(Row, Node, Charged);
+      if (!Row.empty())
+        Add(*Origin, It->first.second, Node, Row);
     }
   }
 }
