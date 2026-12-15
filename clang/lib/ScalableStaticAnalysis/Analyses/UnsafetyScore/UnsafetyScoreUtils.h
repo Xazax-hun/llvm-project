@@ -14,6 +14,7 @@
 #ifndef LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREUTILS_H
 #define LLVM_CLANG_LIB_SCALABLESTATICANALYSIS_ANALYSES_UNSAFETYSCORE_UNSAFETYSCOREUTILS_H
 
+#include "clang/AST/Expr.h"
 #include "clang/AST/Type.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
@@ -60,6 +61,21 @@ bool anyFieldOrBaseType(const RecordDecl &RD,
                         llvm::function_ref<bool(QualType)> Pred);
 
 /// Adds \p N to \p Into, saturating.
+/// Traverses with \p V the semantic form of the braced list \p E (\p E if it
+/// has none, in a template), rather than its syntactic form, as a visitor
+/// that does not visit implicit code would: only there are the conversions
+/// and constructions of its elements, and the functions an element naming
+/// an overload set names.
+template <typename Visitor>
+bool traverseSemanticForm(Visitor &V, const InitListExpr *E) {
+  if (const InitListExpr *Semantic = E->getSemanticForm())
+    E = Semantic;
+  if (!V.WalkUpFromInitListExpr(E))
+    return false;
+  return llvm::all_of(E->children(),
+                      [&](const Stmt *S) { return V.TraverseStmt(S); });
+}
+
 inline void addTo(uint64_t &Into, uint64_t N) {
   Into = llvm::SaturatingAdd(Into, N);
 }

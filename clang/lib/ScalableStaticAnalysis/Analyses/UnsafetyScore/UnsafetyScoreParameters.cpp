@@ -664,6 +664,10 @@ private:
       return Result;
     }
 
+    bool TraverseInitListExpr(const InitListExpr *E) override {
+      return traverseSemanticForm(*this, E);
+    }
+
     bool VisitStmt(const Stmt *S) override {
       noteUnaliasedResults(S, Unaliased);
       return true;

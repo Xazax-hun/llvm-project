@@ -6464,7 +6464,32 @@ void f(int *p) { static S s{p}; static S z{}; }
   EXPECT_THAT(obligationsOf("both"), ElementsAre("escape@6:3=static-storage"));
   EXPECT_THAT(obligationsOf("none"), IsEmpty());
   EXPECT_THAT(obligationsOf("partial"), ElementsAre("escape@9:3"));
-  EXPECT_THAT(obligationsOf("f"), ElementsAre("escape@10:27=opaque:0"));
+  // The element is loaded from the parameter, which is what the caller
+  // passed: what its escape is decides it.
+  EXPECT_THAT(obligationsOf("f"), ElementsAre("escape@10:27=exported:0"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, BracedListsAreSeenInTheirSemanticForm) {
+  extract(R"cpp(
+struct Evil { int *p; Evil(void *vp); };
+struct Wrap { Evil e; };
+void braced(void *vp) { Wrap w = {vp}; }
+void designated(void *vp) { Wrap w = {.e = vp}; }
+struct Box { int *p; };
+int boxed(int *p) { Box b{p}; return *p; }
+int listed(int *p, int *q) { int *a[2] = {p, q}; return *p; }
+)cpp");
+  // The constructor converting an element is called, as in `Evil e(vp)`.
+  EXPECT_THAT(callsOf("braced"),
+              ElementsAre("direct:Evil::Evil@4:35 0:forwards=0 this:own"));
+  EXPECT_THAT(callsOf("designated"),
+              ElementsAre("direct:Evil::Evil@5:44 0:forwards=0 this:own"));
+  // An element only loads the pointer: what the caller passes is still
+  // what is dereferenced.
+  EXPECT_THAT(ofCategory(obligationsOf("boxed"), "lifetime"),
+              ElementsAre("lifetime@7:38=exported:0"));
+  EXPECT_THAT(ofCategory(obligationsOf("listed"), "lifetime"),
+              ElementsAre("lifetime@8:57=exported:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ErasedLevelsStillEscape) {
