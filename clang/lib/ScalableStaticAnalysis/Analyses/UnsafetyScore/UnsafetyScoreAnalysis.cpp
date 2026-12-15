@@ -590,9 +590,9 @@ private:
     /// virtual call, every method of the family with a summary, which it is
     /// charged the per-slot maximum of (see propagate).
     llvm::SmallVector<unsigned, 1> Functions;
-    /// The boundary function it calls, if any (AnnotationKind::Boundary),
-    /// which is not in Functions: the call charges and brings nothing.
-    std::optional<unsigned> Boundary;
+    /// The boundary functions it may call (AnnotationKind::Boundary), which
+    /// are not in Functions: the call charges and brings nothing of them.
+    llvm::SmallVector<unsigned, 1> Boundaries;
     /// For a virtual call, the override family.
     std::optional<EntityId> Family;
   };
@@ -1030,15 +1030,19 @@ void Charger::resolveCalls() {
           T.Indirect = T.Unknown = true;
           continue;
         }
-        T.Family = Family->second;
-        T.Functions.append(It->second);
+        // A boundary function is charged what it exports once, at its
+        // definition (findFallbacks): its calls charge and bring nothing.
+        for (unsigned Method : It->second)
+          (isBoundary(Graph.Functions[Method].Definition) ? T.Boundaries
+                                                          : T.Functions)
+              .push_back(Method);
+        if (!T.Functions.empty())
+          T.Family = Family->second;
         continue;
       }
       if (auto It = FunctionIndex.find(*C.Callee); It != FunctionIndex.end()) {
-        // A boundary function is charged what it exports once, at its
-        // definition (findFallbacks): its calls charge and bring nothing.
         if (isBoundary(Graph.Functions[It->second].Definition)) {
-          T.Boundary = It->second;
+          T.Boundaries.push_back(It->second);
           continue;
         }
         T.Functions.push_back(It->second);
@@ -1056,8 +1060,7 @@ void Charger::findFallbacks() {
   for (size_t Caller = 0; Caller < N; ++Caller) {
     for (const Target &T : Targets[Caller]) {
       llvm::append_range(Callees[Caller], T.Functions);
-      if (T.Boundary)
-        Callees[Caller].push_back(*T.Boundary);
+      llvm::append_range(Callees[Caller], T.Boundaries);
     }
     llvm::sort(Callees[Caller]);
     Callees[Caller].erase(llvm::unique(Callees[Caller]), Callees[Caller].end());

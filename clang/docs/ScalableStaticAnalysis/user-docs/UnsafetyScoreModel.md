@@ -959,7 +959,8 @@ system code is, but still scored: the project's allocator, whose internals
 What a boundary function exports is charged once at its definition (a
 `body-fallback`, if anything calls it), with what its own calls bring, and
 not at its calls, which charge and forward nothing: `Vector::append`
-reaching `fastFree` is not charged libpas' casts. Reports list each
+reaching `fastFree` is not charged libpas' casts. A virtual call is charged
+the overrides that are not boundaries only. Reports list each
 boundary function charged something with what is charged in it
 (`boundary bmalloc::api::free at ...: charged in its body, not at its calls
 (extraction configuration), N points`).

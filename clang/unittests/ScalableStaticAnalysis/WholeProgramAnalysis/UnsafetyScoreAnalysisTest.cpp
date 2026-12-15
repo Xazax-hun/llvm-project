@@ -914,6 +914,33 @@ TEST_F(UnsafetyScoreAnalysisTest, BoundariesAreChargedAtTheirDefinition) {
   EXPECT_EQ(charges(), (Charges{"body-fallback@50#0 [lifetime=1,cast=1]"}));
 }
 
+TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsSkipBoundaryOverrides) {
+  // Heap::release(p) { (T *)p; }, a boundary; Pool::release(p) { *p; }
+  // overrides it. Only::release(p) { (T *)p; } is a boundary alone.
+  virtualMethod("Heap::release");
+  virtualMethod("Pool::release", {"Heap::release"});
+  virtualMethod("Only::release");
+  exported("Heap::release", Cast, 1, 0);
+  define("Heap::release", 50, FunctionVisibility::Internal);
+  summary("Heap::release")
+      .Definition->Annotations.push_back(
+          {AnnotationKind::Boundary, ImplicitObjectParam});
+  exported("Pool::release", Lifetime, 2, 0);
+  exported("Only::release", Cast, 3, 0);
+  define("Only::release", 51, FunctionVisibility::Internal);
+  summary("Only::release")
+      .Definition->Annotations.push_back(
+          {AnnotationKind::Boundary, ImplicitObjectParam});
+  call("use", "Heap::release", 10, {}, CallKind::Virtual);
+  call("use", "Only::release", 11, {}, CallKind::Virtual);
+  // A virtual call is charged what the overrides that are not boundaries
+  // export, as a direct call of a boundary is charged nothing; the
+  // boundaries are charged at their definitions.
+  EXPECT_EQ(charges(),
+            (Charges{"call@10#0 [lifetime=1]", "body-fallback@50#0 [cast=1]",
+                     "body-fallback@51#0 [cast=1]"}));
+}
+
 TEST_F(UnsafetyScoreAnalysisTest, ExternalFunctionsHaveAnApiCopy) {
   exported("api", Cast, 1, 0);
   define("api", 50, FunctionVisibility::External);
