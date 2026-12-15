@@ -51,10 +51,21 @@ bool isOwnAutomaticVariable(const VarDecl *VD, const FunctionDecl &FD) {
                                       static_cast<const DeclContext *>(&FD);
 }
 
-/// Finds control flow in the body of a function (not of the lambdas and
-/// blocks in it, which are analyzed on their own) that the CFG does not
-/// model: exceptions, indirect gotos, `asm goto`, functions that return
-/// twice, coroutines.
+/// Traverses the member initializers of \p FD, if a constructor, and its
+/// body with \p V, as the CFG has them.
+void traverseFunction(ConstDynamicRecursiveASTVisitor &V,
+                      const FunctionDecl &FD) {
+  if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(&FD))
+    for (const CXXCtorInitializer *Init : Ctor->inits())
+      if (!V.TraverseStmt(Init->getInit()))
+        return;
+  V.TraverseStmt(FD.getBody());
+}
+
+/// Finds control flow in a function and its member initializers (not in the
+/// lambdas and blocks in it, which are analyzed on their own) that the CFG
+/// does not model: exceptions, indirect gotos, `asm goto`, functions that
+/// return twice, coroutines.
 class UnmodeledFlowFinder : public ConstDynamicRecursiveASTVisitor {
 public:
   bool Found = false;
@@ -97,19 +108,12 @@ private:
 /// called on it, an array decaying, a capture by reference); or what the
 /// analysis takes to invalidate a borrow: a `delete`, a call of a mutating
 /// member of a standard container, of a destructor or `std::destroy_at`, or
-/// of a function freeing memory (FactsGenerator). Without any, nothing
-/// borrows storage that could end, so nothing is reported.
+/// of a function (or constructor) freeing memory (FactsGenerator); default
+/// arguments included. Without any, nothing borrows storage that could end, so
+/// nothing is reported.
 class ReportableFinder : public ConstDynamicRecursiveASTVisitor {
 public:
   bool Found = false;
-
-  void find(const FunctionDecl &FD) {
-    if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(&FD))
-      for (const CXXCtorInitializer *Init : Ctor->inits())
-        if (!TraverseStmt(Init->getInit()))
-          return;
-    TraverseStmt(FD.getBody());
-  }
 
   bool
   VisitMaterializeTemporaryExpr(const MaterializeTemporaryExpr *) override {
@@ -147,6 +151,13 @@ public:
         destructsFirstArg(*Callee) || isFreeingFunction(*Callee))
       return found();
     return true;
+  }
+  bool VisitCXXConstructExpr(const CXXConstructExpr *CE) override {
+    return isFreeingFunction(*CE->getConstructor()) ? found() : true;
+  }
+  // Not traversed, but the analysis models what it materializes.
+  bool VisitCXXDefaultArgExpr(const CXXDefaultArgExpr *DAE) override {
+    return TraverseStmt(DAE->getExpr());
   }
   bool TraverseLambdaExpr(const LambdaExpr *LE) override {
     for (const LambdaCapture &C : LE->captures())
@@ -504,7 +515,7 @@ LifetimeSafetyModel::findProven(const FunctionDecl &FD,
   bool Borrows = false;
   if (Queries) {
     UnmodeledFlowFinder Finder;
-    Finder.TraverseStmt(FD.getBody());
+    traverseFunction(Finder, FD);
     Borrows = !Finder.Found;
   }
   bool Credits =
@@ -514,7 +525,7 @@ LifetimeSafetyModel::findProven(const FunctionDecl &FD,
   // Unless it may credit, the analysis only matters where it may report.
   if (!Credits) {
     ReportableFinder Finder;
-    Finder.find(FD);
+    traverseFunction(Finder, FD);
     if (!Finder.Found)
       return Result;
   }

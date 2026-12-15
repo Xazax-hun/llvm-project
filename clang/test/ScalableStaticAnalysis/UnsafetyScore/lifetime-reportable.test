@@ -1,0 +1,42 @@
+// Without -Wlifetime-safety, the score only runs the lifetime safety analysis
+// where it could report something, and charges what it reports as with the
+// warning: a constructor declared to free its argument (`ownership_takes`)
+// invalidates it, and a temporary a default argument materializes dangles.
+// Enabling the warning does not raise the score.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -Wlifetime-safety %t/a.cpp \
+// RUN:   -Wno-return-stack-address \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=a \
+// RUN:   --ssaf-tu-summary-file=%t/on.json 2> %t/on.err
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp -Wno-return-stack-address \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore --ssaf-compilation-unit-id=a \
+// RUN:   --ssaf-tu-summary-file=%t/off.json
+// RUN: FileCheck %s --check-prefix=WARN --input-file=%t/on.err
+// RUN: clang-ssaf-format --encoding --pretty %t/on.json -o %t/on.pretty.json
+// RUN: clang-ssaf-format --encoding --pretty %t/off.json -o %t/off.pretty.json
+// RUN: FileCheck %s --input-file=%t/on.pretty.json
+// RUN: FileCheck %s --input-file=%t/off.pretty.json
+
+// WARN: warning: parameter 'p' does not live long enough
+// WARN: warning: stack memory associated with temporary object is returned
+
+// CHECK:      "c": 43,
+// CHECK-NEXT: "k": "lifetime",
+// CHECK-NEXT: "l": 5,
+// CHECK-NEXT: "rp": "invalidated"
+// CHECK:      "c": 47,
+// CHECK-NEXT: "k": "lifetime",
+// CHECK-NEXT: "l": 8,
+// CHECK-NEXT: "rp": "dangling"
+
+//--- a.cpp
+struct FreeGuard {
+  __attribute__((ownership_takes(malloc, 2))) FreeGuard(void *p);
+};
+void use(void *);
+void frees(void *p) { FreeGuard g(p); use(p); }
+
+const int &id(const int &x [[clang::lifetimebound]] = 1);
+const int &dangles(int *p) { (void)*p; return id(); }
