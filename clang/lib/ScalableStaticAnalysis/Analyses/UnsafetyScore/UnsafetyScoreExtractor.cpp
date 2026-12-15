@@ -768,17 +768,9 @@ public:
         // Evaluated at compile time, where undefined behavior is an error.
         VD && (VD->isConstexpr() || VD->hasAttr<ConstInitAttr>())) {
       addVarInitializationConversions(VD);
-      // Of an aggregate, also given as a functional cast (`S{..}`, `S(..)`).
-      if (const Expr *Init = VD->getInit()) {
-        Init = Init->IgnoreParenImpCasts();
-        if (const auto *Cast = dyn_cast<CXXFunctionalCastExpr>(Init))
-          Init = Cast->getSubExpr()->IgnoreParenImpCasts();
-        if (const auto *ILE = dyn_cast<InitListExpr>(Init))
-          VisitInitListExpr(ILE->isSemanticForm() ? ILE
-                                                  : ILE->getSemanticForm());
-        else if (const auto *PLE = dyn_cast<CXXParenListInitExpr>(Init))
-          VisitCXXParenListInitExpr(PLE);
-      }
+      // Of an aggregate, and of the aggregates nested in it.
+      if (const Expr *Init = VD->getInit())
+        addListConversions(Init);
       return findFunctionReferences(VD->getInit());
     }
     // The Safe Buffers model reports the operations of the contributor, and
@@ -1822,14 +1814,36 @@ private:
       return;
     forEachElement(
         T, Inits, UnionField, [&](const Expr *Init, QualType Target) {
-          if (const auto *Nested = dyn_cast<InitListExpr>(Init))
-            addAggregateConversions(Nested);
-          else if (!isa<ImplicitValueInitExpr, CXXConstructExpr,
-                        CXXDefaultInitExpr, CXXParenListInitExpr>(Init))
+          if (addListConversions(Init))
+            return;
+          if (!isa<ImplicitValueInitExpr, CXXConstructExpr, CXXDefaultInitExpr>(
+                  Init))
             addStoreConversions(Init, Target,
                                 isNonNullPointer(Target.getNonReferenceType()),
                                 /*MayTrap=*/false);
         });
+  }
+
+  /// Adds the Null obligations of the elements of \p E if it is a list
+  /// initializing an aggregate (`{..}`, `(..)`), also given as a functional
+  /// cast (`S{..}`, `S(..)`), and of the lists nested in it: those of a
+  /// constant initializer are not visited otherwise.
+  /// \returns whether \p E is such a list.
+  bool addListConversions(const Expr *E) {
+    E = E->IgnoreParenImpCasts();
+    if (const auto *Cast = dyn_cast<CXXFunctionalCastExpr>(E))
+      E = Cast->getSubExpr()->IgnoreParenImpCasts();
+    if (const auto *ILE = dyn_cast<InitListExpr>(E)) {
+      if (const InitListExpr *Semantic =
+              ILE->isSemanticForm() ? ILE : ILE->getSemanticForm())
+        addAggregateConversions(Semantic);
+      return true;
+    }
+    if (const auto *PLE = dyn_cast<CXXParenListInitExpr>(E)) {
+      VisitCXXParenListInitExpr(PLE);
+      return true;
+    }
+    return false;
   }
 
   /// \returns whether returning null at \p Loc from \p FD stops the program:

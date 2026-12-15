@@ -642,8 +642,8 @@ private:
     bool Mixed = false;
     bool Also = false;
     /// The slots of what \c To exports that the edge brings as they are,
-    /// but for Mixed renaming the Opaque ones, unless the argument decides
-    /// them.
+    /// but for Mixed renaming the Opaque ones. Whether the argument decides
+    /// one instead is up to propagate.
     Slots Brings = Slots().set();
 
     std::optional<ExportCounts::Slot> forwarded(ExportCounts::Slot S,

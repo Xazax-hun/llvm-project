@@ -6618,6 +6618,13 @@ constexpr NN nnAggregate = {nullptr};
 constexpr int *_Nonnull nnScalar = nullptr;
 constexpr NN nnBraced = NN{nullptr};
 constexpr NN nnParens = (NN(nullptr));
+struct O { NN n; };
+struct Q { NN a, b; };
+constexpr O nnNested{NN{nullptr}};
+constexpr Q nnNestedParens(NN{nullptr}, NN(nullptr));
+constexpr O nnNestedList = {{nullptr}};
+constinit O nnNestedConstinit{NN(nullptr)};
+O nnNestedDynamic{NN{nullptr}};
 )cpp");
   // A constant initializer converts null to a pointer declared non-null as
   // any initializer does, in an aggregate too, however it is spelled.
@@ -6625,6 +6632,13 @@ constexpr NN nnParens = (NN(nullptr));
   EXPECT_THAT(obligationsOf("nnScalar"), ElementsAre("null@4:36"));
   EXPECT_THAT(obligationsOf("nnBraced"), ElementsAre("null@5:28"));
   EXPECT_THAT(obligationsOf("nnParens"), ElementsAre("null@6:29"));
+  // In an aggregate nested in it too, as in one initialized at run time.
+  EXPECT_THAT(obligationsOf("nnNested"), ElementsAre("null@9:25"));
+  EXPECT_THAT(obligationsOf("nnNestedParens"),
+              ElementsAre("null@10:31", "null@10:44"));
+  EXPECT_THAT(obligationsOf("nnNestedList"), ElementsAre("null@11:30"));
+  EXPECT_THAT(obligationsOf("nnNestedConstinit"), ElementsAre("null@12:34"));
+  EXPECT_THAT(obligationsOf("nnNestedDynamic"), ElementsAre("null@13:22"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ErasedLevelsStillEscape) {
