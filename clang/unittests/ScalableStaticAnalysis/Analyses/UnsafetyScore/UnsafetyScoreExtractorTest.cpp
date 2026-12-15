@@ -7097,6 +7097,30 @@ struct D : B {
               ElementsAre(testing::HasSubstr("=opaque:0")));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, FieldsAssignedThroughThisOrInALambda) {
+  extract(R"cpp(
+struct S {
+  void *raw;
+  int *deref(void *p) {
+    (*this).raw = p;
+    return static_cast<int *>((*this).raw);
+  }
+  auto make() {
+    return [this](void *p) {
+      raw = p;
+      return static_cast<int *>(raw);
+    };
+  }
+};
+)cpp");
+  // A field given a parameter, through `*this` or in a lambda capturing
+  // `this`, has the parameter's value: its cast stays the callers'.
+  EXPECT_THAT(ofCategory(obligationsOf("S::deref"), "cast"),
+              ElementsAre(testing::HasSubstr("=opaque:0")));
+  EXPECT_THAT(ofCategory(obligationsOf("operator()"), "cast"),
+              ElementsAre(testing::HasSubstr("=opaque:0")));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, InheritedSystemConstructors) {
   extract(R"cpp(
 # 1 "system.h" 3

@@ -617,8 +617,8 @@ member function, but passing a part of the object (`helper(&m_x)`,
 `helper(m_array)`, `m_x.self()`) charges them at that call, once; what the
 helper stores in the part is still stored in the object (an `into` export).
 A field the member function itself assigns from a parameter (or a
-constructor initializes with one) has that parameter's value where the
-function reads it, so `m_p = p; return static_cast<T *>(m_p);` exports the
+constructor initializes with one, or a lambda capturing `this` assigns) has
+that parameter's value where the function reads it, so `m_p = p; return static_cast<T *>(m_p);` exports the
 cast for `p`, as `static_cast<T *>(p)` does. A fresh allocation (a `new`
 that is not given a pointer to construct in, a replaceable global
 `operator new`, a function of system code declared `__attribute__((malloc))`

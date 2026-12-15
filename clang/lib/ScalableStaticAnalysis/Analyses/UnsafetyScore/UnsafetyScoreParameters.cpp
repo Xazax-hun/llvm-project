@@ -344,21 +344,27 @@ private:
   }
 
   /// \returns the field of `this` that \p E designates (a part of), reached
-  /// without a pointer but `this`, in a member function.
+  /// without a pointer but `this` (`this->f`, `(*this).f`), in a member
+  /// function or in a lambda capturing `this`.
   const FieldDecl *getThisField(const Expr *E) const {
-    if (!HasThis)
+    if (!HasThis && !IsLambda)
       return nullptr;
+    auto IsThis = [](const Expr *E) {
+      return isa<CXXThisExpr>(E->IgnoreParenImpCasts());
+    };
     while (true) {
       const auto *ME = dyn_cast<MemberExpr>(E->IgnoreParenImpCasts());
       if (!ME)
         return nullptr;
-      if (!ME->isArrow()) {
-        E = ME->getBase();
-        continue;
-      }
-      if (!isa<CXXThisExpr>(ME->getBase()->IgnoreParenImpCasts()))
+      const Expr *Base = ME->getBase()->IgnoreParenImpCasts();
+      const auto *Deref = dyn_cast<UnaryOperator>(Base);
+      if (ME->isArrow() ? IsThis(Base)
+                        : Deref && Deref->getOpcode() == UO_Deref &&
+                              IsThis(Deref->getSubExpr()))
+        return dyn_cast<FieldDecl>(ME->getMemberDecl());
+      if (ME->isArrow())
         return nullptr;
-      return dyn_cast<FieldDecl>(ME->getMemberDecl());
+      E = Base;
     }
   }
 
