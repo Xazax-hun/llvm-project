@@ -6603,6 +6603,18 @@ int listed(int *p, int *q) { int *a[2] = {p, q}; return *p; }
               ElementsAre("lifetime@8:57=exported:0"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, ConstantAggregatesConvertTheirElements) {
+  extract(R"cpp(
+struct NN { int *_Nonnull p; };
+constexpr NN nnAggregate = {nullptr};
+constexpr int *_Nonnull nnScalar = nullptr;
+)cpp");
+  // A constant initializer converts null to a pointer declared non-null as
+  // any initializer does, in an aggregate too.
+  EXPECT_THAT(obligationsOf("nnAggregate"), ElementsAre("null@3:29"));
+  EXPECT_THAT(obligationsOf("nnScalar"), ElementsAre("null@4:36"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, ErasedLevelsStillEscape) {
   extract(R"cpp(
 typedef unsigned long uintptr_t;

@@ -1218,6 +1218,10 @@ public:
     if (const auto *VD = dyn_cast<VarDecl>(D);
         VD && isConstantInitialized(VD)) {
       addVarInitializationConversions(VD);
+      if (const auto *ILE = dyn_cast_if_present<InitListExpr>(
+              VD->getInit() ? VD->getInit()->IgnoreParens() : nullptr))
+        addAggregateConversions(ILE->isSemanticForm() ? ILE
+                                                      : ILE->getSemanticForm());
       return findFunctionReferences(VD->getInit());
     }
     // The Safe Buffers model reports the operations of the contributor, and
@@ -4800,8 +4804,6 @@ private:
       Configured = Mechanism::Configured;
     else if (N == SmartPointerKnowledge::Nullness::Trapped)
       Configured = Mechanism::ConfiguredTrap;
-    if (!Trapped && Configured != Mechanism::None)
-      Owned = false;
     if (!isDeclaredNonNull(Pointer) &&
         add(ObligationCategory::Null, Loc,
             Trapped                         ? Mechanism::Sanitizer
@@ -4809,11 +4811,12 @@ private:
             : Owned                         ? Mechanism::OwnerInvariant
                                             : Mechanism::None)) {
       Obligation &O = Out.Obligations.back();
-      if (Owned && !Trapped)
+      if (!Trapped && Configured != Mechanism::None) {
+        if (!(O.Trusts = trustConfigured(Class)))
+          O.By = Mechanism::None;
+      } else if (Owned && !Trapped) {
         O.Trusts = OwnerId;
-      else if (!Trapped && Configured != Mechanism::None &&
-               !(O.Trusts = trustConfigured(Class)))
-        O.By = Mechanism::None;
+      }
       NullObligations.push_back({Site, Pointer, Out.Obligations.size() - 1});
     }
     if (add(ObligationCategory::Lifetime, Loc,
@@ -5312,9 +5315,9 @@ private:
     llvm::DenseSet<const Decl *> EmptyDefinitions;
     // The entity of each declaration referred to: naming one builds its
     // USR, and the same callees are called by many functions.
-    llvm::DenseMap<const NamedDecl *, std::optional<EntityId>> Entities;
+    llvm::DenseMap<const Decl *, std::optional<EntityId>> Entities;
     auto AddEntity = [&](const NamedDecl *D) -> std::optional<EntityId> {
-      auto [It, Inserted] = Entities.try_emplace(D);
+      auto [It, Inserted] = Entities.try_emplace(D->getCanonicalDecl());
       if (!Inserted)
         return It->second;
       std::optional<EntityName> Name = getEntityName(D);

@@ -141,10 +141,11 @@ Obligation::getVerdict(llvm::function_ref<bool(Mechanism)> InForce) const {
   Verdict Result = getVerdict();
   if (By != Mechanism::None)
     return Result;
-  // A discharged or trapped obligation has no undefined behavior.
+  // A discharged or trapped obligation has no undefined behavior; one
+  // mechanism discharging it is enough.
   for (const ConditionalVerdict &C : Conditional)
-    if (InForce(C.By))
-      return C.getVerdict();
+    if (InForce(C.By) && (Result = C.getVerdict()) == Verdict::Discharged)
+      break;
   return Result;
 }
 
