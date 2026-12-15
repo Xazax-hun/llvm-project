@@ -23,6 +23,7 @@
 #include "clang/StaticAnalyzer/Checkers/WebKit/PtrTypesSemantics.h"
 #include "clang/StaticAnalyzer/Checkers/WebKit/RawPtrRefCheckerRules.h"
 #include "clang/StaticAnalyzer/Checkers/WebKit/RawPtrRefSafetyModel.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 
 using namespace clang;
@@ -35,6 +36,17 @@ namespace {
 struct Family {
   Mechanism By;
   std::unique_ptr<PtrRefSafetyModel> Model;
+  /// What isUnsafePtr told of each type: looking up the reference counting
+  /// methods in the bases of the pointee is slow, and the same types are
+  /// asked about at every call.
+  mutable llvm::DenseMap<QualType, bool> UnsafePtrs;
+
+  bool isUnsafePtr(QualType T) const {
+    auto [It, Inserted] = UnsafePtrs.try_emplace(T, false);
+    if (Inserted)
+      It->second = Model->isUnsafePtr(T).value_or(false);
+    return It->second;
+  }
 };
 
 } // namespace
@@ -53,7 +65,7 @@ public:
       return;
     llvm::SmallVector<const Family *, 2> Applicable;
     for (const Family &F : Families)
-      if (F.Model->isUnsafePtr(D.Pointer->getType()).value_or(false))
+      if (F.isUnsafePtr(D.Pointer->getType()))
         Applicable.push_back(&F);
     if (Applicable.empty() || !visitedByCheckers(FD))
       return;
@@ -80,7 +92,7 @@ public:
       return;
     llvm::SmallVector<const Family *, 2> Applicable;
     for (const Family &F : Families)
-      if (F.Model->isUnsafePtr(ParamType).value_or(false))
+      if (F.isUnsafePtr(ParamType))
         Applicable.push_back(&F);
     if (Applicable.empty() || !visitedByCheckers(FD))
       return;
@@ -157,7 +169,7 @@ private:
     // The checker synthesizes `T &` for the implicit object parameter.
     QualType ThisType =
         Ctx.getLValueReferenceType(Call->getObjectType().getCanonicalType());
-    return F.Model->isUnsafePtr(ThisType).value_or(false);
+    return F.isUnsafePtr(ThisType);
   }
 
   /// \returns whether every origin of \p E is one RawPtrRefCallArgsChecker
