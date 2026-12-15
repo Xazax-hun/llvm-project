@@ -83,6 +83,15 @@ bool isThis(const Expr *E) {
   return isa<CXXThisExpr>(E->IgnoreParenBaseCasts());
 }
 
+/// \returns whether \p E is `p->` for an `operator->` of the library whose
+/// precondition is charged, as that of `*` is; any other merely returns a
+/// pointer, which the member access dereferences.
+bool isChargedArrow(const Expr *E) {
+  const auto *Call = dyn_cast<CXXOperatorCallExpr>(E->IgnoreParenImpCasts());
+  return Call && Call->getOperator() == OO_Arrow &&
+         !getLibraryPrecondition(Call).empty();
+}
+
 /// \returns the field \p E designates if it is `this->m` (or `m`,
 /// `(*this).m`) for a field m that \p Owner declares itself.
 const FieldDecl *getFieldOfThis(const Expr *E, const CXXRecordDecl &Owner) {
@@ -118,22 +127,6 @@ bool isOwnerClass(const CXXRecordDecl *RD) {
                       [](const SwiftAttrAttr *A) {
                         return A->getAttribute() == "import_owned";
                       });
-}
-
-/// \returns whether \p E is `p->` where `->` is an overloaded operator of the
-/// standard library whose precondition is charged (see
-/// getLibraryPrecondition), as that of `*` is. Any other `operator->` merely
-/// returns a pointer, which the member access dereferences.
-bool isChargedOverloadedArrow(const Expr *E) {
-  const auto *Call = dyn_cast<CXXOperatorCallExpr>(E->IgnoreParenImpCasts());
-  return Call && Call->getOperator() == OO_Arrow &&
-         !getLibraryPrecondition(Call).empty();
-}
-
-/// \returns whether evaluating \p VD's initializer is guaranteed to happen at
-/// compile time, where undefined behavior is an error.
-bool isConstantInitialized(const VarDecl *VD) {
-  return VD->isConstexpr() || VD->hasAttr<ConstInitAttr>();
 }
 
 /// \returns whether a jump may reach into \p S: whether it contains a label,
@@ -396,15 +389,6 @@ bool mayExport(const FunctionDecl *FD) {
          });
 }
 
-/// \returns the value of the argument \p Arg, or of the pointer it
-/// designates if it is bound to a reference to a pointer.
-const Expr *getArgumentValue(const Expr *Arg) {
-  Arg = Arg->IgnoreParens();
-  if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(Arg))
-    Arg = MTE->getSubExpr()->IgnoreParens();
-  return Arg;
-}
-
 /// The paths of the files of a translation unit and the keys of its macro
 /// expansions, which the summaries refer to. Shared by the contributors of a
 /// translation unit: finding a real path takes system calls.
@@ -517,8 +501,10 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
     /// method), which only matters then.
     bool StoresIntoObject = false;
     /// Whether its callee may not be known: it is indirect, or the link unit
-    /// may not define it (mayBeUnresolved), so that what the arguments pass
-    /// is recorded (CallArgument::IfUnknown).
+    /// may not define it (the translation unit, part of the link unit, does
+    /// not; for a virtual call, the method it names, whose override family
+    /// the whole-program step looks up), so that what the arguments pass is
+    /// recorded (CallArgument::IfUnknown), charged if no definition is found.
     bool Unknown = false;
     /// For a construction, the one whose object it constructs (itself, or
     /// the construction by an implicit constructor that makes it), whose
@@ -776,7 +762,8 @@ public:
         return true;
     }
     if (const auto *VD = dyn_cast<VarDecl>(D);
-        VD && isConstantInitialized(VD)) {
+        // Evaluated at compile time, where undefined behavior is an error.
+        VD && (VD->isConstexpr() || VD->hasAttr<ConstInitAttr>())) {
       addVarInitializationConversions(VD);
       if (const auto *ILE = dyn_cast_if_present<InitListExpr>(
               VD->getInit() ? VD->getInit()->IgnoreParens() : nullptr))
@@ -1297,7 +1284,7 @@ public:
       return true;
     if ((IsField || (Method && Method->isInstance())) &&
         Base->getType()->isObjectPointerType() && !isArray(Base) &&
-        !isThis(Base) && !isChargedOverloadedArrow(Base)) {
+        !isThis(Base) && !isChargedArrow(Base)) {
       SourceLocation Loc = E->getOperatorLoc();
       addDereference(E, Base, Loc, trappedBy(SanitizerKind::Null, Loc));
     }
@@ -2340,25 +2327,6 @@ private:
     return Id;
   }
 
-  /// \returns the entity of the callee \p FD the link unit may not define,
-  /// whose annotations are trusted unchecked (trustUnchecked).
-  std::optional<EntityId> trustUncheckedCallee(const FunctionDecl &FD) {
-    return trustUnchecked(&FD, /*Holder=*/false);
-  }
-
-  /// \returns whether the call of \p Callee, of kind \p Kind, may reach no
-  /// function the link unit defines, so that what the callee may do with
-  /// its arguments is recorded (CallArgument::IfUnknown), for the
-  /// whole-program step to charge as for an indirect call if it finds no
-  /// definition: the callee (for a virtual call, the method it names, whose
-  /// override family the whole-program step looks up) is not defined in the
-  /// translation unit, which is part of the link unit. System functions and
-  /// functions without code of their own (implicit ones) are modeled where
-  /// they are called instead.
-  static bool mayBeUnresolved(const FunctionDecl &Callee) {
-    return !Callee.isDefined();
-  }
-
   /// \returns whether storing the value of \p E lets a pointer escape: it
   /// is a pointer, or holds one (PointerHolders), or is a block literal
   /// capturing what holds one (its type does not show what it captures).
@@ -2414,7 +2382,8 @@ private:
       if (S.ByReference) {
         Values.push_back(S.Init);
         Level = ValueLevel::Object;
-        Static = Static && outlivesAnyStorage(S.Init, ValueLevel::Object);
+        Static =
+            Static && !staticStorageOf(S.Init, ValueLevel::Object).isNull();
         StaticOrFresh = StaticOrFresh && Static;
         continue;
       }
@@ -2424,7 +2393,8 @@ private:
       for (const Expr *Reference : References) {
         Values.push_back(Reference);
         Level = ValueLevel::Object;
-        Static = Static && outlivesAnyStorage(Reference, ValueLevel::Object);
+        Static =
+            Static && !staticStorageOf(Reference, ValueLevel::Object).isNull();
         StaticOrFresh = StaticOrFresh && Static;
       }
       for (const Expr *Value : Escaped) {
@@ -2434,7 +2404,7 @@ private:
         bool Pointer = Value->getType()->isObjectPointerType();
         Level = Pointer ? ValueLevel::Pointer : ValueLevel::Inner;
         bool StaticValue =
-            Pointer && outlivesAnyStorage(Value, ValueLevel::Pointer);
+            Pointer && !staticStorageOf(Value, ValueLevel::Pointer).isNull();
         Static = Static && StaticValue;
         StaticOrFresh =
             StaticOrFresh &&
@@ -2453,7 +2423,7 @@ private:
                            IntoThis) &&
         By == Mechanism::Configured) {
       Obligation &O = Out.Obligations.back();
-      if (!(O.Trusts = trustUncheckedCallee(*Allocator)))
+      if (!(O.Trusts = trustUnchecked(Allocator, /*Holder=*/false)))
         O.By = Mechanism::None;
     }
   }
@@ -2755,21 +2725,17 @@ private:
     });
   }
 
-  /// \returns whether what the level \p Level of \p E is about outlives any
-  /// storage (Mechanism::StaticStorage): \p E is a pointer that is null or
-  /// only points to objects of static storage duration, or a glvalue a
-  /// reference is bound to that designates one.
-  bool outlivesAnyStorage(const Expr *E, ValueLevel Level) const {
-    return !staticStorageOf(E, Level).isNull();
-  }
-
   /// \returns the type of the object of static storage duration what the
-  /// level \p Level of \p E is about is, as it is before a conversion (to
-  /// `void *`, to a base class): for a pointer, what it points to (`void`
-  /// for a null pointer); for a glvalue, the object it designates. A null
-  /// type if it may be anything else (see outlivesAnyStorage).
+  /// level \p Level of \p E is about is (Mechanism::StaticStorage: it
+  /// outlives any storage), as it is before a conversion (to `void *`, to a
+  /// base class): for a pointer, what it points to (`void` for a null
+  /// pointer); for a glvalue, the object it designates. A null type if it
+  /// may be anything else.
   QualType staticStorageOf(const Expr *E, ValueLevel Level) const {
-    E = getArgumentValue(E);
+    // Of a pointer a reference to one designates, too.
+    E = E->IgnoreParens();
+    if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
+      E = MTE->getSubExpr()->IgnoreParens();
     if (Level == ValueLevel::Pointer) {
       if (E->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull))
         return Ctx.VoidTy;
@@ -3215,7 +3181,12 @@ private:
         Origin.Params.reset(This);
     };
     for (auto [Operand, Object, Downcast, Index] : CastObligations) {
-      ParameterOrigin Origin = traceCastOperand(Operand, Object, Origins);
+      // What it converts: the value of its operand (an integer parameter
+      // converted to a pointer is Derived from it), or for a cast to a
+      // reference type the object it designates (reinterpreting the
+      // function's own copy of a parameter is not up to the caller).
+      ParameterOrigin Origin =
+          Object ? Origins.traceObject(Operand) : Origins.trace(Operand);
       KeepObjectInBody(Origin, Downcast);
       Export(Index, Origin);
     }
@@ -3351,16 +3322,6 @@ private:
     if (Param && *Param == FD.getNumParams())
       return ImplicitObjectParam;
     return Param;
-  }
-
-  /// \returns the origin of what an unchecked cast converts: the value of
-  /// its operand \p Operand (an integer parameter converted to a pointer is
-  /// Derived from it), or, if \p Object (a cast to a reference type), the
-  /// object it designates (reinterpreting the function's own copy of a
-  /// parameter is not up to the caller).
-  static ParameterOrigin traceCastOperand(const Expr *Operand, bool Object,
-                                          const ParameterOrigins &Origins) {
-    return Object ? Origins.traceObject(Operand) : Origins.trace(Operand);
   }
 
   /// \returns the origin of the union whose member \p E (a member access, or
@@ -3718,7 +3679,7 @@ private:
               Call->getCallee()->IgnoreParenImpCasts());
           BO && BO->isPtrMemOp())
         Pending.Object = BO->getLHS();
-    } else if (mayBeUnresolved(*Callee)) {
+    } else if (!Callee->isDefined()) {
       Pending.Unknown = true;
       addVariadicArguments(Call, *Signature, Pending.Args);
       noteNoEscape(*Signature, Pending.Args);
@@ -3726,7 +3687,8 @@ private:
       // (the whole-program step drops it if the definition charges its
       // returns for it, FunctionDefinition::NonNullReturn).
       if (declaresNonNullResult(Call))
-        addTrustedNonNullResult(Loc, trustUncheckedCallee(*Signature));
+        addTrustedNonNullResult(Loc,
+                                trustUnchecked(Signature, /*Holder=*/false));
     }
     // A call of a function that exports nothing, and may do nothing with its
     // arguments that is charged, does not matter.
@@ -3855,7 +3817,7 @@ private:
     Pending.Args = getArguments(Construct, *Ctor);
     Pending.ConstructsThis = ThisConstructions.contains(Construct);
     Pending.Constructs = Construct;
-    if (mayBeUnresolved(*Ctor) && !Construct->isInstantiationDependent()) {
+    if (!Ctor->isDefined() && !Construct->isInstantiationDependent()) {
       Pending.Unknown = true;
       addVariadicArguments(Construct, *Ctor, Pending.Args);
       noteNoEscape(*Ctor, Pending.Args);
@@ -4027,7 +3989,7 @@ private:
                 ? Reach != StaticReach::None
                 : Arg.ParamType->isReferenceType() &&
                       !Arg.ParamType.getNonReferenceType()->isPointerType() &&
-                      outlivesAnyStorage(Arg.Arg, ValueLevel::Object))
+                      !staticStorageOf(Arg.Arg, ValueLevel::Object).isNull())
           A.Escape = Mechanism::StaticStorage;
         // Nothing reached through it, at any level, ends or is freed: what
         // the callee exports opaquely about it (what it loads through it, or
@@ -4087,8 +4049,9 @@ private:
                   (Pointer ? classifyPointee(Call.Object)
                            : classifyStorage(Call.Object)) == StoreTarget::Own;
         Static = Call.Unknown &&
-                 outlivesAnyStorage(Call.Object, Pointer ? ValueLevel::Pointer
-                                                         : ValueLevel::Object);
+                 !staticStorageOf(Call.Object, Pointer ? ValueLevel::Pointer
+                                                       : ValueLevel::Object)
+                      .isNull();
       } else if (Call.Constructs) {
         IntoOwn = !Call.ConstructsThis &&
                   !NotOwnConstructions.contains(Call.Constructs);
@@ -4339,7 +4302,8 @@ private:
   /// a function declared `NODELETE` trusts it, unchecked.
   void addReported(const LifetimeProofs::Report &R) {
     std::optional<EntityId> NoDelete =
-        R.NoDelete ? trustUncheckedCallee(*R.NoDelete) : std::nullopt;
+        R.NoDelete ? trustUnchecked(R.NoDelete, /*Holder=*/false)
+                   : std::nullopt;
     if (add(ObligationCategory::Lifetime, R.Loc,
             NoDelete ? Mechanism::UncheckedAnnotation : Mechanism::None)) {
       Out.Obligations.back().Trusts = NoDelete;
@@ -4597,9 +4561,9 @@ private:
   /// the current contributor: the pointer, and the index of the obligation.
   std::vector<std::pair<const Expr *, size_t>> BoundsObligations;
   /// The Cast obligations of the current contributor: what the cast
-  /// converts, whether that is the object it designates (traceCastOperand),
-  /// whether it is a downcast (isDowncast), and the
-  /// index of the obligation.
+  /// converts, whether that is the object it designates (a cast to a
+  /// reference), whether it is a downcast (isDowncast), and the index of the
+  /// obligation.
   std::vector<std::tuple<const Expr *, bool, bool, size_t>> CastObligations;
   /// The casts an explicit cast is made of.
   llvm::DenseSet<const CastExpr *> ExplicitCastSteps;
