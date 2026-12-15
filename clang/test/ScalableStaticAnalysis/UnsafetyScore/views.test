@@ -103,12 +103,15 @@
 // CREDITS-NEXT:     unsafe{{ +}}2
 
 // What `operator[]` dereferences through the view's pointer is exported for
-// the object as an opaque export: each of the two calls in `twice` is
-// charged, whatever the view views. `get` is not const (it may change the
-// view first), so its dereference is charged once, in its body.
+// the object as an opaque export, whatever the view views; `twice` exports
+// it in turn for its view (one, as for a pointer it indexes twice), charged
+// at the call in `local` (that in `use` forwards `q`). `get` is not const
+// (it may change the view first), so its dereference is charged once, in
+// its body.
 // USER:      by category (penalty, and obligations by outcome):
-// USER:        lifetime{{ +}}3.000  (3 unsafe)
-// USER-NEXT:     unsafe{{ +}}3
+// USER:        lifetime{{ +}}2.000  (2 unsafe)
+// USER-NEXT:     not-counted{{ +}}2  credit 2.000
+// USER-NEXT:     unsafe{{ +}}2
 
 // The loop in `sum` is exported to its two calls, which pass a live local
 // array and static storage; those in `local` and `ended` are credited, as is

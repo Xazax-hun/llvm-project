@@ -616,6 +616,7 @@ private:
     /// only computed from it (CallArgument::ForwardsOpaque), maybe another
     /// value too (ForwardsMixed), or among others (ForwardsAlso).
     bool FromObject = false;
+    bool ToObject = false;
     bool Opaque = false;
     bool Mixed = false;
     bool Also = false;
@@ -626,8 +627,9 @@ private:
 
     std::optional<ExportCounts::Slot> forwarded(ExportCounts::Slot S,
                                                 bool WithMixed = true) const {
-      return ExportCounts::getForwardedSlot(S, FromObject, Opaque,
-                                            WithMixed && Mixed, Also);
+      return ExportCounts::getForwardedSlot(
+          S, FromObject ? ImplicitObjectParam : 0,
+          ToObject ? ImplicitObjectParam : 0, Opaque, WithMixed && Mixed, Also);
     }
     void setBrings() {
       for (unsigned I = 0; I < ExportCounts::NumSlots; ++I)
@@ -1173,6 +1175,7 @@ void Charger::buildParameterGraph() {
                A.Into != Mechanism::None,
                A.Lifetime == Mechanism::LifetimeSafety,
                *A.Forwards == ImplicitObjectParam,
+               A.Param == ImplicitObjectParam,
                A.ForwardsOpaque,
                A.ForwardsMixed};
         E.setBrings();
@@ -1379,7 +1382,8 @@ void Charger::chargeCalls() {
       ExportCounts Row = Rows[Node];
       for (unsigned I = 0; I < ExportCounts::NumSlots; ++I)
         if (ExportCounts::getForwardedSlot(ExportCounts::Slot(I),
-                                           /*FromObject=*/true, Opaque,
+                                           ImplicitObjectParam,
+                                           Charge.Param.value_or(0), Opaque,
                                            /*Mixed=*/false, /*Also=*/false))
           Row.Counts[I] = 0;
       if (Charge.Param != ImplicitObjectParam)

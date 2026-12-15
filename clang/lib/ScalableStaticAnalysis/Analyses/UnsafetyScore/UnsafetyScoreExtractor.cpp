@@ -4511,9 +4511,12 @@ private:
       if (Call.ConstructsThis && FD && exportsForObject(FD)) {
         Object = ImplicitObjectParam;
       } else if (Call.Object) {
+        // A view's value is what it views (ParameterOrigin::Exact): a view
+        // passed by value forwards what its accessors access.
         bool Pointer = Call.Object->getType()->isPointerType();
-        ParameterOrigin From = Pointer ? Origins.trace(Call.Object)
-                                       : Origins.traceObject(Call.Object);
+        ParameterOrigin From = Pointer || isViewType(Call.Object->getType())
+                                   ? Origins.trace(Call.Object)
+                                   : Origins.traceObject(Call.Object);
         Object = Forwarded(From);
         ObjectPart = Object == ImplicitObjectParam && From.Part;
         IntoOwn = Call.StoresIntoObject &&
@@ -5202,8 +5205,8 @@ void dropCallsCarryingNothing(
         if (S[Slot])
           if (std::optional<ExportCounts::Slot> Mine =
                   ExportCounts::getForwardedSlot(ExportCounts::Slot(Slot),
-                                                 F.From == ImplicitObjectParam,
-                                                 F.Opaque, F.Mixed, F.Also))
+                                                 F.From, F.To, F.Opaque,
+                                                 F.Mixed, F.Also))
             Brought.set(*Mine);
       if (Brought.any())
         Carry(F.Caller, F.From, Brought);

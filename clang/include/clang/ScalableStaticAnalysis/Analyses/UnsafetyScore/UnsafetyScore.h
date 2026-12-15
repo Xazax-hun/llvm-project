@@ -675,20 +675,23 @@ struct ExportCounts {
   /// object parameter): Cast exports (isExportedForObject), and escapes
   /// into the object. The others are charged at the call.
   static bool isForObject(Slot S);
-  /// \returns the slot in which the caller of a call forwarding one of its
-  /// parameters (CallArgument::Forwards) exports for it what the callee
-  /// exports in slot \p S for the parameter the argument initializes,
-  /// unless the call decides it; none if the call is charged it. For the
-  /// caller's `this` (\p FromObject), only the exports isForObject, and of
-  /// a part of the object (\p Opaque) only the escapes into it. Otherwise,
+  /// \returns the slot in which the caller of a call forwarding its
+  /// parameter \p From (CallArgument::Forwards) exports for it what the
+  /// callee exports in slot \p S for its parameter \p To, unless the call
+  /// decides it; none if the call is charged it. For the caller's `this`
+  /// (ImplicitObjectParam), only the exports isForObject, and the accesses
+  /// through a view if \p To is the callee's `this` too (LifetimeOpaque, as
+  /// a view's accessor calling another exports them); of a part of the
+  /// object (\p Opaque) only the escapes into it. Otherwise,
   /// for an argument only computed from the parameter (\p Opaque,
   /// CallArgument::ForwardsOpaque), the Argument and Into exports are Opaque
   /// ones; for one that may also be another value (\p Mixed), the Opaque
   /// ones are Mixed ones; for a parameter it is computed from among others
   /// (\p Also, CallArgument::ForwardsAlso), only the Lifetime and Escape
   /// exports are forwarded.
-  static std::optional<Slot>
-  getForwardedSlot(Slot S, bool FromObject, bool Opaque, bool Mixed, bool Also);
+  static std::optional<Slot> getForwardedSlot(Slot S, unsigned From,
+                                              unsigned To, bool Opaque,
+                                              bool Mixed, bool Also);
 
   uint64_t &operator[](Slot S) { return Counts[S]; }
   uint64_t operator[](Slot S) const { return Counts[S]; }

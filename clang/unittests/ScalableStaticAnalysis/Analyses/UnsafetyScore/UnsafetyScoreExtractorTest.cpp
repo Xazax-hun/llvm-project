@@ -3010,7 +3010,9 @@ int user(View v) { return v[0]; }
   EXPECT_THAT(lifetimes(obligationsOf("operator[]")),
               ElementsAre("lifetime@4:49=opaque:this"));
   EXPECT_THAT(lifetimes(obligationsOf("get")), ElementsAre("lifetime@5:23"));
-  EXPECT_THAT(callsOf("user"), ElementsAre("direct:View::operator[]@7:30"));
+  // A view passed by value is what it views: the call forwards it.
+  EXPECT_THAT(callsOf("user"),
+              ElementsAre("direct:View::operator[]@7:30 this:forwards=0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyInLambdas) {

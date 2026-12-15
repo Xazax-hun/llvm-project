@@ -553,10 +553,14 @@ bool ExportCounts::isForObject(Slot S) {
 }
 
 std::optional<ExportCounts::Slot>
-ExportCounts::getForwardedSlot(Slot S, bool FromObject, bool Opaque, bool Mixed,
-                               bool Also) {
-  if (FromObject) {
-    if (S == EscapeInto || (isForObject(S) && !Opaque && !Also))
+ExportCounts::getForwardedSlot(Slot S, unsigned From, unsigned To, bool Opaque,
+                               bool Mixed, bool Also) {
+  if (From == ImplicitObjectParam) {
+    bool Whole = !Opaque && !Also;
+    // The accesses of a view through the whole object, as its accessors
+    // export them (`(*this)[i]` in `at(i)`).
+    if (S == EscapeInto || (Whole && isForObject(S)) ||
+        (Whole && S == LifetimeOpaque && To == ImplicitObjectParam))
       return S;
     return std::nullopt;
   }
