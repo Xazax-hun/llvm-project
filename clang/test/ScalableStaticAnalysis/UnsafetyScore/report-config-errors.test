@@ -7,6 +7,10 @@
 // RUN: clang-ssaf-linker %t/a.summary.json -o %t/lu.json
 // RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
 
+// RUN: not clang-ssaf-unsafety-report %t/wpa.json --text --format=json \
+// RUN:   2>&1 | FileCheck %s --check-prefix=TEXT-JSON
+// TEXT-JSON: --text and --format=json are both given
+
 // RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/unknown-key.yaml \
 // RUN:   2>&1 | FileCheck %s --check-prefix=UNKNOWN
 // UNKNOWN: unknown-key.yaml:3:3: error: unknown key 'colour'

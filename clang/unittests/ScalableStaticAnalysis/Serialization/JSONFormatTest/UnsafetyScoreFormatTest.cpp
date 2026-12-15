@@ -315,6 +315,12 @@ TEST_F(UnsafetyScoreFormatTest, StreamingAgreesWithTheCodec) {
     EXPECT_TRUE(Written->get(Key)) << Key.str();
   const auto &Read = static_cast<const UnsafetyScoreResult &>(**Parsed);
   EXPECT_EQ(Read.ExtractionConfigs, R.ExtractionConfigs);
+  // In the order printing the value gives the keys.
+  auto Text = llvm::MemoryBuffer::getFile(makePath("wpa.json"));
+  ASSERT_TRUE(Text);
+  llvm::StringRef T = (*Text)->getBuffer();
+  EXPECT_LT(T.find("\"entities\""), T.find("\"extraction_configs\""));
+  EXPECT_LT(T.find("\"extraction_configs\""), T.find("\"files\""));
 }
 
 // A WPASuite file has only the entities its results refer to in its id

@@ -132,6 +132,9 @@ int main(int argc, const char **argv) {
     if (Error Err = checkHeatMapOutputs(HeatMapDir))
       fail(std::move(Err));
 
+  if (TextFlag && Format.getNumOccurrences() && Format != OutputFormat::Text)
+    fail("--text and --format=json are both given");
+
   UnsafetyScoreConfig Config = loadConfig(ConfigPath);
 
   FormatFile Input = FormatFile::fromInputPath(InputPath);

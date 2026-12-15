@@ -1726,6 +1726,11 @@ static void writeResult(const UnsafetyScoreResult &R, llvm::json::OStream &J,
       for (const ChargedEntity &E : R.Entities)
         J.value(serializeEntity(E, ToJSON));
     });
+    if (!R.ExtractionConfigs.empty())
+      J.attributeObject("extraction_configs", [&] {
+        for (const auto &[Fingerprint, Count] : R.ExtractionConfigs)
+          J.attribute(Fingerprint, Count);
+      });
     J.attributeArray("files", [&] {
       for (const std::string &F : R.Files)
         J.value(F);
@@ -1747,11 +1752,6 @@ static void writeResult(const UnsafetyScoreResult &R, llvm::json::OStream &J,
     }
     if (R.SignedOverflowDefined)
       J.attribute("wrapv_translation_units", R.SignedOverflowDefined);
-    if (!R.ExtractionConfigs.empty())
-      J.attributeObject("extraction_configs", [&] {
-        for (const auto &[Fingerprint, Count] : R.ExtractionConfigs)
-          J.attribute(Fingerprint, Count);
-      });
   });
 }
 

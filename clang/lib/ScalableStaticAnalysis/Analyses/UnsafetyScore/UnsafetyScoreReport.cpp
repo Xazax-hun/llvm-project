@@ -1548,7 +1548,9 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
          << " files";
       if (!A.Examples.empty())
         OS << ": " << llvm::join(A.Examples, ", ")
-           << (A.Entities > A.Examples.size() ? ", ..." : "");
+           << (A.Examples.size() == MaxExamples && A.Entities > MaxExamples
+                   ? ", ..."
+                   : "");
       OS << "\n";
     }
   }
