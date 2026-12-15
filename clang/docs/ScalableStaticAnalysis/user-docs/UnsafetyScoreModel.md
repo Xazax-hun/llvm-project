@@ -903,7 +903,10 @@ obligations it decides (`never_null WTF::Ref at ...: unchecked (extraction
 configuration), N points`); an entry that decides nothing (misspelled, or
 never dereferenced) is not listed. What the other entries decide is shown by
 the mechanism they enable (`known-non-null`, `webkit-ref-counted`,
-`static-storage`). Each translation unit records the fingerprint of the
+`webkit-checked`, `static-storage`), and is not told apart from what the
+mechanism decides by itself: a `static_storage_wrappers` or `guardians`
+entry naming a function that does not keep its promise lowers the score
+without the report naming the entry. Review those entries as code. Each translation unit records the fingerprint of the
 file (16 hexadecimal digits of its SHA-256): reports show the
 configurations, warn when the translation units of a link unit used
 different ones (or some none), and a baseline extracted with another tells

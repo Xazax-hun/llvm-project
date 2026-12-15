@@ -544,9 +544,10 @@ struct CallArgument {
   /// What decides the Lifetime and Escape obligations of the Opaque exports:
   /// StaticStorage when every pointer the argument holds, at every level, is
   /// null or points to static storage that holds no pointers (`nullptr`, a
-  /// string literal, what a literal operator or a static storage wrapper of
-  /// the extraction configuration makes of one), so that nothing reached
-  /// through it ends or is freed.
+  /// string literal, what a static storage wrapper of the extraction
+  /// configuration makes of one, an immediate invocation whose type points
+  /// to no type holding pointers), so that nothing reached through it ends
+  /// or is freed. It does not decide Mixed exports (ExportKind::Mixed).
   Mechanism Opaque = Mechanism::None;
   /// What decides the Into exports (ExportKind::Into): OwnStorage when the
   /// object the argument designates (or, for a pointer, points to) is
