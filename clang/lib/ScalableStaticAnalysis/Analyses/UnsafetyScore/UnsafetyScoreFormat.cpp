@@ -143,9 +143,7 @@
 // is omitted when "discardable" (the most frequent: inline functions and
 // template instantiations), "virtual", lifetime vouched
 // (FunctionDefinition::LifetimeVouched) and "nonnull_return"
-// (FunctionDefinition::NonNullReturn) when false, "pk" (the first parameter
-// of an expanded pack and how many, FunctionDefinition::PackBegin and
-// PackSize) when it has none, the definition for a
+// (FunctionDefinition::NonNullReturn) when false, the definition for a
 // contributor that is not a function with a body. "annotations"
 // (FunctionDefinition::Annotations), omitted when empty, are sorted by kind
 // and parameter, each with "trusted": false and why as "reason" (omitted
@@ -250,7 +248,6 @@ constexpr llvm::StringLiteral OpaqueBy = "oq";
 constexpr llvm::StringLiteral NoEscape = "ne";
 constexpr llvm::StringLiteral ExportCounts = "ec";
 constexpr llvm::StringLiteral LifetimeVouched = "lv";
-constexpr llvm::StringLiteral Pack = "pk";
 constexpr llvm::StringLiteral Reported = "rp";
 } // namespace keys
 
@@ -626,8 +623,6 @@ static Object serialize(const EntitySummary &S,
       Def[keys::LifetimeVouched] = true;
     if (D->NonNullReturn)
       Def["nonnull_return"] = true;
-    if (D->PackSize)
-      Def[keys::Pack] = Array{D->PackBegin, D->PackSize};
     Array Annotations;
     for (const CheckedAnnotation &A : D->Annotations)
       Annotations.push_back(serializeAnnotation(A));
@@ -1464,20 +1459,6 @@ deserialize(const Object &Data, EntityIdTable &,
         return makeSawButExpectedError(*NonNull,
                                        "a boolean at key 'nonnull_return'");
       D.NonNullReturn = *B;
-    }
-    if (const llvm::json::Value *PackValue = Def->get(keys::Pack)) {
-      const Array *Pack = PackValue->getAsArray();
-      std::optional<int64_t> Begin, Size;
-      if (Pack && Pack->size() == 2) {
-        Begin = (*Pack)[0].getAsInteger();
-        Size = (*Pack)[1].getAsInteger();
-      }
-      if (!Begin || !Size || *Begin < 0 || *Size < 2 ||
-          *Begin + *Size > std::numeric_limits<unsigned>::max())
-        return makeSawButExpectedError(
-            *PackValue, "a first parameter and a size above 1 at key 'pk'");
-      D.PackBegin = *Begin;
-      D.PackSize = *Size;
     }
     if (const llvm::json::Value *AnnotationsValue = Def->get("annotations")) {
       const Array *Annotations = AnnotationsValue->getAsArray();

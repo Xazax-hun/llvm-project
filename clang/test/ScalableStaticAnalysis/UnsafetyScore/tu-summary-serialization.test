@@ -199,11 +199,6 @@
 // RUN:   | FileCheck %s --check-prefix=CHECK-NEGATIVE-LINE
 // CHECK-NEGATIVE-LINE: saw -3 but expected an unsigned integer at key 'l'
 
-// A pack of one parameter is no pack.
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-pack-of-one.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-PACK
-// CHECK-PACK: but expected a first parameter and a size above 1 at key 'pk'
-
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-ordinal.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-BAD-ORDINAL
 // CHECK-BAD-ORDINAL: saw "x" but expected an unsigned integer at key 'n'

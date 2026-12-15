@@ -696,15 +696,8 @@ parameter a hundred times costs 99 in its body and one per call. What a
 function forwards from its calls is still capped at one.
 
 The elements of an expanded parameter pack (`validationFail(const Args &...
-args)`, `appendNew<T>(proc, Arguments... arguments)`) pass one value element
-by element: a call is charged a Bounds, Cast or Union obligation once for all
-of them, for the first element bringing it. So is a call of a function that
-forwards several of its parameters into one pack by one call
-(`select(v, t, f) { return appendNew<Value>(..., v, t, f); }`), and the
-fallback of such a function. Their Lifetime and Escape obligations stay one
-per element. Separate calls of a helper on different parameters
-(`as<Node>(p) + as<Node>(q)`) stay one per parameter, as the casts written
-inline are.
+args)`) are parameters like any other: each is a value of its own, with its
+own obligations, at every call.
 
 For `this`, only Into obligations and the Cast obligation of a downcast of
 `this` itself are exported: what type the object really has is up to the code

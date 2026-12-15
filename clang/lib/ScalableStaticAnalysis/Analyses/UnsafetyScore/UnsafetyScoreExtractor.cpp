@@ -3543,16 +3543,6 @@ private:
     if (!L)
       return;
     FunctionDefinition Def;
-    if (const FunctionDecl *Pattern = FD->getTemplateInstantiationPattern())
-      for (auto [I, P] : llvm::enumerate(Pattern->parameters()))
-        if (P->isParameterPack()) {
-          unsigned Size = FD->getNumParams() + 1 - Pattern->getNumParams();
-          if (Size > 1) {
-            Def.PackBegin = I;
-            Def.PackSize = Size;
-          }
-          break;
-        }
     Def.File = L->File;
     Def.Line = L->Line;
     Def.Column = L->Column;

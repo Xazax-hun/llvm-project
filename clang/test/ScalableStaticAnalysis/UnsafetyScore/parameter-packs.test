@@ -1,16 +1,13 @@
-// A Bounds, Cast or Union obligation that each element of an expanded
-// parameter pack brings is one value passed element by element: a call is
-// charged it once, for the first element with it, as is a caller forwarding
-// its parameters into one pack (by one call). Lifetime and Escape
-// obligations stay per element; separate calls of a helper on different
-// parameters stay one per parameter (outlining.test).
+// The elements of an expanded parameter pack are different values: each
+// brings its own Bounds, Cast and Union obligations, as separate parameters
+// do. Passing two parameters into one pack does not make them one value
+// either.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
 // RUN: %clang_cc1 -fsyntax-only -std=c++20 \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod %t/pack.cpp \
 // RUN:   --ssaf-compilation-unit-id=pack --ssaf-tu-summary-file=%t/pack.json
-// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/pack.json
 // RUN: clang-ssaf-linker %t/pack.json -o %t/pack.lu.json
 // RUN: clang-ssaf-analyzer %t/pack.lu.json -o %t/pack.wpa.json \
 // RUN:   -a UnsafetyScoreResult
@@ -18,34 +15,29 @@
 // RUN:   -o %t/pack.txt
 // RUN: FileCheck %s --input-file=%t/pack.txt
 
-// The specialization of `fail` for three arguments records its pack.
-// SUMMARY: "pk":[0,3]
-
-// One cast for the three elements in `packed`, one for the two parameters
-// `wrap` forwards into the pack in `wrapped`, two for the two calls of the
-// helper in `separate`; a dereference for each argument.
+// Two Bounds whether or not `f1` also gives its parameters to one pack;
+// two casts through a pack as through two parameters.
 // CHECK:      Top functions
-// CHECK-DAG:  packed [(unassigned)] 4.000 (4 unsafe)
-// CHECK-DAG:  wrapped [(unassigned)] 3.000 (3 unsafe)
-// CHECK-DAG:  separate [(unassigned)] 4.000 (4 unsafe)
+// CHECK-DAG:  callCast2 [(unassigned)] 4.000 (4 unsafe)
+// CHECK-DAG:  callCastAll [(unassigned)] 4.000 (4 unsafe)
+// CHECK-DAG:  callF1 [(unassigned)] 4.000 (4 unsafe)
+// CHECK-DAG:  callF2 [(unassigned)] 4.000 (4 unsafe)
 
 //--- pack.cpp
+template <class... T> static void logAll(T *...p) { ((void)*p, ...); }
+static int idx(int *p) { return p[3]; }
+static int f1(int *p, int *q) {
+  logAll(p, q);
+  return idx(p) + idx(q);
+}
+static int f2(int *p, int *q) { return idx(p) + idx(q); }
+int callF1() { int a[4] = {}, b[4] = {}; return f1(a, b); }
+int callF2() { int a[4] = {}, b[4] = {}; return f2(a, b); }
+
+struct A { long a; };
+struct B { long b; };
 static long asLong(const void *p) { return *reinterpret_cast<const long *>(p); }
-template <class T> static long helper(const T &a) { return asLong(&a); }
-template <class... Args> static long fail(const Args &...args) {
-  return (helper(args) + ...);
-}
-static long wrap(const int &a, const int &b) { return fail(a, b); }
-static long two(const int &a, const int &b) { return helper(a) + helper(b); }
-long packed() {
-  int a = 1, b = 2, c = 3;
-  return fail(a, b, c);
-}
-long wrapped() {
-  int a = 1, b = 2;
-  return wrap(a, b);
-}
-long separate() {
-  int a = 1, b = 2;
-  return two(a, b);
-}
+template <class... T> static long castAll(T *...p) { return (asLong(p) + ...); }
+static long cast2(A *a, B *b) { return asLong(a) + asLong(b); }
+long callCastAll() { A a{}; B b{}; return castAll(&a, &b); }
+long callCast2() { A a{}; B b{}; return cast2(&a, &b); }

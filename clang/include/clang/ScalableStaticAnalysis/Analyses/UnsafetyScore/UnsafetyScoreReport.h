@@ -399,18 +399,16 @@ constexpr unsigned NumObligationCategories =
 /// protect Core Foundation pointers, and Objective-C objects without ARC
 /// (Mechanism::WebKitRetained, conditional). A message (CallKind::Message)
 /// charges its receiver one Lifetime obligation and gives its arguments to a
-/// method that is not known. All summaries change too (new keys "pk", "vw"):
+/// method that is not known. All summaries change too (new key "vw"):
 /// a Mixed value is only exported for, and forwarded to, a parameter that
 /// may pass a pointer, and costs a call one obligation with the parameter's
-/// Argument export (ExportCounts::foldMixed); a call (or a fallback) is
-/// charged each Bounds, Cast and Union slot once for the parameters of an
-/// expanded pack (FunctionDefinition::PackSize) and those it forwards into
-/// one; an integer variable of the function's own adds nothing to what a
-/// value depends on; a view parameter's Bounds are its function's, charged
-/// once at its definition (CallArgument::ForwardsView), and a static storage
-/// wrapper's casts its own; a closure capturing by reference given as a
-/// callable wrapper to a parameter taking it over escapes what it captures;
-/// under the WebKit rules, the argument of a pointer conversion is decided.
+/// Argument export (ExportCounts::foldMixed); an integer variable of the
+/// function's own adds nothing to what a value depends on; a view parameter's
+/// Bounds are its function's, charged once at its definition
+/// (CallArgument::ForwardsView), and a static storage wrapper's casts its own;
+/// a closure capturing by reference given as a callable wrapper to a parameter
+/// taking it over escapes what it captures; under the WebKit rules, the
+/// argument of a pointer conversion is decided.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 20;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

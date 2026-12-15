@@ -853,12 +853,6 @@ struct FunctionDefinition {
   /// function in Trusts) if it is. The copies merge with
   /// OR: the returns are charged in a copy that declares it.
   bool NonNullReturn = false;
-  /// The parameters an expanded parameter pack of a template gives the
-  /// specialization (`Args... args`), the first and how many, if more than
-  /// one: a Bounds, Cast or Union obligation they export is about one value
-  /// passed element by element, charged once at a call (and forwarded once).
-  unsigned PackBegin = 0;
-  unsigned PackSize = 0;
   /// The annotations of the definition whose credit depends on a warning
   /// checking them, sorted by key and unique (model: Annotations). A summary
   /// with any is kept even if it has nothing else, so that how every copy of
@@ -881,12 +875,10 @@ struct FunctionDefinition {
 
   bool operator==(const FunctionDefinition &Other) const {
     return std::tie(File, Line, Column, Expansion, Vis, Virtual,
-                    LifetimeVouched, NonNullReturn, PackBegin, PackSize,
-                    Annotations, Elsewhere) ==
+                    LifetimeVouched, NonNullReturn, Annotations, Elsewhere) ==
            std::tie(Other.File, Other.Line, Other.Column, Other.Expansion,
                     Other.Vis, Other.Virtual, Other.LifetimeVouched,
-                    Other.NonNullReturn, Other.PackBegin, Other.PackSize,
-                    Other.Annotations, Other.Elsewhere);
+                    Other.NonNullReturn, Other.Annotations, Other.Elsewhere);
   }
 };
 
