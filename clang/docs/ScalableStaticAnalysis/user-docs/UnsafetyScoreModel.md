@@ -294,12 +294,24 @@ give the conditions.
   accept is trusted to keep the object alive, and
   `[[clang::suppress]]` changes nothing.
 - `webkit-retained`: likewise for the "Unretained" checkers and RetainPtr
-  (or OSObjectPtr): raw pointers to Core Foundation objects (`CFStringRef`,
-  any typedef of a pointer to a type declared `objc_bridge`), and to
-  Objective-C objects in code without ARC (`*-nonARC.mm`; under ARC,
-  `objc-arc` decides those, see [Objective-C](#objective-c)). Its guardians
-  are the constructors of RetainPtr, `retainPtr`, `adoptNS`, `adoptCF` and
-  the like, and the `guardians` functions returning a RetainPtr.
+  (or OSObjectPtr), with what the checkers call retainable (their
+  RetainTypeChecker, which learns the typedefs of the translation unit):
+  - Core Foundation style types, in C++ files as in Objective-C++ ones: the
+    typedef of a pointer to a struct declared `objc_bridge` or
+    `objc_bridge_mutable` (`CF_BRIDGED_TYPE`: `CFStringRef`,
+    `CFMutableDictionaryRef`, `CGColorRef`, `SecKeyRef`, `IOSurfaceRef`, ...),
+    or a typedef so declared itself (`CFTypeRef`). ARC does not manage them:
+    they never get `objc-arc`.
+  - Objective-C objects in code without ARC (`*-nonARC.mm`), dispatch, XPC
+    and os_object types among them where they are Objective-C objects
+    (`OS_OBJECT_USE_OBJC`, the default in Objective-C); under ARC, `objc-arc`
+    decides those (see [Objective-C](#objective-c)). As the C pointers they
+    are in C++ (`struct dispatch_queue_s *`), the checkers do not check them,
+    and neither does the family.
+
+  Its guardians are the constructors of RetainPtr and OSObjectPtr,
+  `retainPtr`, `adoptNS`, `adoptCF`, `adoptOSObject` and the like, and the
+  `guardians` functions returning one of them.
 - `objc-arc`: automatic reference counting keeps the Objective-C object (or
   block) alive (see [Objective-C](#objective-c)). A rule of the language, in
   force wherever the translation unit is compiled with `-fobjc-arc`.

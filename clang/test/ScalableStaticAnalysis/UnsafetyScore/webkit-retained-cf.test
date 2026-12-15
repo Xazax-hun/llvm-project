@@ -1,0 +1,149 @@
+// The "webkit-retained" family covers what WebKit's Unretained checkers call
+// retainable (RetainTypeChecker): an Objective-C object without ARC, and a
+// Core Foundation style type, the typedef of a pointer to a struct declared
+// `objc_bridge` (CF_BRIDGED_TYPE: CFStringRef, CGColorRef, SecKeyRef,
+// IOSurfaceRef, ...) or a typedef declared so itself (CFTypeRef), in C++ files
+// too. Its protectors are RetainPtr and OSObjectPtr (`adoptCF`, `retainPtr`,
+// `adoptOSObject`, the constructors). ARC does not manage Core Foundation
+// pointers: they get no "objc-arc". A dispatch, XPC or os_object type is an
+// Objective-C object in Objective-C (OS_OBJECT_USE_OBJC), which ARC retains
+// (or the family covers without ARC), and a C pointer the checkers do not
+// check in C++.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{flags} = -triple arm64-apple-macosx14.0 -I %t/src
+// DEFINE: %{objc} = -fobjc-runtime=macosx-14.0 -fblocks -x objective-c++
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 %{flags} \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore
+// RUN: %{extract} %t/src/a.cpp --ssaf-compilation-unit-id=a \
+// RUN:   --ssaf-tu-summary-file=%t/a.json
+// RUN: FileCheck %s --check-prefix=CPP --input-file=%t/a.json
+// RUN: %{extract} %{objc} -fobjc-arc %t/src/b.mm --ssaf-compilation-unit-id=b \
+// RUN:   --ssaf-tu-summary-file=%t/b.json
+// RUN: FileCheck %s --check-prefix=ARC --input-file=%t/b.json
+// RUN: %{extract} %{objc} %t/src/c.mm --ssaf-compilation-unit-id=c \
+// RUN:   --ssaf-tu-summary-file=%t/c.json
+// RUN: FileCheck %s --check-prefix=MRR --input-file=%t/c.json
+// RUN: clang-ssaf-linker %t/a.json %t/b.json %t/c.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/webkit.yaml \
+// RUN:   --text --top=0 -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+// The checkers report exactly where the expected-warnings say.
+// DEFINE: %{check} = %clang_analyze_cc1 -std=c++20 %{flags} \
+// DEFINE:   -analyzer-checker=alpha.webkit.UnretainedCallArgsChecker \
+// DEFINE:   -analyzer-checker=alpha.webkit.UnretainedLocalVarsChecker -verify
+// RUN: %{check} %t/src/a.cpp
+// RUN: %{check} %{objc} -fobjc-arc %t/src/b.mm
+// RUN: %{check} %{objc} %t/src/c.mm
+
+// Core Foundation types (CFStringRef, CFTypeRef, CGColorRef, a mutable
+// bridged type) and the argument of a guardian; not a plain struct or a
+// dispatch queue in C++.
+// CPP-DAG: {"a":[{"if":{"webkit-retained":"discharged"},"u":"pointer"}],"c":3,"f":{"@":{{[0-9]+}}},"l":4
+// CPP-DAG: {"a":[{"if":{"webkit-retained":"discharged"},"u":"pointer"}],"c":3,"f":{"@":{{[0-9]+}}},"l":5
+// CPP-DAG: {"a":[{"if":{"webkit-retained":"discharged"},"u":"pointer"}],"c":3,"f":{"@":{{[0-9]+}}},"l":6
+// CPP-DAG: {"a":[{"if":{"webkit-retained":"discharged"},"u":"pointer"}],"c":3,"f":{"@":{{[0-9]+}}},"l":7
+// CPP-DAG: {"a":[{"if":{"webkit-retained":"discharged"},"u":"pointer"}],"c":3,"f":{"@":{{[0-9]+}}},"l":9
+// CPP-DAG: {"a":[{"if":{"webkit-retained":"discharged"},"u":"pointer"}],"c":10,"f":{"@":{{[0-9]+}}},"l":9
+// CPP-DAG: {"a":[{"u":"pointer"}],"c":3,"f":{"@":{{[0-9]+}}},"l":8
+// CPP-DAG: {"a":[{"u":"pointer"}],"c":3,"f":{"@":{{[0-9]+}}},"l":10
+
+// Under ARC, a dispatch queue is retained; a Core Foundation pointer is not.
+// ARC-DAG: {"a":[{"if":{"webkit-retained":"discharged"},"u":"pointer"}],"c":3,"f":{"@":{{[0-9]+}}},"l":4}
+// ARC-DAG: {"a":[{"if":{"webkit-retained":"discharged"},"u":"pointer"}],"c":10,"f":{"@":{{[0-9]+}}},"l":4}
+// ARC-DAG: {"a":[{"lt":"objc-arc","u":"object"}],"c":3,"f":{"@":{{[0-9]+}}},"l":5}
+
+// Without ARC, a dispatch queue is retainable; OSObjectPtr protects it.
+// MRR-DAG: {"a":[{"if":{"webkit-retained":"discharged"},"u":"object"}],"c":3,"f":{"@":{{[0-9]+}}},"l":3}
+// MRR-DAG: {"a":[{"if":{"webkit-retained":"discharged"},"u":"object"}],"c":3,"f":{"@":{{[0-9]+}}},"l":4}
+// MRR-DAG: {"a":[{"if":{"webkit-retained":"discharged"},"u":"object"}],"c":13,"f":{"@":{{[0-9]+}}},"l":4}
+
+// CHECK:      conditional mechanisms in force: webkit-retained
+// CHECK:        lifetime {{.*}}  (2 unsafe)
+// CHECK-NEXT:     discharged:objc-arc{{ +}}1
+// CHECK-NEXT:     discharged:webkit-retained{{ +}}11
+// CHECK-NEXT:     unsafe{{ +}}2
+
+//--- webkit.yaml
+version: 1
+root: src
+conditional:
+  - family: webkit-retained
+
+//--- src/a.cpp
+#include "cf.h"
+// The raw results of calls, which the checkers report.
+void cpp() {
+  takeCF(makeString()); // expected-warning{{Function argument 'makeString()' (to 'takeCF') is a RetainPtr-capable type 'CFStringRef'}}
+  takeAny(makeAny()); // expected-warning{{Function argument 'makeAny()' (to 'takeAny') is a RetainPtr-capable type 'CFTypeRef'}}
+  takeColor(makeColor()); // expected-warning{{Function argument 'makeColor()' (to 'takeColor') is a RetainPtr-capable type 'CGColorRef'}}
+  takeDict(makeDict()); // expected-warning{{Function argument 'makeDict()' (to 'takeDict') is a RetainPtr-capable type 'CFMutableDictionaryRef'}}
+  takePlain(makePlain());
+  takeCF(adoptCF(makeString()).get());
+  takeQueue(makeQueue());
+}
+
+//--- src/b.mm
+#include "cf.h"
+// expected-no-diagnostics
+void arc() {
+  takeCF(retainPtr(makeString()).get());
+  takeQueue(makeQueue());
+}
+
+//--- src/c.mm
+#include "cf.h"
+void mrr() {
+  takeQueue(makeQueue()); // expected-warning{{Function argument 'makeQueue()' (to 'takeQueue') is a RetainPtr-capable type 'dispatch_queue_t'}}
+  takeQueue(adoptOSObject(makeQueue()).get());
+}
+
+//--- src/cf.h
+#define CF_BRIDGED_TYPE(T) __attribute__((objc_bridge(T)))
+#define CF_BRIDGED_MUTABLE_TYPE(T) __attribute__((objc_bridge_mutable(T)))
+extern "C" {
+typedef const CF_BRIDGED_TYPE(id) void *CFTypeRef;
+typedef const struct CF_BRIDGED_TYPE(NSString) __CFString *CFStringRef;
+typedef struct CF_BRIDGED_MUTABLE_TYPE(NSMutableDictionary) __CFDictionary
+    *CFMutableDictionaryRef;
+typedef struct CF_BRIDGED_TYPE(id) CGColor *CGColorRef;
+typedef struct Plain *PlainRef;
+#ifdef __OBJC__
+@interface NSObject
+@end
+@protocol OS_dispatch_queue
+@end
+typedef NSObject<OS_dispatch_queue> *dispatch_queue_t;
+#else
+typedef struct dispatch_queue_s *dispatch_queue_t;
+#endif
+CFStringRef makeString();
+CFTypeRef makeAny();
+CGColorRef makeColor();
+CFMutableDictionaryRef makeDict();
+PlainRef makePlain();
+dispatch_queue_t makeQueue();
+}
+template <typename T> struct RetainPtr {
+  RetainPtr(T p);
+  ~RetainPtr();
+  T get() const { return t; }
+  T t;
+};
+template <typename T> struct OSObjectPtr {
+  OSObjectPtr(T p);
+  ~OSObjectPtr();
+  T get() const { return t; }
+  T t;
+};
+template <typename T> RetainPtr<T> adoptCF(T);
+template <typename T> OSObjectPtr<T> adoptOSObject(T);
+template <typename T> RetainPtr<T> retainPtr(T);
+void takeCF(CFStringRef);
+void takeAny(CFTypeRef);
+void takeColor(CGColorRef);
+void takeDict(CFMutableDictionaryRef);
+void takePlain(PlainRef);
+void takeQueue(dispatch_queue_t);
