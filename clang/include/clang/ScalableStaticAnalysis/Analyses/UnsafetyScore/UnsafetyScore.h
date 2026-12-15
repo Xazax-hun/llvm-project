@@ -398,11 +398,12 @@ struct Obligation {
   ExportKind Export = ExportKind::Argument;
   /// The index of the parameter of the function on which an exported
   /// obligation depends; for an Opaque export that depends on several (or on
-  /// the captures of a lambda), the lowest of them, ImplicitObjectParam
-  /// standing for `this` and the captures. ImplicitObjectParam for the Cast
-  /// obligation of downcasting `this`, for an Into export, and for the
-  /// Lifetime obligation of accessing an element through `this` in a const
-  /// member function of a view.
+  /// the captures of a lambda), the lowest of those that may pass a pointer,
+  /// ImplicitObjectParam standing for `this` and the captures (a Lifetime
+  /// or Escape one is also counted for each of the others, ExportedFor).
+  /// ImplicitObjectParam for the Cast obligation of downcasting `this`, for an
+  /// Into export, and for the Lifetime obligation of accessing an element
+  /// through `this` in a const member function of a view.
   std::optional<unsigned> Param = std::nullopt;
   /// Identifies the chain of macro expansions the operation comes from (see
   /// getExpansionKey), 0 if it is not in a macro. With the location and the
@@ -572,7 +573,8 @@ struct CallArgument {
   /// `s.p`, `*pp`): the caller exports what the call does not decide as
   /// Opaque exports. With ForwardsMixed too, it may also be another value
   /// (ParameterOrigin::Mixed: chosen among it and other values, or returned
-  /// by a call): they are Mixed exports (ExportKind::Mixed). For `this`
+  /// by a call given none of them): they are Mixed exports
+  /// (ExportKind::Mixed). For `this`
   /// (ImplicitObjectParam), ForwardsOpaque is a part of the object (`&m_x`,
   /// the object of `m_x.f()`): it forwards only the escapes into the object
   /// (ExportKind::Into); the call is charged the rest, its casts among them.
@@ -921,7 +923,8 @@ struct TranslationUnitFacts {
   std::vector<SystemRoot> SystemRoots;
   /// Whether signed overflow is defined to wrap (-fwrapv,
   /// LangOptions::isSignedOverflowDefined), so that the translation unit has
-  /// no Overflow obligation. Reports note how many translation units did.
+  /// no Overflow obligation but those of `INT_MIN / -1` and `INT_MIN % -1`.
+  /// Reports note how many translation units did.
   bool SignedOverflowDefined = false;
   /// The fingerprint of the extraction configuration the translation unit
   /// used (`--ssaf-unsafety-config`, UnsafetyScoreExtractionConfig.h), empty

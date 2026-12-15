@@ -29,7 +29,7 @@ expressions or lines.
 | `cast` | A cast that the type system does not check (see [Casts](#casts)). | caller-only |
 | `union` | Accessing a union member that may not be active (`u.i`, `p->s`, `u.*m`): one obligation per access, whatever was stored before, unless it is stored to (by `=`, or a trivial `operator=`, also to a part of it: `u.s.a = 1`). Reading it, copying it, binding a reference to it, taking its address, calling its member functions, a compound assignment and constructing an object in it all count. In C, only loads of values of a type that [may hold invalid values](#types-that-may-hold-invalid-values) count. | caller-only |
 | `escape` | Storing a pointer, or an object that holds pointers, where it outlives the function. One per store (see [Escapes](#escapes)). | caller-only |
-| `overflow` | Signed integer arithmetic that may overflow, after promotion. Under `-fwrapv`, which defines signed overflow to wrap, there is none; reports note how many translation units use it. | callee-checkable |
+| `overflow` | Signed integer arithmetic that may overflow, after promotion. Under `-fwrapv`, which defines signed overflow to wrap, only `INT_MIN / -1` and `INT_MIN % -1` are left; reports note how many translation units use it. | callee-checkable |
 | `div-by-zero` | Integer division or remainder by a value that is not a nonzero constant. | callee-checkable |
 | `shift` | A shift whose amount may be negative or too large. | callee-checkable |
 | `conversion` | A floating-point to integer conversion. | callee-checkable |
@@ -1160,8 +1160,8 @@ What is not charged, or not credited:
 - `std::ranges` views (`std::views::take`, `std::ranges::subrange`...) and
   `std::mdspan` are not `[[gsl::Pointer]]`: accessing through them is not
   charged.
-- A view assigned to is not exported, even from itself
-  (`s = s.subspan(1); s[0]`).
+- A view parameter assigned to, even from itself (`s = s.subspan(1);
+  s[0]`), makes its exports opaque.
 - A view passed by `const` reference (`const std::span<int> &`) is charged
   at the callers even for a live local: only views passed by value are
   decided at calls.
@@ -1238,7 +1238,7 @@ notes after the table give the exceptions.
 | Transformation | Invariant? |
 |---|---|
 | Reformatting, renaming, reordering declarations | Yes |
-| Splitting or joining expressions, introducing locals (`int *q = p;`) | Yes, in general |
+| Splitting or joining expressions, introducing locals (`int *q = p;`) | Yes, in general (a fresh allocation is told by the expression stored: `g = new int` is one, `int *p = new int; g = p;` an unsafe escape) |
 | Moving code to another file or translation unit of the same link unit | Yes |
 | Number of translation units that include a header | Yes, with exceptions |
 | Number of template instantiations | Yes, with exceptions |
@@ -1323,6 +1323,18 @@ caller-only categories are:
   member function of an object the caller owns (`Box b; b.set(p);
   b.get<T>()`) is charged once in the getter: an under-charge, bounded by the
   number of such getters.
+- A downcast of `this` is told by its cast kind: `static_cast<D *>(this)`
+  is charged at each call, `reinterpret_cast<D *>(this)` (or through `void
+  *`) once in the body.
+- A member function storing what it is given into a member of an object of
+  its own (`void escapeViaSetter(int *q) { G.set(q); }` for a global `G`)
+  exports nothing: `Holder::set` exports an escape into its object, which
+  is charged once at the call in `escapeViaSetter`, not at each call of it.
+- A field of class type assigned with `operator=` (`m_box = b;`) is not
+  seen as given `b`, as a pointer field is (`m_p = p;`): what depends on it
+  is charged in the body.
+- A pointer split into narrower integers and reassembled is taken to be
+  computed from nothing the caller provides.
 - Wrapping a pointer in a struct and casting it in a member function
   (`Box{p}.as<T>()`) costs one Cast per member function instead of one per
   call, as a field cast does; so does capturing it in a lambda. The
