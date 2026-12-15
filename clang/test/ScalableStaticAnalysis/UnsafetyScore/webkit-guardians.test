@@ -32,9 +32,11 @@
 // SUMMARY-SAME: "c":23,"f":{"@":{{[0-9]+}}},"l":10,"n":1}
 // SUMMARY: "a":[{"if":{"webkit-ref-counted":"discharged"}}],"c":21,"f":{"@":{{[0-9]+}}},"l":13}
 
+// The dereference of a Both, of both families, is discharged by
+// webkit-ref-counted rather than trapped by webkit-checked.
 // CHECK:      lifetime                                        5.000  (5 unsafe)
-// CHECK-NEXT:   discharged:webkit-ref-counted           8  credit 8.000
-// CHECK-NEXT:   trapped:webkit-checked                  3  credit 3.000
+// CHECK-NEXT:   discharged:webkit-ref-counted           9  credit 9.000
+// CHECK-NEXT:   trapped:webkit-checked                  2  credit 2.000
 // CHECK-NEXT:   unsafe                                  5
 
 // Without the configuration, the argument of `protect` is checked as any

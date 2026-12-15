@@ -515,6 +515,23 @@ conditional:
   EXPECT_FALSE(warns(Rep, "'excluded/Glob*'"));
 }
 
+TEST_F(UnsafetyScoreReportFixture, DischargingMechanismWinsOverTrapping) {
+  EntityId F = entity("f");
+  // Whatever the order they are listed in.
+  body("/p/a.cpp", Lifetime, {F}).Conditional = {{Mechanism::WebKitChecked},
+                                                 {Mechanism::WebKitRefCounted}};
+  UnsafetyScoreReport Rep = report(R"(
+version: 1
+conditional:
+  - family: webkit-checked
+  - family: webkit-ref-counted
+)");
+  EXPECT_EQ(
+      cell(Rep.Total, "lifetime", "discharged:webkit-ref-counted").Obligations,
+      1u);
+  EXPECT_EQ(Rep.Total.Penalty, 0u);
+}
+
 TEST_F(UnsafetyScoreReportFixture, ExpectationsThatMatchNothing) {
   EntityId F = entity("f");
   body("/p/src/a.cpp", Null, {F});

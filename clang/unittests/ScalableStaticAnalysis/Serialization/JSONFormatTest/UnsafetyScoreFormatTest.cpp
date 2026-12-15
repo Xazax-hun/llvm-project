@@ -78,7 +78,9 @@ protected:
     ChargedObligation Body;
     Body.At = {0, 3, 5, 0xabcdef0123456789, 1};
     Body.Category = ObligationCategory::Null;
-    Body.Conditional = {{Mechanism::WebKitRefCounted}};
+    // Read back in the order of the mechanisms, not of their names.
+    Body.Conditional = {{Mechanism::WebKitRefCounted},
+                        {Mechanism::WebKitChecked}};
     Body.Owners = 1;
     ChargedObligation Reported;
     Reported.At = {0, 8, 5, 0, 0};

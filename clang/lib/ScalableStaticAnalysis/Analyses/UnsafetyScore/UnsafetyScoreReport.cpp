@@ -182,11 +182,14 @@ private:
           llvm::function_ref<bool(Mechanism)> InForce) const {
     if (By != Mechanism::None)
       return {getVerdict(By), By};
-    // A conditional mechanism discharges or traps.
+    // A conditional mechanism discharges, or else traps.
+    std::pair<Verdict, Mechanism> Best = {Verdict::Unsafe, Mechanism::None};
     for (const ConditionalVerdict &CV : Conditional)
-      if (InForce(CV.By))
-        return {CV.getVerdict(), CV.By};
-    return {Verdict::Unsafe, Mechanism::None};
+      if (InForce(CV.By) && (Best.first == Verdict::Unsafe ||
+                             (Best.first == Verdict::Trapped &&
+                              CV.getVerdict() == Verdict::Discharged)))
+        Best = {CV.getVerdict(), CV.By};
+    return Best;
   }
 
   /// The index of \p Id in R.Entities, if it is named.

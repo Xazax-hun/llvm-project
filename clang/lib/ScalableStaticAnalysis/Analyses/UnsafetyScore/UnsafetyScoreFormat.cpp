@@ -809,9 +809,9 @@ static llvm::Error readMechanism(const Object &Obj, llvm::StringRef Key,
 /// Reads what conditional mechanisms decide from the key "if" of \p Obj, if
 /// it has one. \p Decided is whether the verdict is decided unconditionally,
 /// which excludes it.
-template <typename T>
 static llvm::Error readConditional(const Object &Obj, bool Decided,
-                                   llvm::StringRef DecidedKey, T &Out) {
+                                   llvm::StringRef DecidedKey,
+                                   std::vector<ConditionalVerdict> &Out) {
   const llvm::json::Value *If = Obj.get("if");
   if (!If)
     return llvm::Error::success();
@@ -821,21 +821,16 @@ static llvm::Error readConditional(const Object &Obj, bool Decided,
   if (Decided)
     return makeSawButExpectedError(*If, "no key 'if' with a key '%s'",
                                    DecidedKey.str().c_str());
-  // Sorted, so that the summary is the same whatever the key order.
-  std::vector<std::pair<llvm::StringRef, const llvm::json::Value *>> Entries;
-  for (const auto &[Key, Value] : *Verdicts)
-    Entries.push_back({Key, &Value});
-  llvm::sort(Entries, llvm::less_first());
-  for (auto [Name, Value] : Entries) {
+  for (const auto &[Name, Value] : *Verdicts) {
     std::optional<Mechanism> M = mechanismFromString(Name);
     if (!M || !isConditional(*M))
       return makeSawButExpectedError(*If, "a conditional mechanism, not '%s'",
                                      Name.str().c_str());
-    std::optional<llvm::StringRef> Verdict = Value->getAsString();
+    std::optional<llvm::StringRef> Verdict = Value.getAsString();
     if (Verdict != toString(getVerdict(*M)))
-      return makeSawButExpectedError(*Value, "'%s'",
+      return makeSawButExpectedError(Value, "'%s'",
                                      toString(getVerdict(*M)).str().c_str());
-    Out.addConditional(*M);
+    addConditionalVerdict(Out, *M);
   }
   return llvm::Error::success();
 }
@@ -1005,7 +1000,8 @@ readObligation(const Object *Obj, size_t NumFiles,
         "an exported obligation of a category only the caller can "
         "guarantee, not '%s'",
         toString(O.Category).str().c_str());
-  if (llvm::Error Err = readConditional(*Obj, O.By != Mechanism::None, "by", O))
+  if (llvm::Error Err =
+          readConditional(*Obj, O.By != Mechanism::None, "by", O.Conditional))
     return std::move(Err);
   if (llvm::Error Err = readExpansion(*Obj, O.Expansion))
     return std::move(Err);
@@ -1080,7 +1076,7 @@ readArgument(const llvm::json::Value &V, unsigned Position,
           readConditional(*Obj,
                           A.Lifetime != Mechanism::None &&
                               A.Lifetime != Mechanism::LifetimeSafety,
-                          keys::Lifetime, A))
+                          keys::Lifetime, A.Conditional))
     return std::move(Err);
   if (llvm::Error Err = readMechanism(*Obj, keys::Escape,
                                       {Mechanism::StaticStorage}, A.Escape))
@@ -1835,12 +1831,8 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
         return makeSawButExpectedError(*By, "a mechanism");
       C.By = *M;
     }
-    struct Reader {
-      std::vector<ConditionalVerdict> &Out;
-      void addConditional(Mechanism M) { Out.push_back({M}); }
-    } R{C.Conditional};
     if (llvm::Error Err =
-            readConditional(*Obj, C.By != Mechanism::None, "by", R))
+            readConditional(*Obj, C.By != Mechanism::None, "by", C.Conditional))
       return std::move(Err);
     if (llvm::Error Err =
             readTrusts(*Obj, C.Category, C.By, FromJSON, C.Trusts))
@@ -1860,7 +1852,7 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
                           A.Lifetime))
       return std::move(Err);
     if (llvm::Error Err = readConditional(*Obj, A.Lifetime != Mechanism::None,
-                                          keys::Lifetime, A))
+                                          keys::Lifetime, A.Conditional))
       return std::move(Err);
     if (llvm::Error Err = readMechanism(
             *Obj, keys::Escape,

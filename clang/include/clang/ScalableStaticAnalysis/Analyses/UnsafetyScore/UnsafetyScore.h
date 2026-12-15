@@ -356,6 +356,11 @@ struct ConditionalVerdict {
   }
 };
 
+/// Records in \p Conditional, sorted by mechanism, what the conditional
+/// mechanism \p M, not yet recorded, decides.
+void addConditionalVerdict(std::vector<ConditionalVerdict> &Conditional,
+                           Mechanism M);
+
 /// For a Lifetime obligation of a use of a borrow the lifetime safety
 /// analysis reports (model: Invalidation), which report it is, for reports
 /// to show apart. Ordered so that the larger wins where several borrows are

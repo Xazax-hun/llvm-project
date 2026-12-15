@@ -149,10 +149,8 @@ Obligation::getVerdict(llvm::function_ref<bool(Mechanism)> InForce) const {
   return Result;
 }
 
-/// Records in \p Conditional, sorted by mechanism, what the conditional
-/// mechanism \p M, not yet recorded, decides.
-static void addConditionalVerdict(std::vector<ConditionalVerdict> &Conditional,
-                                  Mechanism M) {
+void ssaf::addConditionalVerdict(std::vector<ConditionalVerdict> &Conditional,
+                                 Mechanism M) {
   auto It = llvm::lower_bound(
       Conditional, M,
       [](const ConditionalVerdict &C, Mechanism M) { return C.By < M; });
