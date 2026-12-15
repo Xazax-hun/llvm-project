@@ -5091,15 +5091,15 @@ void dropCallsCarryingNothing(
     auto It = Carried[Fn].find(Param);
     return It == Carried[Fn].end() ? Slots() : It->second;
   };
-  // A forwarding argument: the caller, its parameter forwarded, and whether
-  // it is only computed from it (CallArgument::ForwardsOpaque), by the
-  // callee and its parameter.
+  // A forwarding argument: the caller, its parameter forwarded, the
+  // callee's parameter, and how (ExportCounts::getForwardedSlot), by callee.
   struct Forwarding {
     unsigned Caller;
     unsigned From;
     unsigned To;
     bool Opaque;
     bool Mixed;
+    bool Also;
   };
   std::vector<llvm::SmallVector<Forwarding, 2>> ForwardingCallers(
       Summaries.size() + 1);
@@ -5131,42 +5131,34 @@ void dropCallsCarryingNothing(
           continue;
         llvm::SmallVector<unsigned, 2> From{*A.Forwards};
         llvm::append_range(From, A.ForwardsAlso);
-        for (unsigned P : From) {
+        for (auto [J, P] : llvm::enumerate(From)) {
           if (!Callee) {
             Carry(I, P, All);
             continue;
           }
           ForwardingCallers[*Callee].push_back({static_cast<unsigned>(I), P,
                                                 A.Param, A.ForwardsOpaque,
-                                                A.ForwardsMixed});
+                                                A.ForwardsMixed, J != 0});
         }
       }
     }
   }
-  // What a forwarding argument brings its caller of what the callee carries:
-  // as Charger::propagate does, less precisely (a decided
-  // argument, or `this` taking only some, still brings all).
-  auto Brings = [&](Slots S, bool Opaque, bool Mixed) {
-    if (!Opaque)
-      return S;
-    Slots R = S;
-    if (S[ExportCounts::LifetimeArgument])
-      R.reset(ExportCounts::LifetimeArgument).set(ExportCounts::LifetimeOpaque);
-    if (S[ExportCounts::EscapeArgument] || S[ExportCounts::EscapeInto])
-      R.reset(ExportCounts::EscapeArgument)
-          .reset(ExportCounts::EscapeInto)
-          .set(ExportCounts::EscapeOpaque);
-    if (Mixed && R[ExportCounts::LifetimeOpaque])
-      R.reset(ExportCounts::LifetimeOpaque).set(ExportCounts::LifetimeMixed);
-    if (Mixed && R[ExportCounts::EscapeOpaque])
-      R.reset(ExportCounts::EscapeOpaque).set(ExportCounts::EscapeMixed);
-    return R;
-  };
+  // What a forwarding argument brings its caller of what the callee carries,
+  // as the whole-program step propagates it, whatever the call decides.
   while (!Worklist.empty()) {
     unsigned Callee = Worklist.pop_back_val();
-    for (const Forwarding &F : ForwardingCallers[Callee])
-      if (Slots S = CarriedFor(Callee, F.To); S.any())
-        Carry(F.Caller, F.From, Brings(S, F.Opaque, F.Mixed));
+    for (const Forwarding &F : ForwardingCallers[Callee]) {
+      Slots S = CarriedFor(Callee, F.To), Brought;
+      for (unsigned Slot = 0; Slot < ExportCounts::NumSlots; ++Slot)
+        if (S[Slot])
+          if (std::optional<ExportCounts::Slot> Mine =
+                  ExportCounts::getForwardedSlot(ExportCounts::Slot(Slot),
+                                                 F.From == ImplicitObjectParam,
+                                                 F.Opaque, F.Mixed, F.Also))
+            Brought.set(*Mine);
+      if (Brought.any())
+        Carry(F.Caller, F.From, Brought);
+    }
   }
   for (auto [Id, S] : Summaries)
     llvm::erase_if(S->Calls, [&](CallSite &C) {

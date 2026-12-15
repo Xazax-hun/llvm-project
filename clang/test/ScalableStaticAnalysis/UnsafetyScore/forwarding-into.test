@@ -1,0 +1,73 @@
+// A member function storing into a member of its object (`m_in.set(q)`,
+// `helper(&m_in)`) exports the escape into its object, whether or not its
+// callee is in the same translation unit: a call on storage of the caller's
+// own (a local variable) lets nothing escape. The extractor drops what a
+// call carries for nothing as the whole-program step forwards it.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{tu} =
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t %t/%{tu}.cpp \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// DEFINE:   --ssaf-compilation-unit-id=%{tu} --ssaf-tu-summary-file=%t/%{tu}.json
+// REDEFINE: %{tu} = one
+// RUN: %{extract}
+// REDEFINE: %{tu} = caller
+// RUN: %{extract}
+// REDEFINE: %{tu} = callee
+// RUN: %{extract}
+// RUN: clang-ssaf-linker %t/one.json -o %t/one.lu.json
+// RUN: clang-ssaf-analyzer %t/one.lu.json -o %t/one.wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/one.wpa.json --text --top=0 -o %t/one.txt
+// RUN: FileCheck %s --input-file=%t/one.txt
+// RUN: clang-ssaf-linker %t/caller.json %t/callee.json -o %t/two.lu.json
+// RUN: clang-ssaf-analyzer %t/two.lu.json -o %t/two.wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/two.wpa.json --text --top=0 -o %t/two.txt
+// RUN: FileCheck %s --input-file=%t/two.txt
+
+// CHECK: Unsafety score: 1.000 points
+// CHECK: escape {{.*}}1.000  (1 unsafe)
+// CHECK: Top functions
+// CHECK-NEXT: global [(unassigned)] {{.*}}1.000  (1 unsafe)
+// CHECK-NOT: caller
+
+//--- h.h
+struct Inner {
+  int *p = nullptr;
+  void set(int *q);
+};
+struct Outer {
+  Inner m_in;
+  void setPart(int *q);
+};
+void caller();
+void global();
+
+//--- defs.inc
+void Inner::set(int *q) { p = q; }
+void Outer::setPart(int *q) { m_in.set(q); }
+
+//--- uses.inc
+void caller() {
+  int x = 0;
+  Outer o;
+  o.setPart(&x);
+}
+Outer G;
+void global() {
+  int x = 0;
+  G.setPart(&x);
+}
+
+//--- one.cpp
+#include "h.h"
+#include "defs.inc"
+#include "uses.inc"
+
+//--- caller.cpp
+#include "h.h"
+#include "uses.inc"
+
+//--- callee.cpp
+#include "h.h"
+#include "defs.inc"

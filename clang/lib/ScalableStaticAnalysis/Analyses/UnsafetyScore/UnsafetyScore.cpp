@@ -552,6 +552,27 @@ bool ExportCounts::isForObject(Slot S) {
   return S == EscapeInto || isExportedForObject(getCategory(S));
 }
 
+std::optional<ExportCounts::Slot>
+ExportCounts::getForwardedSlot(Slot S, bool FromObject, bool Opaque, bool Mixed,
+                               bool Also) {
+  if (FromObject) {
+    if (S == EscapeInto || (isForObject(S) && !Opaque && !Also))
+      return S;
+    return std::nullopt;
+  }
+  if (Also && (S == Bounds || S == Cast || S == Union))
+    return std::nullopt;
+  if (Opaque && S == LifetimeArgument)
+    S = LifetimeOpaque;
+  else if (Opaque && (S == EscapeArgument || S == EscapeInto))
+    S = EscapeOpaque;
+  if (Mixed && S == LifetimeOpaque)
+    return LifetimeMixed;
+  if (Mixed && S == EscapeOpaque)
+    return EscapeMixed;
+  return S;
+}
+
 bool ExportCounts::empty() const {
   return llvm::all_of(Counts, [](uint64_t N) { return N == 0; });
 }
