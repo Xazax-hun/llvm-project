@@ -118,7 +118,12 @@ ParameterOrigin ParameterOrigin::exact(unsigned Param, unsigned NumParams) {
 void ParameterOrigin::join(const ParameterOrigin &Other) {
   if (Other.K == Bottom)
     return;
-  if (K == Bottom) {
+  if (Other.K == Constant) {
+    if (K == Bottom)
+      K = Constant;
+    return;
+  }
+  if (K == Bottom || K == Constant) {
     *this = Other;
     return;
   }
@@ -261,9 +266,32 @@ public:
     }
     // A fixpoint: origins only go up (a source may trace lower once what it
     // reads is higher: an object that is no longer exactly a parameter's is
-    // traced by what it mentions), and the lattice is finite.
+    // traced by what it mentions), and the lattice is finite. A variable
+    // that is Constant before all of its values are seen may be the caller's
+    // after: only once that is decided does a call given only Constants
+    // return a value of the function's own (mentionsCaller), which only adds
+    // Independent to what the others trace.
     for (auto &[V, Info] : Vars)
       Origins[V] = Info.Entry;
+    solve();
+    ConstantsKnown = true;
+    auto IsConstant = [](const auto &Entry) {
+      return Entry.second.K == ParameterOrigin::Constant;
+    };
+    if (llvm::any_of(Origins, IsConstant) ||
+        llvm::any_of(FieldOrigins, IsConstant))
+      solve();
+  }
+
+  ParameterOrigin trace(const Expr *E) const {
+    return orIndependent(traceValue(E));
+  }
+  ParameterOrigin traceObjectOf(const Expr *E) const {
+    return orIndependent(traceObject(E));
+  }
+
+private:
+  void solve() {
     bool Changed = true;
     while (Changed) {
       Changed = false;
@@ -292,14 +320,6 @@ public:
     }
   }
 
-  ParameterOrigin trace(const Expr *E) const {
-    return orIndependent(traceValue(E));
-  }
-  ParameterOrigin traceObjectOf(const Expr *E) const {
-    return orIndependent(traceObject(E));
-  }
-
-private:
   /// How a variable depends on an expression.
   enum class SourceUse : uint8_t {
     /// It is given the value of the expression.
@@ -389,8 +409,12 @@ private:
     return HasThis ? exactParams(NumParams) : ParameterOrigin::independent();
   }
 
+  static ParameterOrigin constant() {
+    return {ParameterOrigin::Constant, {}, false};
+  }
+
   static ParameterOrigin orIndependent(ParameterOrigin O) {
-    if (O.K == ParameterOrigin::Bottom)
+    if (O.K == ParameterOrigin::Bottom || O.K == ParameterOrigin::Constant)
       return ParameterOrigin::independent();
     return O;
   }
@@ -426,7 +450,7 @@ private:
       if (Cast->getCastKind() == CK_ArrayToPointerDecay)
         return traceObject(Cast->getSubExpr());
       if (Cast->getCastKind() == CK_NullToPointer)
-        return ParameterOrigin();
+        return constant();
       if (Cast->getCastKind() == CK_FunctionToPointerDecay)
         return ParameterOrigin::independent();
       return mentions(E);
@@ -468,12 +492,13 @@ private:
     }
     if (isa<CXXThisExpr>(E))
       return traceThis();
-    if (isa<CXXNullPtrLiteralExpr, GNUNullExpr>(E) || isStaticStorage(E))
-      return ParameterOrigin();
-    // A default argument is what its expression is (`= nullptr` nothing).
+    if (isa<CXXNullPtrLiteralExpr, GNUNullExpr, IntegerLiteral>(E) ||
+        isStaticStorage(E))
+      return constant();
+    // A default argument is what its expression is (`= nullptr` a Constant).
     if (const auto *Default = dyn_cast<CXXDefaultArgExpr>(E))
       return traceValue(Default->getExpr());
-    if (isa<IntegerLiteral>(E) || isFreshAllocation(E))
+    if (isFreshAllocation(E))
       return ParameterOrigin::independent();
     if (isa<CallExpr>(E))
       if (std::optional<ParameterOrigin> O = traceLifetimeBound(E))
@@ -578,7 +603,8 @@ private:
   }
 
   /// \returns whether some variable \p S reads, or `this`, depends on what
-  /// the caller provides; a variable without a value yet may, so that the
+  /// the caller provides; a variable without a value (yet) may, and one only
+  /// given Constants may until that is decided (ConstantsKnown), so that the
   /// fixpoint does not take a call given it for one given nothing.
   bool mentionsCaller(const Stmt *S) const {
     llvm::SmallVector<const Stmt *, 8> Worklist{S};
@@ -586,9 +612,12 @@ private:
       S = Worklist.pop_back_val();
       if (!S || isa<LambdaExpr, CXXDefaultArgExpr, CXXDefaultInitExpr>(S))
         continue;
-      if (const auto *DRE = dyn_cast<DeclRefExpr>(S);
-          DRE && traceVar(DRE).K != ParameterOrigin::Independent)
-        return true;
+      if (const auto *DRE = dyn_cast<DeclRefExpr>(S)) {
+        ParameterOrigin::Kind K = traceVar(DRE).K;
+        if (K != ParameterOrigin::Independent &&
+            !(ConstantsKnown && K == ParameterOrigin::Constant))
+          return true;
+      }
       if (isa<CXXThisExpr>(S) && traceThis().dependsOnCaller())
         return true;
       llvm::append_range(Worklist, S->children());
@@ -601,10 +630,16 @@ private:
   /// function's own, as an index or a size), Local if it reads one of the
   /// function's own or calls something given none of them (`heap()`; what a
   /// call given one returns, `lookup(p)`, `p->get()`, is taken to be reached
-  /// through it). Nothing (Bottom) if it reads no variable with a value
-  /// (yet), calls nothing and takes no address: a constant.
+  /// through it). Constant if it reads only Constants, calls nothing and
+  /// takes no address; nothing (Bottom) if it also reads a variable without
+  /// a value (yet).
   ParameterOrigin mentions(const Expr *E) const {
     ParameterOrigin O;
+    bool ReadsNoValue = false;
+    auto Join = [&](const ParameterOrigin &Other) {
+      ReadsNoValue |= Other.K == ParameterOrigin::Bottom;
+      O.join(Other);
+    };
     llvm::SmallVector<const Stmt *, 8> Worklist{E};
     while (!Worklist.empty()) {
       const Stmt *S = Worklist.pop_back_val();
@@ -620,7 +655,7 @@ private:
       // The address of an object is that of its storage.
       if (const auto *UO = dyn_cast<UnaryOperator>(S);
           UO && UO->getOpcode() == UO_AddrOf) {
-        O.join(traceObject(UO->getSubExpr()));
+        Join(traceObject(UO->getSubExpr()));
         continue;
       }
       // An integer variable of the function's own (an index, a size computed
@@ -631,17 +666,17 @@ private:
         QualType T = DRE->getType();
         if (!(T->isArithmeticType() || T->isEnumeralType()) ||
             isa<ParmVarDecl>(DRE->getDecl()))
-          O.join(traceVar(DRE));
+          Join(traceVar(DRE));
       }
       if (isa<CXXThisExpr>(S))
-        O.join(traceThis());
+        Join(traceThis());
       // A field of `this` the function assigns has what it is given too, so
       // that storing a parameter there does not hide what depends on it;
       // one the constructor initializes has nothing else.
       if (const auto *ME = dyn_cast<MemberExpr>(S))
         if (const FieldDecl *F = getThisField(ME))
           if (auto It = FieldOrigins.find(F); It != FieldOrigins.end()) {
-            O.join(It->second);
+            Join(It->second);
             if (Initialized.contains(F))
               continue;
           }
@@ -649,14 +684,14 @@ private:
       // unless the caller provides some of what it is given, a default
       // member initializer, and a fresh allocation, whatever its size.
       if (isFreshAllocation(S)) {
-        O.join(ParameterOrigin::independent());
+        Join(ParameterOrigin::independent());
         continue;
       }
       if (isStaticStorage(S))
         continue;
       if (isa<CXXNewExpr, CXXDefaultInitExpr>(S) ||
           (isa<CallExpr, ObjCMessageExpr>(S) && !mentionsCaller(S)))
-        O.join(ParameterOrigin::independent());
+        Join(ParameterOrigin::independent());
       // The body of a lambda in it is code of another function.
       if (const auto *L = dyn_cast<LambdaExpr>(S)) {
         for (const Expr *Init : L->capture_inits())
@@ -668,6 +703,8 @@ private:
       for (const Stmt *Child : S->children())
         Worklist.push_back(Child);
     }
+    if (O.K == ParameterOrigin::Bottom && !ReadsNoValue)
+      return constant();
     O.downgrade();
     return O;
   }
@@ -968,6 +1005,8 @@ private:
   /// Whether the function has an implicit object parameter, whose origin
   /// is numbered NumParams.
   bool HasThis = false;
+  /// Whether the variables that are Constant stay so (see mentionsCaller).
+  bool ConstantsKnown = false;
   llvm::MapVector<const VarDecl *, VarInfo> Vars;
   llvm::DenseMap<const VarDecl *, ParameterOrigin> Origins;
   /// The fields of `this` the function assigns (or its constructor

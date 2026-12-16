@@ -48,8 +48,13 @@ class SmartPointerKnowledge;
 /// the function are concerned. A lattice, from Bottom (no value) up.
 struct ParameterOrigin {
   enum Kind : uint8_t {
-    /// No value: a variable that is never given one.
+    /// No value: a variable that is never given one (or, while the values
+    /// are computed, not yet).
     Bottom,
+    /// Only constants: a null pointer, static storage, a value computed
+    /// from no variable (`4`, `sizeof(int)`), and a variable only given
+    /// such values. It adds nothing to what it is joined with.
+    Constant,
     /// Nothing the caller provides.
     Independent,
     /// Every value the caller provides is that of one parameter, as the
@@ -87,8 +92,11 @@ struct ParameterOrigin {
   /// function's own, which the caller does not provide: what `new` or a call
   /// given none of the parameters returns (what a call given one returns is
   /// taken to be reached through it, an approximation), the address of a
-  /// local. A null pointer constant and static storage (a string literal,
-  /// `"abc"_s`) are no values of its own: nothing ends them.
+  /// local. A Constant (a null pointer, static storage such as a string
+  /// literal or `"abc"_s`, which nothing ends) is no value of its own; but
+  /// what a call given only Constants returns (`get(n)` for `unsigned n =
+  /// 4;`, as `get(4)`) is: a variable given only Constants is not the
+  /// caller's.
   bool Local = false;
   /// For Exact, whether a value may be the address (or the object) of a
   /// part of what the parameter points to or designates rather than the

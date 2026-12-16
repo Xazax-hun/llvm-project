@@ -32,6 +32,10 @@
 // REDEFINE: %{variant} = argument-and-this
 // RUN: %{score}
 // RUN: FileCheck %s --check-prefix=THIS --input-file=%t/argument-and-this.txt
+// REDEFINE: %{variant} = constant-variables
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=CONSTANT \
+// RUN:   --input-file=%t/constant-variables.txt
 
 // `lhs` is used with `rel` and `heap()` in one call, so the flow-insensitive
 // analysis takes it to be computed from `rel`, which holds no pointer, and
@@ -118,4 +122,43 @@ static int caller(S &s) {
 int entry() {
   S s;
   return caller(s);
+}
+
+// A variable only given constants (a literal, `sizeof`, a null pointer) is
+// neither the caller's nor the function's own: what a call given it returns
+// is the function's own, as for the constant inline (`get(4)`). Each
+// function is charged once in its body for the dereference, and its call one
+// for `p`; `ofNull` also its call of `find`.
+// CONSTANT:     lifetime 9.000 (9 unsafe)
+// CONSTANT-DAG: ofNull ({{.*}}) [(unassigned)] 5.000 (5 unsafe)
+// CONSTANT-DAG: literal ({{.*}}) [(unassigned)] 2.000 (2 unsafe)
+// CONSTANT-DAG: ofSizeof ({{.*}}) [(unassigned)] 2.000 (2 unsafe)
+// CONSTANT-DAG: sized ({{.*}}) [(unassigned)] 2.000 (2 unsafe)
+
+//--- constant-variables.cpp
+int *get(unsigned);
+int *find(int *);
+static int sized(int *p, bool c) {
+  unsigned n = 4;
+  int *t = c ? p : get(n);
+  return *t;
+}
+static int literal(int *p, bool c) {
+  int *t = c ? p : get(4);
+  return *t;
+}
+static int ofSizeof(int *p, bool c) {
+  unsigned n = sizeof(int);
+  int *t = c ? p : get(n);
+  return *t;
+}
+static int ofNull(int *p, bool c) {
+  int *z = nullptr;
+  int *t = c ? p : find(z);
+  return *t;
+}
+int caller() {
+  int a = 1;
+  return sized(&a, true) + literal(&a, true) + ofSizeof(&a, true) +
+         ofNull(&a, true);
 }
