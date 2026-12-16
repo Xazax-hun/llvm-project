@@ -907,18 +907,29 @@ private:
   };
 
   /// \returns whether \p S is static storage, which nothing ends or frees,
-  /// so no value of the function's own: a string literal, or what an
-  /// immediate function or a static storage wrapper of the configuration
-  /// returns given nothing the caller provides (`"abc"_s`).
+  /// so no value of the function's own: a string literal, what an immediate
+  /// function returns given nothing the caller provides, or what a static
+  /// storage wrapper of the configuration makes of static storage
+  /// (`"abc"_s`; not of a local buffer).
   bool isStaticStorage(const Stmt *S) const {
     if (isa<StringLiteral>(S))
       return true;
     const auto *Call = dyn_cast<CallExpr>(S);
     const FunctionDecl *Callee = Call ? Call->getDirectCallee() : nullptr;
-    return Callee &&
-           (Callee->isConsteval() ||
-            (Config && Config->isStaticStorageWrapper(Callee))) &&
-           !mentionsCaller(Call);
+    if (!Callee)
+      return false;
+    if (Callee->isConsteval())
+      return !mentionsCaller(Call);
+    if (!Config || !Config->isStaticStorageWrapper(Callee))
+      return false;
+    if (isa<UserDefinedLiteral>(Call))
+      return true;
+    const Expr *Source = nullptr;
+    if (const auto *Member = dyn_cast<CXXMemberCallExpr>(Call))
+      Source = Member->getImplicitObjectArgument();
+    else if (Call->getNumArgs())
+      Source = Call->getArg(0);
+    return Source && isStaticStorage(Source->IgnoreParenImpCasts());
   }
 
   bool isFreshAllocation(const Stmt *S) const {
