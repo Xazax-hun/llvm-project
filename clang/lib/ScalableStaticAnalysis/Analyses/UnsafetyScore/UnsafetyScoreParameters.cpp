@@ -632,7 +632,8 @@ private:
   /// call given one returns, `lookup(p)`, `p->get()`, is taken to be reached
   /// through it). Constant if it reads only Constants, calls nothing and
   /// takes no address; nothing (Bottom) if it also reads a variable without
-  /// a value (yet).
+  /// a value (yet). A default argument or member initializer is what its
+  /// expression is, with the object it initializes for `this`.
   ParameterOrigin mentions(const Expr *E) const {
     ParameterOrigin O;
     bool ReadsNoValue = false;
@@ -640,9 +641,10 @@ private:
       ReadsNoValue |= Other.K == ParameterOrigin::Bottom;
       O.join(Other);
     };
-    llvm::SmallVector<const Stmt *, 8> Worklist{E};
+    // Each with whether it is in a default member initializer.
+    llvm::SmallVector<std::pair<const Stmt *, bool>, 8> Worklist{{E, false}};
     while (!Worklist.empty()) {
-      const Stmt *S = Worklist.pop_back_val();
+      auto [S, InDefaultInit] = Worklist.pop_back_val();
       if (!S)
         continue;
       // A part that cannot hold a pointer (a `bool`, a `float`, an integer
@@ -669,11 +671,11 @@ private:
           Join(traceVar(DRE));
       }
       if (isa<CXXThisExpr>(S))
-        Join(traceThis());
+        Join(InDefaultInit ? ParameterOrigin::independent() : traceThis());
       // A field of `this` the function assigns has what it is given too, so
       // that storing a parameter there does not hide what depends on it;
       // one the constructor initializes has nothing else.
-      if (const auto *ME = dyn_cast<MemberExpr>(S))
+      if (const auto *ME = dyn_cast<MemberExpr>(S); ME && !InDefaultInit)
         if (const FieldDecl *F = getThisField(ME))
           if (auto It = FieldOrigins.find(F); It != FieldOrigins.end()) {
             Join(It->second);
@@ -681,27 +683,29 @@ private:
               continue;
           }
       // What `new` gives is the function's own; so is what a call returns
-      // unless the caller provides some of what it is given, a default
-      // member initializer, and a fresh allocation, whatever its size.
+      // unless the caller provides some of what it is given, and a fresh
+      // allocation, whatever its size.
       if (isFreshAllocation(S)) {
         Join(ParameterOrigin::independent());
         continue;
       }
       if (isStaticStorage(S))
         continue;
-      if (isa<CXXNewExpr, CXXDefaultInitExpr>(S) ||
+      if (isa<CXXNewExpr>(S) ||
           (isa<CallExpr, ObjCMessageExpr>(S) && !mentionsCaller(S)))
         Join(ParameterOrigin::independent());
       // The body of a lambda in it is code of another function.
       if (const auto *L = dyn_cast<LambdaExpr>(S)) {
         for (const Expr *Init : L->capture_inits())
-          Worklist.push_back(Init);
+          Worklist.push_back({Init, InDefaultInit});
         continue;
       }
       if (const auto *Default = dyn_cast<CXXDefaultArgExpr>(S))
-        Worklist.push_back(Default->getExpr());
+        Worklist.push_back({Default->getExpr(), InDefaultInit});
+      if (const auto *Default = dyn_cast<CXXDefaultInitExpr>(S))
+        Worklist.push_back({Default->getExpr(), true});
       for (const Stmt *Child : S->children())
-        Worklist.push_back(Child);
+        Worklist.push_back({Child, InDefaultInit});
     }
     if (O.K == ParameterOrigin::Bottom && !ReadsNoValue)
       return constant();

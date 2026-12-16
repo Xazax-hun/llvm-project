@@ -36,6 +36,10 @@
 // RUN: %{score}
 // RUN: FileCheck %s --check-prefix=CONSTANT \
 // RUN:   --input-file=%t/constant-variables.txt
+// REDEFINE: %{variant} = default-member-initializer
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=DEFAULT-INIT \
+// RUN:   --input-file=%t/default-member-initializer.txt
 
 // `lhs` is used with `rel` and `heap()` in one call, so the flow-insensitive
 // analysis takes it to be computed from `rel`, which holds no pointer, and
@@ -161,4 +165,31 @@ int caller() {
   int a = 1;
   return sized(&a, true) + literal(&a, true) + ofSizeof(&a, true) +
          ofNull(&a, true);
+}
+
+// A default member initializer is what its expression is (`= nullptr` a
+// constant), as a default argument: `W{p}` is only `p`'s, so `f` exports the
+// dereference without charging its body (only its null check), and `h`
+// forwards `g`'s export without its call charged.
+// DEFAULT-INIT:     lifetime 2.000 (2 unsafe)
+// DEFAULT-INIT:     Top functions
+// DEFAULT-INIT-NOT: {{^ *h \(}}
+// DEFAULT-INIT:     f ({{.*}}) [(unassigned)] 1.000 (1 unsafe)
+// DEFAULT-INIT-NOT: {{^ *h \(}}
+// DEFAULT-INIT:     Excluded
+
+//--- default-member-initializer.cpp
+struct W {
+  int *p;
+  int *x = nullptr;
+};
+static int f(int *p) {
+  W w{p};
+  return *w.p;
+}
+static int g(W w) { return *w.p; }
+static int h(int *p) { return g(W{p}); }
+int caller() {
+  int a = 1;
+  return f(&a) + h(&a);
 }
