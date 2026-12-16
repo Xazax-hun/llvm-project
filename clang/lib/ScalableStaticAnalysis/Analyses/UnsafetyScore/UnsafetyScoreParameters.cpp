@@ -163,24 +163,30 @@ std::optional<unsigned> ParameterOrigin::getParam() const {
 
 namespace {
 
-/// \returns whether \p RD (or a base of it) declares a mutable field, which
-/// its const member functions may change.
-bool hasMutableFields(const CXXRecordDecl *RD) {
+/// \returns whether \p RD (a base of it, or a member subobject) declares a
+/// mutable field, which its const member functions may change. \p Known
+/// caches the answers.
+bool hasMutableFields(const CXXRecordDecl *RD,
+                      llvm::DenseMap<const CXXRecordDecl *, bool> &Known) {
   RD = RD ? RD->getDefinition() : nullptr;
   if (!RD)
     return true;
-  auto Mutable = [](const CXXRecordDecl *C) {
-    return llvm::any_of(C->fields(),
-                        [](const FieldDecl *F) { return F->isMutable(); });
+  if (auto It = Known.find(RD); It != Known.end())
+    return It->second;
+  auto Has = [&](QualType T) {
+    T = QualType(T->getBaseElementTypeUnsafe(), 0);
+    return T->isRecordType() &&
+           hasMutableFields(T->getAsCXXRecordDecl(), Known);
   };
-  if (Mutable(RD))
-    return true;
-  bool Found = false;
-  RD->forallBases([&](const CXXRecordDecl *Base) {
-    Found = Found || Mutable(Base);
-    return true;
-  });
-  return Found;
+  bool Result = llvm::any_of(RD->fields(),
+                             [&](const FieldDecl *F) {
+                               return F->isMutable() || Has(F->getType());
+                             }) ||
+                llvm::any_of(RD->bases(), [&](const CXXBaseSpecifier &Base) {
+                  return !Base.getType()->isRecordType() || Has(Base.getType());
+                });
+  Known[RD] = Result;
+  return Result;
 }
 
 /// \returns the function whose code \p V is a variable of, looking through
@@ -837,7 +843,7 @@ private:
       if (const auto *MD =
               dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee());
           MD && MD->isConst() && MD->isImplicitObjectMemberFunction() &&
-          !hasMutableFields(MD->getParent())) {
+          !hasMutableFields(MD->getParent(), I.MutableFields)) {
         const Expr *Object = nullptr;
         if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(Call))
           Object = MCE->getImplicitObjectArgument();
@@ -1011,6 +1017,9 @@ private:
   bool HasThis = false;
   /// Whether the variables that are Constant stay so (see mentionsCaller).
   bool ConstantsKnown = false;
+  /// Whether a class may change in a const member function
+  /// (hasMutableFields).
+  llvm::DenseMap<const CXXRecordDecl *, bool> MutableFields;
   llvm::MapVector<const VarDecl *, VarInfo> Vars;
   llvm::DenseMap<const VarDecl *, ParameterOrigin> Origins;
   /// The fields of `this` the function assigns (or its constructor

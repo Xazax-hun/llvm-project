@@ -3044,6 +3044,24 @@ int &View::set() { p = other; return (*this)[0]; }
               ElementsAre("direct:View::operator[]@11:47 this:opaque=this"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, ConstMethodsOfViewsWithMutableParts) {
+  extract(R"cpp(
+struct Cache { mutable int *last; };
+struct Plain { int *last; };
+struct [[gsl::Pointer(int)]] Cached { int *p; Cache c; int size() const; };
+struct [[gsl::Pointer(int)]] View { int *p; Plain c; int size() const; };
+int use(Cached v);
+int use(View v);
+int cached(Cached v) { v.size(); return use(v); }
+int view(View v) { v.size(); return use(v); }
+)cpp");
+  // A const member function does not change a view, unless the view (or a
+  // member of it) has a mutable field: then the view passed on is only
+  // computed from the parameter.
+  EXPECT_THAT(callsOf("cached"), Contains(testing::HasSubstr("0:opaque=0")));
+  EXPECT_THAT(callsOf("view"), Contains(testing::HasSubstr("0:forwards=0")));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, LifetimeSafetyInLambdas) {
   extract(R"cpp(
 int outer() {
