@@ -4697,19 +4697,18 @@ int noParams() { return 0; }
                                    "lifetime@6:58",
                                    "null@6:59=unchecked-annotation"));
   EXPECT_THAT(obligationsOf("left"), IsEmpty());
-  // A definition other translation units may call says the link unit
-  // defines it: one with a parameter that may carry something, or variadic
-  // arguments.
-  ASSERT_NE(summaryOf(declNamed("none")), nullptr);
-  EXPECT_TRUE(summaryOf(declNamed("none"))->Definition);
-  ASSERT_NE(summaryOf(declNamed("variadic")), nullptr);
-  EXPECT_TRUE(summaryOf(declNamed("variadic"))->Definition);
-  EXPECT_EQ(summaryOf(declNamed("noParams")), nullptr);
-  EXPECT_EQ(summaryOf(declNamed("internal")), nullptr);
+  // Every definition has a summary, which says the link unit defines it,
+  // even if it records nothing, so that reports count it.
+  for (StringRef Name :
+       {"none", "variadic", "noParams", "internal", "inl", "tmpl"}) {
+    const UnsafetyScoreEntitySummary *S = summaryOf(declNamed(Name));
+    ASSERT_NE(S, nullptr) << Name.str();
+    EXPECT_TRUE(S->Definition) << Name.str();
+    EXPECT_TRUE(S->empty()) << Name.str();
+  }
   // Code calling an inline function or an implicit instantiation has a
-  // copy of its own.
-  EXPECT_EQ(summaryOf(declNamed("inl")), nullptr);
-  EXPECT_EQ(summaryOf(declNamed("tmpl")), nullptr);
+  // copy of its own: its calls carry nothing.
+  EXPECT_THAT(callsOf("useTmpl"), IsEmpty());
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NonNullPointerArithmetic) {
@@ -4983,7 +4982,9 @@ void empty() {}
 )cpp");
   EXPECT_THAT(callsOf("caller"),
               ElementsAre("direct:f@3:17 0:live:static,static"));
-  EXPECT_EQ(summaryOf(declNamed("empty")), nullptr);
+  // A function recording nothing has a summary with only its definition.
+  ASSERT_NE(summaryOf(declNamed("empty")), nullptr);
+  EXPECT_TRUE(summaryOf(declNamed("empty"))->empty());
 }
 
 TEST_F(UnsafetyScoreExtractorTest, WebKitCallArguments) {
@@ -7014,20 +7015,40 @@ void caller(int *x, int *y) {
                           "direct:second@8:3 1:live:static"));
 }
 
-TEST_F(UnsafetyScoreExtractorTest, SummariesDroppedCallsLeaveEmptyAreDropped) {
+TEST_F(UnsafetyScoreExtractorTest, DefinitionsDroppedCallsLeaveEmptyAreKept) {
   extract(R"cpp(
 static void nothing(int *p) {}
 static void forwardsNothing(int *p) { nothing(p); }
 void kept(int *p) { forwardsNothing(p); }
 )cpp");
-  // A summary left empty by the calls dropped is dropped, unless other
-  // translation units may call the function; and the entities only those
-  // calls refer to are not added.
-  EXPECT_EQ(summaryOf(declNamed("forwardsNothing")), nullptr);
-  EXPECT_NE(summaryOf(declNamed("kept")), nullptr);
+  // A summary left empty by the calls dropped keeps its definition, and the
+  // calls of it carry nothing.
+  ASSERT_NE(summaryOf(declNamed("forwardsNothing")), nullptr);
+  EXPECT_TRUE(summaryOf(declNamed("forwardsNothing"))->empty());
+  EXPECT_THAT(callsOf("kept"), IsEmpty());
+  ASSERT_NE(summaryOf(declNamed("kept")), nullptr);
   auto &Entities = getEntities(getIdTable(Summary));
-  for (StringRef Name : {"nothing", "forwardsNothing"})
-    EXPECT_FALSE(Entities.count(*getEntityName(declNamed(Name)))) << Name.str();
+  for (StringRef Name : {"nothing", "forwardsNothing", "kept"})
+    EXPECT_TRUE(Entities.count(*getEntityName(declNamed(Name)))) << Name.str();
+}
+
+TEST_F(UnsafetyScoreExtractorTest, EmptyDefinitionTakesNoOtherSummary) {
+  extract(R"cpp(
+bool f(int *q) {
+  auto a = [](int e) { return e != -1; };
+  auto b = [q](int e) { return e == *q; };
+  return a(1) && b(2);
+}
+)cpp");
+  // The two call operators have one USR. The empty one, first, does not
+  // take the entity from the one recording something.
+  using namespace ast_matchers;
+  std::vector<std::string> All;
+  for (const auto &M : match(cxxMethodDecl(hasName("operator()")).bind("m"),
+                             AST->getASTContext()))
+    for (std::string &O : obligationsOf(M.getNodeAs<CXXMethodDecl>("m")))
+      All.push_back(std::move(O));
+  EXPECT_THAT(All, testing::Contains("null@4:37"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, OneEscapePerStore) {

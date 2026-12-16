@@ -1,0 +1,152 @@
+// A report counts the functions the link unit scores, and how many of them
+// are unsafe: charged something that costs, in total and per category and
+// component. The functions of one name are counted once, as Top functions
+// ranks them (the specializations of a template, the copies of a static
+// function of a header); those of excluded files are not counted.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -I %t/src \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+// RUN: %{extract} %t/src/lib/a.cpp --ssaf-compilation-unit-id=a \
+// RUN:   --ssaf-tu-summary-file=%t/a.json
+// RUN: %{extract} %t/src/app/b.cpp --ssaf-compilation-unit-id=b \
+// RUN:   --ssaf-tu-summary-file=%t/b.json
+// RUN: %{extract} %t/src/third/c.cpp --ssaf-compilation-unit-id=c \
+// RUN:   --ssaf-tu-summary-file=%t/c.json
+// RUN: clang-ssaf-linker %t/a.json %t/b.json %t/c.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+
+// A function that records nothing (plain) has a summary all the same.
+// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.json
+// SUMMARY: "entity_summary":{"d":{"c":5,"fi":{"@":{{[0-9]+}}},"l":2,"visibility":"external"}}}
+
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   --format=text -o %t/report.txt 2> /dev/null
+// RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/report.txt
+// Scored: get (both specializations), local (a.h) (its copies in a.cpp and
+// b.cpp), plain, checked, trusted, deref, useAll in lib; useLocal in app.
+// Not ex, in the excluded file. Unsafe: get (its Null obligation), deref (its
+// Null and Overflow obligations), local (a.h) (its Null obligation), useAll
+// (its additions, and its calls of local). plain records nothing; checked's
+// only obligation is discharged, and its exports fall to the closed API (not
+// counted), as do useLocal's; trusted's is allowlisted.
+// TEXT:      Functions (unsafe: charged something that costs)
+// TEXT-NEXT:   8 scored: 4 unsafe (50.00%), 4 fully safe (50.00%)
+// TEXT-NEXT:   unsafe by category:
+// TEXT-NEXT:     lifetime                                1  (12.50%)
+// TEXT-NEXT:     null                                    3  (37.50%)
+// TEXT-NEXT:     overflow                                2  (25.00%)
+// A function belongs to the component of its definition: local is in lib,
+// where a.h is.
+// TEXT:      Components
+// TEXT-NEXT:   app                                             0.000  (0 unsafe)
+// TEXT-NEXT:     functions: 0 of 1 unsafe (0.00%)
+// TEXT-NEXT:   lib                                             9.000  (9 unsafe)
+// TEXT-NEXT:     functions: 4 of 7 unsafe (57.14%)
+// TEXT:      Top functions
+// TEXT-NEXT:   useAll [lib]                                    5.000  (5 unsafe)
+// TEXT-NEXT:   deref [lib]                                     2.000  (2 unsafe)
+// TEXT-NEXT:   get [lib]                                       1.000  (1 unsafe)
+// TEXT-NEXT:   local (lib/a.h) [lib]                           1.000  (1 unsafe)
+// TEXT-NOT:  {{.}}
+// TEXT:      Allowlist
+
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   -o %t/report.json 2> /dev/null
+// RUN: FileCheck %s --check-prefix=JSON --input-file=%t/report.json
+// Each component has its own; the total follows the excluded section.
+// JSON:      "functions": {
+// JSON:        "safe": "1",
+// JSON-NEXT:   "safe_percent": "100.00",
+// JSON-NEXT:   "scored": "1",
+// JSON-NEXT:   "unsafe": "0",
+// JSON-NEXT:   "unsafe_percent": "0.00"
+// JSON-NEXT: },
+// JSON-NEXT: "name": "app",
+// JSON:      "excluded": {
+// JSON:      "functions": {
+// JSON-NEXT:   "categories": {
+// JSON-NEXT:     "bounds": {
+// JSON-NEXT:       "percent": "0.00",
+// JSON-NEXT:       "unsafe": "0"
+// JSON-NEXT:     },
+// JSON:          "null": {
+// JSON-NEXT:       "percent": "37.50",
+// JSON-NEXT:       "unsafe": "3"
+// JSON-NEXT:     },
+// JSON:        "safe": "4",
+// JSON-NEXT:   "safe_percent": "50.00",
+// JSON-NEXT:   "scored": "8",
+// JSON-NEXT:   "unsafe": "4",
+// JSON-NEXT:   "unsafe_percent": "50.00"
+// JSON-NEXT: },
+
+// Against a baseline without the allowlist, trusted is safe now.
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config-noallow.yaml \
+// RUN:   -o %t/baseline.json 2> /dev/null
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   --baseline %t/baseline.json --format=text 2> /dev/null \
+// RUN:   | FileCheck %s --check-prefix=DELTA
+// DELTA:      unsafe functions (percentage points):
+// DELTA-NEXT:   null                           -12.50 (50.00% -> 37.50%)
+// DELTA-NEXT:   unsafe                         -12.50 (62.50% -> 50.00%)
+
+// A result of an analysis that did not list the functions defined: none are
+// counted.
+// RUN: sed 's/"lists_defined":true,//' %t/wpa.json > %t/old.wpa.json
+// RUN: clang-ssaf-unsafety-report %t/old.wpa.json --config %t/config.yaml \
+// RUN:   --format=text 2> /dev/null | FileCheck %s --check-prefix=OLD
+// RUN: clang-ssaf-unsafety-report %t/old.wpa.json --config %t/config.yaml \
+// RUN:   2> /dev/null | FileCheck %s --check-prefix=OLD
+// OLD-NOT: unsafe by category
+// OLD-NOT: "functions": {
+// OLD-NOT: functions:
+
+//--- src/lib/a.h
+template <typename T> T get(T *p) { return *p; }
+static inline int local(int *p) { return *p; }
+
+//--- src/lib/a.cpp
+#include "lib/a.h"
+int plain(int x) { return x; }
+int checked(int *p) {
+  if (!p)
+    return 0;
+  return *p;
+}
+int trusted(int *p) { return *p; }
+int deref(int *p, int i) { return *p + i; }
+int useAll() {
+  int a = 1;
+  char c = 2;
+  return get(&a) + get(&c) + local(&a);
+}
+
+//--- src/app/b.cpp
+#include "lib/a.h"
+int useLocal(int *p) { return local(p); }
+
+//--- src/third/c.cpp
+int ex(int *p) { return *p; }
+
+//--- config.yaml
+version: 1
+root: src
+components:
+  - { name: lib, paths: [ "lib/**" ] }
+  - { name: app, paths: [ "app/**" ] }
+exclude: [ "third/**" ]
+allowlist:
+  - name: trusted
+    discharges: [ null ]
+    justification: Its callers pass valid pointers.
+    owner: lib
+
+//--- config-noallow.yaml
+version: 1
+root: src
+components:
+  - { name: lib, paths: [ "lib/**" ] }
+  - { name: app, paths: [ "app/**" ] }
+exclude: [ "third/**" ]

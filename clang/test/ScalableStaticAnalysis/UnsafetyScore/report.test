@@ -85,10 +85,16 @@
 
 // Nested components roll up into their parents; a header counts where it is.
 // TEXT:      Components
+// How many of the functions defined in each are unsafe (charged something
+// that costs; callIndirect for its indirect call).
 // TEXT-NEXT:   API                                             1.000  (1 unsafe)
+// TEXT-NEXT:     functions: 1 of 1 unsafe (100.00%)
 // TEXT-NEXT:   WTF                                             0.000  (0 unsafe)
+// TEXT-NEXT:     functions: 0 of 4 unsafe (0.00%)
 // TEXT-NEXT:   WebCore                                         6.100  (5 unsafe)
+// TEXT-NEXT:     functions: 5 of 10 unsafe (50.00%)
 // TEXT-NEXT:     WebCore/dom                                   2.100  (2 unsafe)
+// TEXT-NEXT:       functions: 3 of 7 unsafe (42.86%)
 // TEXT:      Top files
 // TEXT-NEXT:   WebCore/page/Legacy.cpp [WebCore]               4.000  (3 unsafe)
 // TEXT-NEXT:   WebCore/dom/Node.cpp [WebCore/dom]              2.100  (2 unsafe)
@@ -103,7 +109,7 @@
 // TEXT-NEXT:   callIndirect [WebCore/dom]                      0.100  (0 unsafe)
 // TEXT:      Allowlist
 // TEXT-NEXT:   WTF [webkit-security]                           5.000  (3 discharged)
-// TEXT-NEXT:     matches 3 entities in 1 files: WTF::Reader::Reader, WTF::RefPtr::RefPtr, WTF::RefPtr::operator*
+// TEXT-NEXT:     matches 4 entities in 1 files: WTF::Reader::Reader, WTF::RefPtr::RefPtr, WTF::RefPtr::get, ...
 // TEXT-NEXT:   clamp @ WebCore/dom/Node.cpp [webkit-dom]        1.000  (1 discharged)
 // TEXT-NEXT:     matches 1 entities in 1 files: clamp (WebCore/dom/Node.cpp)
 // TEXT-NEXT:   Gone::Away [nobody]                             0.000  (0 discharged)
@@ -123,11 +129,11 @@
 // RUN: diff %t/report.json %t/report.two.json
 // RUN: diff %t/report.json %t/report.again.json
 // RUN: FileCheck %s --check-prefix=JSON --input-file=%t/report.json
-// JSON:      "entities": "3",
+// JSON:      "entities": "4",
 // JSON-NEXT: "examples": [
 // JSON-NEXT:   "WTF::Reader::Reader",
 // JSON-NEXT:   "WTF::RefPtr::RefPtr",
-// JSON-NEXT:   "WTF::RefPtr::operator*"
+// JSON-NEXT:   "WTF::RefPtr::get"
 // JSON-NEXT: ],
 // JSON-NEXT: "files": "1",
 // JSON-NEXT: "key": "WTF",

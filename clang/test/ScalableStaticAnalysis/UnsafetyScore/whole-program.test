@@ -71,9 +71,11 @@ int use() { return g(unknown(), unknown()); }
 // SAME-NEXT:       "lifetime": 1
 // SAME-NEXT:     }
 // SAME-NEXT:   ],
-// The entities the charges refer to, which reports name from their USRs.
+// The entities the charges refer to, which reports name from their USRs,
+// and every function defined, charged or not, which reports count.
 // SAME:        "entities": [
 // SAME-NEXT:     {
+// SAME-NEXT:       "defined": true,
 // SAME-NEXT:       "fi": 0,
 // The roots the translation units trusted as system code, and how many
 // did: the compiler's builtin headers.

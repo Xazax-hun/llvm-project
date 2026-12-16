@@ -16,6 +16,7 @@
 #include "clang/ScalableStaticAnalysis/Core/Model/EntityName.h"
 #include "clang/ScalableStaticAnalysis/Core/Serialization/JSONFormat.h"
 #include "clang/ScalableStaticAnalysis/Core/WholeProgramAnalysis/WPASuite.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Testing/Support/Error.h"
 #include "gtest/gtest.h"
 #include <memory>
@@ -199,6 +200,34 @@ TEST_F(UnsafetyScoreFormatTest, RoundTripsTrustedDeclarations) {
   EXPECT_EQ(Got->Entities[1].TrustedAt, (DeclarationLocation{1, 6, 3, 0}));
   EXPECT_TRUE(Got->Entities[1].TrustedHolder);
   EXPECT_FALSE(Got->Entities[1].OwnerInvariant);
+}
+
+TEST_F(UnsafetyScoreFormatTest, RoundTripsDefinedFunctions) {
+  UnsafetyScoreResult R = sample();
+  auto Old = roundTrip(R);
+  ASSERT_THAT_EXPECTED(Old, llvm::Succeeded());
+  auto GotOld = Old->get<UnsafetyScoreResult>();
+  ASSERT_THAT_EXPECTED(GotOld, llvm::Succeeded());
+  EXPECT_FALSE(GotOld->ListsDefined);
+  EXPECT_FALSE(GotOld->Entities[0].Defined);
+
+  // roundTrip names f and g as it did.
+  R.ListsDefined = true;
+  R.Entities = GotOld->Entities;
+  R.Entities[0].Defined = true;
+  ASSERT_FALSE(llvm::sys::fs::remove(makePath("wpa.json")));
+  auto Round = roundTrip(R);
+  ASSERT_THAT_EXPECTED(Round, llvm::Succeeded());
+  auto Got = Round->get<UnsafetyScoreResult>();
+  ASSERT_THAT_EXPECTED(Got, llvm::Succeeded());
+  EXPECT_TRUE(Got->ListsDefined);
+  EXPECT_TRUE(Got->Entities[0].Defined);
+  EXPECT_FALSE(Got->Entities[1].Defined);
+
+  // A function defined has the file of its definition.
+  R.Entities[0].File.reset();
+  ASSERT_FALSE(llvm::sys::fs::remove(makePath("wpa.json")));
+  EXPECT_THAT_EXPECTED(roundTrip(R), llvm::Failed());
 }
 
 TEST_F(UnsafetyScoreFormatTest, RejectsUnsortedCharges) {

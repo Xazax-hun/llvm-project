@@ -818,10 +818,9 @@ struct FunctionDefinition {
   unsigned Column = 0;
   uint64_t Expansion = 0;
   FunctionVisibility Vis = FunctionVisibility::External;
-  /// Whether it is a virtual method. Its summary is kept even if it has no
-  /// obligation, so that a whole-program step knows that the override family
-  /// has a definition (as is that of a function without internal linkage,
-  /// which other translation units may call).
+  /// Whether it is a virtual method, so that a whole-program step knows that
+  /// the override family has a definition (UnsafetyScoreEntitySummary::empty
+  /// says a summary with only such a definition is not empty).
   bool Virtual = false;
   /// Whether the lifetime safety analysis vouches for the function
   /// (LifetimeProofs::Vouches in UnsafetyScoreLifetime.h): it ran, enabled,
@@ -1066,7 +1065,10 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   /// path, line, column and expansion.
   std::vector<TrustedDeclaration> TrustedDeclarations;
 
-  /// For a contributor that is a function with a body.
+  /// For a contributor that is a function with a body. The extractor keeps a
+  /// summary with one even if it has nothing else, so that reports count
+  /// every function the link unit scores (ChargedEntity::Defined in
+  /// UnsafetyScoreAnalysis.h).
   std::optional<FunctionDefinition> Definition;
 
   /// The name of the contributor is not recorded: reports decode it from

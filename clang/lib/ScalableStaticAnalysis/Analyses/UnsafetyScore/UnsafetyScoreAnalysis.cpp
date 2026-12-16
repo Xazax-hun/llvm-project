@@ -1007,9 +1007,9 @@ void Charger::run(UnsafetyScoreResult &Out) {
       if (Id)
         Referred.insert(*Id);
   // The annotations reports list, trusted or not, and the functions they
-  // annotate.
+  // annotate; and every function defined, which reports count.
   for (const Function &F : Graph.Functions) {
-    if (!F.Definition || F.Definition->Annotations.empty())
+    if (!F.Definition)
       continue;
     Referred.insert(F.Id);
     for (const CheckedAnnotation &A : F.Definition->Annotations)
@@ -1035,6 +1035,7 @@ void Charger::run(UnsafetyScoreResult &Out) {
       else if (F.OwnerInvariant)
         File = F.OwnerInvariant->File;
       E = ChargedEntity{Id, "", File, F.Internal, F.OwnerInvariant};
+      E->Defined = F.Definition.has_value();
     }
     if (TrustedUnchecked.contains(Id)) {
       const TrustedDeclaration &D = Graph.Trusted.at(Id);
@@ -1051,6 +1052,7 @@ void Charger::run(UnsafetyScoreResult &Out) {
   });
 
   Out.Files = Graph.Files;
+  Out.ListsDefined = true;
   Out.SystemRoots = Graph.SystemRoots;
   Out.SignedOverflowDefined = Graph.SignedOverflowDefined;
   Out.ExtractionConfigs = Graph.ExtractionConfigs;

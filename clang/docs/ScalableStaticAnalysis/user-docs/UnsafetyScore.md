@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 21 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 22 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -188,6 +188,22 @@ the report fails: the `prefix` is probably wrong.
   safety analysis reports dangling or invalidated), counterfactuals (what a family would save if it
   were in force), and the cost by origin (`body`, `call`, `body-fallback`,
   `api-fallback`, `indirect-call`).
+- **Functions**: how many functions the link unit scores and how many are
+  unsafe, in total and for each category (JSON `functions`: `scored`,
+  `unsafe`, `safe`, `unsafe_percent` and `safe_percent`, and, for each
+  category and `indirect-call`, `unsafe` and `percent`; percentages are
+  strings with two decimals). The functions counted are those defined in
+  the scored code (not system code) outside excluded files, each name
+  counted once as **Top functions** names them: the specializations of a
+  template, the copies of a static function of a header and the overloads
+  of a name are one function. A function is unsafe in a category if
+  something of that category that costs (not discharged, trapped,
+  allowlisted or not counted) is charged in its code, at its calls or at
+  its definition (fallbacks); unsafe if it is unsafe in some category or
+  has an indirect call that costs; fully safe otherwise. Each component
+  gives its own counts, by the file of the definition. A report of the
+  result of an analysis before version 22, which does not list the
+  functions defined, counts none.
 - **Components**, **Top files** and **Top functions**: a charge is attributed
   to the functions whose code contains it. Fallbacks are attributed to the
   function itself (one charge for all its specializations and copies).
@@ -210,7 +226,9 @@ the report fails: the `prefix` is probably wrong.
   matched, and amounts saturated at 2^64-1.
 - **Change from the baseline**: the totals before and after, the changed
   configuration sections, and the change of each category, component,
-  allowlist entry, and ranked file and function.
+  allowlist entry, and ranked file and function, and of the shares of
+  unsafe functions in percentage points (JSON `unsafe_function_percent`),
+  if both reports count functions.
 
 [Reductions to audit](UnsafetyScoreModel.md#reductions-to-audit) lists, for
 each change that lowers the score without changing code, where it shows in the

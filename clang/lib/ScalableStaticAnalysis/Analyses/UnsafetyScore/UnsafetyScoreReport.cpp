@@ -108,6 +108,13 @@ uint64_t ScoreSection::credit(llvm::StringRef OutcomePrefix) const {
   return Total;
 }
 
+void UnsafetyScoreReport::FunctionCounts::add(const FunctionCounts &O) {
+  addTo(Scored, O.Scored);
+  addTo(Unsafe, O.Unsafe);
+  for (const auto &[K, N] : O.ByCategory)
+    addTo(ByCategory[K], N);
+}
+
 int64_t UnsafetyScoreReport::Change::delta() const {
   constexpr uint64_t Max = std::numeric_limits<int64_t>::max();
   if (After >= Before)
@@ -371,6 +378,20 @@ private:
   }
 
   void charge(const ChargedObligation &Ch);
+  /// Marks the functions owning \p Ch unsafe in \p Bit (of
+  /// CountedFunction::Unsafe), unless it is charged in an excluded file.
+  void markUnsafe(const ChargedObligation &Ch, const FileInfo &F,
+                  unsigned Bit) {
+    if (F.Excluded || !Ch.Owners)
+      return;
+    for (EntityId Id : R.Owners[*Ch.Owners])
+      if (auto It = FunctionOf.find(Id); It != FunctionOf.end())
+        CountedFunctions[It->second].Unsafe |= Bit;
+  }
+  /// Finds the functions to count (CountedFunctions, FunctionOf).
+  void findFunctions();
+  /// Counts the functions into \p Out, in total and per component.
+  void countFunctions(UnsafetyScoreReport &Out) const;
   /// Adds to the heat map N obligations (or an indirect call) of \p Ch that
   /// cost, weighing \p Weight each.
   void heat(const ChargedObligation &Ch, const FileInfo &F,
@@ -462,6 +483,16 @@ private:
   llvm::DenseMap<EntityId, std::pair<uint64_t, uint64_t>> BoundaryCosts;
   /// The functions (and variables) charged something.
   llvm::DenseSet<EntityId> Charged;
+  /// The functions counted (FunctionCounts), one per name: the component of
+  /// each, and what it is unsafe in (a bit per category, and IndirectBit).
+  struct CountedFunction {
+    std::string Component;
+    unsigned Unsafe = 0;
+  };
+  static constexpr unsigned IndirectBit = 1u << NumObligationCategories;
+  std::vector<CountedFunction> CountedFunctions;
+  /// The index in CountedFunctions of each function defined.
+  llvm::DenseMap<EntityId, unsigned> FunctionOf;
   std::vector<UnsafetyScoreReport::AllowlistCredit> Credits;
   /// By name and place of definition.
   std::map<std::tuple<std::string, std::string, unsigned, unsigned>,
@@ -607,6 +638,7 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
     addTo(S.Indirect.Penalty, W);
     addTo(S.Penalty, W);
     S.Origins[Origin.str()].add(1, W);
+    markUnsafe(Ch, F, IndirectBit);
     rankCost(Ch, F, Function, 0, W);
     heat(Ch, F, Function, Origin, 1, W);
     return;
@@ -692,6 +724,7 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
     }
     addTo(S.Penalty, W);
     S.Origins[Origin.str()].add(N, W);
+    markUnsafe(Ch, F, 1u << static_cast<unsigned>(P.Category));
     rankCost(Ch, F, Function, N, W);
     heat(Ch, F, Function, toString(P.Category), N, Weight);
   });
@@ -750,6 +783,66 @@ void ReportBuilder::listBoundaries(UnsafetyScoreReport &Out) {
                std::to_string(Count) + " of the " + std::to_string(Functions) +
                " functions charged or matched: nothing is charged at their "
                "calls");
+  }
+}
+
+void ReportBuilder::findFunctions() {
+  llvm::StringMap<unsigned> ByName;
+  for (const ChargedEntity &E : R.Entities) {
+    if (!E.Defined || !E.File || Files[*E.File].Excluded)
+      continue;
+    const std::string &Component = Files[*E.File].Component;
+    auto [It, Inserted] =
+        ByName.try_emplace(displayName(E.Id), CountedFunctions.size());
+    if (Inserted)
+      CountedFunctions.push_back({Component});
+    else if (Component < CountedFunctions[It->second].Component)
+      CountedFunctions[It->second].Component = Component;
+    FunctionOf[E.Id] = It->second;
+  }
+}
+
+void ReportBuilder::countFunctions(UnsafetyScoreReport &Out) const {
+  // By component, then by what each is unsafe in.
+  std::map<std::string, std::map<unsigned, uint64_t>> Tallies;
+  for (const CountedFunction &Fn : CountedFunctions)
+    ++Tallies[Fn.Component][Fn.Unsafe];
+  auto Count = [](const std::map<unsigned, uint64_t> &ByUnsafe) {
+    UnsafetyScoreReport::FunctionCounts C;
+    for (unsigned I = 0; I < NumObligationCategories; ++I)
+      C.ByCategory[toString(static_cast<ObligationCategory>(I)).str()];
+    C.ByCategory[toString(ChargeOrigin::IndirectCall).str()];
+    for (const auto &[Unsafe, N] : ByUnsafe) {
+      addTo(C.Scored, N);
+      if (Unsafe)
+        addTo(C.Unsafe, N);
+      for (unsigned I = 0; I < NumObligationCategories; ++I)
+        if (Unsafe & (1u << I))
+          addTo(
+              C.ByCategory[toString(static_cast<ObligationCategory>(I)).str()],
+              N);
+      if (Unsafe & IndirectBit)
+        addTo(C.ByCategory[toString(ChargeOrigin::IndirectCall).str()], N);
+    }
+    return C;
+  };
+  UnsafetyScoreReport::FunctionCounts &Total = Out.Functions.emplace(Count({}));
+  std::map<std::string, UnsafetyScoreReport::FunctionCounts> Components;
+  for (const auto &[Component, ByUnsafe] : Tallies) {
+    UnsafetyScoreReport::FunctionCounts C = Count(ByUnsafe);
+    Total.add(C);
+    // With the parents of nested components.
+    for (llvm::StringRef Name = Component;;) {
+      Components[Name.str()].add(C);
+      size_t Slash = Name.rfind('/');
+      if (Slash == llvm::StringRef::npos)
+        break;
+      Name = Name.take_front(Slash);
+    }
+  }
+  for (UnsafetyScoreReport::Component &C : Out.Components) {
+    auto It = Components.find(C.Name);
+    C.Functions = It != Components.end() ? std::move(It->second) : Count({});
   }
 }
 
@@ -879,6 +972,8 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
     Credit.Discharges = E.Discharges;
   }
   matchAllowlist();
+  if (R.ListsDefined)
+    findFunctions();
 
   for (const AnnotationRecord &Rec : R.Annotations)
     if (Rec.Annotation.Kind == AnnotationKind::Boundary &&
@@ -921,7 +1016,9 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
   }
   Out.Excluded = std::move(Excluded);
   for (auto &[Name, S] : Components)
-    Out.Components.push_back({Name, std::move(S)});
+    Out.Components.push_back({Name, std::move(S), {}});
+  if (R.ListsDefined)
+    countFunctions(Out);
 
   auto Ranking = [Top](std::map<std::string, UnsafetyScoreReport::Ranked> &M,
                        bool &Truncated) {
@@ -993,6 +1090,39 @@ static Value amount(uint64_t N) { return std::to_string(N); }
 
 static Value signedAmount(int64_t N) {
   return (N > 0 ? "+" : "") + std::to_string(N);
+}
+
+/// \returns \p N of \p Of in hundredths of a percent, rounded.
+static uint64_t shareOf(uint64_t N, uint64_t Of) {
+  return Of ? (N * 20000 + Of) / (2 * Of) : 0;
+}
+
+/// \returns the share \p Share (in hundredths of a percent) as a percentage
+/// with two decimals, without its sign.
+static std::string formatShare(uint64_t Share) {
+  return (llvm::Twine(Share / 100) + "." + (Share % 100 < 10 ? "0" : "") +
+          llvm::Twine(Share % 100))
+      .str();
+}
+
+static std::string formatShareChange(int64_t Change) {
+  uint64_t Magnitude =
+      Change < 0 ? uint64_t(0) - uint64_t(Change) : uint64_t(Change);
+  return (Change < 0 ? "-" : "+") + formatShare(Magnitude);
+}
+
+static Object functionsToJSON(const UnsafetyScoreReport::FunctionCounts &C) {
+  Object Categories;
+  for (const auto &[K, N] : C.ByCategory)
+    Categories[K] = Object{{"unsafe", amount(N)},
+                           {"percent", formatShare(shareOf(N, C.Scored))}};
+  return Object{
+      {"scored", amount(C.Scored)},
+      {"unsafe", amount(C.Unsafe)},
+      {"unsafe_percent", formatShare(shareOf(C.Unsafe, C.Scored))},
+      {"safe", amount(C.Scored - C.Unsafe)},
+      {"safe_percent", formatShare(shareOf(C.Scored - C.Unsafe, C.Scored))},
+      {"categories", std::move(Categories)}};
 }
 
 static Object tallyToJSON(const ScoreTally &T) {
@@ -1108,9 +1238,12 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
                 {"open_api_scope", R.OpenApi}};
 
   Array Components;
-  for (const UnsafetyScoreReport::Component &C : R.Components)
-    Components.push_back(
-        Object{{"name", C.Name}, {"total", sectionToJSON(C.Total)}});
+  for (const UnsafetyScoreReport::Component &C : R.Components) {
+    Object Obj{{"name", C.Name}, {"total", sectionToJSON(C.Total)}};
+    if (R.Functions)
+      Obj["functions"] = functionsToJSON(C.Functions);
+    Components.push_back(std::move(Obj));
+  }
 
   Array Allowlist;
   for (const UnsafetyScoreReport::AllowlistCredit &A : R.Allowlist)
@@ -1197,6 +1330,8 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
       {"warnings", strings(R.Warnings)}};
   if (R.SignedOverflowDefined)
     Root["wrapv_translation_units"] = R.SignedOverflowDefined;
+  if (R.Functions)
+    Root["functions"] = functionsToJSON(*R.Functions);
   if (!R.ExtractionConfigs.empty()) {
     Object Counts;
     for (const auto &[Fingerprint, Count] : R.ExtractionConfigs)
@@ -1232,6 +1367,14 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
                {"allowlist", Changes(D->Allowlist)},
                {"files", Changes(D->Files)},
                {"functions", Changes(D->Functions)}};
+    if (!D->UnsafeFunctionShares.empty()) {
+      Object Shares;
+      for (const auto &[K, C] : D->UnsafeFunctionShares)
+        Shares[K] = Object{{"before", formatShare(C.Before)},
+                           {"after", formatShare(C.After)},
+                           {"change", formatShareChange(C.delta())}};
+      (*Root.getObject("delta"))["unsafe_function_percent"] = std::move(Shares);
+    }
   }
   return Root;
 }
@@ -1411,6 +1554,29 @@ llvm::Error ssaf::compareWithBaseline(UnsafetyScoreReport &R,
   Compare(Functions, Root->getBoolean("top_functions_truncated").value_or(true),
           AmountsOf(R.TopFunctions), R.TopFunctionsTruncated, D.Functions);
 
+  // The shares of unsafe functions, if both reports count functions.
+  if (const Object *Before = Root->getObject("functions");
+      Before && R.Functions) {
+    llvm::Expected<uint64_t> Scored = Read(Before, "scored");
+    if (!Scored)
+      return Scored.takeError();
+    llvm::Expected<uint64_t> Unsafe = Read(Before, "unsafe");
+    if (!Unsafe)
+      return Unsafe.takeError();
+    const UnsafetyScoreReport::FunctionCounts &Now = *R.Functions;
+    D.UnsafeFunctionShares["unsafe"] = {shareOf(*Unsafe, *Scored),
+                                        shareOf(Now.Unsafe, Now.Scored)};
+    if (const Object *Categories = Before->getObject("categories"))
+      for (const auto &[K, V] : *Categories) {
+        llvm::Expected<uint64_t> N = Read(V.getAsObject(), "unsafe");
+        if (!N)
+          return N.takeError();
+        D.UnsafeFunctionShares[K.str()].Before = shareOf(*N, *Scored);
+      }
+    for (const auto &[K, N] : Now.ByCategory)
+      D.UnsafeFunctionShares[K].After = shareOf(N, Now.Scored);
+  }
+
   R.Compared = std::move(D);
   return llvm::Error::success();
 }
@@ -1491,6 +1657,24 @@ void printSection(llvm::raw_ostream &OS, const ScoreSection &S,
        << Points{S.Indirect.Penalty} << "\n";
 }
 
+/// \returns the share \p N of \p Of as "P%".
+std::string percent(uint64_t N, uint64_t Of) {
+  return formatShare(shareOf(N, Of)) + "%";
+}
+
+void printFunctions(llvm::raw_ostream &OS,
+                    const UnsafetyScoreReport::FunctionCounts &C) {
+  OS << "  " << C.Scored << " scored: " << C.Unsafe << " unsafe ("
+     << percent(C.Unsafe, C.Scored) << "), " << C.Scored - C.Unsafe
+     << " fully safe (" << percent(C.Scored - C.Unsafe, C.Scored) << ")\n";
+  OS << "  unsafe by category:\n";
+  for (const auto &[Category, N] : C.ByCategory)
+    if (N)
+      OS << "    " << llvm::left_justify(Category, 30) << " "
+         << llvm::right_justify(std::to_string(N), 10) << "  ("
+         << percent(N, C.Scored) << ")\n";
+}
+
 } // namespace
 
 void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
@@ -1521,6 +1705,10 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
     OS << "warning: " << W << "\n";
   OS << "\nTotal\n";
   printSection(OS, R.Total, "  ");
+  if (R.Functions) {
+    OS << "\nFunctions (unsafe: charged something that costs)\n";
+    printFunctions(OS, *R.Functions);
+  }
 
   if (!R.Components.empty()) {
     OS << "\nComponents\n";
@@ -1528,6 +1716,10 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
       size_t Depth = llvm::count(C.Name, '/');
       std::string Indent(2 + 2 * Depth, ' ');
       printTally(OS, Indent, C.Name, C.Total.Unsafe, C.Total.Penalty, "unsafe");
+      if (R.Functions)
+        OS << Indent << "  functions: " << C.Functions.Unsafe << " of "
+           << C.Functions.Scored << " unsafe ("
+           << percent(C.Functions.Unsafe, C.Functions.Scored) << ")\n";
     }
   }
   auto Ranking = [&](llvm::StringRef Title,
@@ -1660,5 +1852,16 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
     Changes("allowlist credit", D->Allowlist);
     Changes("files", D->Files);
     Changes("functions", D->Functions);
+    bool Any = false;
+    for (const auto &[K, C] : D->UnsafeFunctionShares) {
+      if (!C.delta())
+        continue;
+      if (!Any)
+        OS << "  unsafe functions (percentage points):\n";
+      Any = true;
+      OS << "    " << llvm::left_justify(K, 30) << " "
+         << formatShareChange(C.delta()) << " (" << formatShare(C.Before)
+         << "% -> " << formatShare(C.After) << "%)\n";
+    }
   }
 }

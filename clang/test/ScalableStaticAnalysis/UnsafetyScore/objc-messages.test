@@ -21,8 +21,6 @@
 // RUN: %{extract} --ssaf-compilation-unit-id=mrr \
 // RUN:   --ssaf-tu-summary-file=%t/mrr.json
 // RUN: FileCheck %s --check-prefixes=CHECK,MRR --input-file=%t/mrr.json
-// RUN: FileCheck %s --check-prefix=NONE --input-file=%t/arc.json
-// RUN: FileCheck %s --check-prefix=NONE --input-file=%t/mrr.json
 
 //--- a.mm
 @interface NSObject
@@ -45,8 +43,9 @@ void msg(Foo *o, int *p) { [o take:p obj:o]; }
 void fn(int *p) { sink(p); }
 // CHECK-DAG: "l":[[@LINE+1]],"visibility":"external"},"x":[{"a":[{"fw":0,"u":"pointer"}],"c":20,"kind":"message","l":[[@LINE+1]]}]
 void cls(int *p) { [Foo cls:p]; }
-// Nothing for the receivers of `alloc` and `init`.
-// NONE-NOT: "l":[[@LINE+1]],"visibility"
+// Nothing for the receivers of `alloc` and `init`: the summary has only the
+// definition.
+// CHECK-DAG: "l":[[@LINE+1]],"visibility":"external"}}}
 Foo *fresh() { return [[Foo alloc] init]; }
 // ARC-DAG: "l":[[@LINE+2]],"visibility":"external"},"o":[{"by":"objc-arc","c":29,"k":"lifetime","l":[[@LINE+2]]}]
 // MRR-DAG: "l":[[@LINE+1]],"visibility":"external"},"ec":[{"lifetime":1,"p":0}]

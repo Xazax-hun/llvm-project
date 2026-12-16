@@ -1598,7 +1598,9 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // it is declared as "trusted_at", located as declarations, with
 // "trusted_holder": true if it holds the pointer to a function or block
 // called; such a declaration has no summary of its own, the summaries
-// trusting it name it). "system_roots"
+// trusting it name it). "entities" also has every function with a definition,
+// charged or not, as "defined": true (with its file), and "lists_defined":
+// true says it does (version 22 on). "system_roots"
 // lists the distinct sets of system roots of the translation units, each as
 // {"roots": [...], "translation_units": 2} with the roots as a translation
 // unit records them, sorted by roots (omitted when none). "annotations"
@@ -1687,6 +1689,8 @@ static Object serializeEntity(const ChargedEntity &E,
     Obj[keys::File] = *E.File;
   if (E.Internal)
     Obj["internal"] = true;
+  if (E.Defined)
+    Obj["defined"] = true;
   if (E.OwnerInvariant) {
     Object At;
     serializeLocation(At, *E.OwnerInvariant);
@@ -1742,6 +1746,8 @@ static void writeResult(const UnsafetyScoreResult &R, llvm::json::OStream &J,
       for (const std::string &F : R.Files)
         J.value(F);
     });
+    if (R.ListsDefined)
+      J.attribute("lists_defined", true);
     J.attributeArray("owners", [&] {
       for (const std::vector<EntityId> &Set : R.Owners) {
         J.array([&] {
@@ -2030,7 +2036,8 @@ deserializeResult(const Object &Obj, const JSONFormat::RawMembers &Raw,
                                      Result->Files.size());
     for (auto [Key, Field] :
          {std::pair{"internal", &Entity.Internal},
-          std::pair{"trusted_holder", &Entity.TrustedHolder}}) {
+          std::pair{"trusted_holder", &Entity.TrustedHolder},
+          std::pair{"defined", &Entity.Defined}}) {
       const Value *Flag = E->get(Key);
       if (!Flag)
         continue;
@@ -2057,6 +2064,10 @@ deserializeResult(const Object &Obj, const JSONFormat::RawMembers &Raw,
     if (Entity.TrustedHolder && !Entity.TrustedAt)
       return makeSawButExpectedError(
           V, "an entity with 'trusted_holder' only with 'trusted_at'");
+    if (Entity.Defined && !Entity.File)
+      return makeSawButExpectedError(
+          V, "an entity with 'defined' only with a file at key '%s'",
+          keys::File.data());
     if (!Result->Entities.empty() && !(Result->Entities.back().Id < Entity.Id))
       return makeSawButExpectedError(V, "entities sorted by id and unique");
     Result->Entities.push_back(std::move(Entity));
@@ -2161,6 +2172,13 @@ deserializeResult(const Object &Obj, const JSONFormat::RawMembers &Raw,
             "a positive count of translation units in 'extraction_configs'");
       Result->ExtractionConfigs[Fingerprint.str()] = static_cast<unsigned>(*N);
     }
+  }
+  if (const Value *Listed = Obj.get("lists_defined")) {
+    std::optional<bool> B = Listed->getAsBoolean();
+    if (!B)
+      return makeSawButExpectedError(*Listed,
+                                     "a boolean at key 'lists_defined'");
+    Result->ListsDefined = *B;
   }
   if (const Value *Wrapv = Obj.get("wrapv_translation_units")) {
     std::optional<uint64_t> N = Wrapv->getAsUINT64();

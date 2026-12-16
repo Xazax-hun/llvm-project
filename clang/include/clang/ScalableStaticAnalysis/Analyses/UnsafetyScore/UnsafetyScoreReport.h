@@ -115,6 +115,25 @@
 // What costs can also be laid out by line, file and function, where it is
 // charged: the heat map (UnsafetyScoreHeatMap.h).
 //
+// Unsafe functions: the report counts the functions the link unit scores
+// (ChargedEntity::Defined: defined in its scored code, not system code) whose
+// definition is in a file that is not excluded, those of one name counted
+// once, as Top functions ranks them: the specializations of a template, the
+// copies of a function local to its translation unit in a header, and the
+// overloads of a name are one function (a name with internal linkage is
+// told apart by its file). A function is unsafe in a category if a part of
+// that category that costs (step 5: unsafe, not discharged, trapped,
+// allowlisted or not counted) is charged in a file that is not excluded to
+// a charge it owns (ChargedObligation::Owners: in its body, at its calls,
+// its fallbacks); unsafe if it is unsafe in some category or owns an
+// indirect call that costs ("indirect-call"); fully safe otherwise. A
+// function belongs to the component of the file of its definition (of the
+// components of its copies' files, the first by name). The report gives how
+// many are scored, unsafe, unsafe in each category, in total and per
+// component, and a delta the change of their shares. Results of analysis
+// versions before 22 do not list the functions defined: the report then
+// counts none.
+//
 // Owner invariants: what owner classes discharge (Mechanism::
 // OwnerInvariant) is trusted as an annotation is, so the report lists, for
 // each class (by name and where it is defined, the specializations of a
@@ -421,7 +440,15 @@ constexpr unsigned NumObligationCategories =
 /// obligation, a field of it for a cast, a capture of a lambda) is local. A
 /// variable only given constants (a null pointer, static storage, `n = 4`) is
 /// neither the caller's nor local: what a call given it returns is local.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 21;
+/// Version 22: every function the scored code defines has a summary, even
+/// an empty one, and the result lists them (ChargedEntity::Defined,
+/// UnsafetyScoreResult::ListsDefined), so that reports count how many
+/// functions are unsafe. A call of a function the link unit defines in
+/// another translation unit, whose summary was dropped as empty, is no longer
+/// charged as the call of a callee that is not known (what such a callee may
+/// do with the object a method is called on): its definition is known, and
+/// exports nothing.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 22;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {
@@ -602,10 +629,27 @@ struct ScoreSection {
 };
 
 struct UnsafetyScoreReport {
+  /// How many of the functions scored are unsafe (see the file comment).
+  struct FunctionCounts {
+    /// The functions defined outside excluded files, those of one name
+    /// (as Top functions names them) counted once.
+    uint64_t Scored = 0;
+    /// Those charged something that costs: an unsafe obligation, or an
+    /// indirect call. The others are fully safe.
+    uint64_t Unsafe = 0;
+    /// Category, or "indirect-call", -> how many are charged an unsafe
+    /// obligation of it (an indirect call that costs), each category listed.
+    std::map<std::string, uint64_t> ByCategory;
+
+    void add(const FunctionCounts &O);
+  };
   struct Component {
     std::string Name;
     /// Its charges and those of the components nested in it.
     ScoreSection Total;
+    /// Its functions (by the file of their definition) and those of the
+    /// components nested in it, if the report counts functions.
+    FunctionCounts Functions;
   };
   struct Ranked {
     std::string Name;
@@ -745,6 +789,10 @@ struct UnsafetyScoreReport {
     /// not known and it is left out.
     std::map<std::string, Change> Files;
     std::map<std::string, Change> Functions;
+    /// The share of the functions scored that are unsafe ("unsafe"), and
+    /// unsafe in each category (FunctionCounts::ByCategory), in hundredths
+    /// of a percent, if both reports count functions.
+    std::map<std::string, Change> UnsafeFunctionShares;
   };
 
   /// The link unit, as the tool names it (its input file).
@@ -777,6 +825,9 @@ struct UnsafetyScoreReport {
 
   ScoreSection Total;
   ScoreSection Excluded;
+  /// How many functions are unsafe, if the result lists the functions
+  /// defined (UnsafetyScoreResult::ListsDefined).
+  std::optional<FunctionCounts> Functions;
   /// Sorted by name; parents are made for nested components that have none,
   /// and "(unassigned)" holds the files no component matches.
   std::vector<Component> Components;

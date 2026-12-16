@@ -4981,10 +4981,9 @@ private:
     std::vector<
         std::pair<EntityId, std::unique_ptr<UnsafetyScoreEntitySummary>>>
         Extracted;
-    // Those of the summaries kept even if calls dropped leave them empty.
-    llvm::DenseSet<const UnsafetyScoreEntitySummary *> KeptIfEmpty;
     // The canonical declaration of each entity the summaries refer to, and
-    // the functions defined here whose summary is empty.
+    // the functions defined here whose summary is empty and whose calls
+    // carry nothing.
     llvm::DenseMap<EntityId, const Decl *> EntityDecls;
     llvm::DenseSet<const Decl *> EmptyDefinitions;
     // The entity of each declaration referred to: naming one builds its
@@ -5018,6 +5017,30 @@ private:
           C->finish();
           return C;
         };
+    // Adds the summary of the entity \p Name, unless another took it.
+    auto Claim = [&](const EntityName &Name, const NamedDecl *D,
+                     std::unique_ptr<UnsafetyScoreEntitySummary> Summary,
+                     llvm::ArrayRef<std::string> Files, bool Warn) {
+      if (!Claimed.insert(Name).second) {
+        if (Warn)
+          logWarningFromError(makeErrAtNode(
+              Ctx, D, "dropping duplicate %s summary for entity %s",
+              UnsafetyScoreEntitySummary::Name.str().c_str(),
+              D->getNameAsString().c_str()));
+        return;
+      }
+      EntityId Id = addProvisional(Name, getLinkageForDecl(D));
+      for (const std::string &Path : Files)
+        Summary->Files.push_back(addFileEntity(Path));
+      Extracted.emplace_back(Id, std::move(Summary));
+    };
+    struct EmptyDefinition {
+      EntityName Name;
+      const NamedDecl *D;
+      std::unique_ptr<UnsafetyScoreEntitySummary> Summary;
+      std::vector<std::string> Files;
+    };
+    std::vector<EmptyDefinition> EmptyLast;
     for (const auto &[Canonical, Decls] : Contributors) {
       // Templates are skipped, but their instantiations are handled.
       if (Decls[0]->isTemplated())
@@ -5045,43 +5068,43 @@ private:
       auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
       std::unique_ptr<ObligationCollector> Collector =
           MakeCollector(AddEntity, AddUnknownCallee, *Summary, Decls);
-      // A definition other translation units may call with arguments their
-      // unresolved calls are charged for (mayExport, or variadic arguments),
-      // or whose result they may see declared non-null and list as trusted
-      // (any object pointer: they may declare it so where this one does
-      // not), still tells the whole-program step that the link unit defines
-      // the function. Those that have a copy of their own (inline functions,
-      // implicit instantiations) define it where they call it.
+      // A definition is kept even if it records nothing: reports count the
+      // functions the link unit scores, charged or not, and it tells the
+      // whole-program step that the link unit defines the function. The calls
+      // of an empty one carry nothing, and are dropped below, unless other
+      // translation units may call it with arguments their unresolved calls
+      // are charged for (mayExport, or variadic arguments), or see its result
+      // declared non-null and list it as trusted (any object pointer: they
+      // may declare it so where this one does not). Those that have a copy of
+      // their own (inline functions, implicit instantiations) define it where
+      // they call it.
       const auto *FD = dyn_cast<FunctionDecl>(Decls[0]);
-      bool KeepIfEmpty =
-          Summary->Definition &&
-          Summary->Definition->Vis == FunctionVisibility::External && FD &&
-          (mayExport(FD) || FD->isVariadic() ||
-           FD->getReturnType()->isObjectPointerType());
-      if (Summary->empty() && !KeepIfEmpty) {
-        if (Summary->Definition)
+      bool Empty = Summary->empty();
+      if (Empty) {
+        if (!Summary->Definition)
+          continue;
+        if (Summary->Definition->Vis != FunctionVisibility::External || !FD ||
+            !(mayExport(FD) || FD->isVariadic() ||
+              FD->getReturnType()->isObjectPointerType()))
           EmptyDefinitions.insert(Canonical);
-        continue;
       }
       std::optional<EntityName> Name = getEntityName(Decls[0]);
       if (!Name) {
         logWarningFromError(makeEntityNameErr(Ctx, Decls[0]));
         continue;
       }
-      if (!Claimed.insert(*Name).second) {
-        logWarningFromError(makeErrAtNode(
-            Ctx, Decls[0], "dropping duplicate %s summary for entity %s",
-            UnsafetyScoreEntitySummary::Name.str().c_str(),
-            Decls[0]->getNameAsString().c_str()));
-        continue;
-      }
-      EntityId Id = addProvisional(*Name, getLinkageForDecl(Decls[0]));
-      for (const std::string &Path : Collector->getFiles())
-        Summary->Files.push_back(addFileEntity(Path));
-      if (KeepIfEmpty)
-        KeptIfEmpty.insert(Summary.get());
-      Extracted.emplace_back(Id, std::move(Summary));
+      std::vector<std::string> Files(Collector->getFiles().begin(),
+                                     Collector->getFiles().end());
+      // An empty definition does not take the entity from a contributor of
+      // the same name that records something: it is added last.
+      if (Empty)
+        EmptyLast.push_back(
+            {std::move(*Name), Decls[0], std::move(Summary), std::move(Files)});
+      else
+        Claim(*Name, Decls[0], std::move(Summary), Files, /*Warn=*/true);
     }
+    for (auto &[Name, D, Summary, Files] : EmptyLast)
+      Claim(Name, D, std::move(Summary), Files, /*Warn=*/false);
     std::vector<std::pair<EntityId, UnsafetyScoreEntitySummary *>> Summaries;
     for (auto &[Id, S] : Extracted)
       Summaries.emplace_back(Id, S.get());
@@ -5090,9 +5113,10 @@ private:
       return It != EntityDecls.end() && EmptyDefinitions.contains(It->second);
     });
     // A summary this leaves empty is dropped as one found empty above (a
-    // call of its function carries nothing, so none is left).
+    // call of its function carries nothing, so none is left), but a
+    // definition's.
     llvm::erase_if(Extracted, [&](const auto &Entry) {
-      return Entry.second->empty() && !KeptIfEmpty.contains(Entry.second.get());
+      return Entry.second->empty() && !Entry.second->Definition;
     });
     addEntities(Extracted);
     for (auto &[Id, S] : Extracted)

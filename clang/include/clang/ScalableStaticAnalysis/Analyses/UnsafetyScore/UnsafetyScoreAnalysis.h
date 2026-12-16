@@ -176,6 +176,9 @@
 //    function.
 //  - The readable names (and files) the summaries give for those entities
 //    (Entities), for reports to match allowlists against.
+//  - The functions the link unit defines, charged or not, with the file of
+//    their definitions (ChargedEntity::Defined), for reports to tell how many
+//    of them are charged something unsafe.
 //  - The owner class whose annotation a body charge decided by
 //    Mechanism::OwnerInvariant trusts (Trusts), and where it is defined, for
 //    reports to list what each such class is credited. Trusting a class no
@@ -395,12 +398,16 @@ struct ChargedEntity {
   /// whose callee is not known (TrustedDeclaration::Holder), rather than
   /// being a function outside the link unit.
   bool TrustedHolder = false;
+  /// It is a function the scored code of the link unit defines (its summary
+  /// has a FunctionDefinition, File its file), charged or not: reports count
+  /// those (UnsafetyScoreResult::ListsDefined).
+  bool Defined = false;
 
   bool operator==(const ChargedEntity &O) const {
     return std::tie(Id, Name, File, Internal, OwnerInvariant, TrustedAt,
-                    TrustedHolder) == std::tie(O.Id, O.Name, O.File, O.Internal,
-                                               O.OwnerInvariant, O.TrustedAt,
-                                               O.TrustedHolder);
+                    TrustedHolder, Defined) ==
+           std::tie(O.Id, O.Name, O.File, O.Internal, O.OwnerInvariant,
+                    O.TrustedAt, O.TrustedHolder, O.Defined);
   }
 };
 
@@ -449,8 +456,13 @@ struct UnsafetyScoreResult final : AnalysisResult {
 
   /// The entities that own charges, are their callees, are trusted by them
   /// or have Annotations, and that have a summary (or, trusted unchecked, a
-  /// TrustedDeclaration), sorted by id.
+  /// TrustedDeclaration), and the functions the link unit defines
+  /// (ChargedEntity::Defined), sorted by id.
   std::vector<ChargedEntity> Entities;
+
+  /// Whether Entities has every function the link unit defines (analysis
+  /// version 22 and later), so that reports may count them.
+  bool ListsDefined = false;
 
   /// Every charge once, sorted by key.
   std::vector<ChargedObligation> Charges;
@@ -487,8 +499,8 @@ struct UnsafetyScoreResult final : AnalysisResult {
 
   bool operator==(const UnsafetyScoreResult &O) const {
     return Files == O.Files && Counts == O.Counts && Owners == O.Owners &&
-           Entities == O.Entities && Charges == O.Charges &&
-           SystemRoots == O.SystemRoots &&
+           Entities == O.Entities && ListsDefined == O.ListsDefined &&
+           Charges == O.Charges && SystemRoots == O.SystemRoots &&
            SignedOverflowDefined == O.SignedOverflowDefined &&
            ExtractionConfigs == O.ExtractionConfigs &&
            Annotations == O.Annotations;
