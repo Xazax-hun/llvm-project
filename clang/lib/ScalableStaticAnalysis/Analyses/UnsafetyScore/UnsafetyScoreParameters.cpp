@@ -257,7 +257,9 @@ public:
               F && Init->isWritten() && Init->getInit())
             Fields[F].Sources.push_back({Init->getInit(), sourceUse(F)});
     }
-    // A fixpoint: origins only go up, and the lattice is finite.
+    // A fixpoint: origins only go up (a source may trace lower once what it
+    // reads is higher: an object that is no longer exactly a parameter's is
+    // traced by what it mentions), and the lattice is finite.
     for (auto &[V, Info] : Vars)
       Origins[V] = Info.Entry;
     bool Changed = true;
@@ -269,6 +271,7 @@ public:
           O.join(traceSource(Source, Use));
         if (Info.Downgrade)
           O.downgrade();
+        O.join(Origins[V]);
         if (!(O == Origins[V])) {
           Origins[V] = std::move(O);
           Changed = true;
@@ -278,6 +281,7 @@ public:
         ParameterOrigin O;
         for (auto [Source, Use] : Info.Sources)
           O.join(traceSource(Source, Use));
+        O.join(FieldOrigins[F]);
         if (!(O == FieldOrigins[F])) {
           FieldOrigins[F] = std::move(O);
           Changed = true;
@@ -462,10 +466,12 @@ private:
     }
     if (isa<CXXThisExpr>(E))
       return traceThis();
-    if (isa<CXXNullPtrLiteralExpr, GNUNullExpr>(E))
+    if (isa<CXXNullPtrLiteralExpr, GNUNullExpr>(E) || isStaticStorage(E))
       return ParameterOrigin();
-    if (isa<IntegerLiteral, CXXDefaultArgExpr, StringLiteral>(E) ||
-        isFreshAllocation(E))
+    // A default argument is what its expression is (`= nullptr` nothing).
+    if (const auto *Default = dyn_cast<CXXDefaultArgExpr>(E))
+      return traceValue(Default->getExpr());
+    if (isa<IntegerLiteral>(E) || isFreshAllocation(E))
       return ParameterOrigin::independent();
     if (isa<CallExpr>(E))
       if (std::optional<ParameterOrigin> O = traceLifetimeBound(E))
@@ -570,7 +576,8 @@ private:
   }
 
   /// \returns whether some variable \p S reads, or `this`, depends on what
-  /// the caller provides.
+  /// the caller provides; a variable without a value yet may, so that the
+  /// fixpoint does not take a call given it for one given nothing.
   bool mentionsCaller(const Stmt *S) const {
     llvm::SmallVector<const Stmt *, 8> Worklist{S};
     while (!Worklist.empty()) {
@@ -578,7 +585,7 @@ private:
       if (!S || isa<LambdaExpr, CXXDefaultArgExpr, CXXDefaultInitExpr>(S))
         continue;
       if (const auto *DRE = dyn_cast<DeclRefExpr>(S);
-          DRE && traceVar(DRE).dependsOnCaller())
+          DRE && traceVar(DRE).K != ParameterOrigin::Independent)
         return true;
       if (isa<CXXThisExpr>(S) && traceThis().dependsOnCaller())
         return true;
@@ -592,7 +599,8 @@ private:
   /// function's own, as an index or a size), Local if it reads one of the
   /// function's own or calls something given none of them (`heap()`; what a
   /// call given one returns, `lookup(p)`, `p->get()`, is taken to be reached
-  /// through it).
+  /// through it). Nothing (Bottom) if it reads no variable with a value
+  /// (yet), calls nothing and takes no address: a constant.
   ParameterOrigin mentions(const Expr *E) const {
     ParameterOrigin O;
     llvm::SmallVector<const Stmt *, 8> Worklist{E};
@@ -619,12 +627,9 @@ private:
       if (const auto *DRE = dyn_cast<DeclRefExpr>(S);
           DRE && isa<VarDecl>(DRE->getDecl())) {
         QualType T = DRE->getType();
-        if (!(T->isArithmeticType() || T->isEnumeralType()))
+        if (!(T->isArithmeticType() || T->isEnumeralType()) ||
+            isa<ParmVarDecl>(DRE->getDecl()))
           O.join(traceVar(DRE));
-        else if (isa<ParmVarDecl>(DRE->getDecl()))
-          if (ParameterOrigin V = traceVar(DRE);
-              V.K != ParameterOrigin::Independent)
-            O.join(V);
       }
       if (isa<CXXThisExpr>(S))
         O.join(traceThis());
@@ -635,13 +640,15 @@ private:
           if (auto It = FieldOrigins.find(F); It != FieldOrigins.end())
             O.join(It->second);
       // What `new` gives is the function's own; so is what a call returns
-      // unless the caller provides some of what it is given, and a fresh
-      // allocation, whatever its size.
+      // unless the caller provides some of what it is given, a default
+      // member initializer, and a fresh allocation, whatever its size.
       if (isFreshAllocation(S)) {
         O.join(ParameterOrigin::independent());
         continue;
       }
-      if (isa<CXXNewExpr>(S) ||
+      if (isStaticStorage(S))
+        continue;
+      if (isa<CXXNewExpr, CXXDefaultInitExpr>(S) ||
           (isa<CallExpr, ObjCMessageExpr>(S) && !mentionsCaller(S)))
         O.join(ParameterOrigin::independent());
       // The body of a lambda in it is code of another function.
@@ -650,15 +657,13 @@ private:
           Worklist.push_back(Init);
         continue;
       }
-      if (isa<CXXDefaultArgExpr, CXXDefaultInitExpr>(S)) {
-        O.join(ParameterOrigin::independent());
-        continue;
-      }
+      if (const auto *Default = dyn_cast<CXXDefaultArgExpr>(S))
+        Worklist.push_back(Default->getExpr());
       for (const Stmt *Child : S->children())
         Worklist.push_back(Child);
     }
     O.downgrade();
-    return orIndependent(O);
+    return O;
   }
 
   /// Collects the values given to the variables.
@@ -780,12 +785,11 @@ private:
           Allowed.contains(Call))
         allow(Call->getArg(0));
       allowConstReferenceArguments(Call, Call->getDirectCallee());
-      // A const member function of a view does not change what it views,
-      // unless it may change a mutable field.
+      // A const member function does not change the object (what a view
+      // views), unless it may change a mutable field.
       if (const auto *MD =
               dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee());
           MD && MD->isConst() && MD->isImplicitObjectMemberFunction() &&
-          isViewType(MD->getFunctionObjectParameterType()) &&
           !hasMutableFields(MD->getParent())) {
         const Expr *Object = nullptr;
         if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(Call))
@@ -799,8 +803,15 @@ private:
     }
 
     // A range-based for over a view of the library only calls its const
-    // `begin()` and `end()`.
+    // `begin()` and `end()`. Its implicit variables (the range and its
+    // iterators), which are not traversed, have what they are given.
     bool VisitCXXForRangeStmt(const CXXForRangeStmt *S) override {
+      for (const Stmt *Implicit :
+           {S->getRangeStmt(), S->getBeginStmt(), S->getEndStmt()})
+        if (const auto *DS = dyn_cast_or_null<DeclStmt>(Implicit))
+          for (const Decl *D : DS->decls())
+            if (const auto *V = dyn_cast<VarDecl>(D))
+              VisitVarDecl(V);
       const Expr *Range = S->getRangeInit();
       if (Range && isViewType(Range->getType()))
         if (const CXXRecordDecl *RD = Range->getType()->getAsCXXRecordDecl();
@@ -829,9 +840,10 @@ private:
       // A reference to an object other than a pointer is never rebound.
       if (!Pointer && V->getType()->isReferenceType())
         return true;
+      // A use that may change it (through an alias, a non-const member
+      // function) leaves what it was given computed some other way.
       VarInfo &Info = I.info(V);
-      if (Pointer)
-        Info.Downgrade = true;
+      Info.Downgrade = true;
       if (FullExpression)
         Info.Sources.push_back({FullExpression, SourceUse::Mentions});
       return true;
@@ -893,6 +905,21 @@ private:
     llvm::DenseSet<const Expr *> Allowed;
     llvm::DenseSet<const Expr *> Unaliased;
   };
+
+  /// \returns whether \p S is static storage, which nothing ends or frees,
+  /// so no value of the function's own: a string literal, or what an
+  /// immediate function or a static storage wrapper of the configuration
+  /// returns given nothing the caller provides (`"abc"_s`).
+  bool isStaticStorage(const Stmt *S) const {
+    if (isa<StringLiteral>(S))
+      return true;
+    const auto *Call = dyn_cast<CallExpr>(S);
+    const FunctionDecl *Callee = Call ? Call->getDirectCallee() : nullptr;
+    return Callee &&
+           (Callee->isConsteval() ||
+            (Config && Config->isStaticStorageWrapper(Callee))) &&
+           !mentionsCaller(Call);
+  }
 
   bool isFreshAllocation(const Stmt *S) const {
     const auto *E = dyn_cast<Expr>(S);

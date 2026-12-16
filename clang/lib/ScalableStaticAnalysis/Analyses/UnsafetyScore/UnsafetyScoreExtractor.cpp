@@ -3519,10 +3519,8 @@ private:
   /// it, or what is loaded through it or a call given only it returns.
   static bool reachedOnlyThroughThis(const FunctionDecl &FD,
                                      const ParameterOrigin &O) {
-    unsigned This = FD.getNumParams();
-    return exportsForObject(&FD) && O.dependsOnCaller() && !O.Local &&
-           !O.Closure && O.Params.size() > This && O.Params.count() == 1 &&
-           O.Params.test(This);
+    return exportsForObject(&FD) && !O.Local && !O.Closure &&
+           getParam(O, FD) == ImplicitObjectParam;
   }
 
   /// \returns the parameter of \p FD that \p O depends on, if one, with

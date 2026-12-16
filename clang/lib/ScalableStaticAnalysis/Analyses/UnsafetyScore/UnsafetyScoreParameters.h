@@ -87,7 +87,8 @@ struct ParameterOrigin {
   /// function's own, which the caller does not provide: what `new` or a call
   /// given none of the parameters returns (what a call given one returns is
   /// taken to be reached through it, an approximation), the address of a
-  /// local. A null pointer constant is no value of its own.
+  /// local. A null pointer constant and static storage (a string literal,
+  /// `"abc"_s`) are no values of its own: nothing ends them.
   bool Local = false;
   /// For Exact, whether a value may be the address (or the object) of a
   /// part of what the parameter points to or designates rather than the

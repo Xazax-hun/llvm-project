@@ -26,7 +26,6 @@
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <algorithm>
-#include <bitset>
 #include <map>
 #include <utility>
 
@@ -622,7 +621,6 @@ private:
   /// parameter of the source node to that of \c To, deciding its Lifetime
   /// and Escape Argument and Into exports or not; or the source node is that
   /// of a parameter of an override family, and \c To that of a method.
-  using Slots = std::bitset<ExportCounts::NumSlots>;
   struct Edge {
     unsigned To;
     bool LifetimeDecided = false;
@@ -640,20 +638,21 @@ private:
     bool ToObject = false;
     bool Opaque = false;
     bool Also = false;
-    /// The slots of what \c To exports that the edge brings as they are.
-    /// Whether the argument decides one instead is up to propagate.
-    Slots Brings = Slots().set();
 
     std::optional<ExportCounts::Slot> forwarded(ExportCounts::Slot S) const {
       return ExportCounts::getForwardedSlot(
           S, FromObject ? ImplicitObjectParam : 0,
           ToObject ? ImplicitObjectParam : 0, Opaque, Also);
     }
-    void setBrings() {
-      for (unsigned I = 0; I < ExportCounts::NumSlots; ++I)
-        Brings[I] = forwarded(ExportCounts::Slot(I)) == ExportCounts::Slot(I);
-    }
   };
+
+  /// \returns whether the edge \p E brings what its node exports in slot
+  /// \p S as it is, but the Bounds exports of a view parameter, which are
+  /// its function's (IsView). Whether the argument decides it instead is up
+  /// to propagate.
+  bool brings(const Edge &E, ExportCounts::Slot S) const {
+    return E.forwarded(S) == S && !(S == ExportCounts::Bounds && IsView[E.To]);
+  }
 
   enum class Fallback { None, Dead, Body, Api };
 
@@ -1212,17 +1211,12 @@ void Charger::buildParameterGraph() {
                *A.Forwards == ImplicitObjectParam,
                A.Param == ImplicitObjectParam,
                A.ForwardsOpaque};
-        E.setBrings();
-        // A view parameter's Bounds exports are its function's (IsView).
-        if (IsView[*To])
-          E.Brings[ExportCounts::Bounds] = false;
         Edges[From].push_back(E);
         // The other parameters the argument may be computed from take its
         // Lifetime and Escape exports.
         for (unsigned P : A.ForwardsAlso) {
           E.FromObject = P == ImplicitObjectParam;
           E.Also = true;
-          E.setBrings();
           Edges[paramNode(Fn, P)].push_back(E);
         }
       }
@@ -1263,7 +1257,7 @@ void Charger::propagate() {
       Successors[N].clear();
       Taken[N].clear();
       for (const Edge &E : Edges[N])
-        if (E.Brings[T] && !Decides(E, T)) {
+        if (brings(E, T) && !Decides(E, T)) {
           Successors[N].push_back(E.To);
           Taken[N].push_back(&E);
         }
@@ -1313,7 +1307,7 @@ void Charger::propagate() {
             continue;
           const ExportCounts &To = Rows[E->To];
           if (!Inside) {
-            if (Rooted && To[T] && E->Brings[T])
+            if (Rooted && To[T] && brings(*E, T))
               AddRoots(NodeRoots[E->To][*Rooted]);
             // A callee that brings no Lifetime Argument export needs
             // nothing.

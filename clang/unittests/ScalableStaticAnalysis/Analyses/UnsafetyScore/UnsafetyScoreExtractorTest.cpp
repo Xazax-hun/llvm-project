@@ -1306,9 +1306,9 @@ int arrow(Ptr p, T *t) {
   // naming a static member through a pointer does not access the object.
   // (A Ptr holding no pointer would export nothing: what its `->` returns
   // would be the function's.)
-  EXPECT_THAT(
-      obligationsOf("arrow"),
-      UnorderedElementsAre("overflow@5:15", "null@5:11", "lifetime@5:11"));
+  EXPECT_THAT(obligationsOf("arrow"),
+              UnorderedElementsAre("overflow@5:15", "null@5:11",
+                                   "lifetime@5:11=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, GenericLambda) {
@@ -1469,12 +1469,12 @@ unsigned loops(Node *n) {
   return sum;
 }
 )cpp");
-  EXPECT_THAT(
-      obligationsOf("loops"),
-      UnorderedElementsAre("null@6:18=known-non-null", "lifetime@6:18=opaque:0",
-                           "null@7:10=known-non-null", "lifetime@7:10=opaque:0",
-                           "null@9:29=known-non-null", "lifetime@9:29",
-                           "null@10:18=known-non-null", "lifetime@10:18"));
+  EXPECT_THAT(obligationsOf("loops"),
+              UnorderedElementsAre(
+                  "null@6:18=known-non-null", "lifetime@6:18=opaque:0",
+                  "null@7:10=known-non-null", "lifetime@7:10=opaque:0",
+                  "null@9:29=known-non-null", "lifetime@9:29=opaque:0",
+                  "null@10:18=known-non-null", "lifetime@10:18=opaque:0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ConstantIndexWithinArray) {
@@ -2380,7 +2380,7 @@ TEST_F(UnsafetyScoreLibraryTest, UncheckedLibrary) {
   EXPECT_THAT(library(),
               UnorderedElementsAre("bounds@7:23", "bounds@8:13", "bounds@8:19",
                                    "bounds@8:42", "bounds@8:49=constant-index",
-                                   "bounds@8:56", "lifetime@8:56",
+                                   "bounds@8:56", "lifetime@8:56=opaque:4",
                                    "precondition@8:61", "precondition@8:70",
                                    "null@9:11", "null@9:20=known-non-null"));
 }
@@ -2393,7 +2393,7 @@ TEST_F(UnsafetyScoreLibraryTest, CheckingLibraryTraps) {
                   "bounds@7:23", "bounds@8:13=hardening",
                   "bounds@8:19=hardening", "bounds@8:42=hardening",
                   "bounds@8:49=constant-index", "bounds@8:56=hardening",
-                  "lifetime@8:56", "precondition@8:61=hardening",
+                  "lifetime@8:56=opaque:4", "precondition@8:61=hardening",
                   "precondition@8:70=hardening", "null@9:11",
                   "null@9:20=known-non-null"));
 }
@@ -3508,9 +3508,8 @@ int ended(Obj *o) { Borrow b(o->vector()); int *p = b->data(); b.~Borrow(); retu
                           "lifetime@72:50=webkit-borrow",
                           "lifetime@72:71=webkit-borrow",
                           "lifetime@72:88=webkit-borrow"));
-  EXPECT_THAT(
-      callsOf("local"),
-      testing::Contains("direct:use@72:45 0:live:borrow,local:opaque=0"));
+  EXPECT_THAT(callsOf("local"),
+              testing::Contains("direct:use@72:45 0:live:borrow,opaque=0"));
   EXPECT_THAT(
       lifetimes(obligationsOf("temporary")),
       ElementsAre("lifetime@73:48=webkit-borrow", "lifetime@73:37=exported:0",
@@ -3526,9 +3525,9 @@ int ended(Obj *o) { Borrow b(o->vector()); int *p = b->data(); b.~Borrow(); retu
   // A report of an invalidation withdraws what a Borrow credits, as any
   // credit of the function.
   EXPECT_THAT(lifetimes(obligationsOf("invalidated")),
-              ElementsAre("lifetime@78:15=exported:0", "lifetime@78:37",
-                          "lifetime@78:54", "lifetime@78:59",
-                          "lifetime@78:59#1"));
+              ElementsAre("lifetime@78:15=exported:0",
+                          "lifetime@78:37=opaque:0", "lifetime@78:54=opaque:0",
+                          "lifetime@78:59", "lifetime@78:59#1"));
   // Indexing a Borrow, or iterating over it, accesses the elements of what
   // it borrows, as indexing a container does, which costs nothing.
   EXPECT_THAT(
@@ -3542,11 +3541,13 @@ int ended(Obj *o) { Borrow b(o->vector()); int *p = b->data(); b.~Borrow(); retu
   // What the analysis reports invalidated (freed, or the Borrow ended) is not
   // credited.
   EXPECT_THAT(lifetimes(obligationsOf("freed")),
-              ElementsAre("lifetime@82:31=exported:0", "lifetime@82:54",
-                          "lifetime@82:80", "lifetime@82:80#1"));
+              ElementsAre("lifetime@82:31=exported:0",
+                          "lifetime@82:54=opaque:0", "lifetime@82:80=opaque:0",
+                          "lifetime@82:80#1"));
   EXPECT_THAT(lifetimes(obligationsOf("ended")),
-              ElementsAre("lifetime@83:31=exported:0", "lifetime@83:54",
-                          "lifetime@83:84", "lifetime@83:84#1"));
+              ElementsAre("lifetime@83:31=exported:0",
+                          "lifetime@83:54=opaque:0", "lifetime@83:84=opaque:0",
+                          "lifetime@83:84#1"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, BorrowsDoNotNeedTheWarnings) {
@@ -5352,6 +5353,50 @@ int deref(int *p);
   const UnsafetyScoreEntitySummary *S = summaryOf(declNamed("deref"));
   ASSERT_TRUE(S && S->Definition);
   EXPECT_TRUE(S->Definition->LifetimeVouched);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, RangeForElementsAreTheRangesValues) {
+  extract(R"cpp(
+struct Value;
+struct List { Value **b, **e; Value **begin() const; Value **end() const; };
+int deref(Value *);
+int each(List l) { int n = 0; for (Value *v : l) n += deref(v); return n; }
+int own() { List l{}; int n = 0; for (Value *v : l) n += deref(v); return n; }
+)cpp");
+  // An element of a range-based for over a parameter is loaded through it
+  // (the range and its iterators are implicit variables), not a value of
+  // the function's own; one over a local is.
+  EXPECT_THAT(callsOf("each"), ElementsAre("direct:deref@5:55 0:opaque=0"));
+  EXPECT_THAT(callsOf("own"), ElementsAre("direct:deref@6:58"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, WhatIsNotAValueOfTheFunctionsOwn) {
+  extract(R"cpp(
+struct T { T *next() const; };
+struct W { W(T *p, T *alloc = nullptr); T *p; };
+int use(T *);
+int useW(W);
+int cycle(T *s) { T *v = s; s = v->next(); return use(s); }
+int defaulted(T *p) { return useW(W(p)); }
+T *heap();
+int own(T *s, bool c) { T *t = c ? s : heap(); return use(t); }
+struct Ty { T *p; bool same(Ty) const; };
+int useTy(Ty);
+int compared(Ty m, Ty *out) { Ty v = *out; return v.same(m) ? 0 : useTy(v); }
+)cpp");
+  // What a variable reads from one whose value is not known yet in the
+  // fixpoint, and a default argument of `nullptr`, are not values of the
+  // function's own: the arguments forward the parameter alone.
+  EXPECT_THAT(callsOf("cycle"),
+              testing::Contains("direct:use@6:51 0:opaque=0"));
+  EXPECT_THAT(callsOf("defaulted"),
+              testing::Contains("direct:useW@7:30 0:opaque=0"));
+  // A const member function does not change the object.
+  EXPECT_THAT(callsOf("compared"),
+              testing::Contains("direct:useTy@12:67 0:opaque=1"));
+  // What `heap()` returns is: the call is charged too.
+  EXPECT_THAT(callsOf("own"),
+              ElementsAre("direct:use@9:55 0:local:forwards=0"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ExportsOfSeveralParametersAndCaptures) {

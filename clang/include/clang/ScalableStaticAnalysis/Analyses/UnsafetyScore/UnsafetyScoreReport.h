@@ -407,16 +407,13 @@ constexpr unsigned NumObligationCategories =
 /// (extraction configuration `callable_wrappers` too), directly or through a
 /// local variable, to a parameter taking it over escapes what it captures;
 /// under the WebKit rules, the argument of a pointer conversion is decided.
-/// Version 21 (not comparable with version 20): what is local is charged in
-/// the body, once, and what the caller passes is the caller's. A value that
-/// may be a parameter's or one of the function's own (ParameterOrigin::Local:
-/// `c ? p : heap()`, `W(p, heap())`) splits: its obligation is charged in the
-/// body, and exported for the parameter as any other (ExportedFor), so an
-/// argument decides that part; an argument of a call that may be one too
-/// (CallArgument::ForwardsLocal, new key "lc") has the call charged and
-/// forwards the parameter. The mixed exports, their slots and the key "mx"
-/// are gone; a value from several parameters exports Opaque ones for each.
-/// A null pointer constant is no value of the function's own.
+/// Version 21 (not comparable with version 20): what is local is charged once
+/// in the body, what the caller passes is the caller's. A value that may be
+/// either (ParameterOrigin::Local: `c ? p : heap()`) splits: charged in the
+/// body and exported for the parameter (ExportedFor); an argument that may be
+/// (CallArgument::ForwardsLocal, key "lc", replacing the mixed exports and key
+/// "mx") has the call charged and forwards the parameter. Null pointers, static
+/// storage and range-for variables no longer count as local.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 21;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

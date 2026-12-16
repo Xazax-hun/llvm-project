@@ -623,8 +623,9 @@ literal, `nullptr` or a live local decides that part, but not the part of
 chosen by `?:`, assigned in a loop (the analysis of variables is
 flow-insensitive), constructed from both (`W(s, heapStr())`), or the address
 of a local. What a call given a parameter returns (`lookup(s)`, `s->get()`) is
-taken to be reached through it, and a null pointer constant is no value of
-the function's own (`c ? s : nullptr` is `s`'s alone).
+taken to be reached through it, and neither a null pointer constant nor
+static storage (a string literal, `"abc"_s`, which nothing ends) is a value
+of the function's own: `c ? s : nullptr` is `s`'s alone.
 
 | Kind | What it is |
 |---|---|
