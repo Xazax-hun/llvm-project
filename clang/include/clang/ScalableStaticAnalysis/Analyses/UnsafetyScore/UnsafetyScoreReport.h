@@ -367,12 +367,8 @@ constexpr unsigned NumObligationCategories =
 /// (a string literal, `nullptr`, an immediate invocation whose type points to
 /// no type holding pointers) also decides the Opaque Lifetime and Escape
 /// exports of an argument (CallArgument::Opaque, ChargedObligation::OpaqueBy),
-/// but not the Mixed ones (ExportKind::Mixed, of values that may be others than
-/// what is reached through the parameter: chosen among it and other values, or
-/// a call given none of them returns), which an argument that may be another
-/// value too forwards (CallArgument::ForwardsMixed); a parameter with a Mixed
-/// one and an Argument or Opaque one costs a call one obligation
-/// (ExportCounts::foldMixed). What a member
+/// but not the mixed ones (of values that may be others than what is reached
+/// through the parameter, until version 21). What a member
 /// function does with the object's own storage is charged in its body: a call
 /// passing a part of the object (`helper(&m_x)`, CallArgument::ForwardsOpaque
 /// for `this`) forwards only the escapes into it, and its casts are charged at
@@ -400,9 +396,9 @@ constexpr unsigned NumObligationCategories =
 /// (Mechanism::WebKitRetained, conditional). A message (CallKind::Message)
 /// charges its receiver one Lifetime obligation and gives its arguments to a
 /// method that is not known. All summaries change too (new key "vw"):
-/// a Mixed value is only exported for, and forwarded to, a parameter that
+/// a mixed value is only exported for, and forwarded to, a parameter that
 /// may pass a pointer, and costs a call one obligation with the parameter's
-/// Argument export (ExportCounts::foldMixed); an integer variable of the
+/// Argument export; an integer variable of the
 /// function's own adds nothing to what a value depends on; the Bounds of a
 /// parameter that is a view knowing its extent (`std::span`, extraction
 /// configuration `extent_views`) are its function's, charged once at its
@@ -411,7 +407,17 @@ constexpr unsigned NumObligationCategories =
 /// (extraction configuration `callable_wrappers` too), directly or through a
 /// local variable, to a parameter taking it over escapes what it captures;
 /// under the WebKit rules, the argument of a pointer conversion is decided.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 20;
+/// Version 21 (not comparable with version 20): what is local is charged in
+/// the body, once, and what the caller passes is the caller's. A value that
+/// may be a parameter's or one of the function's own (ParameterOrigin::Local:
+/// `c ? p : heap()`, `W(p, heap())`) splits: its obligation is charged in the
+/// body, and exported for the parameter as any other (ExportedFor), so an
+/// argument decides that part; an argument of a call that may be one too
+/// (CallArgument::ForwardsLocal, new key "lc") has the call charged and
+/// forwards the parameter. The mixed exports, their slots and the key "mx"
+/// are gone; a value from several parameters exports Opaque ones for each.
+/// A null pointer constant is no value of the function's own.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 21;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {

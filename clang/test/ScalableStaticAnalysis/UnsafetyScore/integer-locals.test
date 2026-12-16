@@ -1,8 +1,8 @@
 // An integer variable of the function's own (a size computed from a
 // parameter) is not what a value is reached through: a view of the
 // object's own storage cut to that size is not the parameter's, so what a
-// callee does with the view is charged once, at the call, rather than as a
-// Mixed export at every call of the function. An integer parameter (an
+// callee does with the view is charged once, at the call, rather than
+// exported to every call of the function. An integer parameter (an
 // encoded value) still is what a value made of it depends on.
 
 // RUN: rm -rf %t

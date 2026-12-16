@@ -53,26 +53,25 @@
 // NONE-NEXT:   not-counted                             4  credit 4.000
 // NONE-NEXT:   unsafe                                  4
 
-// What may be another value than one reached through the argument (chosen
-// among it and what a call given nothing returns, or constructed from both)
-// is not decided by it: `one` exports a mixed Lifetime obligation, charged
-// at the calls; `mid` and `midW` forward what their calls do not decide as
-// mixed exports, charged at `mids` and `midWs`. A temporary constructed from
+// What may be the parameter or a value of the function's own (chosen among
+// it and what a call given nothing returns, or constructed from both) splits:
+// the function's own part is charged once in its body (the lifetime of `*t`
+// in `one`, the calls in `mid` and `midW`), and the parameter's part is
+// exported as for the parameter alone, which the literal (`lit`, `mids`,
+// `midWs`) and the null pointer (`null`) decide. A temporary constructed from
 // the parameter alone is decided (`sameW`). What an immediate invocation
 // returns points to static storage, but what that holds may change, unless
 // it holds no pointers: `immediate` pays the lifetime of `*pp`,
 // `immediateLit` nothing.
 // MIXED:      Top functions
+// MIXED-NEXT:   one [(unassigned)]                              2.000  (2 unsafe)
 // MIXED-NEXT:   store [(unassigned)]                            2.000  (2 unsafe)
 // MIXED-NEXT:   first [(unassigned)]                            1.000  (1 unsafe)
 // MIXED-NEXT:   immediate [(unassigned)]                        1.000  (1 unsafe)
-// MIXED-NEXT:   lit [(unassigned)]                              1.000  (1 unsafe)
 // MIXED-NEXT:   load [(unassigned)]                             1.000  (1 unsafe)
 // MIXED-NEXT:   loadW [(unassigned)]                            1.000  (1 unsafe)
-// MIXED-NEXT:   midWs [(unassigned)]                            1.000  (1 unsafe)
-// MIXED-NEXT:   mids [(unassigned)]                             1.000  (1 unsafe)
-// MIXED-NEXT:   null [(unassigned)]                             1.000  (1 unsafe)
-// MIXED-NEXT:   one [(unassigned)]                              1.000  (1 unsafe)
+// MIXED-NEXT:   mid [(unassigned)]                              1.000  (1 unsafe)
+// MIXED-NEXT:   midW [(unassigned)]                             1.000  (1 unsafe)
 // MIXED-EMPTY:
 
 //--- config.yaml

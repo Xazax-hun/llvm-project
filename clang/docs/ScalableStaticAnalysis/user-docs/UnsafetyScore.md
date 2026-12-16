@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 20 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 21 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -260,7 +260,7 @@ mechanisms, kinds) and rare keys keep their names:
 | `l` | line | `n` | ordinal | `lt` | lifetime |
 | `c` | column | `ne` | noescape | `es` | escape |
 | `e` | expansion | `lv` | lifetime vouched (of a definition) | `in` | into |
-| `mx` | mixed (may also be another value) | `fa` | forwards also (other parameters forwarded) | `oq` | what decides the Opaque exports |
+| `lc` | local (may also be a value of the caller's own: the call is charged too) | `fa` | forwards also (other parameters forwarded) | `oq` | what decides the Opaque exports |
 | `rp` | reported (which lifetime report a use is) | `vw` | forwards a view (its Bounds exports charged at the call) | | |
 
 A summary does not name its entity: the id table of the summary file has
@@ -268,7 +268,7 @@ its USR, from which reports decode the name. What a function exports to its
 callers is counted, not located: `ec` has a row for each parameter (`p`)
 with the count of each kind of export (`lifetime`,
 `lifetime-opaque`, `bounds`, `cast`, `union`, `escape`, `escape-opaque`,
-`escape-into`, `lifetime-mixed`, `escape-mixed`), as the calls are where exports are charged (and where the
+`escape-into`), as the calls are where exports are charged (and where the
 heat map shows them). Only the escapes of a `noescape` parameter stay
 located obligations.
 

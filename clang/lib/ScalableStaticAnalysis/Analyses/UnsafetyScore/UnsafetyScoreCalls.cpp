@@ -59,7 +59,6 @@ void ssaf::dropCallsCarryingNothing(
     unsigned From;
     unsigned To;
     bool Opaque;
-    bool Mixed;
     bool Also;
   };
   std::vector<llvm::SmallVector<Forwarding, 2>> ForwardingCallers(
@@ -97,9 +96,8 @@ void ssaf::dropCallsCarryingNothing(
             Carry(I, P, All);
             continue;
           }
-          ForwardingCallers[*Callee].push_back({static_cast<unsigned>(I), P,
-                                                A.Param, A.ForwardsOpaque,
-                                                A.ForwardsMixed, J != 0});
+          ForwardingCallers[*Callee].push_back(
+              {static_cast<unsigned>(I), P, A.Param, A.ForwardsOpaque, J != 0});
         }
       }
     }
@@ -113,9 +111,8 @@ void ssaf::dropCallsCarryingNothing(
       for (unsigned Slot = 0; Slot < ExportCounts::NumSlots; ++Slot)
         if (S[Slot])
           if (std::optional<ExportCounts::Slot> Mine =
-                  ExportCounts::getForwardedSlot(ExportCounts::Slot(Slot),
-                                                 F.From, F.To, F.Opaque,
-                                                 F.Mixed, F.Also))
+                  ExportCounts::getForwardedSlot(
+                      ExportCounts::Slot(Slot), F.From, F.To, F.Opaque, F.Also))
             Brought.set(*Mine);
       if (Brought.any())
         Carry(F.Caller, F.From, Brought);

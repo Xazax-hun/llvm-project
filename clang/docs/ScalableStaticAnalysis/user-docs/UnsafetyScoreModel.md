@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 20 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 21 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -605,11 +605,31 @@ a pointer. Obligations that depend only on other parameters (`bool`, `int`,
 
 ### Export kinds
 
+One principle decides where a caller-only obligation is charged:
+
+- What is **local** (not reached through a parameter, and not what the caller
+  passes) is the function's: charged **once, in its body**.
+- What the **caller passes** is the caller's to deal with: it is exported, and
+  each call is charged it unless what the call knows about its argument
+  decides it. The callee-checkable categories (Null and the others above) stay
+  in the body whatever the operand is.
+
+A value that may be either is split. In
+`int f(const char *s, bool c) { const char *t = c ? s : heapStr(); return *t; }`
+the Lifetime obligation of `*t` is charged once in `f` (for what `heapStr()`
+returns), and `f` exports one for `s` too, as `*s` would: a caller passing a
+literal, `nullptr` or a live local decides that part, but not the part of
+`f`'s own. What may be a parameter's or local is such a value wherever it is:
+chosen by `?:`, assigned in a loop (the analysis of variables is
+flow-insensitive), constructed from both (`W(s, heapStr())`), or the address
+of a local. What a call given a parameter returns (`lookup(s)`, `s->get()`) is
+taken to be reached through it, and a null pointer constant is no value of
+the function's own (`c ? s : nullptr` is `s`'s alone).
+
 | Kind | What it is |
 |---|---|
-| `argument` | The operand is exactly the parameter's value: possibly copied, offset, or chosen by `?:`; a view parameter, or a copy of it (see [Views](#views)); or what a call returns for a `lifetimebound` parameter given exactly the parameter (see [Lifetimebound](#lifetimebound)). |
-| `opaque` | The operand is computed from the parameter in some other way. |
-| `mixed` | A Lifetime or Escape obligation of an operand that may also be something other than what is reached through the parameter: chosen among it and other values (`c ? p : heap()`, another parameter, `W(p, heap())`). What a call given the parameter returns (`lookup(p)`, `p->get()`) is taken to be reached through it. |
+| `argument` | What the caller passes is exactly the parameter's value: possibly copied, offset, or chosen by `?:`; a view parameter, or a copy of it (see [Views](#views)); or what a call returns for a `lifetimebound` parameter given exactly the parameter (see [Lifetimebound](#lifetimebound)). |
+| `opaque` | What the caller passes is computed from the parameter in some other way, or from several parameters. |
 | `into` | A store into `this` (fields, or what fields hold by value), from setters and member initializers. |
 
 What a call can decide about each kind:
@@ -627,39 +647,38 @@ What a call can decide about each kind:
   (`static-storage`: `nullptr`, `"abc"_s`) decides a Lifetime or Escape
   obligation. Otherwise the call is charged unless it forwards the parameter
   the obligation depends on. Values loaded through a parameter, values that
-  depend on several parameters (`mixed`; a Lifetime or Escape obligation is
-  exported for each of them that may pass a pointer, a Bounds, Cast or Union
+  depend on several parameters (a Lifetime or Escape obligation is exported
+  for each of them that may pass a pointer, a Bounds, Cast or Union
   obligation for the lowest only), and lambda captures (exported for `this`,
   so always charged at the call) are opaque.
   So are an escape of a value holding pointers (a struct, or several values
   stored at once), and fields of parameters (see
   [Fields of by-value parameters](#fields-of-by-value-parameters)).
-- `mixed`: nothing. The call is charged unless it forwards the parameter:
-  what the argument holds says nothing of the other values, so passing a
-  literal does not decide a function's choice between the parameter and a
-  value of its own. A parameter with a `mixed` export of a category and an
-  `argument` or `opaque` one costs a call one obligation, in `mixed`. Only a
-  parameter that may pass a pointer (a pointer, a reference, a class holding
-  one; not a struct of integers) takes `mixed` exports, and only such a
-  parameter is forwarded by an argument that may be another value: a value
-  that may be other than what is reached through a parameter holding no
-  pointer is the function's, charged in its body.
 - `into`: `own-storage`, when the call's object is a local or a temporary.
 
+Only a parameter that may pass a pointer (a pointer, a reference, a class
+holding one; not a struct of integers) takes the part of a value that may
+also be local: what may be a value of the function's own or computed from a
+parameter holding no pointer is the function's alone, charged in its body.
+
 When the argument of a call *forwards* a parameter of the caller, whatever the
-call does not decide is exported by the caller in turn. A copy forwards what
+call does not decide is exported by the caller in turn. An argument that may
+also be a value of the caller's own (`g(c ? s : heapStr())`) is split as
+above: the call is charged as if it forwarded nothing, once, for that part,
+and the caller exports what the call does not decide for the parameter too. A copy forwards what
 it copies: an argument constructed by placement `new`
 (`new (p) T(std::forward<U>(v))`) forwards `v`; a temporary of class type
 computed from a parameter (a copy of it, `JSValue::decode(param)`) bound to
-a reference forwards it opaquely (as `mixed` exports if it may be another
-value too, `W(param, heap())`, as any such argument does); and the copies of
+a reference forwards it opaquely (and has the call charged too if it may be
+a value of the caller's own, `W(param, heap())`, as any such argument does);
+and the copies of
 the bases and members an implicit copy (or move) constructor makes, which
 are charged where it is called (it has no summary), are given parts of its
 argument, so that `Request{request}` forwards the parameter `request`
 opaquely to them: copying a parameter three times exports one obligation per
 slot. An argument that names several parameters (`c ? taken : notTaken`, a
 temporary `Pair(p, q)`, a closure capturing them) forwards each of them that
-may pass a pointer (not a `Weight` of floats), as `mixed` exports: each
+may pass a pointer (not a `Weight` of floats), as `opaque` exports: each
 takes what the callee exports of the Lifetime and Escape categories, the
 first also its Bounds, Cast and Union exports. A part of the argument that
 cannot hold a pointer (a `bool`, a `float`, an integer narrower than a
@@ -673,7 +692,7 @@ expression, which the flow-insensitive analysis takes to depend on all of
 them) forwards none of them: the call is charged.
 
 A function exports **at most one obligation of each kind** (each category,
-`argument`, `opaque`, `mixed` or `into`) for each parameter (`this`
+`argument`, `opaque` or `into`) for each parameter (`this`
 included), what it forwards from its calls included. The kinds of a category are kept apart, as
 a call decides them differently: `f(S *s) { return deref(s->p); }` exports
 both the `argument` dereference of `s` and the `opaque` one of `s->p`, and

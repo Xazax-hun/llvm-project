@@ -21,7 +21,7 @@
 //   l     line             n     ordinal          lt    lifetime
 //   c     column           ne    noescape         es    escape
 //   e     expansion        lv    lifetime vouched in    into
-//   rp    reported         mx    mixed            fa    forwards also
+//   rp    reported         lc    local            fa    forwards also
 //   oq    opaque (what decides the Opaque exports)
 //
 // The whole-program result uses the same keys for what it shares with
@@ -107,7 +107,7 @@
 // charged): "ec" (omitted when empty) has a row for each parameter, "p",
 // with the count of each slot of ExportCounts by its name ("lifetime",
 // "lifetime-opaque", "bounds", "cast", "union", "escape", "escape-opaque",
-// "escape-into", "lifetime-mixed", "escape-mixed"; omitted when 0), the rows
+// "escape-into"; omitted when 0), the rows
 // sorted by parameter, and unique. The writer keeps at most one per slot
 // (ExportCounts::capPerSlot), as the whole-program step does. An Escape
 // obligation exported as the very value of a parameter declared `noescape`
@@ -170,10 +170,10 @@
 // "if", escape, "oq" (what decides its Opaque exports, CallArgument::Opaque;
 // a charge of a call has it too, ChargedObligation::OpaqueBy), into,
 // forwards (with opaque: true if it is only computed
-// from the parameter, or, forwarding "this", if it is a part of the object;
-// "mx": true if it may also be another value,
-// CallArgument::ForwardsMixed, with "fa" the other parameters it may be
-// computed from, CallArgument::ForwardsAlso; "vw": true if the parameter it
+// from the parameter, or, forwarding "this", if it is a part of the object,
+// with "fa" the other parameters it may be computed from,
+// CallArgument::ForwardsAlso; "lc": true if it may also be a value of the
+// caller's own, CallArgument::ForwardsLocal; "vw": true if the parameter it
 // forwards is a view, CallArgument::ForwardsView) and unknown
 // (CallArgument::IfUnknown, what it passes a callee that may not be known:
 // "pointer", "object" or "reference"; with it, noescape names the declaration
@@ -237,7 +237,7 @@ constexpr llvm::StringLiteral Args = "a";
 constexpr llvm::StringLiteral This = "t";
 constexpr llvm::StringLiteral Forwards = "fw";
 constexpr llvm::StringLiteral Opaque = "op";
-constexpr llvm::StringLiteral Mixed = "mx";
+constexpr llvm::StringLiteral ForwardsLocal = "lc";
 constexpr llvm::StringLiteral ForwardsView = "vw";
 constexpr llvm::StringLiteral ForwardsAlso = "fa";
 constexpr llvm::StringLiteral Unknown = "u";
@@ -453,8 +453,8 @@ static Object serializeArgument(const CallArgument &A,
     Arg[keys::Forwards] = serializeParam(*A.Forwards);
   if (A.ForwardsOpaque)
     Arg[keys::Opaque] = true;
-  if (A.ForwardsMixed)
-    Arg[keys::Mixed] = true;
+  if (A.ForwardsLocal)
+    Arg[keys::ForwardsLocal] = true;
   if (A.ForwardsView)
     Arg[keys::ForwardsView] = true;
   if (!A.ForwardsAlso.empty()) {
@@ -984,10 +984,6 @@ readObligation(const Object *Obj, size_t NumFiles,
     return makeSawButExpectedError(
         *Obj, "an export with a parameter, or an escape into export with "
               "the implicit object parameter");
-  if (O.By == Mechanism::Exported && O.Export == ExportKind::Mixed &&
-      !ExportCounts::getSlot(O.Category, O.Export))
-    return makeSawButExpectedError(
-        *Obj, "a mixed export of a lifetime or escape obligation");
   // What the function can check itself is charged in its body.
   if (O.By == Mechanism::Exported && !isCallerOnly(O.Category))
     return makeSawButExpectedError(
@@ -1100,11 +1096,11 @@ readArgument(const llvm::json::Value &V, unsigned Position,
                                      "true at key 'op', with a key 'fw'");
     A.ForwardsOpaque = true;
   }
-  if (const llvm::json::Value *Mixed = Obj->get(keys::Mixed)) {
-    if (Mixed->getAsBoolean() != true || !A.ForwardsOpaque)
-      return makeSawButExpectedError(*Mixed,
-                                     "true at key 'mx', with a key 'op'");
-    A.ForwardsMixed = true;
+  if (const llvm::json::Value *Local = Obj->get(keys::ForwardsLocal)) {
+    if (Local->getAsBoolean() != true || !A.Forwards)
+      return makeSawButExpectedError(*Local,
+                                     "true at key 'lc', with a key 'fw'");
+    A.ForwardsLocal = true;
   }
   if (const llvm::json::Value *View = Obj->get(keys::ForwardsView)) {
     if (View->getAsBoolean() != true || !A.Forwards)
@@ -1114,9 +1110,9 @@ readArgument(const llvm::json::Value &V, unsigned Position,
   }
   if (const llvm::json::Value *Also = Obj->get(keys::ForwardsAlso)) {
     const Array *Params = Also->getAsArray();
-    if (!Params || Params->empty() || !A.ForwardsMixed)
+    if (!Params || Params->empty() || !A.ForwardsOpaque)
       return makeSawButExpectedError(
-          *Also, "a non-empty array at key 'fa', with a key 'mx'");
+          *Also, "a non-empty array at key 'fa', with a key 'op'");
     for (const llvm::json::Value &V : *Params) {
       std::optional<unsigned> P = readParam(V);
       if (!P ||

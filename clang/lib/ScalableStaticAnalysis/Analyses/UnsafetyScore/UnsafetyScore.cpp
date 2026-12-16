@@ -219,8 +219,6 @@ llvm::StringRef ssaf::toString(ExportKind K) {
     return "opaque";
   case ExportKind::Into:
     return "into";
-  case ExportKind::Mixed:
-    return "mixed";
   }
   llvm_unreachable("unknown ExportKind");
 }
@@ -230,7 +228,6 @@ std::optional<ExportKind> ssaf::exportKindFromString(llvm::StringRef Name) {
       .Case("argument", ExportKind::Argument)
       .Case("opaque", ExportKind::Opaque)
       .Case("into", ExportKind::Into)
-      .Case("mixed", ExportKind::Mixed)
       .Default(std::nullopt);
 }
 
@@ -467,7 +464,6 @@ ObligationCategory ExportCounts::getCategory(Slot S) {
   switch (S) {
   case LifetimeArgument:
   case LifetimeOpaque:
-  case LifetimeMixed:
     return ObligationCategory::Lifetime;
   case Bounds:
     return ObligationCategory::Bounds;
@@ -478,7 +474,6 @@ ObligationCategory ExportCounts::getCategory(Slot S) {
   case EscapeArgument:
   case EscapeOpaque:
   case EscapeInto:
-  case EscapeMixed:
     return ObligationCategory::Escape;
   case NumSlots:
     break;
@@ -492,10 +487,6 @@ std::optional<ExportCounts::Slot> ExportCounts::getSlot(ObligationCategory C,
   if (K == ExportKind::Into)
     return C == ObligationCategory::Escape ? std::optional(EscapeInto)
                                            : std::nullopt;
-  if (K == ExportKind::Mixed)
-    return C == ObligationCategory::Lifetime ? std::optional(LifetimeMixed)
-           : C == ObligationCategory::Escape ? std::optional(EscapeMixed)
-                                             : std::nullopt;
   switch (C) {
   case ObligationCategory::Lifetime:
     return Argument ? LifetimeArgument : LifetimeOpaque;
@@ -530,10 +521,6 @@ llvm::StringRef ExportCounts::getName(Slot S) {
     return "escape-opaque";
   case EscapeInto:
     return "escape-into";
-  case LifetimeMixed:
-    return "lifetime-mixed";
-  case EscapeMixed:
-    return "escape-mixed";
   case NumSlots:
     break;
   }
@@ -546,7 +533,7 @@ bool ExportCounts::isForObject(Slot S) {
 
 std::optional<ExportCounts::Slot>
 ExportCounts::getForwardedSlot(Slot S, unsigned From, unsigned To, bool Opaque,
-                               bool Mixed, bool Also) {
+                               bool Also) {
   if (From == ImplicitObjectParam) {
     bool Whole = !Opaque && !Also;
     // The accesses of a view through the whole object, as its accessors
@@ -562,10 +549,6 @@ ExportCounts::getForwardedSlot(Slot S, unsigned From, unsigned To, bool Opaque,
     S = LifetimeOpaque;
   else if (Opaque && (S == EscapeArgument || S == EscapeInto))
     S = EscapeOpaque;
-  if (Mixed && S == LifetimeOpaque)
-    return LifetimeMixed;
-  if (Mixed && S == EscapeOpaque)
-    return EscapeMixed;
   return S;
 }
 
@@ -586,18 +569,6 @@ void ExportCounts::max(const ExportCounts &Other) {
 void ExportCounts::capPerSlot() {
   for (uint64_t &N : Counts)
     N = N != 0;
-  foldMixed();
-}
-
-void ExportCounts::foldMixed() {
-  const Slot Folds[][3] = {{LifetimeMixed, LifetimeArgument, LifetimeOpaque},
-                           {EscapeMixed, EscapeArgument, EscapeOpaque}};
-  for (auto [Mixed, Argument, Opaque] : Folds) {
-    if (!Counts[Mixed])
-      continue;
-    Counts[Mixed] = std::max({Counts[Mixed], Counts[Argument], Counts[Opaque]});
-    Counts[Argument] = Counts[Opaque] = 0;
-  }
 }
 
 std::optional<EntityId>
@@ -720,12 +691,9 @@ void mergeObligation(Obligation &Into, const Obligation &From) {
   }
   if (!FromExported || (Into.Param == From.Param && Into.Export == From.Export))
     return;
-  // Otherwise Opaque (Mixed if either is), of the lower of the parameters
-  // the copies depend on.
-  bool Mixed =
-      Into.Export == ExportKind::Mixed || From.Export == ExportKind::Mixed;
+  // Otherwise Opaque, of the lower of the parameters the copies depend on.
   Into.Param = std::min(*Into.Param, *From.Param);
-  Into.Export = Mixed ? ExportKind::Mixed : ExportKind::Opaque;
+  Into.Export = ExportKind::Opaque;
 }
 
 void mergeArgument(CallArgument &Into, const CallArgument *From) {
@@ -742,8 +710,8 @@ void mergeArgument(CallArgument &Into, const CallArgument *From) {
     Into.Forwards = std::nullopt;
   Into.ForwardsOpaque =
       Into.Forwards && (Into.ForwardsOpaque || Other.ForwardsOpaque);
-  Into.ForwardsMixed =
-      Into.Forwards && (Into.ForwardsMixed || Other.ForwardsMixed);
+  Into.ForwardsLocal =
+      Into.Forwards && (Into.ForwardsLocal || Other.ForwardsLocal);
   Into.ForwardsView =
       Into.Forwards && (Into.ForwardsView || Other.ForwardsView);
   if (!Into.Forwards)

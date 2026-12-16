@@ -122,17 +122,24 @@ void ParameterOrigin::join(const ParameterOrigin &Other) {
     *this = Other;
     return;
   }
-  if (K == Independent && Other.K == Independent)
+  // A value of the function's own leaves what the caller provides as it is.
+  if (Other.K == Independent) {
+    Local |= K != Independent;
     return;
+  }
+  if (K == Independent) {
+    *this = Other;
+    Local = true;
+    return;
+  }
   Part = Part || Other.Part;
+  Local = Local || Other.Local;
   if (K == Exact && Other.K == Exact && Params == Other.Params)
     return;
   if (Params.size() < Other.Params.size())
     Params.resize(Other.Params.size());
   llvm::SmallBitVector OtherParams = Other.Params;
   OtherParams.resize(Params.size());
-  Mixed = Mixed || Other.Mixed || K == Independent || Other.K == Independent ||
-          Params != OtherParams || Closure != Other.Closure;
   K = Derived;
   Params |= OtherParams;
   Closure |= Other.Closure;
@@ -412,8 +419,9 @@ private:
     if (const auto *Cast = dyn_cast<CastExpr>(E)) {
       if (Cast->getCastKind() == CK_ArrayToPointerDecay)
         return traceObject(Cast->getSubExpr());
-      if (Cast->getCastKind() == CK_NullToPointer ||
-          Cast->getCastKind() == CK_FunctionToPointerDecay)
+      if (Cast->getCastKind() == CK_NullToPointer)
+        return ParameterOrigin();
+      if (Cast->getCastKind() == CK_FunctionToPointerDecay)
         return ParameterOrigin::independent();
       return mentions(E);
     }
@@ -454,8 +462,9 @@ private:
     }
     if (isa<CXXThisExpr>(E))
       return traceThis();
-    if (isa<CXXNullPtrLiteralExpr, GNUNullExpr, IntegerLiteral,
-            CXXDefaultArgExpr, StringLiteral>(E) ||
+    if (isa<CXXNullPtrLiteralExpr, GNUNullExpr>(E))
+      return ParameterOrigin();
+    if (isa<IntegerLiteral, CXXDefaultArgExpr, StringLiteral>(E) ||
         isFreshAllocation(E))
       return ParameterOrigin::independent();
     if (isa<CallExpr>(E))
@@ -512,12 +521,12 @@ private:
         O = traceObject(Arg);
       else
         return std::nullopt;
-      if (O.K != ParameterOrigin::Exact)
+      if (O.K != ParameterOrigin::Exact ||
+          (Result && Result->Params != O.Params))
         return std::nullopt;
       if (!Result)
         Result = O;
-      else if (!(*Result == O))
-        return std::nullopt;
+      Result->join(O);
     }
     return Result;
   }
@@ -526,7 +535,7 @@ private:
     E = stripValuePreserving(E);
     // A temporary is an object of its own, computed from what it mentions
     // when it is of class type: a copy of a parameter, or a construction
-    // from one (`W(param)`, `JSValue::decode(param)`); Mixed if it is also
+    // from one (`W(param)`, `JSValue::decode(param)`); Local if it is also
     // given something else (`W(param, heap())`).
     if (E->isPRValue())
       return E->getType()->isRecordType() ? mentions(E)
@@ -578,11 +587,12 @@ private:
     return false;
   }
 
-  /// \returns what anything in \p E depends on, at most Derived: Mixed
-  /// unless every variable it reads (but integer variables of the function's
-  /// own, as an index or a size) is of the same parameters, and it calls
-  /// nothing that is given none of them (`heap()`; what a call given one
-  /// returns, `lookup(p)`, `p->get()`, is taken to be reached through it).
+  /// \returns what anything in \p E depends on, at most Derived: the
+  /// parameters the variables it reads are of (but integer variables of the
+  /// function's own, as an index or a size), Local if it reads one of the
+  /// function's own or calls something given none of them (`heap()`; what a
+  /// call given one returns, `lookup(p)`, `p->get()`, is taken to be reached
+  /// through it).
   ParameterOrigin mentions(const Expr *E) const {
     ParameterOrigin O;
     llvm::SmallVector<const Stmt *, 8> Worklist{E};

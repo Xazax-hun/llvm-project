@@ -52,10 +52,11 @@ struct ParameterOrigin {
     Bottom,
     /// Nothing the caller provides.
     Independent,
-    /// Every value is that of one parameter, as the caller passed it,
-    /// possibly offset by pointer arithmetic, copied, or chosen by a
-    /// conditional: what the caller knows about the argument (whether a
-    /// pointer is null, whether it dangles) holds for the value. For a
+    /// Every value the caller provides is that of one parameter, as the
+    /// caller passed it, possibly offset by pointer arithmetic, copied, or
+    /// chosen by a conditional: what the caller knows about the argument
+    /// (whether a pointer is null, whether it dangles) holds for the value,
+    /// but for the values of the function's own it may also be (Local). For a
     /// reference parameter, which is never rebound, the object it
     /// designates is the one the caller passed, as for a local reference
     /// bound to exactly such an object (`Base &self = *this;`). In a method,
@@ -72,8 +73,8 @@ struct ParameterOrigin {
     Exact,
     /// Some value is computed from parameters (or, in a lambda, from its
     /// captures) in another way, e.g. loaded through them, or chosen among
-    /// them and other values (Mixed): what the caller knows does not decide
-    /// it, but the caller provides it.
+    /// several of them: what the caller knows does not decide it, but the
+    /// caller provides it.
     Derived,
   };
   Kind K = Bottom;
@@ -82,14 +83,12 @@ struct ParameterOrigin {
   /// Whether it depends on the captures of the lambda the function is the
   /// call operator of.
   bool Closure = false;
-  /// For Derived, whether a value may be other than one reached through the
-  /// one parameter it depends on: one of several parameters (or captures),
-  /// a value the caller does not provide, or what a call given none of them
-  /// returns (what a call given one returns is taken to be reached through
-  /// it, an approximation). Only what
-  /// the caller knows of everything reached through an argument
-  /// (CallArgument::Opaque) holds of a value that is not Mixed.
-  bool Mixed = false;
+  /// For Exact and Derived, whether a value may also be one of the
+  /// function's own, which the caller does not provide: what `new` or a call
+  /// given none of the parameters returns (what a call given one returns is
+  /// taken to be reached through it, an approximation), the address of a
+  /// local. A null pointer constant is no value of its own.
+  bool Local = false;
   /// For Exact, whether a value may be the address (or the object) of a
   /// part of what the parameter points to or designates rather than the
   /// whole: a field (`&m_x`, `m_array`, `p->field` as an object). For
@@ -113,7 +112,7 @@ struct ParameterOrigin {
 
   bool operator==(const ParameterOrigin &Other) const {
     return K == Other.K && Params == Other.Params && Closure == Other.Closure &&
-           Mixed == Other.Mixed && Part == Other.Part;
+           Local == Other.Local && Part == Other.Part;
   }
 };
 

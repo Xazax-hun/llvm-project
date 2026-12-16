@@ -1,8 +1,8 @@
-// What depends on a parameter holding no pointer (a struct of integers) and
-// on a value of the function's own (ParameterOrigin::Mixed) is the
-// function's: it is neither exported nor forwarded for that parameter, but
-// charged once in the function. A parameter with an Argument and a Mixed
-// export of a category costs a call one obligation.
+// What may be a parameter's or a value of the function's own
+// (ParameterOrigin::Local) splits: the function's own part is charged once in
+// the function, and the parameter's is exported (or forwarded) as for the
+// parameter alone. A parameter holding no pointer (a struct of integers)
+// takes nothing.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -24,15 +24,15 @@
 // REDEFINE: %{variant} = holds-pointer
 // RUN: %{score}
 // RUN: FileCheck %s --check-prefix=POINTER --input-file=%t/holds-pointer.txt
-// REDEFINE: %{variant} = argument-and-mixed
+// REDEFINE: %{variant} = argument-and-local
 // RUN: %{score}
-// RUN: FileCheck %s --check-prefix=FOLD \
-// RUN:   --input-file=%t/argument-and-mixed.txt
+// RUN: FileCheck %s --check-prefix=SPLIT \
+// RUN:   --input-file=%t/argument-and-local.txt
 
 // `lhs` is used with `rel` and `heap()` in one call, so the flow-insensitive
-// analysis takes it to be Mixed from `rel`, which holds no pointer: the
-// dereference in `use` is charged once, at its call in `simd`, not at each
-// of the three calls of `simd`.
+// analysis takes it to be computed from `rel`, which holds no pointer, and
+// from a value of `simd`'s own: the dereference in `use` is charged once, at
+// its call in `simd`, not at each of the three calls of `simd`.
 // NO-POINTER:      lifetime 1.000 (1 unsafe)
 // NO-POINTER-NEXT:   unsafe 1
 
@@ -49,10 +49,11 @@ static int simd(int op, Arg rel = {}) {
 }
 int caller() { return simd(1) + simd(2) + simd(3, Arg{4, 5}); }
 
-// With a parameter that may pass a pointer, the Mixed export is its: each
-// call pays one.
-// POINTER:      lifetime 3.000 (3 unsafe)
-// POINTER-NEXT:   unsafe 3
+// With a parameter that may pass a pointer, that part is its: each call of
+// `simd` pays one (what they pass decides nothing), and the call in `simd`
+// one for `heap()`.
+// POINTER:      lifetime 4.000 (4 unsafe)
+// POINTER-NEXT:   unsafe 4
 
 //--- holds-pointer.cpp
 struct Arg { long offset; int *base; };
@@ -67,12 +68,13 @@ static int simd(int op, Arg rel = {}) {
 }
 int caller() { return simd(1) + simd(2) + simd(3, Arg{4, nullptr}); }
 
-// `f` dereferences `p` (an Argument export) and may pass it or `heap()` to
-// `g` (a Mixed one): each call of `f` pays one Lifetime obligation, not two.
-// FOLD:      lifetime 3.000 (3 unsafe)
-// FOLD-NEXT:   unsafe 3
+// `f` dereferences `p` and may pass it or `heap()` to `g`: the call of `g`
+// pays for `heap()`, and each call of `f` one Argument export of `p` (the
+// dereference and what `g` does with it are one, in one slot).
+// SPLIT:      lifetime 4.000 (4 unsafe)
+// SPLIT-NEXT:   unsafe 4
 
-//--- argument-and-mixed.cpp
+//--- argument-and-local.cpp
 int *heap();
 static int g(int *q) { return *q; }
 static int f(int *p, bool c) { return *p + g(c ? p : heap()); }

@@ -3289,39 +3289,20 @@ private:
       // charges its escapes in the body if the annotation is trusted, which
       // it is if any copy of the definition trusts it
       // (FunctionDefinition::Annotations).
-      ParameterOrigin From = Origin;
-      for (unsigned I : Origin.Params.set_bits())
-        if (!mayExportFor(FD, I, O.Category))
-          From.Params.reset(I);
+      ParameterOrigin From = getCarriers(Origin, FD, O.Category);
       if (From.Params.none() && !From.Closure)
         return;
-      // Of several, those that may pass a pointer (not a `Weight` of
-      // floats), as for a call forwarding them (finishCalls); only those for
-      // a value that may be another too (Mixed): a variable used with a
-      // parameter that holds no pointer is not reached through it.
-      if (From.Mixed || From.Params.count() > 1) {
-        llvm::SmallBitVector Holding = From.Params;
-        for (unsigned I : From.Params.set_bits())
-          if (I < FD.getNumParams() &&
-              !holdsPointers(FD.getParamDecl(I)->getType()))
-            Holding.reset(I);
-        if (Holding.any() || From.Mixed)
-          From.Params = std::move(Holding);
-        if (From.Params.none() && !From.Closure)
-          return;
-      }
-      O.By = Mechanism::Exported;
-      O.Param = getParam(From, FD);
+      std::optional<unsigned> Param = getParam(From, FD);
       // An obligation that depends on several parameters (or on the
       // captures of a lambda) is an Opaque export of the lowest of them,
       // `this` (ImplicitObjectParam) standing for the captures: a call
       // forwarding that one moves it to its caller.
-      bool Several = !O.Param;
+      bool Several = !Param;
       if (Several)
-        O.Param = From.Params.any() &&
-                          From.Params.find_first() < int(FD.getNumParams())
-                      ? unsigned(From.Params.find_first())
-                      : ImplicitObjectParam;
+        Param = From.Params.any() &&
+                        From.Params.find_first() < int(FD.getNumParams())
+                    ? unsigned(From.Params.find_first())
+                    : ImplicitObjectParam;
       // What a call knows about its argument is about an address, or what a
       // view refers to: a value passed by value (an integer, a union, a
       // struct of pointers) is Opaque. So is what an accessor of a view
@@ -3332,34 +3313,38 @@ private:
       // function (FunctionDefinition::LifetimeVouched), which trusts it to
       // see that.
       bool Decidable = false;
-      if (!Several && *O.Param == ImplicitObjectParam) {
+      if (!Several && *Param == ImplicitObjectParam) {
         Decidable = O.Category != ObligationCategory::Lifetime;
       } else if (!Several) {
-        QualType T = FD.getParamDecl(*O.Param)->getType();
+        QualType T = FD.getParamDecl(*Param)->getType();
         Decidable = passesAddress(T) || isViewType(T);
       }
-      O.Export = From.K == ParameterOrigin::Exact && Decidable
-                     ? ExportKind::Argument
-                     : ExportKind::Opaque;
-      // What a call knows of everything reached through an argument
-      // (CallArgument::Opaque) does not decide a value that may be
-      // something else too.
-      if (From.Mixed && ExportCounts::getSlot(O.Category, ExportKind::Mixed))
-        O.Export = ExportKind::Mixed;
+      ExportKind Kind = From.K == ParameterOrigin::Exact && Decidable
+                            ? ExportKind::Argument
+                            : ExportKind::Opaque;
+      ExportCounts::Slot Slot = *ExportCounts::getSlot(O.Category, Kind);
+      // What the caller provides is its to decide; a value of the
+      // function's own the operand may also be is the function's, charged
+      // in the body once: the obligation stays there, and the parameter
+      // exports one too.
+      if (From.Local) {
+        Out.ExportedFor[*Param][Slot] = 1;
+      } else {
+        O.By = Mechanism::Exported;
+        O.Param = Param;
+        O.Export = Kind;
+      }
       // A Lifetime or Escape obligation of a value that may come from
       // several parameters is exported for each of them (as the call of a
       // helper given each would be charged), at most one in each slot; a
       // Bounds, Cast or Union obligation, for the lowest only.
-      if (Several && From.Params.count() > 1)
-        if (std::optional<ExportCounts::Slot> Slot =
-                ExportCounts::getSlot(O.Category, O.Export);
-            Slot && (O.Category == ObligationCategory::Lifetime ||
-                     O.Category == ObligationCategory::Escape))
-          for (unsigned I : From.Params.set_bits())
-            if (unsigned P = I < FD.getNumParams() ? I : ImplicitObjectParam;
-                P != *O.Param && (P == ImplicitObjectParam ||
-                                  holdsPointers(FD.getParamDecl(P)->getType())))
-              Out.ExportedFor[P][*Slot] = 1;
+      if (Several && (O.Category == ObligationCategory::Lifetime ||
+                      O.Category == ObligationCategory::Escape))
+        for (unsigned I : From.Params.set_bits())
+          if (unsigned P = I < FD.getNumParams() ? I : ImplicitObjectParam;
+              P != *Param && (P == ImplicitObjectParam ||
+                              holdsPointers(FD.getParamDecl(P)->getType())))
+            Out.ExportedFor[P][Slot] = 1;
     };
     for (auto [Site, Pointer, Index] : LifetimeObligations)
       Export(Index, Origins.trace(Pointer));
@@ -3498,6 +3483,30 @@ private:
            !(C == ObligationCategory::Bounds && Pointers.knowsExtent(T));
   }
 
+  /// \returns \p Origin with only the parameters of \p FD (or `this`) that
+  /// obligations of category \p C (any, if none) may be exported for; of
+  /// several, or for a value that may be one of the function's own too
+  /// (ParameterOrigin::Local), only those that may pass a pointer (not a
+  /// `Weight` of floats): a variable used with a parameter that holds no
+  /// pointer is not reached through it.
+  ParameterOrigin getCarriers(const ParameterOrigin &Origin,
+                              const FunctionDecl &FD,
+                              std::optional<ObligationCategory> C) {
+    ParameterOrigin From = Origin;
+    llvm::SmallBitVector Holding = Origin.Params;
+    for (unsigned I : Origin.Params.set_bits()) {
+      bool Carries = mayExportFor(FD, I, C);
+      if (!Carries)
+        From.Params.reset(I);
+      if (!Carries || (I < FD.getNumParams() &&
+                       !holdsPointers(FD.getParamDecl(I)->getType())))
+        Holding.reset(I);
+    }
+    if (From.Local || (From.Params.count() > 1 && Holding.any()))
+      From.Params = std::move(Holding);
+    return From;
+  }
+
   /// \returns whether a parameter of type \p T may pass a pointer: it is a
   /// pointer or reference, or of a class holding pointers (PointerHolders).
   bool holdsPointers(QualType T) {
@@ -3511,7 +3520,7 @@ private:
   static bool reachedOnlyThroughThis(const FunctionDecl &FD,
                                      const ParameterOrigin &O) {
     unsigned This = FD.getNumParams();
-    return exportsForObject(&FD) && O.dependsOnCaller() && !O.Mixed &&
+    return exportsForObject(&FD) && O.dependsOnCaller() && !O.Local &&
            !O.Closure && O.Params.size() > This && O.Params.count() == 1 &&
            O.Params.test(This);
   }
@@ -4110,47 +4119,44 @@ private:
     };
     // Likewise, into \p A, also for a value computed from explicit
     // parameters (a field of one, what it points to), which is only computed
-    // from them (CallArgument::ForwardsOpaque), and may be other values
-    // (ForwardsMixed) if it is computed from several (ForwardsAlso), or from
-    // `this` too; or, for `this`, whether it is a part of the object
-    // (`&m_x`), which forwards only the escapes into it.
+    // from them (CallArgument::ForwardsOpaque), from several
+    // (ForwardsAlso); or, for `this`, whether it is a part of the object
+    // (`&m_x`), which forwards only the escapes into it. A value that may
+    // also be one of the caller's own has the call charged too
+    // (ForwardsLocal).
     auto ForwardOpaquely = [&](const ParameterOrigin &From, const Expr *Arg,
                                CallArgument &A) {
       if (std::optional<unsigned> Param = Forwarded(From)) {
         A.Forwards = Param;
         A.ForwardsOpaque = *Param == ImplicitObjectParam && From.Part;
+        A.ForwardsLocal = From.Local;
         return;
       }
       if (!FD || From.K != ParameterOrigin::Derived || From.Closure)
         return;
-      // Of several, those holding pointers (not a `Weight` of floats); only
-      // those for a value that may be another too, as for an export.
-      llvm::SmallVector<unsigned, 2> Params, Holding;
-      for (unsigned I : From.Params.set_bits())
-        if (I < FD->getNumParams() && mayExportFor(*FD, I, std::nullopt)) {
-          Params.push_back(I);
-          if (holdsPointers(FD->getParamDecl(I)->getType()))
-            Holding.push_back(I);
-        }
-      if (From.Mixed || (Params.size() > 1 && !Holding.empty()))
-        Params = std::move(Holding);
+      // The explicit parameters that may carry obligations, as for an export.
+      ParameterOrigin Explicit = From;
+      if (Explicit.Params.size() > FD->getNumParams())
+        Explicit.Params.reset(FD->getNumParams());
+      llvm::SmallBitVector Params =
+          getCarriers(Explicit, *FD, std::nullopt).Params;
       // Several only if the argument names each (`c ? p : q`, `W(p, q)`, a
       // closure capturing them), not if a variable it names may be any of
       // them: the analysis of variables is flow-insensitive, and an
       // aggregate used with others in one expression is taken to depend on
       // all of them.
-      if (Params.size() > 1 &&
-          !llvm::all_of(Params,
-                        [&, Named = namedParams(Arg, Origins)](unsigned I) {
-                          return I < Named.size() && Named.test(I);
-                        }))
+      if (Params.none() ||
+          (Params.count() > 1 &&
+           !llvm::all_of(Params.set_bits(),
+                         [&, Named = namedParams(Arg, Origins)](unsigned I) {
+                           return I < Named.size() && Named.test(I);
+                         })))
         return;
-      if (Params.empty())
-        return;
-      A.Forwards = Params.front();
-      A.ForwardsAlso.assign(Params.begin() + 1, Params.end());
+      A.Forwards = Params.find_first();
+      A.ForwardsAlso.assign(std::next(Params.set_bits_begin()),
+                            Params.set_bits_end());
       A.ForwardsOpaque = true;
-      A.ForwardsMixed = From.Mixed || From.Params.count() > 1;
+      A.ForwardsLocal = From.Local;
     };
     for (const PendingCall &Call : PendingCalls) {
       CallSite &Site = Out.Calls[Call.Index];
@@ -4249,6 +4255,7 @@ private:
       // A callee that may not be known may store the object's address.
       std::optional<unsigned> Object;
       bool ObjectPart = false;
+      bool ObjectLocal = false;
       bool IntoOwn = false;
       bool Static = false;
       if (Call.ConstructsThis && FD && exportsForObject(FD)) {
@@ -4265,6 +4272,7 @@ private:
               getParam(From, *FD) == ImplicitObjectParam))
           From = Origins.trace(Call.Object);
         Object = Forwarded(From);
+        ObjectLocal = Object && From.Local;
         // What an accessor of a view accesses through the caller's own
         // object is only the caller's callers' to decide if the caller is
         // one too: another method may have changed what the object views.
@@ -4289,6 +4297,7 @@ private:
         CallArgument A{ImplicitObjectParam};
         A.Forwards = Object;
         A.ForwardsOpaque = ObjectPart;
+        A.ForwardsLocal = ObjectLocal;
         if (IntoOwn)
           A.Into = Mechanism::OwnStorage;
         if (Unknown)

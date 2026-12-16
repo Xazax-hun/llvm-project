@@ -1,7 +1,8 @@
 // A recursive function is one inlined body: a recursive call forwarding a
 // value computed from the parameter (`p->next`) exports what the parameter
 // exports as Opaque exports, which a caller passing a static object does not
-// decide; one that may forward another value too, as Mixed exports. A
+// decide; one that may forward a value of its own too has the call charged
+// that part, and forwards the parameter as it would alone. A
 // parameter the recursive call only forwards among others takes only its
 // Lifetime and Escape exports, not its Bounds ones.
 
@@ -21,9 +22,9 @@
 // DEFINE:     --text -o %t/%{variant}.txt
 // RUN: %{score}
 // RUN: FileCheck %s --check-prefix=OPAQUE --input-file=%t/opaque.txt
-// REDEFINE: %{variant} = mixed
+// REDEFINE: %{variant} = local
 // RUN: %{score}
-// RUN: FileCheck %s --check-prefix=MIXED --input-file=%t/mixed.txt
+// RUN: FileCheck %s --check-prefix=LOCAL --input-file=%t/local.txt
 // REDEFINE: %{variant} = also
 // RUN: %{score}
 // RUN: FileCheck %s --check-prefix=ALSO --input-file=%t/also.txt
@@ -39,12 +40,13 @@ static int sum(Node *p) { return p ? p->val + sum(p->next) : 0; }
 static Node g{nullptr, 1};
 int caller() { return sum(&g); }
 
-// The Argument export of `*p` and the Mixed one of the recursion are one
-// obligation at the call, which `nullptr` does not decide.
-// MIXED:      lifetime                                        1.000  (1 unsafe)
-// MIXED-NEXT:   unsafe                                  1
+// What `heap()` returns is charged at the recursive call, once; the Argument
+// export of `*p` at the call in `caller`, which `nullptr` decides.
+// LOCAL:      lifetime                                        1.000  (1 unsafe)
+// LOCAL-NEXT:   discharged:static-storage               1  credit 1.000
+// LOCAL-NEXT:   unsafe                                  1
 
-//--- mixed.cpp
+//--- local.cpp
 int *heap();
 static int f(int *p, bool c) { return c ? f(c ? p : heap(), false) : *p; }
 int caller() { return f(nullptr, true); }

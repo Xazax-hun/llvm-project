@@ -553,27 +553,24 @@ TEST_F(UnsafetyScoreAnalysisTest, ForwardingChains) {
   EXPECT_EQ(calleeOf("call@4#0 [lifetime=1,cast=1]"), entity("top"));
 }
 
-TEST_F(UnsafetyScoreAnalysisTest, StaticStorageDoesNotDecideMixedExports) {
+TEST_F(UnsafetyScoreAnalysisTest, ArgumentsThatMayBeLocalChargeTheCall) {
   // load(W w) { return *w.p; }
   exported("load", Lifetime, 1, 0, ExportKind::Opaque);
-  // pick(W w, bool c) { return *w.p + *(c ? w.q : heap()); }
-  exported("pick", Lifetime, 2, 0, ExportKind::Opaque);
-  exported("pick", Lifetime, 3, 0, ExportKind::Mixed);
   // mid(W w, bool c) { return load(c ? w : other()); }
-  CallArgument Mixed = forwards(0, 0);
-  Mixed.ForwardsOpaque = Mixed.ForwardsMixed = true;
-  call("mid", "load", 4, {Mixed});
-  // use() { load("a"_s); pick("a"_s, c); mid("a"_s, c); }
+  CallArgument Local = forwards(0, 0);
+  Local.ForwardsOpaque = Local.ForwardsLocal = true;
+  call("mid", "load", 4, {Local});
+  // use() { load("a"_s); mid("a"_s, c); }
   CallArgument Literal{0};
   Literal.Opaque = Mechanism::StaticStorage;
   call("use", "load", 10, {Literal});
-  call("use", "pick", 11, {Literal});
   call("use", "mid", 12, {Literal});
-  // Only `load`'s export is decided; `pick` exports one obligation, not two.
-  EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime-opaque=1]",
-                                "call@11#0 [lifetime-mixed=1]",
-                                "call@12#0 [lifetime-mixed=1]"}));
-  EXPECT_EQ(unsafe(Lifetime, AtCall), 2u);
+  // What `other()` returns is mid's, charged at its call once; what its
+  // callers pass is theirs, which the literal decides.
+  EXPECT_EQ(charges(), (Charges{"call@4#0 [lifetime-opaque=1]",
+                                "call@10#0 [lifetime-opaque=1]",
+                                "call@12#0 [lifetime-opaque=1]"}));
+  EXPECT_EQ(unsafe(Lifetime, AtCall), 1u);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, ChargesRecordTheRootsOfUndecidedExports) {
@@ -862,15 +859,15 @@ TEST_F(UnsafetyScoreAnalysisTest, ArgumentsOfSeveralParameters) {
   exported("jump", Escape, 2, 0);
   // branch(c, p, q) { jump(c ? p : q); }
   CallArgument Either = forwards(0, 1);
-  Either.ForwardsOpaque = Either.ForwardsMixed = true;
+  Either.ForwardsOpaque = true;
   Either.ForwardsAlso = {2};
   call("branch", "jump", 3, {Either});
   call("use", "branch", 10);
-  // Both parameters take the Lifetime and Escape exports (as Mixed ones);
+  // Both parameters take the Lifetime and Escape exports (as Opaque ones);
   // the Cast stays with the first only.
   EXPECT_EQ(charges(),
-            (Charges{"call@10#1 [cast=1,lifetime-mixed=1,escape-mixed=1]",
-                     "call@10#2 [lifetime-mixed=1,escape-mixed=1]"}));
+            (Charges{"call@10#1 [lifetime-opaque=1,cast=1,escape-opaque=1]",
+                     "call@10#2 [lifetime-opaque=1,escape-opaque=1]"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, ClosuresGivenToAnObjectChargeTheCall) {
@@ -879,7 +876,7 @@ TEST_F(UnsafetyScoreAnalysisTest, ClosuresGivenToAnObjectChargeTheCall) {
   // get(const K &key, int &n) { map().ensure(key, [&] { compute(n); }); },
   // the map not its own; own(...) { Map m; m.ensure(key, [&] {...}); }
   CallArgument Closure = forwards(1, 1);
-  Closure.ForwardsOpaque = Closure.ForwardsMixed = true;
+  Closure.ForwardsOpaque = true;
   call("get", "ensure", 2, {forwards(0, 0), Closure});
   CallArgument Own{ImplicitObjectParam};
   Own.Into = Mechanism::OwnStorage;

@@ -317,13 +317,6 @@ enum class ExportKind : uint8_t {
   /// any other call is charged it, as `local.p = q` is no escape and
   /// `global.p = q` is one.
   Into,
-  /// A Lifetime or Escape obligation exported as Opaque would be, of a value
-  /// that may also be one the caller does not provide, or another
-  /// parameter's (ParameterOrigin::Mixed: `c ? p : heap()`, `W(p, heap())`):
-  /// nothing a call knows about the argument decides it, not even that
-  /// nothing reached through it ends (CallArgument::Opaque). A call is
-  /// charged it unless it forwards that parameter.
-  Mixed,
 };
 
 llvm::StringRef toString(ExportKind K);
@@ -581,7 +574,7 @@ struct CallArgument {
   /// string literal, what a static storage wrapper of the extraction
   /// configuration makes of one, an immediate invocation whose type points
   /// to no type holding pointers), so that nothing reached through it ends
-  /// or is freed. It does not decide Mixed exports (ExportKind::Mixed).
+  /// or is freed.
   Mechanism Opaque = Mechanism::None;
   /// What decides the Into exports (ExportKind::Into): OwnStorage when the
   /// object the argument designates (or, for a pointer, points to) is
@@ -593,21 +586,22 @@ struct CallArgument {
   /// decide is exported by the caller for it. With ForwardsOpaque, the
   /// argument is only computed from it (a field of it, what it points to,
   /// `s.p`, `*pp`): the caller exports what the call does not decide as
-  /// Opaque exports. With ForwardsMixed too, it may also be another value
-  /// (ParameterOrigin::Mixed: chosen among it and other values, or returned
-  /// by a call given none of them): they are Mixed exports
-  /// (ExportKind::Mixed). For `this` (ImplicitObjectParam), ForwardsOpaque
+  /// Opaque exports. With ForwardsLocal, it may also be a value of the
+  /// caller's own (ParameterOrigin::Local: `c ? p : heap()`, `W(p, heap())`):
+  /// the call is charged as if it forwarded nothing, once, and the caller
+  /// exports for the parameter too. For `this` (ImplicitObjectParam),
+  /// ForwardsOpaque
   /// is a part of the object (`&m_x`, the object of `m_x.f()`), or the
   /// object of an accessor of a view a method that is not one calls: it
   /// forwards only the escapes into the object (ExportKind::Into); the call
   /// is charged the rest, its casts among them.
   std::optional<unsigned> Forwards = std::nullopt;
   bool ForwardsOpaque = false;
-  bool ForwardsMixed = false;
-  /// With ForwardsMixed, the other parameters of the caller the argument may
-  /// be computed from (`c ? p : q`, `W(p, q)`), sorted, after Forwards: they
-  /// take its Lifetime and Escape exports too (as Mixed exports), not its
-  /// Bounds, Cast and Union exports, which Forwards takes alone.
+  bool ForwardsLocal = false;
+  /// With ForwardsOpaque, the other parameters of the caller the argument
+  /// may be computed from (`c ? p : q`, `W(p, q)`), sorted, after Forwards:
+  /// they take its Lifetime and Escape exports too (as Opaque exports), not
+  /// its Bounds, Cast and Union exports, which Forwards takes alone.
   std::vector<unsigned> ForwardsAlso = {};
   /// With Forwards, whether the parameter it forwards is a view that knows
   /// its extent (a `std::span`, an `extent_views` class): keeping what the
@@ -627,11 +621,11 @@ struct CallArgument {
 
   bool operator==(const CallArgument &Other) const {
     return std::tie(Param, Lifetime, Conditional, Escape, Opaque, Into,
-                    Forwards, ForwardsOpaque, ForwardsMixed, ForwardsAlso,
+                    Forwards, ForwardsOpaque, ForwardsLocal, ForwardsAlso,
                     ForwardsView, IfUnknown, NoEscape) ==
            std::tie(Other.Param, Other.Lifetime, Other.Conditional,
                     Other.Escape, Other.Opaque, Other.Into, Other.Forwards,
-                    Other.ForwardsOpaque, Other.ForwardsMixed,
+                    Other.ForwardsOpaque, Other.ForwardsLocal,
                     Other.ForwardsAlso, Other.ForwardsView, Other.IfUnknown,
                     Other.NoEscape);
   }
@@ -685,11 +679,6 @@ struct ExportCounts {
     /// implicit object parameter, or for a parameter designating the object
     /// a call forwarding it is made on.
     EscapeInto,
-    /// Lifetime and Escape exports of ExportKind::Mixed, which no call
-    /// decides; a row with one has none in the Argument and Opaque slots of
-    /// its category (foldMixed).
-    LifetimeMixed,
-    EscapeMixed,
     NumSlots
   };
 
@@ -715,13 +704,11 @@ struct ExportCounts {
   /// object (\p Opaque) only the escapes into it. Otherwise,
   /// for an argument only computed from the parameter (\p Opaque,
   /// CallArgument::ForwardsOpaque), the Argument and Into exports are Opaque
-  /// ones; for one that may also be another value (\p Mixed), the Opaque
-  /// ones are Mixed ones; for a parameter it is computed from among others
+  /// ones; for a parameter it is computed from among others
   /// (\p Also, CallArgument::ForwardsAlso), only the Lifetime and Escape
   /// exports are forwarded.
-  static std::optional<Slot> getForwardedSlot(Slot S, unsigned From,
-                                              unsigned To, bool Opaque,
-                                              bool Mixed, bool Also);
+  static std::optional<Slot>
+  getForwardedSlot(Slot S, unsigned From, unsigned To, bool Opaque, bool Also);
 
   uint64_t &operator[](Slot S) { return Counts[S]; }
   uint64_t operator[](Slot S) const { return Counts[S]; }
@@ -735,11 +722,6 @@ struct ExportCounts {
   /// chains of calls (model: Where obligations are charged). The slots of a
   /// category are kept apart, as a call decides them differently.
   void capPerSlot();
-  /// Moves an Argument and an Opaque Lifetime (or Escape) count into the
-  /// Mixed slot if that has one: they are charged at the same calls, and a
-  /// call deciding them does not decide the Mixed ones, so a parameter with
-  /// several costs a call one obligation, as one of them would.
-  void foldMixed();
 
   bool operator==(const ExportCounts &O) const { return Counts == O.Counts; }
   bool operator<(const ExportCounts &O) const { return Counts < O.Counts; }

@@ -356,6 +356,9 @@
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-view-without-forwards.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-VIEW
 // CHECK-VIEW: but expected true at key 'vw', with a key 'fw'
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-local-without-forwards.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-LOCAL
+// CHECK-LOCAL: but expected true at key 'lc', with a key 'fw'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-knows-nothing.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-KNOWS-NOTHING

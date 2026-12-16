@@ -634,28 +634,24 @@ private:
     bool LifetimeSafety = false;
     /// How the argument forwards the parameter of the source node, as
     /// ExportCounts::getForwardedSlot takes it: from the caller's `this`,
-    /// only computed from it (CallArgument::ForwardsOpaque), maybe another
-    /// value too (ForwardsMixed), or among others (ForwardsAlso).
+    /// only computed from it (CallArgument::ForwardsOpaque), or among
+    /// others (ForwardsAlso).
     bool FromObject = false;
     bool ToObject = false;
     bool Opaque = false;
-    bool Mixed = false;
     bool Also = false;
-    /// The slots of what \c To exports that the edge brings as they are,
-    /// but for Mixed renaming the Opaque ones. Whether the argument decides
-    /// one instead is up to propagate.
+    /// The slots of what \c To exports that the edge brings as they are.
+    /// Whether the argument decides one instead is up to propagate.
     Slots Brings = Slots().set();
 
-    std::optional<ExportCounts::Slot> forwarded(ExportCounts::Slot S,
-                                                bool WithMixed = true) const {
+    std::optional<ExportCounts::Slot> forwarded(ExportCounts::Slot S) const {
       return ExportCounts::getForwardedSlot(
           S, FromObject ? ImplicitObjectParam : 0,
-          ToObject ? ImplicitObjectParam : 0, Opaque, WithMixed && Mixed, Also);
+          ToObject ? ImplicitObjectParam : 0, Opaque, Also);
     }
     void setBrings() {
       for (unsigned I = 0; I < ExportCounts::NumSlots; ++I)
-        Brings[I] = forwarded(ExportCounts::Slot(I), /*WithMixed=*/false) ==
-                    ExportCounts::Slot(I);
+        Brings[I] = forwarded(ExportCounts::Slot(I)) == ExportCounts::Slot(I);
     }
   };
 
@@ -892,7 +888,6 @@ void Charger::mergeCharge(ChargedObligation &Into,
     if (*Into.Roots[I] != *From.Roots[I])
       Into.Roots[I] = Owners.unite({*Into.Roots[I], *From.Roots[I]}, MaxRoots);
   }
-  Row.foldMixed();
   Into.Counts = addRow(Row);
 }
 
@@ -1216,8 +1211,7 @@ void Charger::buildParameterGraph() {
                A.Lifetime == Mechanism::LifetimeSafety,
                *A.Forwards == ImplicitObjectParam,
                A.Param == ImplicitObjectParam,
-               A.ForwardsOpaque,
-               A.ForwardsMixed};
+               A.ForwardsOpaque};
         E.setBrings();
         // A view parameter's Bounds exports are its function's (IsView).
         if (IsView[*To])
@@ -1240,15 +1234,13 @@ void Charger::propagate() {
   // Each slot propagates over the edges that bring it as it is and whose
   // argument does not decide it. An edge may also bring an export of
   // another slot as one of this (Edge::forwarded: an Argument export as an
-  // Opaque one, an Opaque one as a Mixed one); those slots come first, so
-  // they are done, inside a component too.
+  // Opaque one); those slots come first, so they are done, inside a
+  // component too.
   const ExportCounts::Slot Order[] = {ExportCounts::LifetimeArgument,
                                       ExportCounts::EscapeArgument,
                                       ExportCounts::EscapeInto,
                                       ExportCounts::LifetimeOpaque,
                                       ExportCounts::EscapeOpaque,
-                                      ExportCounts::LifetimeMixed,
-                                      ExportCounts::EscapeMixed,
                                       ExportCounts::Bounds,
                                       ExportCounts::Cast,
                                       ExportCounts::Union};
@@ -1344,7 +1336,6 @@ void Charger::propagate() {
       for (unsigned N : Component) {
         // At most one obligation in each slot (ExportCounts::capPerSlot).
         Rows[N][T] = Total;
-        Rows[N].foldMixed();
         if (LifetimeClass)
           Vouched[N] = AllVouched || !Total;
       }
@@ -1394,7 +1385,7 @@ void Charger::chargeCalls() {
         if (ExportCounts::getForwardedSlot(ExportCounts::Slot(I),
                                            ImplicitObjectParam,
                                            Charge.Param.value_or(0), Opaque,
-                                           /*Mixed=*/false, /*Also=*/false))
+                                           /*Also=*/false))
           Row.Counts[I] = 0;
       if (Charge.Param != ImplicitObjectParam)
         Row[ExportCounts::LifetimeArgument] = 0;
@@ -1449,7 +1440,9 @@ void Charger::chargeCalls() {
     Charge.EscapeBy = A.Escape;
     Charge.IntoBy = A.Into;
     Charge.OpaqueBy = A.Opaque;
-    Charge.Forwards = A.Forwards;
+    // An argument that may also be a value of the caller's own has the call
+    // charged that part, as one forwarding nothing.
+    Charge.Forwards = A.ForwardsLocal ? std::nullopt : A.Forwards;
   };
   for (auto [Fn, F] : llvm::enumerate(Graph.Functions)) {
     for (auto [C, T] : llvm::zip_equal(F.Calls, Targets[Fn])) {
