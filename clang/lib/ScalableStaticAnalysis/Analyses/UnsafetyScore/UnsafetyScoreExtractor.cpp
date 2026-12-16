@@ -4014,10 +4014,12 @@ private:
     }
     if (Ctor->isImplicit()) {
       // An implicit constructor has no summary: its calls are made here.
+      std::optional<unsigned> Ordinal;
       if (!Ctor->isTrivial())
         addImplicitConstructorCalls(
             Ctor, Construct, 0,
-            Ctor->isCopyOrMoveConstructor() ? Construct->getArg(0) : nullptr);
+            Ctor->isCopyOrMoveConstructor() ? Construct->getArg(0) : nullptr,
+            Ordinal);
       return;
     }
     if (Ctor->isTrivial())
@@ -4044,11 +4046,14 @@ private:
   /// initializers, which are the class's. What they are given is not known
   /// here, but for a copy (or move) constructor copying the bases and members
   /// of \p Source (the object it copies) with theirs: each is given a part
-  /// of \p Source.
+  /// of \p Source. They are one call, of one object and one argument: they
+  /// share the \p Ordinal of the first, so that the whole-program step
+  /// charges them as one (at most one obligation of a category for the
+  /// object, and for the argument, however many parts hold pointers).
   void addImplicitConstructorCalls(const CXXConstructorDecl *Ctor,
                                    const CXXConstructExpr *Outer,
-                                   unsigned Depth,
-                                   const Expr *Source = nullptr) {
+                                   unsigned Depth, const Expr *Source,
+                                   std::optional<unsigned> &Ordinal) {
     if (Depth > 8)
       return;
     SourceLocation Loc = Outer->getExprLoc();
@@ -4067,7 +4072,7 @@ private:
           } else if (Inner->isImplicit()) {
             if (!Inner->isTrivial())
               addImplicitConstructorCalls(Inner, Outer, Depth + 1,
-                                          Copies ? Source : nullptr);
+                                          Copies ? Source : nullptr, Ordinal);
           } else if (mayExport(Inner)) {
             PendingCall Pending;
             Pending.Call = Construct;
@@ -4077,7 +4082,8 @@ private:
               Pending.Args.push_back({Source, 0,
                                       Inner->getParamDecl(0)->getType(),
                                       std::nullopt, /*Part=*/true});
-            addCallSite(CallKind::Direct, Inner, Loc, std::move(Pending));
+            addCallSite(CallKind::Direct, Inner, Loc, std::move(Pending),
+                        &Ordinal);
           }
         }
         llvm::append_range(Worklist, S->children());
@@ -4085,8 +4091,11 @@ private:
     }
   }
 
+  /// Records a call at \p Loc, with the ordinal \p Shared names if it is
+  /// set, which it is set to otherwise.
   void addCallSite(CallKind Kind, const FunctionDecl *Callee,
-                   SourceLocation Loc, PendingCall Pending) {
+                   SourceLocation Loc, PendingCall Pending,
+                   std::optional<unsigned> *Shared = nullptr) {
     std::optional<EntityId> Id;
     if (Callee && !(Id = AddEntity(Callee)))
       return;
@@ -4095,7 +4104,13 @@ private:
       return;
     CallSite Site{Kind, Id, L->File, L->Line, L->Column};
     Site.Expansion = L->Expansion;
-    Site.Ordinal = CallOrdinals[{L->File, L->Line, L->Column, L->Expansion}]++;
+    if (Shared && *Shared)
+      Site.Ordinal = **Shared;
+    else
+      Site.Ordinal =
+          CallOrdinals[{L->File, L->Line, L->Column, L->Expansion}]++;
+    if (Shared)
+      *Shared = Site.Ordinal;
     Pending.Index = Out.Calls.size();
     Pending.EmittedElsewhere = EmittedElsewhere;
     Out.Calls.push_back(std::move(Site));

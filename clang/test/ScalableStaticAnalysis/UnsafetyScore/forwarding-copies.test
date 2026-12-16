@@ -37,16 +37,18 @@
 // `copies` and `get` charge nothing: their callers pay the Lifetime and
 // Escape Opaque obligations of the copies of `*global()` once (`caller`,
 // `appends`, besides their own dereference of it); the cast `downcast`
-// exports reaches the uncalled `getter`, whose API is not counted.
+// exports reaches the uncalled `getter`, whose API is not counted. The
+// member copies the implicit copy constructor of Req makes in `append` are
+// one call, charged one escape into the object (in `buf`).
 // CHECK:      Total
-// CHECK-NEXT:   penalty 11.000 points: 11 of 21 obligations cost, 0 indirect calls
+// CHECK-NEXT:   penalty 10.000 points: 10 of 17 obligations cost, 0 indirect calls
 // CHECK-NEXT:   by category (penalty, and obligations by outcome):
 // CHECK-NEXT:     cast                                            0.000  (0 unsafe)
 // CHECK:      Top functions
 // CHECK-NEXT:   appends [(unassigned)]                          4.000  (4 unsafe)
 // CHECK-NEXT:   caller [(unassigned)]                           4.000  (4 unsafe)
-// CHECK-NEXT:   Vec::append [(unassigned)]                      2.000  (2 unsafe)
 // CHECK-NEXT:   Str::Str [(unassigned)]                         1.000  (1 unsafe)
+// CHECK-NEXT:   Vec::append [(unassigned)]                      1.000  (1 unsafe)
 // CHECK-EMPTY:
 
 // The copies of bases and array elements, and the moves of an implicit move

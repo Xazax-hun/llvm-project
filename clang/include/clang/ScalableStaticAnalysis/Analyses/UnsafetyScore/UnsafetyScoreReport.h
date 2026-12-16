@@ -415,7 +415,9 @@ constexpr unsigned NumObligationCategories =
 /// "mx") has the call charged and forwards the parameter. Null pointers, static
 /// storage and range-for variables no longer count as local. A call (or a
 /// fallback) pays at most one of the Argument and Opaque obligations of a
-/// category for an argument: one nothing decides, else both.
+/// category for an argument: one nothing decides, else both. The calls an
+/// implicit constructor makes at a construction share one ordinal, so that
+/// they are one call.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 21;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

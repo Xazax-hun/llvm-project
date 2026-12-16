@@ -677,7 +677,9 @@ the bases and members an implicit copy (or move) constructor makes, which
 are charged where it is called (it has no summary), are given parts of its
 argument, so that `Request{request}` forwards the parameter `request`
 opaquely to them: copying a parameter three times exports one obligation per
-slot. An argument that names several parameters (`c ? taken : notTaken`, a
+slot. They are one call, of one object given one argument, charged at most
+one obligation of each category for each of the two however many members
+hold pointers. An argument that names several parameters (`c ? taken : notTaken`, a
 temporary `Pair(p, q)`, a closure capturing them) forwards each of them that
 may pass a pointer (not a `Weight` of floats), as `opaque` exports: each
 takes what the callee exports of the Lifetime and Escape categories, the
@@ -723,6 +725,17 @@ export is another obligation: it asks the object not to outlive what is
 stored in it, which a local object decides, while the escape of the object
 itself (`g = this`) asks it to outlive where it is stored, which static
 storage decides; no argument decides both, and each is charged.
+
+So is an argument holding several pointers charged once in each category:
+dereferencing, storing or indexing several fields of a struct parameter (by
+value, by reference or through a pointer), the elements a view gives, or
+the fields of an aggregate temporary, exports one obligation of each slot
+for the parameter; storing the object (or several objects made of it) is
+one escape (see [Escapes](#escapes)); a callee that is not known is charged
+once for the argument; and the members an implicit copy constructor copies
+are one call. Each parameter is charged on its own: the elements of an
+expanded parameter pack, and each parameter an argument names
+(`c ? p : q`), are parameters of their own.
 
 No call decides a Bounds, Cast or Union obligation, so for these the excess
 stays in the body: of a function's own obligations of one of these

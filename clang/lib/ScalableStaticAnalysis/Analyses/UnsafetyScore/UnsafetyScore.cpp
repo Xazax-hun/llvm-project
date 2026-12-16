@@ -788,7 +788,10 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
   std::map<decltype(callKey(std::declval<CallSite>())), CallSite> Calls;
   for (CallSite C : Into.Calls) {
     C.File = Files.IntoMap[C.File];
-    Calls.emplace(callKey(C), std::move(C));
+    // The parts of an implicit copy may call one constructor at one key.
+    auto [It, Inserted] = Calls.try_emplace(callKey(C), C);
+    if (!Inserted)
+      mergeCall(It->second, C);
   }
   for (CallSite C : From.Calls) {
     C.File = Files.FromMap[C.File];

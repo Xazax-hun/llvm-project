@@ -1,0 +1,62 @@
+// A call pays at most one obligation of each category for an argument,
+// however many pointers the object it passes holds: what a callee does with
+// several fields of a struct (by value, by reference or through a pointer)
+// is exported at most once in each slot for the parameter, and the call pays
+// one of the Argument and Opaque slots of a category; storing the object, or
+// several objects made of it, is one escape exported; a callee that is not
+// known is charged once for the argument; and the members an implicit copy
+// constructor copies, each given a part of its argument, are one call.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --text --top=0 \
+// RUN:   -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+
+// Each call is charged one Lifetime, one Bounds and one Escape obligation
+// for its argument (the dereference of `s` itself through a pointer, its
+// Argument export, takes the place of those of its fields); `callStoreAgg`
+// one escape for two stores; `copyTwo` one escape for the two members its
+// implicit copy constructor copies with `P(const P &)`, which stores what
+// it copies (two before).
+// CHECK:      Top functions
+// CHECK:        callIndirect [(unassigned)]{{ +}}3.100  (3 unsafe)
+// CHECK-NEXT:   callByPtr [(unassigned)]{{ +}}3.000  (3 unsafe)
+// CHECK-NEXT:   callByRef [(unassigned)]{{ +}}3.000  (3 unsafe)
+// CHECK-NEXT:   callByValue [(unassigned)]{{ +}}3.000  (3 unsafe)
+// CHECK-NEXT:   callUnknown [(unassigned)]{{ +}}3.000  (3 unsafe)
+// CHECK-NEXT:   callStoreAgg [(unassigned)]{{ +}}1.000  (1 unsafe)
+// CHECK-NEXT:   copyTwo [(unassigned)]{{ +}}1.000  (1 unsafe)
+// CHECK-EMPTY:
+
+//--- a.cpp
+struct S { int *a; int *b; int *c; };
+int *G1, *G2;
+S GS;
+int byValue(S s) { G1 = s.a; G2 = s.b; return *s.a + *s.b + s.c[1]; }
+int byRef(const S &s) { G1 = s.a; G2 = s.b; return *s.a + *s.b + s.c[1]; }
+int byPtr(S *s) { G1 = s->a; G2 = s->b; return *s->a + *s->b + s->c[1]; }
+void storeAgg(S s) { GS = s; GS = S{s.a, s.b, s.c}; }
+void unknownByValue(S s);
+void (*indirect)(S);
+struct P {
+  int *q;
+  P(int *x) : q(x) {}
+  P(const P &o) : q(o.q) { G1 = o.q; }
+};
+struct Two { P a; P b; };
+S &heap();
+S *heapPtr();
+Two &heapTwo();
+int callByValue() { return byValue(heap()); }
+int callByRef() { return byRef(heap()); }
+int callByPtr() { return byPtr(heapPtr()); }
+void callStoreAgg() { storeAgg(heap()); }
+void callUnknown() { unknownByValue(heap()); }
+void callIndirect() { indirect(heap()); }
+void copyTwo() { Two t(heapTwo()); }
