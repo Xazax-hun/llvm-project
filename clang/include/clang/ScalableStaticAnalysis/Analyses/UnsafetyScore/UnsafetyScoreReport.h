@@ -448,7 +448,15 @@ constexpr unsigned NumObligationCategories =
 /// charged as the call of a callee that is not known (what such a callee may
 /// do with the object a method is called on): its definition is known, and
 /// exports nothing.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 22;
+/// Version 23: discarding a variable (`(void)p`) only reads it, keeping what
+/// is known of it (known-non-null) and the parameter it is; so does a lambda
+/// only reading a variable it captures by reference. What a `lifetimebound`
+/// accessor of `this` returns is a part of the object (not of a view). A cast
+/// removing qualifiers only to convert a pointer to an integer is not
+/// counted, nor is a cast a system macro spells with what it converts
+/// (`CFSTR("abc")`). An object constructed in a fresh allocation
+/// (`new (malloc(n)) T`) is a fresh allocation.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 23;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {

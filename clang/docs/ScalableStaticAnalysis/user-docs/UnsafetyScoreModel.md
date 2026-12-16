@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 22 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 23 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -65,7 +65,9 @@ check:
 - a base to derived conversion (`static_cast` downcast);
 - reinterpreting a member pointer;
 - `reinterpret_cast<T &>`;
-- casting away a qualifier, at any level;
+- casting away a qualifier, at any level, but to convert the pointer to an
+  integer at once (`reinterpret_cast<uintptr_t>(const_cast<T *>(p))`, which
+  assumes nothing that converting `p` would);
 - `__builtin_bit_cast` to a type that
   [may hold invalid values](#types-that-may-hold-invalid-values);
 - the library functions that hide one of these conversions (see
@@ -191,7 +193,8 @@ give the conditions.
   - Local variables and parameters (raw or standard smart pointers) whose
     address is never taken, and that a lambda or block captures only to
     read them (by copy, or by reference without assigning them). Only
-    assignments change them; a call does not. A smart pointer
+    assignments change them; a call does not, nor does discarding them
+    (`(void)p`, as `UNUSED_PARAM(p)` expands to). A smart pointer
     must also only be observed (`*`, `->`, `[]`, `get`, `bool`, comparisons).
     Calling `reset`, moving it, or passing it by reference makes it follow
     the next rule instead.
@@ -622,7 +625,10 @@ literal, `nullptr` or a live local decides that part, but not the part of
 `f`'s own. What may be a parameter's or local is such a value wherever it is:
 chosen by `?:`, assigned in a loop (the analysis of variables is
 flow-insensitive), constructed from both (`W(s, heapStr())`), or the address
-of a local. What a call given a parameter returns (`lookup(s)`, `s->get()`) is
+of a local. A use of a variable that may change it (taking its address,
+passing it by non-const reference, assigning or incrementing it in a lambda
+capturing it by reference) leaves it computed some other way; reading it,
+also in such a lambda, or discarding it (`(void)p`) does not. What a call given a parameter returns (`lookup(s)`, `s->get()`) is
 taken to be reached through it, and neither a null pointer constant nor
 static storage (a string literal, `"abc"_s`, which nothing ends) is a value
 of the function's own: `c ? s : nullptr` is `s`'s alone.
@@ -763,13 +769,17 @@ them, and an accessor called from everywhere would otherwise cost one at each
 of its calls. So is a helper's cast of a part of the object: passing `this`
 to a helper (`helper(this)`) forwards its Cast exports to the callers of the
 member function, but passing a part of the object (`helper(&m_x)`,
-`helper(m_array)`, `m_x.self()`) charges them at that call, once; what the
+`helper(m_array)`, `m_x.self()`, or what a `lifetimebound` accessor of the
+object returns, `helper(data())`, unless the class is a view, whose value is
+what it views, or it returns a pointer to the object's class, `self()`)
+charges them at that call, once; what the
 helper stores in the part is still stored in the object (an `into` export).
 A field the member function itself assigns from a parameter (or a
 constructor initializes with one, or a lambda capturing `this` assigns) has
 that parameter's value where the function reads it, so `m_p = p; return static_cast<T *>(m_p);` exports the
 cast for `p`, as `static_cast<T *>(p)` does. A fresh allocation (a `new`
-that is not given a pointer to construct in, a replaceable global
+that is not given a pointer to construct in, or only fresh allocations
+(`new (malloc(n)) T`), a replaceable global
 `operator new`, a function of system code declared `__attribute__((malloc))`
 or `alloc_size`, as clang declares `malloc`, `calloc`, `realloc` and
 `aligned_alloc`, or `strdup`, the `allocate` of a standard class, or an
@@ -1055,6 +1065,12 @@ code system code. Files without a real path (made up by a VFS overlay or
 definition is, when the translation unit has it: a function that a system
 header declares and the translation unit defines is project code. One that the translation unit does
 not define gets the library model, even if the link unit defines it.
+Code a system macro expands into the project's code is scored, but a cast
+the macro's body spells, together with what it converts (but literals), is
+system code (`CFSTR("abc")`): a cast of what the macro is given
+(`SYS_CAST(p)`, even `SYS_CAST(f(p))`), a number it converts itself
+(`SYS_CAST(0x1000)`), or one a macro of the project
+spells around a system macro, is the project's.
 Baselines do not compare roots: compare the `system roots` lines of the two
 reports.
 

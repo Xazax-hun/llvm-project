@@ -161,6 +161,13 @@ public:
     return true;
   }
 
+  // Discarding the variable (`(void)p`, `UNUSED_PARAM(p)`) only reads it.
+  bool VisitCastExpr(const CastExpr *CE) override {
+    if (CE->getCastKind() == CK_ToVoid)
+      allow(CE->getSubExpr());
+    return true;
+  }
+
   bool VisitBinaryOperator(const BinaryOperator *BO) override {
     if (BO->getOpcode() == BO_Assign && !ResultUsed.contains(BO))
       allow(BO->getLHS(), /*Assigns=*/true);

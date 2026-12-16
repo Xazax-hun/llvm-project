@@ -135,6 +135,9 @@ public:
   /// \returns whether \p Loc, as its expansion location, is in a file whose
   /// real path is under a root.
   bool isSystem(SourceLocation Loc) const;
+  /// \returns whether \p Loc, as its spelling location, is in such a file:
+  /// a token a system macro's body spells, wherever it is expanded.
+  bool isSpelledInSystem(SourceLocation Loc) const;
   /// \returns whether the declaration \p D is system code: its definition,
   /// if the translation unit has one, otherwise any of its declarations.
   bool isSystem(const Decl *D) const;
@@ -150,6 +153,7 @@ public:
 
 private:
   bool isUnderRoot(llvm::StringRef Path) const;
+  bool isSystemFile(FileID File) const;
 
   const SourceManager &SM;
   std::vector<SystemRoot> Roots;

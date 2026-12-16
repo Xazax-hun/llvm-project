@@ -237,9 +237,11 @@ SmartPointerKnowledge::roleOf(const FunctionDecl *FD) const {
 bool SmartPointerKnowledge::isFreshAllocation(
     const Expr *E, const FunctionDecl **Configured) const {
   E = E->IgnoreParens();
+  // An object constructed in a fresh allocation (`new (malloc(n)) T`) is.
   if (const auto *New = dyn_cast<CXXNewExpr>(E))
-    return llvm::none_of(New->placement_arguments(), [](const Expr *Arg) {
-      return Arg->getType()->isPointerType();
+    return llvm::all_of(New->placement_arguments(), [&](const Expr *Arg) {
+      return !Arg->getType()->isPointerType() ||
+             isFreshAllocation(Arg->IgnoreParenImpCasts(), Configured);
     });
   const auto *Call = dyn_cast<CallExpr>(E);
   const FunctionDecl *FD = Call ? Call->getDirectCallee() : nullptr;

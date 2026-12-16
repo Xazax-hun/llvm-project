@@ -563,6 +563,23 @@ private:
       if (O.K != ParameterOrigin::Exact ||
           (Result && Result->Params != O.Params))
         return std::nullopt;
+      // What an accessor of `this` returns (`span8()`) is a part of the
+      // object, storage of its own, not the whole object; but a view's
+      // value is what it views, and a pointer to the object's class or a
+      // class related to it (`self()`) is the object.
+      if (I == 0 && HasThis && lifetimes::hasImplicitObjectArg(*Info.FD) &&
+          O.getParam() == NumParams) {
+        QualType Object =
+            cast<CXXMethodDecl>(Info.FD)->getFunctionObjectParameterType();
+        const CXXRecordDecl *Class = Object->getAsCXXRecordDecl();
+        const CXXRecordDecl *Pointee = E->getType()->getPointeeCXXRecordDecl();
+        bool Whole =
+            Class && Pointee && Pointee->hasDefinition() &&
+            (declaresSameEntity(Class, Pointee) ||
+             Class->isDerivedFrom(Pointee) || Pointee->isDerivedFrom(Class));
+        if (!Whole && !isViewType(Object))
+          O.Part = true;
+      }
       if (!Result)
         Result = O;
       Result->join(O);
@@ -793,6 +810,13 @@ private:
       return true;
     }
 
+    // Discarding a variable (`(void)p`, `UNUSED_PARAM(p)`) only reads it.
+    bool VisitCastExpr(const CastExpr *CE) override {
+      if (CE->getCastKind() == CK_ToVoid)
+        allow(CE->getSubExpr());
+      return true;
+    }
+
     bool VisitBinaryOperator(const BinaryOperator *BO) override {
       switch (BO->getOpcode()) {
       case BO_Assign:
@@ -809,7 +833,7 @@ private:
                                    ? SourceUse::Value
                                    : SourceUse::Mentions});
           if (resultIsUnaliased(BO))
-            allow(BO->getLHS());
+            allow(BO->getLHS(), /*Writes=*/true);
         }
         break;
       case BO_AddAssign:
@@ -819,7 +843,7 @@ private:
             !isa<DeclRefExpr>(BO->getLHS()->IgnoreParens()))
           I.info(V).Sources.push_back({BO->getRHS(), SourceUse::Mentions});
         if (resultIsUnaliased(BO))
-          allow(BO->getLHS());
+          allow(BO->getLHS(), /*Writes=*/true);
         break;
       default:
         break;
@@ -829,14 +853,14 @@ private:
 
     bool VisitUnaryOperator(const UnaryOperator *UO) override {
       if (UO->isIncrementDecrementOp() && resultIsUnaliased(UO))
-        allow(UO->getSubExpr());
+        allow(UO->getSubExpr(), /*Writes=*/true);
       return true;
     }
 
     bool VisitCallExpr(const CallExpr *Call) override {
       if (Call->getNumArgs() == 1 && isReferenceCast(Call->getDirectCallee()) &&
           Allowed.contains(Call))
-        allow(Call->getArg(0));
+        allow(Call->getArg(0), Written.contains(Call));
       allowConstReferenceArguments(Call, Call->getDirectCallee());
       // A const member function does not change the object (what a view
       // views), unless it may change a mutable field.
@@ -883,8 +907,11 @@ private:
       if (!V || !I.isFollowed(V))
         return true;
       bool Pointer = isPointerLike(V->getType());
+      // A lambda that only reads a variable it captures by reference does
+      // not change it; one that assigns it may, whenever it is called.
       bool Plain =
-          Allowed.contains(DRE) && !DRE->refersToEnclosingVariableOrCapture();
+          Allowed.contains(DRE) &&
+          !(DRE->refersToEnclosingVariableOrCapture() && Written.contains(DRE));
       // A lambda's copy of a variable is the lambda's: using it does not
       // change the variable.
       if (Plain ||
@@ -926,7 +953,9 @@ private:
             allow(Arg);
     }
 
-    void allow(const Expr *E) {
+    /// Allows the use \p E (an operand of a comma, of a conditional glvalue
+    /// in it); \p Writes if it changes what it designates.
+    void allow(const Expr *E, bool Writes = false) {
       while (true) {
         E = ignoreParenNoOpCasts(E);
         const auto *BO = dyn_cast<BinaryOperator>(E);
@@ -936,10 +965,12 @@ private:
       }
       // A conditional glvalue is either of its operands.
       if (const auto *CO = dyn_cast<ConditionalOperator>(E)) {
-        allow(CO->getTrueExpr());
-        allow(CO->getFalseExpr());
+        allow(CO->getTrueExpr(), Writes);
+        allow(CO->getFalseExpr(), Writes);
       }
       Allowed.insert(E);
+      if (Writes)
+        Written.insert(E);
     }
 
     /// \returns whether the innermost lambda being traversed that captures
@@ -956,6 +987,8 @@ private:
     llvm::SmallVector<const LambdaExpr *, 2> Lambdas;
     const Expr *FullExpression = nullptr;
     llvm::DenseSet<const Expr *> Allowed;
+    /// Those of Allowed that change what they designate.
+    llvm::DenseSet<const Expr *> Written;
     llvm::DenseSet<const Expr *> Unaliased;
   };
 

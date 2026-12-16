@@ -1442,10 +1442,18 @@ public:
   }
 
   bool VisitExplicitCastExpr(const ExplicitCastExpr *CE) override {
+    const Expr *Written = CE->getSubExprAsWritten();
+    // Removing qualifiers from a pointer only to convert it to an integer
+    // (`reinterpret_cast<uintptr_t>(const_cast<T *>(p))`) assumes nothing,
+    // as converting `p` itself would not (visited before the operand).
+    if (CE->getCastKind() == CK_PointerToIntegral)
+      if (const auto *Inner =
+              dyn_cast<ExplicitCastExpr>(Written->IgnoreParens()))
+        ConvertedToInteger.insert(Inner);
     // An explicit cast may be represented as a chain of implicit casts below
     // the one that is written, e.g. a C-style cast that also removes const.
-    bool Unchecked = castsAwayQualifiers(CE, Ctx);
-    const Expr *Written = CE->getSubExprAsWritten();
+    bool Unchecked =
+        !ConvertedToInteger.contains(CE) && castsAwayQualifiers(CE, Ctx);
     for (const Expr *E = CE; E != Written;) {
       const auto *Step = dyn_cast<CastExpr>(E);
       if (!Step)
@@ -1572,8 +1580,45 @@ private:
 
   void addCast(const CastExpr *CE) {
     const auto *Explicit = dyn_cast<ExplicitCastExpr>(CE);
-    addCast(Explicit ? Explicit->getSubExprAsWritten() : CE->getSubExpr(),
-            CE->isGLValue(), CE->getExprLoc(), isDowncast(CE));
+    const Expr *Operand =
+        Explicit ? Explicit->getSubExprAsWritten() : CE->getSubExpr();
+    if (isSpelledInSystem(CE, Operand))
+      return;
+    addCast(Operand, CE->isGLValue(), CE->getExprLoc(), isDowncast(CE));
+  }
+
+  /// \returns whether a system macro spells the cast \p CE and what it
+  /// converts, \p Operand, but literals (`CFSTR("abc")`): it is the system's
+  /// code, wherever it is expanded. An operand the macro is given
+  /// (`SYS_CAST(p)`), even in part (`SYS_CAST(f(p))`), is the user's, and
+  /// so is a number it converts itself (`SYS_CAST(0x1000)`).
+  bool isSpelledInSystem(const CastExpr *CE, const Expr *Operand) const {
+    SourceLocation Spelled[] = {CE->getExprLoc(), CE->getBeginLoc(),
+                                CE->getEndLoc()};
+    if (!CE->getExprLoc().isMacroID() ||
+        !llvm::all_of(Spelled, [&](SourceLocation L) {
+          return System.isSpelledInSystem(L);
+        }))
+      return false;
+    const Expr *Converted = Operand->IgnoreParenImpCasts();
+    llvm::SmallVector<const Stmt *, 8> Worklist{Operand};
+    while (!Worklist.empty()) {
+      const Stmt *S = Worklist.pop_back_val();
+      if (!S)
+        continue;
+      if (const auto *E = dyn_cast<Expr>(S);
+          E &&
+          isa<StringLiteral, IntegerLiteral, CharacterLiteral, FloatingLiteral,
+              CXXBoolLiteralExpr>(E->IgnoreImpCasts()) &&
+          (isa<StringLiteral>(Converted) ||
+           E->IgnoreParenImpCasts() != Converted))
+        continue;
+      if (!System.isSpelledInSystem(S->getBeginLoc()) ||
+          !System.isSpelledInSystem(S->getEndLoc()))
+        return false;
+      llvm::append_range(Worklist, S->children());
+    }
+    return true;
   }
 
   /// Adds a Cast obligation at \p Loc of converting \p Operand: the object it
@@ -4872,6 +4917,9 @@ private:
   std::vector<std::tuple<const Expr *, bool, bool, size_t>> CastObligations;
   /// The casts an explicit cast is made of.
   llvm::DenseSet<const CastExpr *> ExplicitCastSteps;
+  /// The explicit casts whose result an explicit cast converts to an
+  /// integer.
+  llvm::DenseSet<const ExplicitCastExpr *> ConvertedToInteger;
   /// The Union obligations of the current contributor: the member read (a
   /// member access, or `.*` or `->*`), and the index of the obligation.
   std::vector<std::pair<const Expr *, size_t>> UnionObligations;

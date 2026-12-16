@@ -100,7 +100,9 @@ struct ParameterOrigin {
   bool Local = false;
   /// For Exact, whether a value may be the address (or the object) of a
   /// part of what the parameter points to or designates rather than the
-  /// whole: a field (`&m_x`, `m_array`, `p->field` as an object). For
+  /// whole: a field (`&m_x`, `m_array`, `p->field` as an object), or what a
+  /// `lifetimebound` accessor of `this` returns (but of a view, or a pointer
+  /// to the object's class). For
   /// `this`, a part of the object is storage of its own, whose casts are
   /// not up to the callers (only a downcast of the whole is).
   bool Part = false;

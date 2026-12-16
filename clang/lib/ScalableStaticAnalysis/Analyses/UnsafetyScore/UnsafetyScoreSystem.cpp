@@ -141,7 +141,16 @@ bool SystemRoots::isUnderRoot(llvm::StringRef Path) const {
 bool SystemRoots::isSystem(SourceLocation Loc) const {
   if (Loc.isInvalid() || Roots.empty())
     return false;
-  FileID File = SM.getFileID(SM.getExpansionLoc(Loc));
+  return isSystemFile(SM.getFileID(SM.getExpansionLoc(Loc)));
+}
+
+bool SystemRoots::isSpelledInSystem(SourceLocation Loc) const {
+  if (Loc.isInvalid() || Roots.empty())
+    return false;
+  return isSystemFile(SM.getFileID(SM.getSpellingLoc(Loc)));
+}
+
+bool SystemRoots::isSystemFile(FileID File) const {
   auto [It, Inserted] = Files.try_emplace(File, false);
   if (!Inserted)
     return It->second;

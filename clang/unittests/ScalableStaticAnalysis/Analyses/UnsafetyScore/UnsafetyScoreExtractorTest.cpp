@@ -4210,6 +4210,150 @@ int member(int *p) { struct L { int *q; } l{p}; return *l.q; }
               ElementsAre("null@10:56", "lifetime@10:56=opaque:0"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, DiscardingAVariableReadsIt) {
+  extract(R"cpp(
+#define UNUSED_PARAM(variable) (void)variable
+struct C { int a, b; };
+void use(int);
+void sink(C *);
+void voided(C *cell) {
+  C *t = cell;
+  (void)t;
+  use(t->a);
+  use(t->b);
+}
+void unused(C *p) { UNUSED_PARAM(p); sink(p); }
+void address(C *p) { (void)&p; sink(p); }
+)cpp");
+  // `(void)t` changes nothing: what is known of `t` stays known.
+  EXPECT_THAT(nullObligations(obligationsOf("voided")),
+              UnorderedElementsAre("null@9:8", "null@10:8=known-non-null"));
+  // Nor does it change what a parameter passed on is.
+  EXPECT_THAT(callsOf("unused"), ElementsAre("direct:sink@12:38 0:forwards=0"));
+  // Taking its address, even to discard it, may.
+  EXPECT_THAT(callsOf("address"),
+              ElementsAre("direct:sink@13:32 0:local:opaque=0"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ReadingAReferenceCaptureKeepsTheOrigin) {
+  extract(R"cpp(
+int *other();
+void sink(int *);
+void take(int **);
+void reads(int *p) { auto l = [&] { return *p; }; l(); sink(p); }
+void writes(int *p) { auto l = [&] { p = other(); }; l(); sink(p); }
+void increments(int *p) { auto l = [&] { ++p; }; l(); sink(p); }
+void addresses(int *p) { auto l = [&] { take(&p); }; l(); sink(p); }
+void reset(int *&);
+void byReference(int *p) { auto l = [&] { reset(p); }; l(); sink(p); }
+void bound(int *p) { auto l = [&] { int *&r = p; r = other(); }; l(); sink(p); }
+void nested(int *p) { auto l = [&] { [&] { p = other(); }(); }; l(); sink(p); }
+)cpp");
+  // A lambda that only reads a pointer it captures by reference does not
+  // change it: the call forwards it.
+  EXPECT_THAT(callsOf("reads"),
+              Contains(testing::HasSubstr("direct:sink@5:56 0:forwards=0")));
+  // One that changes it (or may, through its address or a reference to it,
+  // or in a lambda of its own) may whenever it is called.
+  for (StringRef Name :
+       {"writes", "increments", "addresses", "byReference", "bound", "nested"})
+    EXPECT_THAT(callsOf(Name),
+                Contains(testing::AllOf(
+                    testing::HasSubstr("direct:sink"),
+                    testing::Not(testing::HasSubstr("forwards=0")))))
+        << Name.str();
+}
+
+TEST_F(UnsafetyScoreExtractorTest, RemovingConstToConvertToAnInteger) {
+  extract(R"cpp(
+typedef unsigned long uintptr_t;
+uintptr_t encode(const int *cp) {
+  return reinterpret_cast<uintptr_t>(const_cast<int *>(cp));
+}
+uintptr_t encodeC(const int *cp) { return (uintptr_t)(int *)cp; }
+uintptr_t retyped(const int *cp) {
+  return reinterpret_cast<uintptr_t>((long *)cp);
+}
+int *removed(const int *cp) { return const_cast<int *>(cp); }
+)cpp");
+  // Converting the pointer to an integer assumes nothing of what it points
+  // to, whatever qualifiers it has.
+  EXPECT_THAT(ofCategory(obligationsOf("encode"), "cast"), IsEmpty());
+  EXPECT_THAT(ofCategory(obligationsOf("encodeC"), "cast"), IsEmpty());
+  // A cast that also changes the type, or a pointer kept, is charged.
+  EXPECT_THAT(ofCategory(obligationsOf("retyped"), "cast"),
+              ElementsAre("cast@8:38=exported:0"));
+  EXPECT_THAT(ofCategory(obligationsOf("removed"), "cast"),
+              ElementsAre("cast@10:38=exported:0"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LifetimeBoundAccessorOfThisIsAPart) {
+  extract(R"cpp(
+void use(char *);
+struct Builder {
+  char *buf;
+  char *data() [[clang::lifetimebound]];
+  void extend() { use(data()); }
+};
+struct [[gsl::Pointer(char)]] View {
+  char *data() const [[clang::lifetimebound]];
+  void extend() const { use(data()); }
+};
+struct Base {
+  virtual ~Base();
+  Base *self() [[clang::lifetimebound]];
+};
+struct Derived : Base {};
+void useDerived(Derived *);
+struct Middle : Base {
+  void down() { useDerived(static_cast<Derived *>(self())); }
+};
+)cpp");
+  // What `data()` returns is storage of the object's own: only what `use`
+  // stores in it is up to the callers.
+  EXPECT_THAT(callsOf("Builder::extend"),
+              Contains("direct:use@6:19 0:opaque=this"));
+  // A view's value is what it views, the caller's.
+  EXPECT_THAT(callsOf("View::extend"),
+              Contains("direct:use@10:25 0:forwards=this"));
+  // A pointer to the object's class is the whole object: its downcast is
+  // the callers'.
+  EXPECT_THAT(ofCategory(obligationsOf("Middle::down"), "cast"),
+              ElementsAre("cast@19:28=exported:this"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, CastsASystemMacroSpells) {
+  extract(R"cpp(
+# 1 "sys.h" 3
+struct S;
+const void *make(const char *);
+const void *id(const void *);
+#define SYS_STR(s) ((const S *)make("" s ""))
+#define SYS_CAST(x) ((const S *)(x))
+#define SYS_ID_CAST(x) ((const S *)id(x))
+# 9 "input.cc" 2
+#define MY_STR(s) SYS_STR(s)
+#define MY_CAST(x) ((const S *)id(x))
+void sink(const S *);
+void literal() { sink(SYS_STR("a")); }
+void wrapped() { sink(MY_STR("a")); }
+void given(const void *p) { sink(SYS_CAST(p)); }
+void inside(const void *p) { sink(SYS_ID_CAST(p)); }
+void mine() { sink(MY_CAST("a")); }
+void number() { sink(SYS_CAST(4096)); }
+)cpp");
+  // A system macro that converts what it computes from literals is system
+  // code, also through a macro of the user's.
+  EXPECT_THAT(ofCategory(obligationsOf("literal"), "cast"), IsEmpty());
+  EXPECT_THAT(ofCategory(obligationsOf("wrapped"), "cast"), IsEmpty());
+  // What the user gives it, even in part, or a cast the user spells, is the
+  // user's; so is a number the macro converts itself.
+  EXPECT_THAT(ofCategory(obligationsOf("given"), "cast"), testing::SizeIs(1));
+  EXPECT_THAT(ofCategory(obligationsOf("inside"), "cast"), testing::SizeIs(1));
+  EXPECT_THAT(ofCategory(obligationsOf("mine"), "cast"), testing::SizeIs(1));
+  EXPECT_THAT(ofCategory(obligationsOf("number"), "cast"), testing::SizeIs(1));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, BoundsExported) {
   extract(R"cpp(
 long bounds(int *p, int *q, int i) {
@@ -7330,6 +7474,8 @@ struct T { int x; };
 T *g;
 void placed(void *buf) { g = new (buf) T; }
 void arena(Arena &a) { g = new (a) T; }
+void fresh() { g = new (::operator new(sizeof(T))) T; }
+void notFresh(void *buf) { g = new (static_cast<char *>(buf) + 0) T; }
 struct V {
   T *m_buffer;
   alignas(T) char m_inline[8];
@@ -7343,6 +7489,12 @@ struct V {
               ElementsAre(testing::HasSubstr("")));
   EXPECT_THAT(ofCategory(obligationsOf("arena"), "escape"),
               ElementsAre(testing::HasSubstr("=fresh-allocation")));
+  // Constructing in a fresh allocation gives a fresh object; in what the
+  // function is given, not.
+  EXPECT_THAT(ofCategory(obligationsOf("fresh"), "escape"),
+              ElementsAre(testing::HasSubstr("=fresh-allocation")));
+  EXPECT_THAT(ofCategory(obligationsOf("notFresh"), "escape"),
+              ElementsAre(testing::Not(testing::HasSubstr("fresh"))));
   // What another object of the class holds is not the object's own.
   for (const char *Name : {"V::copy", "V::inl"})
     EXPECT_THAT(ofCategory(obligationsOf(Name), "escape"),

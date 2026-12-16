@@ -170,7 +170,8 @@ public:
   /// \returns whether \p E, its parentheses looked through, is a fresh
   /// allocation: a `new` that is not given a pointer to construct in (as
   /// placement `new` is; `new (std::nothrow)` allocates, and so does one
-  /// given an arena by reference), a call of a replaceable global
+  /// given an arena by reference) or only fresh allocations
+  /// (`new (malloc(n)) T`), a call of a replaceable global
   /// `operator new`, of `__builtin_operator_new` or `__builtin_malloc`
   /// (`calloc`, `realloc`), of a function of system
   /// code declared `__attribute__((malloc))` or `alloc_size` (as clang
