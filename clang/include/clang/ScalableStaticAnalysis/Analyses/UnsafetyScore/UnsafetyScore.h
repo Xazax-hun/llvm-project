@@ -26,7 +26,9 @@
 //    decides them; an argument forwarding a parameter of the caller exports
 //    them in turn. A function exports at most one obligation of each slot
 //    for a parameter (ExportCounts::capPerSlot), so `*p + *p` outlined costs
-//    one per call, as a callee-checkable obligation does; of its own Bounds,
+//    one per call, as a callee-checkable obligation does, and a call pays at
+//    most one of the Argument and Opaque obligations of a category for an
+//    argument, unless it decides both; of its own Bounds,
 //    Cast and Union obligations, which no call decides, it exports the first
 //    for each parameter and charges the others in the body. When in doubt,
 //    export (model: Where obligations are charged).
@@ -720,7 +722,8 @@ struct ExportCounts {
   /// Keeps at most one obligation in each slot: what a function exports for
   /// a parameter, its calls' included, so that counts do not multiply along
   /// chains of calls (model: Where obligations are charged). The slots of a
-  /// category are kept apart, as a call decides them differently.
+  /// category are kept apart, as a call decides them differently; a call
+  /// pays at most one of the Argument and Opaque ones.
   void capPerSlot();
 
   bool operator==(const ExportCounts &O) const { return Counts == O.Counts; }

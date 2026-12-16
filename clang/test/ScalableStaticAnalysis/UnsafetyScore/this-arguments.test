@@ -18,13 +18,14 @@
 
 // S::m pays what helper and helperRef do with what the object holds (2),
 // and nothing for S::stat; S::viaCopy and S::field likewise (1 each),
-// S::field also its own `*p`; useHelper both levels of its local (2); the
-// lambda of S::lambda both levels of the captured `this` (2).
-// (Charging the lifetime of `this` at the calls would make 13.)
+// S::field also its own `*p`; useHelper one for both levels of its local,
+// and the lambda of S::lambda one for both levels of the captured `this`
+// (a call pays one Lifetime obligation per argument). (Charging the
+// lifetime of `this` at the calls would add one, for S::stat.)
 // CHECK:      Total
-// CHECK:          lifetime {{.*}}9.000  (9 unsafe)
-// CHECK-NEXT:       not-counted                             3  credit 3.000
-// CHECK-NEXT:       unsafe                                  9
+// CHECK:          lifetime {{.*}}7.000  (7 unsafe)
+// CHECK-NEXT:       not-counted                             2  credit 2.000
+// CHECK-NEXT:       unsafe                                  7
 
 //--- a.cpp
 struct S;

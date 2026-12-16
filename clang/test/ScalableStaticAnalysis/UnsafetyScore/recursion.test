@@ -29,9 +29,9 @@
 // RUN: %{score}
 // RUN: FileCheck %s --check-prefix=ALSO --input-file=%t/also.txt
 
-// The static object is discharged, what the walk loads from it is not.
+// The static object is discharged, what the walk loads from it is not: the
+// call pays that one Lifetime obligation for its argument.
 // OPAQUE:      lifetime                                        1.000  (1 unsafe)
-// OPAQUE-NEXT:   discharged:static-storage               1  credit 1.000
 // OPAQUE-NEXT:   unsafe                                  1
 
 //--- opaque.cpp

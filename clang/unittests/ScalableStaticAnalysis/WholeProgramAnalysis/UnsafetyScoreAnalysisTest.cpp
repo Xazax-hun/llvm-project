@@ -722,14 +722,12 @@ TEST_F(UnsafetyScoreAnalysisTest, ArgumentAndOpaqueSlotsAreKeptApart) {
   Unknown.IfUnknown = UnknownArgument::Pointer;
   call("g", "ident", 4, {Unknown});
   // u() { f(&gs); g(&gx); }: static storage decides the Argument exports,
-  // not the Opaque ones.
+  // not the Opaque ones, which the calls pay (one each).
   call("u", "f", 10, {known(0, Mechanism::StaticStorage)});
   call("u", "g", 11, {known(0, Mechanism::StaticStorage)});
   EXPECT_EQ(charges(),
-            (Charges{"call@10#0 [lifetime=1,lifetime-opaque=1] "
-                     "lifetime=static-storage",
-                     "call@11#0 [lifetime=1,lifetime-opaque=1,bounds=1,"
-                     "escape=1] lifetime=static-storage"}));
+            (Charges{"call@10#0 [lifetime-opaque=1]",
+                     "call@11#0 [lifetime-opaque=1,bounds=1,escape=1]"}));
   EXPECT_EQ(unsafe(Lifetime, AtCall), 2u);
 }
 
@@ -850,6 +848,16 @@ TEST_F(UnsafetyScoreAnalysisTest, CallsOfFallbackFunctionsAreCharged) {
   define("escape", 50, FunctionVisibility::Internal);
   EXPECT_EQ(charges(),
             (Charges{"call@2#0 [cast=1]", "body-fallback@50#0 [cast=1]"}));
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, AFallbackPaysOneObligationPerCategory) {
+  // The copy for the unknown callers pays as a call deciding nothing: one
+  // of the Argument and Opaque obligations of a category.
+  exported("deref", Lifetime, 1, 0);
+  exported("deref", Lifetime, 2, 0, ExportKind::Opaque);
+  addressTaken("a", "deref");
+  define("deref", 50, FunctionVisibility::Internal);
+  EXPECT_EQ(charges(), (Charges{"body-fallback@50#0 [lifetime=1]"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, ArgumentsOfSeveralParameters) {
@@ -1163,14 +1171,15 @@ TEST_F(UnsafetyScoreAnalysisTest, VirtualCallsTakeTheMaximumOfOpaqueExports) {
   exported("D::f", Lifetime, 3, 0, ExportKind::Opaque);
   call("use", "B::f", 10, {}, CallKind::Virtual);
   // A method exporting an Argument obligation of the category: the family
-  // exports it and the Opaque one, which a call may not decide.
+  // exports it and the Opaque one, which a call deciding nothing pays one
+  // obligation of.
   virtualMethod("G::f");
   virtualMethod("H::f", {"G::f"});
   exported("G::f", Lifetime, 4, 0, ExportKind::Opaque);
   exported("H::f", Lifetime, 5, 0);
   call("use", "G::f", 20, {}, CallKind::Virtual);
   EXPECT_EQ(charges(), (Charges{"call@10#0 [lifetime-opaque=1]",
-                                "call@20#0 [lifetime=1,lifetime-opaque=1]"}));
+                                "call@20#0 [lifetime=1]"}));
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, ConditionalMechanismsDecideTheMaximum) {
@@ -1748,6 +1757,10 @@ TEST_F(UnsafetyScoreAnalysisTest, EachSlotOfACategoryIsKept) {
   // p, the Argument Lifetime obligation, which the callers may decide, and
   // the Opaque one, which they may not, and keep's Argument escape and the
   // Opaque one; for `this`, the escape into the object and the opaque one.
+  // Each slot is kept; a call pays one of the Argument and Opaque slots of
+  // a category for an argument: the Opaque one, for `use`, which decides
+  // the Argument Lifetime obligation alone. Escapes into the object are
+  // another obligation.
   exported("f", Lifetime, 1, 0, ExportKind::Opaque);
   exported("f", Lifetime, 2, 0);
   exported("f", Escape, 3, 0, ExportKind::Opaque);
@@ -1757,11 +1770,48 @@ TEST_F(UnsafetyScoreAnalysisTest, EachSlotOfACategoryIsKept) {
   call("f", "g", 7, {forwards(0, 0)});
   call("use", "f", 10, {known(0, Mechanism::LifetimeSafety)});
   EXPECT_EQ(charges(),
-            (Charges{"call@10#0 [lifetime=1,lifetime-opaque=1,escape=1,"
-                     "escape-opaque=1] lifetime=lifetime-safety",
+            (Charges{"call@10#0 [lifetime-opaque=1,escape=1]",
                      "call@10#4294967295 [escape-opaque=1,escape-into=1]"}));
   EXPECT_EQ(unsafe(Lifetime, AtCall), 1u);
-  EXPECT_EQ(unsafe(Escape, AtCall), 4u);
+  EXPECT_EQ(unsafe(Escape, AtCall), 3u);
+}
+
+TEST_F(UnsafetyScoreAnalysisTest, ACallPaysOneObligationPerCategory) {
+  // anchor(T *p) { g = p; h = *p; } (as Output::anchor stores a pointer and
+  // what it holds): an Argument escape and an Opaque one of p. A call pays
+  // one escape for its argument unless it decides both: deciding one leaves
+  // the other.
+  exported("anchor", Escape, 1, 0);
+  exported("anchor", Escape, 2, 0, ExportKind::Opaque);
+  call("none", "anchor", 10);
+  CallArgument Outer{0};
+  Outer.Escape = Mechanism::StaticStorage;
+  call("outer", "anchor", 20, {Outer});
+  CallArgument Inner{0};
+  Inner.Opaque = Mechanism::StaticStorage;
+  call("inner", "anchor", 30, {Inner});
+  CallArgument Both = Outer;
+  Both.Opaque = Mechanism::StaticStorage;
+  call("both", "anchor", 40, {Both});
+  // Likewise for a Lifetime obligation a conditional mechanism may decide:
+  // the Opaque one nothing decides is paid, whatever is in force.
+  exported("deref", Lifetime, 3, 0);
+  exported("deref", Lifetime, 4, 0, ExportKind::Opaque);
+  CallArgument Guarded{0};
+  addConditionalVerdict(Guarded.Conditional, Mechanism::WebKitRefCounted);
+  call("guarded", "deref", 50, {Guarded});
+  Guarded.Opaque = Mechanism::StaticStorage;
+  call("guardedLiteral", "deref", 60, {Guarded});
+  EXPECT_EQ(charges(),
+            (Charges{"call@10#0 [escape=1]", "call@20#0 [escape-opaque=1]",
+                     "call@30#0 [escape=1]",
+                     "call@40#0 [escape=1,escape-opaque=1] "
+                     "escape=static-storage",
+                     "call@50#0 [lifetime-opaque=1]",
+                     "call@60#0 [lifetime=1,lifetime-opaque=1] "
+                     "?webkit-ref-counted"}));
+  EXPECT_EQ(unsafe(Escape, AtCall), 3u);
+  EXPECT_EQ(unsafe(Lifetime, AtCall), 2u);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, ExportCountsOfSummaryFiles) {

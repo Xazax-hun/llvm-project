@@ -413,7 +413,9 @@ constexpr unsigned NumObligationCategories =
 /// body and exported for the parameter (ExportedFor); an argument that may be
 /// (CallArgument::ForwardsLocal, key "lc", replacing the mixed exports and key
 /// "mx") has the call charged and forwards the parameter. Null pointers, static
-/// storage and range-for variables no longer count as local.
+/// storage and range-for variables no longer count as local. A call (or a
+/// fallback) pays at most one of the Argument and Opaque obligations of a
+/// category for an argument: one nothing decides, else both.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 21;
 
 /// A pattern of the configuration: a path or a name (see the file comment).

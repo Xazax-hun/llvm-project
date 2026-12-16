@@ -708,6 +708,22 @@ calls counted (as if every call were inlined), the counts would multiply along
 the paths of the call graph and a few deep call chains would dominate the
 score.
 
+A call pays **at most one obligation of each category for each argument**:
+the `argument` and `opaque` exports of a category are one requirement on what
+it passes (that it, and what is reached through it, stays alive, or outlives
+where it is stored), of which the `opaque` export asks more. The call is
+charged one if any of them is not decided by its argument, and nothing if
+all are: `f(&global)` above pays one (for `s->p`), `f(&local)` one, and
+`f(nullptr)` none. Each is still decided on its own, as above, and the
+caller forwarding its parameter exports each (an `argument` export it
+forwards stays decidable by its own callers). The part of an argument that
+may be the caller's own (`f(c ? s : heapS())`) pays so at the call too. A
+fallback, which stands for the calls not known, pays likewise. An `into`
+export is another obligation: it asks the object not to outlive what is
+stored in it, which a local object decides, while the escape of the object
+itself (`g = this`) asks it to outlive where it is stored, which static
+storage decides; no argument decides both, and each is charged.
+
 No call decides a Bounds, Cast or Union obligation, so for these the excess
 stays in the body: of a function's own obligations of one of these
 categories for a parameter, the first in source order is exported, and the
@@ -1442,6 +1458,13 @@ caller-only categories are:
   charged in its body, so outlining `p[i] + p[j]` costs the same as inline
   for one call (one in the body, one at the call); only what is forwarded
   through further calls is capped.
+- **One per category at a call.** A call pays one of the `argument` and
+  `opaque` exports of a category for an argument (see
+  [Export kinds](#export-kinds)), so `f(s)` for `f(S *s) { return *s->p +
+  s->x; }` costs one Lifetime obligation, while the same dereferences of a
+  heap object inline cost two. An under-charge, by design: they are one
+  requirement on what the call passes, and what fixes one (passing static
+  storage, or holding the object alive) mostly fixes both.
 - The lifetime of `this` is charged where the call names the object, not for
   each dereference through `this`, nor at each call passing `this` to a
   helper.

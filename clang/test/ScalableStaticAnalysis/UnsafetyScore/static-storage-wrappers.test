@@ -42,7 +42,7 @@
 // CHECK-NEXT:   not-counted                             1  credit 1.000
 // CHECK-NEXT: lifetime                                        1.000  (1 unsafe)
 // CHECK-NEXT:   discharged:static-storage               6  credit 6.000
-// CHECK-NEXT:   not-counted                             4  credit 4.000
+// CHECK-NEXT:   not-counted                             3  credit 3.000
 // CHECK-NEXT:   unsafe                                  1
 
 // Without the configuration, the `consteval` literal operator and `nullptr`
@@ -50,7 +50,7 @@
 // NONE:      escape                                          1.000  (1 unsafe)
 // NONE:      lifetime                                        4.000  (4 unsafe)
 // NONE-NEXT:   discharged:static-storage               3  credit 3.000
-// NONE-NEXT:   not-counted                             4  credit 4.000
+// NONE-NEXT:   not-counted                             3  credit 3.000
 // NONE-NEXT:   unsafe                                  4
 
 // What may be the parameter or a value of the function's own (chosen among

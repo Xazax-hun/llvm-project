@@ -84,22 +84,67 @@ const ChargedEntity *UnsafetyScoreResult::getEntity(EntityId Id) const {
   return It != Entities.end() && It->Id == Id ? &*It : nullptr;
 }
 
-/// Whether CallArgument::Opaque decides the slot \p S.
-static bool isOpaqueSlot(ExportCounts::Slot S) {
-  return S == ExportCounts::LifetimeOpaque || S == ExportCounts::EscapeOpaque;
+/// \returns what decides the slot \p S of the call or fallback \p C, and
+/// what conditional mechanisms decide of it.
+static std::pair<Mechanism, llvm::ArrayRef<ConditionalVerdict>>
+getSlotVerdict(const ChargedObligation &C, ExportCounts::Slot S) {
+  if (C.Origin != ChargeOrigin::Call)
+    return {Mechanism::None, {}};
+  switch (S) {
+  case ExportCounts::LifetimeArgument:
+    if (C.LifetimeBy == Mechanism::None && !C.Forwards)
+      return {Mechanism::None, C.Conditional};
+    return {C.LifetimeBy, {}};
+  case ExportCounts::EscapeArgument:
+    return {C.EscapeBy, {}};
+  case ExportCounts::EscapeInto:
+    return {C.IntoBy, {}};
+  case ExportCounts::LifetimeOpaque:
+  case ExportCounts::EscapeOpaque:
+    return {C.OpaqueBy, {}};
+  default:
+    return {Mechanism::None, {}};
+  }
 }
 
 /// Whether the call or fallback \p C charges the slot \p S of its counts.
 static bool paysSlot(const ChargedObligation &C, ExportCounts::Slot S) {
-  if (C.Origin != ChargeOrigin::Call)
-    return true;
   // A forwarding argument charges only what it decides.
-  return !C.Forwards ||
-         (S == ExportCounts::LifetimeArgument &&
-          C.LifetimeBy != Mechanism::None) ||
-         (S == ExportCounts::EscapeArgument && C.EscapeBy != Mechanism::None) ||
-         (S == ExportCounts::EscapeInto && C.IntoBy != Mechanism::None) ||
-         (isOpaqueSlot(S) && C.OpaqueBy != Mechanism::None);
+  return C.Origin != ChargeOrigin::Call || !C.Forwards ||
+         getSlotVerdict(C, S).first != Mechanism::None;
+}
+
+/// Keeps in \p Row, the counts of the call or fallback \p C, at most one of
+/// the Argument and Opaque obligations of a category it pays: one nothing
+/// decides, if any (the other then costs nothing more), else both; each is
+/// still decided by what decides it (model: Where obligations are charged).
+/// Into exports are kept apart: they require the object not to outlive
+/// what is stored in it, which no argument decides together with the escape
+/// of the object itself (the opposite: that it outlives where it is stored).
+static void payOncePerCategory(ChargedObligation &C, ExportCounts &Row) {
+  auto Open = [&](ExportCounts::Slot S) {
+    auto [By, Conditional] = getSlotVerdict(C, S);
+    return By == Mechanism::None && Conditional.empty();
+  };
+  for (auto [A, O] :
+       {std::pair(ExportCounts::LifetimeArgument, ExportCounts::LifetimeOpaque),
+        std::pair(ExportCounts::EscapeArgument, ExportCounts::EscapeOpaque)}) {
+    if (!Row[A] || !Row[O] || !paysSlot(C, A) || !paysSlot(C, O))
+      continue;
+    if (Open(A)) {
+      Row[O] = 0;
+    } else if (Open(O)) {
+      // Nor is what decided it listed.
+      Row[A] = 0;
+      if (A == ExportCounts::LifetimeArgument) {
+        C.LifetimeBy = Mechanism::None;
+        C.Conditional.clear();
+      } else {
+        C.EscapeBy = Mechanism::None;
+        C.Trusts = std::nullopt;
+      }
+    }
+  }
 }
 
 void UnsafetyScoreResult::forEachPart(
@@ -117,24 +162,11 @@ void UnsafetyScoreResult::forEachPart(
     break;
   }
   const ExportCounts &Row = Counts[C.Counts];
-  bool AtCall = C.Origin == ChargeOrigin::Call;
   for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
     auto S = static_cast<ExportCounts::Slot>(I);
     if (!Row[S] || !paysSlot(C, S))
       continue;
-    Mechanism By = Mechanism::None;
-    llvm::ArrayRef<ConditionalVerdict> Conditional;
-    if (AtCall && S == ExportCounts::LifetimeArgument) {
-      By = C.LifetimeBy;
-      if (By == Mechanism::None && !C.Forwards)
-        Conditional = C.Conditional;
-    }
-    if (AtCall && S == ExportCounts::EscapeArgument)
-      By = C.EscapeBy;
-    if (AtCall && S == ExportCounts::EscapeInto)
-      By = C.IntoBy;
-    if (AtCall && isOpaqueSlot(S))
-      By = C.OpaqueBy;
+    auto [By, Conditional] = getSlotVerdict(C, S);
     Fn({Row[S], ExportCounts::getCategory(S), By, Conditional});
   }
 }
@@ -911,6 +943,16 @@ void Charger::run(UnsafetyScoreResult &Out) {
     return C.Origin != ChargeOrigin::Body &&
            C.Origin != ChargeOrigin::IndirectCall;
   };
+  // Once the copies of a charge are merged, which may give it both slots of
+  // a category, at most one of each it pays.
+  for (ChargedObligation &C : Charges) {
+    if (!HasCounts(C))
+      continue;
+    ExportCounts Row = Rows[C.Counts];
+    payOncePerCategory(C, Row);
+    if (!(Row == Rows[C.Counts]))
+      C.Counts = addRow(Row);
+  }
   // Only the slots a charge pays have roots.
   for (ChargedObligation &C : Charges)
     if (HasCounts(C))
