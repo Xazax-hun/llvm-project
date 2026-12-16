@@ -9,7 +9,8 @@
 // inlineBuffer()`) into the object (own-storage). A helper's cast of a part
 // of the object (`bytes(m_bytes)`) is charged at the call in the member
 // function. Storing a parameter in a field does not hide what depends on
-// it: the cast of the field in `Box::set` stays the callers'.
+// it: the cast of the field in `Box::set` stays the callers' (and what the
+// field had before, a part of the object, is charged in the body).
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -24,7 +25,7 @@
 // RUN: FileCheck %s --input-file=%t/report.txt
 
 // CHECK:      by category
-// CHECK:        cast {{.*}}7.000  (7 unsafe)
+// CHECK:        cast {{.*}}8.000  (8 unsafe)
 // CHECK:        escape {{.*}}0.000  (0 unsafe)
 // CHECK-NEXT:     discharged:configured{{ +}}1
 // CHECK-NEXT:     discharged:fresh-allocation{{ +}}1

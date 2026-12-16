@@ -7376,9 +7376,12 @@ struct D : B {
   EXPECT_THAT(ofCategory(obligationsOf("D::ofWhole"), "cast"),
               ElementsAre(testing::HasSubstr("=exported:this")));
   // A field the function gives a parameter has the parameter's value: its
-  // cast stays the callers'.
+  // cast stays the callers'. It may also have the value it had before, a
+  // part of the object (the analysis is flow-insensitive): charged once in
+  // the body too.
   EXPECT_THAT(ofCategory(obligationsOf("D::stored"), "cast"),
-              ElementsAre(testing::HasSubstr("=opaque:0")));
+              ElementsAre(testing::Not(testing::HasSubstr("="))));
+  EXPECT_THAT(exportedForOf("D::stored"), ElementsAre("0:cast"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, FieldsAssignedThroughThisOrInALambda) {
@@ -7398,11 +7401,14 @@ struct S {
 };
 )cpp");
   // A field given a parameter, through `*this` or in a lambda capturing
-  // `this`, has the parameter's value: its cast stays the callers'.
-  EXPECT_THAT(ofCategory(obligationsOf("S::deref"), "cast"),
-              ElementsAre(testing::HasSubstr("=opaque:0")));
-  EXPECT_THAT(ofCategory(obligationsOf("operator()"), "cast"),
-              ElementsAre(testing::HasSubstr("=opaque:0")));
+  // `this`, has the parameter's value: its cast stays the callers' (and its
+  // value from before, a part of the object, is charged in the body).
+  for (const char *Name : {"S::deref", "operator()"}) {
+    EXPECT_THAT(ofCategory(obligationsOf(Name), "cast"),
+                ElementsAre(testing::Not(testing::HasSubstr("="))))
+        << Name;
+    EXPECT_THAT(exportedForOf(Name), ElementsAre("0:cast")) << Name;
+  }
 }
 
 TEST_F(UnsafetyScoreExtractorTest, InheritedSystemConstructors) {

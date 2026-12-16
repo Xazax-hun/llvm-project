@@ -254,8 +254,10 @@ public:
       if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(FD))
         for (const CXXCtorInitializer *Init : Ctor->inits())
           if (const FieldDecl *F = Init->getMember();
-              F && Init->isWritten() && Init->getInit())
+              F && Init->isWritten() && Init->getInit()) {
             Fields[F].Sources.push_back({Init->getInit(), sourceUse(F)});
+            Initialized.insert(F);
+          }
     }
     // A fixpoint: origins only go up (a source may trace lower once what it
     // reads is higher: an object that is no longer exactly a parameter's is
@@ -634,11 +636,15 @@ private:
       if (isa<CXXThisExpr>(S))
         O.join(traceThis());
       // A field of `this` the function assigns has what it is given too, so
-      // that storing a parameter there does not hide what depends on it.
+      // that storing a parameter there does not hide what depends on it;
+      // one the constructor initializes has nothing else.
       if (const auto *ME = dyn_cast<MemberExpr>(S))
         if (const FieldDecl *F = getThisField(ME))
-          if (auto It = FieldOrigins.find(F); It != FieldOrigins.end())
+          if (auto It = FieldOrigins.find(F); It != FieldOrigins.end()) {
             O.join(It->second);
+            if (Initialized.contains(F))
+              continue;
+          }
       // What `new` gives is the function's own; so is what a call returns
       // unless the caller provides some of what it is given, a default
       // member initializer, and a fresh allocation, whatever its size.
@@ -968,6 +974,8 @@ private:
   /// initializes), with what they are given.
   llvm::MapVector<const FieldDecl *, VarInfo> Fields;
   llvm::DenseMap<const FieldDecl *, ParameterOrigin> FieldOrigins;
+  /// The fields a constructor initializes, which have no value from before.
+  llvm::DenseSet<const FieldDecl *> Initialized;
 };
 
 ParameterOrigins::ParameterOrigins(const FunctionDecl *FD,

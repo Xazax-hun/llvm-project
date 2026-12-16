@@ -2,7 +2,8 @@
 // (ParameterOrigin::Local) splits: the function's own part is charged once in
 // the function, and the parameter's is exported (or forwarded) as for the
 // parameter alone. A parameter holding no pointer (a struct of integers)
-// takes nothing.
+// takes nothing; a part that takes no export (`this`, for a Lifetime
+// obligation) is the function's own.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -28,6 +29,9 @@
 // RUN: %{score}
 // RUN: FileCheck %s --check-prefix=SPLIT \
 // RUN:   --input-file=%t/argument-and-local.txt
+// REDEFINE: %{variant} = argument-and-this
+// RUN: %{score}
+// RUN: FileCheck %s --check-prefix=THIS --input-file=%t/argument-and-this.txt
 
 // `lhs` is used with `rel` and `heap()` in one call, so the flow-insensitive
 // analysis takes it to be computed from `rel`, which holds no pointer, and
@@ -81,4 +85,37 @@ static int f(int *p, bool c) { return *p + g(c ? p : heap()); }
 int caller() {
   int a = 1, b = 2, c = 3;
   return f(&a, true) + f(&b, false) + f(&c, true);
+}
+
+// A part from `this`, which takes no Lifetime export and whose casts of a
+// field are the method's, is the method's own too: each method is charged
+// once in the body for the Lifetime of `m_q` (`m_b`), and its call given `&a`
+// (`&d`) one for `p`, the one given nullptr nothing; `cast` once in the body
+// for the downcast of `m_b`, and its call one for `p`.
+// THIS:      cast 2.000 (2 unsafe)
+// THIS:      lifetime 6.000 (6 unsafe)
+// THIS:      S::cast [(unassigned)] 3.000 (3 unsafe)
+// THIS-NEXT: S::deref [(unassigned)] 2.000 (2 unsafe)
+// THIS-NEXT: S::forward [(unassigned)] 1.000 (1 unsafe)
+
+//--- argument-and-this.cpp
+static int g(int *x) { return *x; }
+struct B { virtual ~B(); };
+struct D : B { int x; };
+struct S {
+  int *m_q;
+  B *m_b;
+  int deref(int *p, bool c) { return *(c ? p : m_q); }
+  int forward(int *p, bool c) { return g(c ? p : m_q); }
+  int cast(B *p, bool c) { return static_cast<D *>(c ? p : m_b)->x; }
+};
+static int caller(S &s) {
+  int a = 1;
+  D d;
+  return s.deref(&a, true) + s.deref(nullptr, false) + s.forward(&a, true) +
+         s.forward(nullptr, false) + s.cast(&d, true);
+}
+int entry() {
+  S s;
+  return caller(s);
 }

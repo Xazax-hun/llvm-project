@@ -3354,14 +3354,17 @@ private:
     // or union read of what is reached through it (a field, `&m_x`) is
     // charged in the body, once. So is, in a lambda, one of a capture (the
     // captured `this`, `*this`, a variable): the captures are the fields of
-    // the closure object.
+    // the closure object. With a parameter, that part is Local.
     auto KeepObjectInBody = [&](ParameterOrigin &Origin, bool Downcast) {
       unsigned This = FD.getNumParams();
+      Origin.Local |= Origin.Closure;
       Origin.Closure = false;
-      if (Origin.Params.size() > This &&
+      if (Origin.Params.size() > This && Origin.Params.test(This) &&
           !(Downcast && Origin.K == ParameterOrigin::Exact && !Origin.Part &&
-            Origin.getParam() == This))
+            Origin.getParam() == This)) {
         Origin.Params.reset(This);
+        Origin.Local = true;
+      }
     };
     for (auto [Operand, Object, Downcast, Index] : CastObligations) {
       // What it converts: the value of its operand (an integer parameter
@@ -3488,7 +3491,10 @@ private:
   /// several, or for a value that may be one of the function's own too
   /// (ParameterOrigin::Local), only those that may pass a pointer (not a
   /// `Weight` of floats): a variable used with a parameter that holds no
-  /// pointer is not reached through it.
+  /// pointer is not reached through it. A value that may be one that could
+  /// pass a pointer but takes no export (`this` for a Lifetime obligation,
+  /// a view knowing its extent for a Bounds one) is the function's to
+  /// decide, as it is alone: Local.
   ParameterOrigin getCarriers(const ParameterOrigin &Origin,
                               const FunctionDecl &FD,
                               std::optional<ObligationCategory> C) {
@@ -3496,8 +3502,11 @@ private:
     llvm::SmallBitVector Holding = Origin.Params;
     for (unsigned I : Origin.Params.set_bits()) {
       bool Carries = mayExportFor(FD, I, C);
-      if (!Carries)
+      if (!Carries) {
         From.Params.reset(I);
+        From.Local |= I >= FD.getNumParams() ||
+                      mayCarry(FD.getParamDecl(I)->getType(), Ctx);
+      }
       if (!Carries || (I < FD.getNumParams() &&
                        !holdsPointers(FD.getParamDecl(I)->getType())))
         Holding.reset(I);
@@ -4147,12 +4156,16 @@ private:
       }
       if (!FD || From.K != ParameterOrigin::Derived || From.Closure)
         return;
-      // The explicit parameters that may carry obligations, as for an export.
+      // The explicit parameters that may carry obligations, as for an export;
+      // a part from `this` is the caller's own (Local).
       ParameterOrigin Explicit = From;
-      if (Explicit.Params.size() > FD->getNumParams())
+      if (Explicit.Params.size() > FD->getNumParams() &&
+          Explicit.Params.test(FD->getNumParams())) {
         Explicit.Params.reset(FD->getNumParams());
-      llvm::SmallBitVector Params =
-          getCarriers(Explicit, *FD, std::nullopt).Params;
+        Explicit.Local = true;
+      }
+      Explicit = getCarriers(Explicit, *FD, std::nullopt);
+      const llvm::SmallBitVector &Params = Explicit.Params;
       // Several only if the argument names each (`c ? p : q`, `W(p, q)`, a
       // closure capturing them), not if a variable it names may be any of
       // them: the analysis of variables is flow-insensitive, and an
@@ -4169,7 +4182,7 @@ private:
       A.ForwardsAlso.assign(std::next(Params.set_bits_begin()),
                             Params.set_bits_end());
       A.ForwardsOpaque = true;
-      A.ForwardsLocal = From.Local;
+      A.ForwardsLocal = Explicit.Local;
     };
     for (const PendingCall &Call : PendingCalls) {
       CallSite &Site = Out.Calls[Call.Index];

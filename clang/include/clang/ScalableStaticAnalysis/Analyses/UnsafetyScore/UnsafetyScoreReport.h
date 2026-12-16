@@ -417,7 +417,8 @@ constexpr unsigned NumObligationCategories =
 /// fallback) pays at most one of the Argument and Opaque obligations of a
 /// category for an argument: one nothing decides, else both. The calls an
 /// implicit constructor makes at a construction share one ordinal, so that
-/// they are one call.
+/// they are one call. A part that takes no export (`this` for a Lifetime
+/// obligation, a field of it for a cast, a capture of a lambda) is local.
 constexpr unsigned UnsafetyScoreAnalysisVersion = 21;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
