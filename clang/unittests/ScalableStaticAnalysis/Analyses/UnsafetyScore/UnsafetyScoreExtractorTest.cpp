@@ -793,7 +793,7 @@ void casts(int *p, const int *cp, B *b, long l) {
 
 TEST_F(UnsafetyScoreExtractorTest, ExcessCastsOfAParameterStayInTheBody) {
   extract(R"cpp(
-struct A { int x; };
+struct A { int x, y; };
 long many(A *a, A *b) {
   long r = reinterpret_cast<long *>(a)[0];
   r += reinterpret_cast<long *>(a)[1] + reinterpret_cast<long *>(b)[0];
@@ -6033,6 +6033,168 @@ float bitCastFloat(int v) { return __builtin_bit_cast(float, v); }
   EXPECT_EQ(countOf(obligationsOf("bitCastFloat"), "cast"), 0u);
 }
 
+// Types of the same representation: integer types but `bool`, enumerations
+// with a fixed type, and structures wrapping one; same size and alignment.
+constexpr StringRef SameRepresentationCode = R"cpp(
+struct Latin1 {
+  unsigned char value;
+  Latin1() = default;
+  constexpr Latin1(int v) : value(v) {}
+};
+struct Pair { unsigned char a, b; };
+struct alignas(2) Padded { unsigned char value; };
+enum Fixed : unsigned short {};
+enum Unfixed { A, B };
+const unsigned short *utf16(const char16_t *p) {
+  return reinterpret_cast<const unsigned short *>(p);
+}
+const char16_t *fromUtf16(const unsigned short *p) {
+  return reinterpret_cast<const char16_t *>(p);
+}
+long long *distinctTypes(long *p) { return reinterpret_cast<long long *>(p); }
+unsigned short *fixedEnum(Fixed *p) {
+  return reinterpret_cast<unsigned short *>(p);
+}
+unsigned short &reference(char16_t &c) {
+  return reinterpret_cast<unsigned short &>(c);
+}
+const unsigned short *bitCast(const char16_t *p) {
+  return __builtin_bit_cast(const unsigned short *, p);
+}
+const Latin1 *toLatin1(const char *p) {
+  return reinterpret_cast<const Latin1 *>(p);
+}
+const Latin1 *fromChar8(const char8_t *p) {
+  return reinterpret_cast<const Latin1 *>(p);
+}
+const char8_t *toChar8(const unsigned char *p) {
+  return reinterpret_cast<const char8_t *>(p);
+}
+const unsigned char *bitCastLatin1(const Latin1 *p) {
+  return __builtin_bit_cast(const unsigned char *, p);
+}
+char &referenceChar(int &i) { return reinterpret_cast<char &>(i); }
+int *identity(int *p) { return __builtin_bit_cast(int *, p); }
+bool identityBool(bool b) { return __builtin_bit_cast(bool, b); }
+unsigned *unfixedEnum(Unfixed *p) { return reinterpret_cast<unsigned *>(p); }
+bool *toBool(unsigned char *p) { return reinterpret_cast<bool *>(p); }
+unsigned short *differentSize(unsigned *p) {
+  return reinterpret_cast<unsigned short *>(p);
+}
+float *toFloat(unsigned *p) { return reinterpret_cast<float *>(p); }
+unsigned *fromFloat(float *p) { return reinterpret_cast<unsigned *>(p); }
+unsigned short *fromPair(Pair *p) {
+  return reinterpret_cast<unsigned short *>(p);
+}
+unsigned short *fromPadded(Padded *p) {
+  return reinterpret_cast<unsigned short *>(p);
+}
+unsigned char *bitCastAwayConst(const Latin1 *p) {
+  return __builtin_bit_cast(unsigned char *, p);
+}
+struct Byte { unsigned char value; };
+struct U16 { unsigned short value; };
+enum Small : unsigned char {};
+enum Flag : bool {};
+Byte *wrapperToWrapper(Latin1 *p) { return reinterpret_cast<Byte *>(p); }
+Small *wrapperToEnum(Latin1 *p) { return reinterpret_cast<Small *>(p); }
+U16 *toU16(unsigned short *p) { return reinterpret_cast<U16 *>(p); }
+short *fromU16(U16 *p) { return reinterpret_cast<short *>(p); }
+Flag *toFlag(unsigned char *p) { return reinterpret_cast<Flag *>(p); }
+Flag *toFlagFromChar(char *p) { return reinterpret_cast<Flag *>(p); }
+int *fromAtomic(_Atomic(int) *p) { return reinterpret_cast<int *>(p); }
+unsigned short **twoLevels(char16_t **p) {
+  return reinterpret_cast<unsigned short **>(p);
+}
+using FnU = void (*)(unsigned);
+using FnI = void (*)(int);
+FnU functionPointer(FnI f) { return reinterpret_cast<FnU>(f); }
+)cpp";
+
+TEST_F(UnsafetyScoreExtractorTest, SameRepresentationUnderStrictAliasing) {
+  extract(SameRepresentationCode);
+  // Distinct integer types (neither a character type nor a signed or unsigned
+  // variant of the other) may not alias, even of the same representation.
+  // A structure is accessed as itself: not as another structure, and through
+  // a character member, only as a character type (clang's struct-path TBAA).
+  // An object read through a character type is not one: reading it as
+  // another type would launder E1 * to E2 * through char *.
+  for (StringRef F : {"utf16", "fromUtf16", "distinctTypes", "fixedEnum",
+                      "reference", "bitCast", "fromChar8", "wrapperToWrapper",
+                      "wrapperToEnum", "toLatin1", "toChar8"})
+    EXPECT_EQ(countOf(obligationsOf(F), "cast"), 1u) << F.str();
+  // A character type may read any object: what a structure wraps is accessed.
+  for (StringRef F : {"bitCastLatin1", "referenceChar", "identity",
+                      "identityBool", "toU16", "fromU16"})
+    EXPECT_EQ(countOf(obligationsOf(F), "cast"), 0u) << F.str();
+  // Not the same representation, or removing const.
+  for (StringRef F :
+       {"unfixedEnum", "toBool", "differentSize", "toFloat", "fromFloat",
+        "fromPair", "fromPadded", "bitCastAwayConst", "toFlag",
+        "toFlagFromChar", "fromAtomic", "twoLevels", "functionPointer"})
+    EXPECT_EQ(countOf(obligationsOf(F), "cast"), 1u) << F.str();
+  const TranslationUnitFacts *TU = translationUnitFacts();
+  ASSERT_TRUE(TU);
+  EXPECT_FALSE(TU->RelaxedAliasing);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, SameRepresentationWithoutStrictAliasing) {
+  // -fno-strict-aliasing drops the aliasing rules: types of the same
+  // representation view each other.
+  CodeGenOpts.RelaxedAliasing = true;
+  compiled();
+  extract(SameRepresentationCode);
+  for (StringRef F :
+       {"utf16", "fromUtf16", "distinctTypes", "fixedEnum", "reference",
+        "bitCast", "toLatin1", "fromChar8", "toChar8", "bitCastLatin1",
+        "referenceChar", "identity", "identityBool", "wrapperToWrapper",
+        "wrapperToEnum", "toU16", "fromU16"})
+    EXPECT_EQ(countOf(obligationsOf(F), "cast"), 0u) << F.str();
+  for (StringRef F :
+       {"unfixedEnum", "toBool", "differentSize", "toFloat", "fromFloat",
+        "fromPair", "fromPadded", "bitCastAwayConst", "toFlag",
+        "toFlagFromChar", "fromAtomic", "twoLevels", "functionPointer"})
+    EXPECT_EQ(countOf(obligationsOf(F), "cast"), 1u) << F.str();
+  const TranslationUnitFacts *TU = translationUnitFacts();
+  ASSERT_TRUE(TU);
+  EXPECT_TRUE(TU->RelaxedAliasing);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, QualifiersRestoredByTheEnclosingCast) {
+  extract(R"cpp(
+template <class T, class U> T *reinterpretSpan(U *p) {
+  return reinterpret_cast<T *>(const_cast<__remove_const(U) *>(p));
+}
+const unsigned char *restored(const char8_t *p) {
+  return reinterpret_cast<const unsigned char *>(const_cast<char8_t *>(p));
+}
+const int *restoredC(const int *p) { return (const int *)(int *)p; }
+const unsigned char *viaTemplate(const char8_t *p) {
+  return reinterpretSpan<const unsigned char>(p);
+}
+unsigned char *notRestored(const char8_t *p) {
+  return reinterpret_cast<unsigned char *>(const_cast<char8_t *>(p));
+}
+const int *removedAgain(const int *const *pp) {
+  return *(const int **)const_cast<int **>(pp);
+}
+struct Writer { Writer(int *p) : p(p) {} int *p; };
+Writer construct(const int *p) { return Writer(const_cast<int *>(p)); }
+Writer staticCast(const int *p) {
+  return static_cast<Writer>(const_cast<int *>(p));
+}
+)cpp");
+  EXPECT_EQ(countOf(obligationsOf("restored"), "cast"), 0u);
+  EXPECT_EQ(countOf(obligationsOf("restoredC"), "cast"), 0u);
+  EXPECT_EQ(countOf(obligationsOf("reinterpretSpan"), "cast"), 0u);
+  EXPECT_EQ(countOf(obligationsOf("notRestored"), "cast"), 1u);
+  // `const int **` does not restore the `const` of `int *const *`.
+  EXPECT_EQ(countOf(obligationsOf("removedAgain"), "cast"), 1u);
+  // An object constructed from the pointer may keep it.
+  EXPECT_EQ(countOf(obligationsOf("construct"), "cast"), 1u);
+  EXPECT_EQ(countOf(obligationsOf("staticCast"), "cast"), 1u);
+}
+
 /// \returns the Cast obligations among \p Obligations.
 std::vector<std::string>
 castsAmong(const std::vector<std::string> &Obligations) {
@@ -6113,6 +6275,27 @@ long fromPointer(int *p) { return std::bit_cast<long>(p); }
               ElementsAre("cast@43:24=opaque:0"));
   EXPECT_THAT(castsAmong(obligationsOf("local")), ElementsAre("cast@44:35"));
   EXPECT_THAT(castsAmong(obligationsOf("fromPointer")), IsEmpty());
+}
+
+TEST_F(UnsafetyScoreExtractorTest, LibraryBitCastsOfPointers) {
+  extract((LibraryCastDecls + R"cpp(
+int *sameType(int *p) { return std::bit_cast<int *>(p); }
+const unsigned char *bytes(const char8_t *p) {
+  return std::bit_cast<const unsigned char *>(p);
+}
+const unsigned short *utf16(const char16_t *p) {
+  return std::bit_cast<const unsigned short *>(p);
+}
+unsigned char *awayConst(const char8_t *p) {
+  return std::bit_cast<unsigned char *>(p);
+}
+)cpp")
+              .str());
+  // A bit cast between pointers is a pointer cast; to the same type, none.
+  EXPECT_THAT(castsAmong(obligationsOf("sameType")), IsEmpty());
+  EXPECT_THAT(castsAmong(obligationsOf("bytes")), IsEmpty());
+  EXPECT_EQ(castsAmong(obligationsOf("utf16")).size(), 1u);
+  EXPECT_EQ(castsAmong(obligationsOf("awayConst")).size(), 1u);
 }
 
 TEST_F(UnsafetyScoreExtractorTest, StartingLifetimesIsReinterpreting) {

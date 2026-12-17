@@ -303,6 +303,7 @@ TEST_F(UnsafetyScoreFormatTest, StreamingAgreesWithTheCodec) {
   Roots.TranslationUnits = 3;
   R.SystemRoots = {Roots};
   R.SignedOverflowDefined = 2;
+  R.RelaxedAliasing = 1;
   R.ExtractionConfigs = {{"0123456789abcdef", 2}};
   // Written by the write hook, read by the read hook.
   auto Streamed = roundTrip(R);

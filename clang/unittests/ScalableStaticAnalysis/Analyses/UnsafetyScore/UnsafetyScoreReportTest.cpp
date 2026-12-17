@@ -1087,6 +1087,32 @@ TEST_F(UnsafetyScoreReportFixture, NotesTranslationUnitsWithWrapv) {
             2);
 }
 
+TEST_F(UnsafetyScoreReportFixture, NotesTranslationUnitsWithoutStrictAliasing) {
+  body("/p/a.cpp", Null, {entity("use")});
+  R.SystemRoots = {{{}, 5}};
+  auto TextOf = [](const UnsafetyScoreReport &Rep) {
+    std::string Text;
+    llvm::raw_string_ostream OS(Text);
+    printText(OS, Rep);
+    return Text;
+  };
+  UnsafetyScoreReport None = report("version: 1\n");
+  EXPECT_EQ(TextOf(None).find("-fno-strict-aliasing"), std::string::npos);
+  EXPECT_FALSE(
+      toJSON(None).getAsObject()->get("no_strict_aliasing_translation_units"));
+  R.RelaxedAliasing = 3;
+  UnsafetyScoreReport Three = report("version: 1\n");
+  EXPECT_EQ(Three.RelaxedAliasing, 3u);
+  EXPECT_NE(TextOf(Three).find(
+                "  -fno-strict-aliasing: the aliasing rules are dropped in 3 "
+                "of 5 translation units (pointer casts between integer types "
+                "of the same representation are not charged)\n"),
+            std::string::npos);
+  EXPECT_EQ(toJSON(Three).getAsObject()->getInteger(
+                "no_strict_aliasing_translation_units"),
+            3);
+}
+
 TEST_F(UnsafetyScoreReportFixture, WritesAmountsAsStrings) {
   EntityId F = entity("f");
   body("/p/a.cpp", Null, {F});

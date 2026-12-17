@@ -83,7 +83,9 @@
 // translation units trusted each set: it warns if they are not the same in
 // every translation unit (code one trusts, another scores). It notes how many
 // translation units define signed overflow (-fwrapv), whose wrapping
-// arithmetic has no Overflow obligation, if any do.
+// arithmetic has no Overflow obligation, and how many drop the aliasing rules
+// (-fno-strict-aliasing), whose pointer casts between integer types of the
+// same representation have no Cast obligation, if any do.
 //
 // How a charge is scored, for each part of it (one category, one verdict):
 //  1. Charges in an excluded file go to the excluded section, not the score.
@@ -351,8 +353,9 @@ constexpr unsigned NumObligationCategories =
 /// template (or of a lambda in one) are charged one fallback per parameter
 /// at their definition, the per-slot maximum of theirs, owned by all of
 /// them, rather than one per translation unit and specialization. Each
-/// translation unit records whether it defines signed overflow (-fwrapv);
-/// reports note how many do. The Lifetime obligations of reported uses say
+/// translation unit records whether it defines signed overflow (-fwrapv),
+/// and whether it drops the aliasing rules (-fno-strict-aliasing); reports
+/// note how many do. The Lifetime obligations of reported uses say
 /// whether the borrow dangles or is invalidated (Obligation::Reported), which
 /// reports show apart. Of the Cast and Union obligations about `this`, only
 /// a downcast of `this` itself is exported; the others are charged once in
@@ -488,7 +491,21 @@ constexpr unsigned NumObligationCategories =
 /// one of the owner class: its caller pays for the object as for a reference
 /// parameter (`p.get()->x` for a field `RefPtr<T> p` of any class). Not in
 /// constructors, destructors, and the call operators of lambdas.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 27;
+/// Version 28: a pointer cast between types of the same representation
+/// (integer types but `bool`, enumerations with every value of their
+/// underlying type, and structures wrapping one; same size and alignment) is
+/// not a Cast obligation when the aliasing rules allow the access (one side
+/// is `char`, `unsigned char` or `std::byte`, or they are signed and unsigned
+/// variants) or the translation unit drops them (-fno-strict-aliasing,
+/// TranslationUnitFacts::RelaxedAliasing, which reports count); a structure
+/// is accessed as itself, not as another structure nor, through a character
+/// member, as a type other than a character type. The same
+/// holds for `std::bit_cast` and `__builtin_bit_cast` between pointers,
+/// `reinterpret_cast<T &>`, and the library casts; a bit cast to the same
+/// type is none. A cast removing qualifiers that the explicit cast enclosing
+/// it adds back (`reinterpret_cast<const U *>(const_cast<T *>(p))`) is not a
+/// Cast obligation.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 28;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {
@@ -852,6 +869,11 @@ struct UnsafetyScoreReport {
   /// signed overflow (-fwrapv), so that their wrapping arithmetic is not
   /// charged. Noted only when not 0.
   unsigned SignedOverflowDefined = 0;
+  /// UnsafetyScoreResult::RelaxedAliasing: how many of them drop the
+  /// aliasing rules (-fno-strict-aliasing), so that their pointer casts
+  /// between integer types of the same representation are not charged.
+  /// Noted only when not 0.
+  unsigned RelaxedAliasing = 0;
   /// UnsafetyScoreResult::ExtractionConfigs: the extraction configurations
   /// of the translation units (by fingerprint), each with how many
   /// translation units used it. More than one configuration, or some

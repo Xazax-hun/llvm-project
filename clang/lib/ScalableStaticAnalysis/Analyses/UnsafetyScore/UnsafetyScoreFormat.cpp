@@ -58,11 +58,12 @@
 //   {"translation_unit": {"system_roots": [
 //      {"path": "/path/sdk", "kind": "sysroot"},
 //      {"path": "/path/toolchain/include", "kind": "builtin"}],
-//    "wrapv": true}}
+//    "wrapv": true, "no_strict_aliasing": true}}
 //
 // its system roots (TranslationUnitFacts) sorted by path and unique, each
 // with its kind ("sysroot", "builtin", "toolchain-libcxx", "driver",
-// "given"), "wrapv": true if signed overflow is defined, and the fingerprint
+// "given"), "wrapv": true if signed overflow is defined, "no_strict_aliasing":
+// true if the aliasing rules are dropped, and the fingerprint
 // of its extraction configuration as "config" (each omitted when none).
 //
 // The summary of the entity of a file (FileEntityUSRPrefix) has nothing but
@@ -643,6 +644,8 @@ static Object serialize(const EntitySummary &S,
     Object Facts{{"system_roots", serializeRoots(TU->SystemRoots)}};
     if (TU->SignedOverflowDefined)
       Facts["wrapv"] = true;
+    if (TU->RelaxedAliasing)
+      Facts["no_strict_aliasing"] = true;
     if (!TU->ExtractionConfig.empty())
       Facts["config"] = TU->ExtractionConfig;
     Result["translation_unit"] = std::move(Facts);
@@ -1534,11 +1537,13 @@ deserialize(const Object &Data, EntityIdTable &,
         Facts.ExtractionConfig = FP->str();
         continue;
       }
-      if (Key != "wrapv" || Value.getAsBoolean() != true)
+      if ((Key != "wrapv" && Key != "no_strict_aliasing") ||
+          Value.getAsBoolean() != true)
         return makeSawButExpectedError(
-            Value, "only 'system_roots', 'wrapv': true and 'config' in "
-                   "'translation_unit'");
-      Facts.SignedOverflowDefined = true;
+            Value, "only 'system_roots', 'wrapv': true, 'no_strict_aliasing': "
+                   "true and 'config' in 'translation_unit'");
+      (Key == "wrapv" ? Facts.SignedOverflowDefined : Facts.RelaxedAliasing) =
+          true;
     }
   }
   return std::move(Summary);
@@ -1634,7 +1639,9 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // definition of a summary does, with the function it annotates (one of
 // "entities") as "function", located where the function is defined, sorted
 // by function, kind and parameter. "wrapv_translation_units" counts the
-// translation units that define signed overflow (omitted when none);
+// translation units that define signed overflow, and
+// "no_strict_aliasing_translation_units" those that drop the aliasing rules
+// (each omitted when none);
 // "extraction_configs" maps the fingerprint of each extraction configuration
 // to the translation units that used it (omitted when empty). Old
 // results without "owners", "entities", "system_roots" or
@@ -1793,6 +1800,8 @@ static void writeResult(const UnsafetyScoreResult &R, llvm::json::OStream &J,
     }
     if (R.SignedOverflowDefined)
       J.attribute("wrapv_translation_units", R.SignedOverflowDefined);
+    if (R.RelaxedAliasing)
+      J.attribute("no_strict_aliasing_translation_units", R.RelaxedAliasing);
   });
 }
 
@@ -2216,12 +2225,18 @@ deserializeResult(const Object &Obj, const JSONFormat::RawMembers &Raw,
                                      "a boolean at key 'lists_defined'");
     Result->ListsDefined = *B;
   }
-  if (const Value *Wrapv = Obj.get("wrapv_translation_units")) {
-    std::optional<uint64_t> N = Wrapv->getAsUINT64();
+  for (auto [Key, Count] :
+       {std::pair{"wrapv_translation_units", &Result->SignedOverflowDefined},
+        std::pair{"no_strict_aliasing_translation_units",
+                  &Result->RelaxedAliasing}}) {
+    const Value *V = Obj.get(Key);
+    if (!V)
+      continue;
+    std::optional<uint64_t> N = V->getAsUINT64();
     if (!N || !*N || *N > std::numeric_limits<unsigned>::max())
       return makeSawButExpectedError(
-          *Wrapv, "a positive count at key 'wrapv_translation_units'");
-    Result->SignedOverflowDefined = static_cast<unsigned>(*N);
+          *V, ("a positive count at key '" + llvm::Twine(Key) + "'").str());
+    *Count = static_cast<unsigned>(*N);
   }
   return std::move(Result);
 }

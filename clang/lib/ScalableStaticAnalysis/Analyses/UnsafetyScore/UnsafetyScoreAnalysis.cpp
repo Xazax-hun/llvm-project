@@ -333,8 +333,10 @@ struct UnsafetyScoreGraphResult final : AnalysisResult {
   /// The sets of system roots of the translation units, as
   /// UnsafetyScoreResult::SystemRoots.
   std::vector<SystemRootSet> SystemRoots;
-  /// As UnsafetyScoreResult::SignedOverflowDefined and ExtractionConfigs.
+  /// As UnsafetyScoreResult::SignedOverflowDefined, RelaxedAliasing and
+  /// ExtractionConfigs.
   unsigned SignedOverflowDefined = 0;
+  unsigned RelaxedAliasing = 0;
   std::map<std::string, unsigned> ExtractionConfigs;
   /// The declarations charges trust unchecked, each the first by path where
   /// a contributor sees it (UnsafetyScoreEntitySummary::TrustedDeclarations),
@@ -501,6 +503,7 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
   for (const TranslationUnitFacts *TU : TranslationUnits) {
     ++RootSets[TU->SystemRoots];
     R.SignedOverflowDefined += TU->SignedOverflowDefined;
+    R.RelaxedAliasing += TU->RelaxedAliasing;
     if (!TU->ExtractionConfig.empty())
       ++R.ExtractionConfigs[TU->ExtractionConfig];
   }
@@ -1065,6 +1068,7 @@ void Charger::run(UnsafetyScoreResult &Out) {
   Out.ListsDefined = true;
   Out.SystemRoots = Graph.SystemRoots;
   Out.SignedOverflowDefined = Graph.SignedOverflowDefined;
+  Out.RelaxedAliasing = Graph.RelaxedAliasing;
   Out.ExtractionConfigs = Graph.ExtractionConfigs;
   Out.Counts = std::move(Table);
   Out.Owners = std::move(OwnerTable);

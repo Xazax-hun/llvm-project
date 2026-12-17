@@ -46,10 +46,9 @@ bool ssaf::removesQualifiers(QualType From, QualType To,
   return Unwrapped && RemovesQualifiers();
 }
 
-bool ssaf::castsAwayQualifiers(const ExplicitCastExpr *CE,
+bool ssaf::castsAwayQualifiers(const Expr *Operand, QualType To,
                                const ASTContext &Ctx) {
-  QualType From = CE->getSubExprAsWritten()->getType();
-  QualType To = CE->getTypeAsWritten();
+  QualType From = Operand->getType();
   // A cast to a reference type views its operand as an object of the
   // referenced type, so compare pointers to both.
   if (const auto *Ref = To->getAs<ReferenceType>()) {
@@ -59,6 +58,12 @@ bool ssaf::castsAwayQualifiers(const ExplicitCastExpr *CE,
     From = Ctx.getArrayDecayedType(From);
   }
   return removesQualifiers(From, To, Ctx);
+}
+
+bool ssaf::castsAwayQualifiers(const ExplicitCastExpr *CE,
+                               const ASTContext &Ctx) {
+  return castsAwayQualifiers(CE->getSubExprAsWritten(), CE->getTypeAsWritten(),
+                             Ctx);
 }
 
 bool ssaf::accessesAnyObject(QualType To, const ASTContext &Ctx) {
@@ -93,8 +98,14 @@ bool ssaf::mayHaveTrapRepresentation(QualType T, const ASTContext &Ctx,
   if (T->isAnyPointerType() || T->isBlockPointerType() ||
       T->isMemberPointerType() || T->isReferenceType() || T->isBooleanType())
     return true;
-  if (const auto *ET = T->getAs<EnumType>())
-    return Enums && Ctx.getLangOpts().CPlusPlus && !ET->getDecl()->isFixed();
+  if (const auto *ET = T->getAs<EnumType>()) {
+    // An enumeration whose underlying type is `bool` has its values only.
+    const EnumDecl *ED = ET->getDecl()->getDefinitionOrSelf();
+    QualType Underlying = ED->getIntegerType();
+    if (!Underlying.isNull() && Underlying->isBooleanType())
+      return true;
+    return Enums && Ctx.getLangOpts().CPlusPlus && !ED->isFixed();
+  }
   if (const ArrayType *AT = Ctx.getAsArrayType(T))
     return mayHaveTrapRepresentation(AT->getElementType(), Ctx, Enums,
                                      Depth + 1);
@@ -111,21 +122,96 @@ bool ssaf::mayHaveTrapRepresentation(QualType T, const ASTContext &Ctx,
   });
 }
 
-bool ssaf::isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx) {
+/// \returns the integer or enumeration type whose values are exactly those
+/// of \p T, if it has one: \p T itself, or what the structure \p T wraps
+/// (isUncheckedPointeeConversion).
+static QualType getRepresentation(QualType T, const ASTContext &Ctx,
+                                  unsigned Depth = 0) {
+  T = Ctx.getCanonicalType(T).getUnqualifiedType();
+  if (T->isEnumeralType())
+    return mayHaveTrapRepresentation(T, Ctx, /*Enums=*/true) ? QualType() : T;
+  if (const auto *BT = T->getAs<BuiltinType>())
+    return BT->isInteger() && !BT->isBooleanType() ? T : QualType();
+  const RecordDecl *RD = T->getAsRecordDecl();
+  if (!RD || RD->isUnion() || Depth > 8 || !(RD = RD->getDefinition()))
+    return QualType();
+  if (const auto *CRD = dyn_cast<CXXRecordDecl>(RD);
+      CRD && (!CRD->isStandardLayout() || !CRD->isTriviallyCopyable() ||
+              CRD->getNumBases()))
+    return QualType();
+  if (RD->field_empty() || std::next(RD->field_begin()) != RD->field_end())
+    return QualType();
+  const FieldDecl *Field = *RD->field_begin();
+  if (Field->isBitField() || Field->getType()->isIncompleteType() ||
+      Ctx.getTypeSizeInChars(T) != Ctx.getTypeSizeInChars(Field->getType()))
+    return QualType();
+  return getRepresentation(Field->getType(), Ctx, Depth + 1);
+}
+
+bool ssaf::isUncheckedPointeeConversion(QualType To, QualType From,
+                                        const ASTContext &Ctx,
+                                        bool RelaxedAliasing) {
+  if (mayAlias(To, From, Ctx))
+    return false;
+  QualType ToValues = getRepresentation(To, Ctx);
+  QualType FromValues = getRepresentation(From, Ctx);
+  if (ToValues.isNull() || FromValues.isNull() ||
+      Ctx.getTypeSizeInChars(To) != Ctx.getTypeSizeInChars(From) ||
+      Ctx.getTypeAlignInChars(To) != Ctx.getTypeAlignInChars(From))
+    return true;
+  if (RelaxedAliasing)
+    return false;
+  // The member of a structure is accessed as part of the structure: that
+  // aliases an object of the type of the member (or a character type), not
+  // one of another structure, nor of another type the member's character
+  // type could access (`struct { unsigned char c; }` and `char8_t`). A
+  // character type reads any object, but an object read through another
+  // type is not one (reading a `char` as a `char8_t` is not allowed), or it
+  // would launder `E1 *` to `E2 *` through `char *`.
+  bool ToRecord = To->isRecordType(), FromRecord = From->isRecordType();
+  if (ToRecord && FromRecord)
+    return true;
+  if (ToRecord || FromRecord) {
+    QualType Wrapped = ToRecord ? ToValues : FromValues;
+    QualType Other = ToRecord ? FromValues : ToValues;
+    if (ToRecord && accessesAnyObject(Other, Ctx) &&
+        !Ctx.hasSameUnqualifiedType(Other, Wrapped))
+      return true;
+    return !mayAlias(Other, Wrapped, Ctx);
+  }
+  return !mayAlias(ToValues, FromValues, Ctx);
+}
+
+bool ssaf::isUncheckedBitCast(QualType To, QualType From, const ASTContext &Ctx,
+                              bool RelaxedAliasing) {
+  if (Ctx.hasSameUnqualifiedType(To, From))
+    return false;
+  if (To->isPointerType() && From->isPointerType())
+    return removesQualifiers(From, To, Ctx) ||
+           isUncheckedPointeeConversion(To->getPointeeType(),
+                                        From->getPointeeType(), Ctx,
+                                        RelaxedAliasing);
+  return mayHaveTrapRepresentation(To, Ctx, /*Enums=*/true);
+}
+
+bool ssaf::isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx,
+                               bool RelaxedAliasing) {
+  QualType To = CE->getType();
+  QualType From = CE->getSubExpr()->getType();
   switch (CE->getCastKind()) {
-  case CK_BitCast: {
+  case CK_BitCast:
     // Objective-C object and block pointers are not PointerTypes; messages to
     // them are checked by the runtime.
-    QualType To = CE->getType();
-    QualType From = CE->getSubExpr()->getType();
     if (!To->isPointerType() || !From->isPointerType())
       return false;
-    return !mayAlias(To->getPointeeType(), From->getPointeeType(), Ctx);
-  }
+    return isUncheckedPointeeConversion(
+        To->getPointeeType(), From->getPointeeType(), Ctx, RelaxedAliasing);
+  case CK_LValueBitCast:
+    // `reinterpret_cast<T &>(x)` views `x` as `*reinterpret_cast<T *>(&x)`.
+    return isUncheckedPointeeConversion(To, From, Ctx, RelaxedAliasing);
   case CK_LValueToRValueBitCast:
     // `__builtin_bit_cast` to a type with values that its bits may not be.
-    return mayHaveTrapRepresentation(CE->getType(), Ctx, /*Enums=*/true);
-  case CK_LValueBitCast:
+    return isUncheckedBitCast(To, From, Ctx, RelaxedAliasing);
   case CK_IntegralToPointer:
   case CK_BaseToDerived:
   case CK_DerivedToBaseMemberPointer:
@@ -248,7 +334,8 @@ const Expr *ssaf::getByteCopyCastSource(const Expr *Dest, const Expr *Source,
 
 const Expr *ssaf::getLibraryCastOperand(const CallExpr &Call,
                                         const FunctionDecl &FD, bool System,
-                                        const ASTContext &Ctx) {
+                                        const ASTContext &Ctx,
+                                        bool RelaxedAliasing) {
   if (Call.isInstantiationDependent() || Call.getNumArgs() == 0)
     return nullptr;
   // Copying the bytes of an object into an object of another type with
@@ -281,7 +368,8 @@ const Expr *ssaf::getLibraryCastOperand(const CallExpr &Call,
   const Expr *Operand = Call.getArg(0);
   // `std::bit_cast` is `__builtin_bit_cast`.
   if (Name == "bit_cast") {
-    if (!mayHaveTrapRepresentation(Call.getType(), Ctx, /*Enums=*/true))
+    if (!isUncheckedBitCast(Call.getType(), Operand->getType(), Ctx,
+                            RelaxedAliasing))
       return nullptr;
     return Operand;
   }
@@ -291,8 +379,9 @@ const Expr *ssaf::getLibraryCastOperand(const CallExpr &Call,
     const Expr *Pointer = withoutByteViews(Operand, Ctx);
     if (!Call.getType()->isPointerType() ||
         !Pointer->getType()->isPointerType() ||
-        mayAlias(Call.getType()->getPointeeType(),
-                 Pointer->getType()->getPointeeType(), Ctx))
+        !isUncheckedPointeeConversion(Call.getType()->getPointeeType(),
+                                      Pointer->getType()->getPointeeType(), Ctx,
+                                      RelaxedAliasing))
       return nullptr;
     return Pointer;
   }
@@ -311,7 +400,7 @@ const Expr *ssaf::getLibraryCastOperand(const CallExpr &Call,
     Unchecked = removesQualifiers(Ctx.getPointerType(From),
                                   Ctx.getPointerType(To), Ctx);
   } else if (Reinterpret) {
-    Unchecked = !mayAlias(To, From, Ctx);
+    Unchecked = isUncheckedPointeeConversion(To, From, Ctx, RelaxedAliasing);
   } else {
     // A downcast, or a conversion from `void *`.
     const CXXRecordDecl *Derived = To->getAsCXXRecordDecl();

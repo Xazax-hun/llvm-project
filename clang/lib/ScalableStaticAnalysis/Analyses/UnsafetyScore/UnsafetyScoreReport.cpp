@@ -896,6 +896,7 @@ llvm::Expected<UnsafetyScoreReport> ReportBuilder::build(unsigned Top) {
   for (const SystemRootSet &Set : Out.SystemRoots)
     Out.TranslationUnits += Set.TranslationUnits;
   Out.SignedOverflowDefined = R.SignedOverflowDefined;
+  Out.RelaxedAliasing = R.RelaxedAliasing;
   Out.ExtractionConfigs = R.ExtractionConfigs;
   unsigned Configured = 0;
   for (const auto &[Fingerprint, Count] : R.ExtractionConfigs)
@@ -1334,6 +1335,8 @@ llvm::json::Value ssaf::toJSON(const UnsafetyScoreReport &R) {
       {"warnings", strings(R.Warnings)}};
   if (R.SignedOverflowDefined)
     Root["wrapv_translation_units"] = R.SignedOverflowDefined;
+  if (R.RelaxedAliasing)
+    Root["no_strict_aliasing_translation_units"] = R.RelaxedAliasing;
   if (R.Functions)
     Root["functions"] = functionsToJSON(*R.Functions);
   if (!R.ExtractionConfigs.empty()) {
@@ -1702,6 +1705,11 @@ void ssaf::printText(llvm::raw_ostream &OS, const UnsafetyScoreReport &R) {
     OS << "  -fwrapv: signed overflow is defined in " << R.SignedOverflowDefined
        << " of " << R.TranslationUnits
        << " translation units (wrapping arithmetic is not charged)\n";
+  if (R.RelaxedAliasing)
+    OS << "  -fno-strict-aliasing: the aliasing rules are dropped in "
+       << R.RelaxedAliasing << " of " << R.TranslationUnits
+       << " translation units (pointer casts between integer types of the "
+          "same representation are not charged)\n";
   for (const auto &[Fingerprint, Count] : R.ExtractionConfigs)
     OS << "  extraction configuration " << Fingerprint << " (" << Count
        << " of " << R.TranslationUnits << " translation units)\n";

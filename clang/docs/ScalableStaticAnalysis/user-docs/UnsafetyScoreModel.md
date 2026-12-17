@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 27 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 28 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -44,11 +44,12 @@ hold invalid values*:
 
 - pointers: object pointers, function pointers, member pointers and block
   pointers;
-- `bool`;
+- `bool`, and an enumeration whose underlying type is `bool`
+  (`enum E : bool`);
 - in C++, enumerations without a fixed underlying type. Their values are
   limited to the bits that their enumerators need. A scoped enumeration, an
   enumeration with a fixed underlying type (`enum E : int`), and every C
-  enumeration have all the values of their underlying type;
+  enumeration have all the values of their underlying type (but `bool`);
 - classes with a virtual table pointer (dynamic classes: virtual functions or
   virtual bases);
 - arrays, structs and classes that hold any of the above, in a field or a
@@ -59,17 +60,22 @@ hold invalid values*:
 A Cast obligation is created by a conversion that the type system does not
 check:
 
-- a pointer conversion between types that may not alias, including `void *`
-  to `T *`, explicit or (in C) implicit;
+- a pointer conversion between types that may not alias and do not have
+  [the same representation](#same-representation), including `void *` to
+  `T *`, explicit or (in C) implicit;
 - an integer to pointer conversion;
 - a base to derived conversion (`static_cast` downcast);
 - reinterpreting a member pointer;
-- `reinterpret_cast<T &>`;
-- casting away a qualifier, at any level, but to convert the pointer to an
-  integer at once (`reinterpret_cast<uintptr_t>(const_cast<T *>(p))`, which
-  assumes nothing that converting `p` would);
+- `reinterpret_cast<T &>`, by the rules of the pointer conversion;
+- casting away a qualifier, at any level, unless the explicit cast enclosing
+  the one that removes it converts the pointer to an integer
+  (`reinterpret_cast<uintptr_t>(const_cast<T *>(p))`) or to a type that keeps
+  the qualifiers of the original (`reinterpret_cast<const U *>(const_cast<T
+  *>(p))`): neither assumes anything that converting `p` itself would not;
 - `__builtin_bit_cast` to a type that
-  [may hold invalid values](#types-that-may-hold-invalid-values);
+  [may hold invalid values](#types-that-may-hold-invalid-values); between
+  pointer types, by the rules of the pointer conversion (and of removing a
+  qualifier). A bit cast to the type of its operand creates none;
 - the library functions that hide one of these conversions (see
   [Casts in the library](#casts-in-the-library)).
 
@@ -77,6 +83,41 @@ These conversions do not create Cast obligations: `T *` to `void *`, conversion
 to `char *`, `unsigned char *` or `std::byte *`, a signed or unsigned variant
 of the same type, `dynamic_cast`, and Objective-C object or block pointer
 conversions.
+
+#### Same representation
+
+Two types have the *same representation* if each is one of
+
+- an integer type other than `bool` (`char8_t`, `char16_t`, `char32_t` and
+  `wchar_t` included; not `_BitInt`);
+- an enumeration that has all the values of its underlying type (see
+  [Types that may hold invalid values](#types-that-may-hold-invalid-values));
+- a trivially copyable, standard-layout structure without a base whose only
+  member is one of these, of its size (`struct Latin1 { uint8_t value; }`);
+
+and both have the same size and alignment: every bit pattern of one is a value
+of the other. A pointer conversion between them (`char16_t *` to
+`uint16_t *`, `Latin1 *` to `char *`) creates no Cast obligation when the
+aliasing rules allow accessing one as the other: the type converted to (of
+a structure, the one it wraps) is `char`, `unsigned char` or `std::byte`, or
+one is the signed or unsigned variant of the other. A character type reads
+any object, but the converse does not hold: reading a `char` object as a
+`char8_t` or a `Latin1` is charged, or `E1 *` would launder to `E2 *` through
+`char *`. A structure is accessed as
+itself, as clang's type-based alias analysis sees it: not as another
+structure (`Latin1 *` to `struct Byte { uint8_t value; } *`), and, through a
+character member, only as a character type (`char8_t *` to `Latin1 *`, or an
+enumeration of underlying type `uint8_t`, are charged). Otherwise (`char16_t` and
+`uint16_t`, `long` and `long long`, an enumeration and its underlying type are
+distinct types), the access is undefined behavior under the aliasing rules,
+and the conversion is charged, unless the translation unit drops those rules
+with `-fno-strict-aliasing` (the code generation option clang records as
+`-relaxed-aliasing`; the driver keeps the rules by default but for MSVC
+targets). Reports note how many translation units drop them.
+
+Different sizes (`uint32_t *` to `uint16_t *`), `bool`, an enumeration without
+a fixed type, floating-point types (`float *` to `uint32_t *`), and structures
+of more than one member stay charged.
 
 ### Casts in the library
 
@@ -88,10 +129,10 @@ a helper therefore costs the same as `__builtin_bit_cast` written inline.
 
 | Call | Charged as | Charged when |
 |---|---|---|
-| `std::bit_cast<T>(x)` | `__builtin_bit_cast(T, x)` | `T` [may hold invalid values](#types-that-may-hold-invalid-values) |
-| `std::start_lifetime_as<T>(p)`, `std::start_lifetime_as_array<T>(p, n)` | `reinterpret_cast<T *>(p)` | `T` may not alias what `p` points to |
+| `std::bit_cast<T>(x)` | `__builtin_bit_cast(T, x)` | `T` [may hold invalid values](#types-that-may-hold-invalid-values); between pointers, as the pointer conversion; never to the type of `x` |
+| `std::start_lifetime_as<T>(p)`, `std::start_lifetime_as_array<T>(p, n)` | `reinterpret_cast<T *>(p)` | `T` may not alias what `p` points to, nor has [its representation](#same-representation) |
 | `std::static_pointer_cast<T>(sp)` | `static_cast<T *>(sp.get())` | a downcast, or a conversion from `shared_ptr<void>` |
-| `std::reinterpret_pointer_cast<T>(sp)` | `reinterpret_cast<T *>(sp.get())` | the types may not alias |
+| `std::reinterpret_pointer_cast<T>(sp)` | `reinterpret_cast<T *>(sp.get())` | the types may not alias, nor have [the same representation](#same-representation) |
 | `std::const_pointer_cast<T>(sp)` | `const_cast<T *>(sp.get())` | a qualifier is removed |
 | [byte copies](#byte-copies) | `__builtin_bit_cast` of the copied bytes | the destination may hold invalid values, and the source has another type |
 | [byte sets](#byte-copies) | `__builtin_bit_cast` of the byte | the destination may hold invalid values, and the byte is not a constant zero |
@@ -1538,7 +1579,11 @@ The Null obligation of such a dereference is not discharged: a `RefPtr`
 may be null. As for `this`, the class is trusted for what is done to the
 object behind its back, which is not looked for: a call given the pointer
 and the object (`f(r.get(), r)`) may make the object let go of what the
-pointer points to, and `delete r.get(); r->x` is discharged.
+pointer points to, and `delete r.get(); r->x` is discharged. Nor is the
+object itself looked at once it is alive: a member function that may free
+`*this` (`deref(); return m_impl.get()->x;`, `delete this`), or a call that frees
+what a reference parameter designates, before the field is read, is
+discharged.
 
 The report lists every owner class with its credit, that of call arguments
 included. A Null obligation that a
@@ -1796,6 +1841,7 @@ baseline, which lists the configuration sections that changed (see
 | `static_storage_types` of the extraction configuration | More `discharged:static-storage` (escape, lifetime); not listed per entry |
 | `boundary_functions` of the extraction configuration | The "Boundary functions" section (what is charged in them), a warning when a pattern matches more than a tenth of the functions |
 | `-fwrapv` | `-fwrapv: signed overflow is defined in N of M translation units` in the header |
+| `-fno-strict-aliasing` | `-fno-strict-aliasing: the aliasing rules are dropped in N of M translation units` in the header; fewer Cast obligations (see [Same representation](#same-representation)) |
 | Analysis version | "the analysis changed (version N)", a warning |
 
 Notes:
@@ -2019,6 +2065,9 @@ conversion in C) is one Cast obligation:
   into an object of another type is still charged (see
   [Casts in the library](#casts-in-the-library)). Punning through a union is
   charged as Union.
+- Under `-fno-strict-aliasing`, a pointer conversion between types of
+  [the same representation](#same-representation) costs nothing: the score
+  trusts that the compiler honors the flag.
 
 The remaining routes are visible to reviewers:
 

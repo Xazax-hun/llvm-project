@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 27 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 28 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -184,7 +184,10 @@ the report fails: the `prefix` is probably wrong.
   force, whether the API is open, the number of translation units, the
   system root sets, and, if any translation unit is compiled with `-fwrapv`,
   how many (their wrapping signed arithmetic is not charged; JSON
-  `wrapv_translation_units`), and the extraction configurations (JSON
+  `wrapv_translation_units`), if any is compiled with `-fno-strict-aliasing`,
+  how many (their pointer casts between integer types of the same
+  representation are not charged; JSON
+  `no_strict_aliasing_translation_units`), and the extraction configurations (JSON
   `extraction_configs`).
 - **Total**: the penalty, the category × outcome matrix (penalty and credit in
   each cell; under `lifetime`, how many of each outcome are uses the lifetime

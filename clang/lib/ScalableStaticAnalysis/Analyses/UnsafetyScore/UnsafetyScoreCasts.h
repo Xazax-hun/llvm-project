@@ -30,6 +30,12 @@ namespace ssaf {
 /// a qualifier at any level of indirection, as `const_cast<T *>(cp)` does.
 bool removesQualifiers(QualType From, QualType To, const ASTContext &Ctx);
 
+/// \returns whether converting the operand \p Operand of an explicit cast to
+/// the type \p To written in the cast removes a qualifier at any level of
+/// indirection, as `const_cast<T *>(cp)` does.
+bool castsAwayQualifiers(const Expr *Operand, QualType To,
+                         const ASTContext &Ctx);
+
 /// \returns whether the explicit cast \p CE removes a qualifier at any level
 /// of indirection, as `const_cast<T *>(cp)` does.
 bool castsAwayQualifiers(const ExplicitCastExpr *CE, const ASTContext &Ctx);
@@ -45,11 +51,39 @@ bool accessesAnyObject(QualType To, const ASTContext &Ctx);
 /// unsigned variant of its type.
 bool mayAlias(QualType To, QualType From, const ASTContext &Ctx);
 
+/// \returns whether viewing an object of type \p From as one of type \p To,
+/// as a pointer cast does, is unchecked: unless the aliasing rules allow it
+/// (mayAlias), or both have the same representation. They do if each is an
+/// integer type other than `bool` (character types included), an
+/// enumeration whose every value is one of its underlying type
+/// (mayHaveTrapRepresentation), or a trivially copyable, standard-layout
+/// structure with no base and nothing but one such member (`struct { uint8_t
+/// value; }`), and both have the same size and alignment, so that every bit
+/// pattern of one is a value of the other. Under the aliasing rules, that
+/// view is still undefined unless one of the integer types is `char`,
+/// `unsigned char` or `std::byte`, or the signed or unsigned variant of the
+/// other (`char16_t` and `uint16_t` are distinct). A structure is accessed as
+/// itself (struct-path TBAA): never as another structure, and through a
+/// character member, only as a character type, not as `char8_t` or an
+/// enumeration. \p RelaxedAliasing is whether the translation unit drops
+/// those rules (-fno-strict-aliasing).
+bool isUncheckedPointeeConversion(QualType To, QualType From,
+                                  const ASTContext &Ctx, bool RelaxedAliasing);
+
+/// \returns whether reinterpreting the bits of a value of type \p From as
+/// type \p To (`__builtin_bit_cast`, `std::bit_cast`) is unchecked: never to
+/// the same type; from a pointer to another, as a pointer cast
+/// (isUncheckedPointeeConversion) or if it removes a qualifier; otherwise,
+/// if \p To has values its bits may not be (mayHaveTrapRepresentation).
+bool isUncheckedBitCast(QualType To, QualType From, const ASTContext &Ctx,
+                        bool RelaxedAliasing);
+
 /// \returns whether reading an object of type \p T may read a trap
 /// representation if its bytes are those of another type: a pointer (to an
 /// object, a function or a member, or a block), a reference (a field of
-/// one), a `bool`, an object of a
-/// dynamic class (its virtual table pointer), or an aggregate holding one;
+/// one), a `bool` (or an enumeration whose underlying type it is), an object
+/// of a dynamic class (its virtual table pointer), or an aggregate holding
+/// one;
 /// with \p Enums, in C++, an enumeration without a fixed underlying type
 /// too, whose values are limited to the bits its enumerators need (one with
 /// a fixed type, and any C enumeration, has every value of that type).
@@ -59,7 +93,9 @@ bool mayHaveTrapRepresentation(QualType T, const ASTContext &Ctx, bool Enums,
 /// \returns whether a step of a cast reinterprets the bits of its operand or
 /// converts to a derived class without a check (for a member pointer, to a
 /// member of a base: `static_cast<int Base::*>(&Derived::m)`).
-bool isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx);
+/// \p RelaxedAliasing is as isUncheckedPointeeConversion's.
+bool isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx,
+                         bool RelaxedAliasing);
 
 /// \returns whether \p CE converts to a derived class, as
 /// `static_cast<Derived &>(*this)` does in a CRTP base. Whether what it
@@ -110,8 +146,10 @@ const Expr *getByteCopyCastSource(const Expr *Dest, const Expr *Source,
 /// with the types of \p Call (UnsafetyScoreModel.md, Casts in the library).
 /// \p System is whether \p FD is system code: the standard functions are
 /// only recognized there (elsewhere, their bodies are scored).
+/// \p RelaxedAliasing is as isUncheckedPointeeConversion's.
 const Expr *getLibraryCastOperand(const CallExpr &Call, const FunctionDecl &FD,
-                                  bool System, const ASTContext &Ctx);
+                                  bool System, const ASTContext &Ctx,
+                                  bool RelaxedAliasing);
 
 } // namespace ssaf
 } // namespace clang

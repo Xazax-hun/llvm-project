@@ -38,6 +38,7 @@
 #include "clang/AST/TypeLoc.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/Basic/Builtins.h"
+#include "clang/Basic/CodeGenOptions.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Lex/HeaderSearch.h"
@@ -625,6 +626,7 @@ public:
       SafeBuffersModel &SafeBuffers, LifetimeSafetyModel &Lifetimes,
       SaferCppModel &SaferCpp, const SmartPointerKnowledge &Pointers,
       const SystemRoots &System, PointerHolders &Holders, SourcePaths &Paths,
+      bool RelaxedAliasing,
       llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity,
       llvm::function_ref<std::optional<EntityId>(llvm::StringRef)>
           AddUnknownCallee,
@@ -632,7 +634,8 @@ public:
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
         SafeBuffers(SafeBuffers), Lifetimes(Lifetimes), SaferCpp(SaferCpp),
         Pointers(Pointers), System(System), Holders(Holders), Paths(Paths),
-        AddEntity(AddEntity), AddUnknownCallee(AddUnknownCallee), Out(Out) {
+        RelaxedAliasing(RelaxedAliasing), AddEntity(AddEntity),
+        AddUnknownCallee(AddUnknownCallee), Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
   }
@@ -1520,30 +1523,37 @@ public:
     // In C, a `void *` converts to any object pointer implicitly, as
     // `static_cast` converts it in C++.
     if (isa<ImplicitCastExpr>(CE) && !ExplicitCastSteps.contains(CE) &&
-        CE->getCastKind() == CK_BitCast && isUncheckedCastKind(CE, Ctx))
+        CE->getCastKind() == CK_BitCast &&
+        isUncheckedCastKind(CE, Ctx, RelaxedAliasing))
       addCast(CE);
     return true;
   }
 
   bool VisitExplicitCastExpr(const ExplicitCastExpr *CE) override {
     const Expr *Written = CE->getSubExprAsWritten();
-    // Removing qualifiers from a pointer only to convert it to an integer
-    // (`reinterpret_cast<uintptr_t>(const_cast<T *>(p))`) assumes nothing,
-    // as converting `p` itself would not (visited before the operand).
-    if (CE->getCastKind() == CK_PointerToIntegral)
-      if (const auto *Inner =
-              dyn_cast<ExplicitCastExpr>(Written->IgnoreParens()))
-        ConvertedToInteger.insert(Inner);
+    // Removing qualifiers from a pointer only for this cast to add them back
+    // (`reinterpret_cast<const U *>(const_cast<T *>(p))`) or to convert it to
+    // an integer (`reinterpret_cast<uintptr_t>(const_cast<T *>(p))`) assumes
+    // nothing, as converting `p` itself would not (visited before the
+    // operand). Discarding it (`(void)`) is not converting it, nor is
+    // constructing an object from it (`S(const_cast<T *>(p))`), which may
+    // keep the pointer.
+    if (const auto *Inner = dyn_cast<ExplicitCastExpr>(Written->IgnoreParens());
+        Inner &&
+        (CE->getTypeAsWritten()->isScalarType() ||
+         CE->getTypeAsWritten()->isReferenceType()) &&
+        !castsAwayQualifiers(Inner->getSubExprAsWritten(),
+                             CE->getTypeAsWritten(), Ctx))
+      Requalified.insert(Inner);
     // An explicit cast may be represented as a chain of implicit casts below
     // the one that is written, e.g. a C-style cast that also removes const.
-    bool Unchecked =
-        !ConvertedToInteger.contains(CE) && castsAwayQualifiers(CE, Ctx);
+    bool Unchecked = !Requalified.contains(CE) && castsAwayQualifiers(CE, Ctx);
     for (const Expr *E = CE; E != Written;) {
       const auto *Step = dyn_cast<CastExpr>(E);
       if (!Step)
         break;
       ExplicitCastSteps.insert(Step);
-      Unchecked = Unchecked || isUncheckedCastKind(Step, Ctx);
+      Unchecked = Unchecked || isUncheckedCastKind(Step, Ctx, RelaxedAliasing);
       E = Step->getSubExpr();
     }
     if (Unchecked)
@@ -1723,8 +1733,8 @@ private:
     const FunctionDecl *FD = Call->getDirectCallee();
     if (!FD)
       return;
-    if (const Expr *Operand =
-            getLibraryCastOperand(*Call, *FD, System.isSystem(FD), Ctx))
+    if (const Expr *Operand = getLibraryCastOperand(
+            *Call, *FD, System.isSystem(FD), Ctx, RelaxedAliasing))
       addCast(Operand, /*Object=*/false, Loc);
   }
 
@@ -5289,6 +5299,9 @@ private:
   const SystemRoots &System;
   PointerHolders &Holders;
   SourcePaths &Paths;
+  /// Whether the translation unit drops the aliasing rules
+  /// (-fno-strict-aliasing; isUncheckedPointeeConversion).
+  bool RelaxedAliasing;
   llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity;
   llvm::function_ref<std::optional<EntityId>(llvm::StringRef)> AddUnknownCallee;
   UnsafetyScoreEntitySummary &Out;
@@ -5341,9 +5354,9 @@ private:
   std::vector<std::tuple<const Expr *, bool, bool, size_t>> CastObligations;
   /// The casts an explicit cast is made of.
   llvm::DenseSet<const CastExpr *> ExplicitCastSteps;
-  /// The explicit casts whose result an explicit cast converts to an
-  /// integer.
-  llvm::DenseSet<const ExplicitCastExpr *> ConvertedToInteger;
+  /// The explicit casts whose result an explicit cast converts to a type
+  /// that keeps the qualifiers of their operand (or to an integer).
+  llvm::DenseSet<const ExplicitCastExpr *> Requalified;
   /// The Union obligations of the current contributor: the member read (a
   /// member access, or `.*` or `->*`), and the index of the obligation.
   std::vector<std::pair<const Expr *, size_t>> UnionObligations;
@@ -5440,6 +5453,10 @@ private:
     }
     SmartPointerKnowledge Pointers(Config ? &*Config : nullptr, &Roots);
     TrapOracle Traps(Ctx, SummaryBuilder.getCodeGenOptions());
+    // Without the code generation options (the AST is not being compiled),
+    // the aliasing rules apply, as they do by default.
+    const CodeGenOptions *CodeGenOpts = SummaryBuilder.getCodeGenOptions();
+    bool RelaxedAliasing = CodeGenOpts && CodeGenOpts->RelaxedAliasing;
     LibraryChecks Library(Ctx, Roots);
     SafeBuffersModel SafeBuffers;
     LifetimeSafetyModel Lifetimes(Ctx);
@@ -5491,7 +5508,7 @@ private:
             UnsafetyScoreEntitySummary &S, ArrayRef<const NamedDecl *> Decls) {
           auto C = std::make_unique<ObligationCollector>(
               Ctx, Traps, Library, SafeBuffers, Lifetimes, SaferCpp, Pointers,
-              System, Holders, Paths, AddE, AddU, S);
+              System, Holders, Paths, RelaxedAliasing, AddE, AddU, S);
           for (const NamedDecl *D : Decls)
             C->collect(D);
           C->finish();
@@ -5608,6 +5625,7 @@ private:
     llvm::append_range(Marker->TranslationUnit->SystemRoots, Roots.roots());
     Marker->TranslationUnit->SignedOverflowDefined =
         Ctx.getLangOpts().isSignedOverflowDefined();
+    Marker->TranslationUnit->RelaxedAliasing = RelaxedAliasing;
     if (Config)
       Marker->TranslationUnit->ExtractionConfig = Config->Fingerprint;
     SummaryBuilder.addSummary(

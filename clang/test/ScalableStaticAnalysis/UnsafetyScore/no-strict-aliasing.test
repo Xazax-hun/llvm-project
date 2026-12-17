@@ -1,0 +1,81 @@
+// -fno-strict-aliasing drops the aliasing rules: a translation unit compiled
+// with it charges no Cast obligation for a pointer cast between integer types
+// of the same representation (`char16_t` and `unsigned short`), records that
+// it drops them, and the report notes how many translation units do. A cast
+// to a type of another size is still charged. The last of -fstrict-aliasing
+// and -fno-strict-aliasing wins (c.cpp keeps the rules).
+
+// The driver keeps the aliasing rules by default (but for MSVC targets).
+// DEFINE: %{extract} = %clang --target=x86_64-unknown-linux-gnu \
+// DEFINE:   -fsyntax-only -std=c++20 \
+// DEFINE:   -Xclang --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %{extract} -fno-strict-aliasing %t/a.cpp \
+// RUN:   -Xclang --ssaf-compilation-unit-id=a \
+// RUN:   -Xclang --ssaf-tu-summary-file=%t/a.json
+// RUN: %{extract} %t/b.cpp -Xclang --ssaf-compilation-unit-id=b \
+// RUN:   -Xclang --ssaf-tu-summary-file=%t/b.json
+// RUN: %{extract} -fno-strict-aliasing -fstrict-aliasing %t/c.cpp \
+// RUN:   -Xclang --ssaf-compilation-unit-id=c \
+// RUN:   -Xclang --ssaf-tu-summary-file=%t/c.json
+// RUN: %{extract} -fstrict-aliasing -fno-strict-aliasing %t/d.cpp \
+// RUN:   -Xclang --ssaf-compilation-unit-id=d \
+// RUN:   -Xclang --ssaf-tu-summary-file=%t/d.json
+// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.json
+// RUN: FileCheck %s --check-prefix=PLAIN --input-file=%t/b.json
+// RUN: FileCheck %s --check-prefix=PLAIN --input-file=%t/c.json
+// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/d.json
+// RUN: clang-ssaf-linker %t/a.json %t/b.json %t/c.json %t/d.json \
+// RUN:   -o %t/lu.json
+// RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
+// RUN: FileCheck %s --check-prefix=WPA --input-file=%t/wpa.json
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   --text -o %t/report.txt
+// RUN: FileCheck %s --input-file=%t/report.txt
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
+// RUN:   -o %t/report.json
+// RUN: FileCheck %s --check-prefix=JSON --input-file=%t/report.json
+
+// SUMMARY: "no_strict_aliasing":true
+// PLAIN-NOT: "no_strict_aliasing"
+// WPA: "no_strict_aliasing_translation_units":2
+
+// CHECK:      translation units: 4
+// CHECK:      -fno-strict-aliasing: the aliasing rules are dropped in 2 of 4 translation units (pointer casts between integer types of the same representation are not charged)
+// b.cpp's and c.cpp's char16_t casts, and the four casts to `unsigned *`.
+// CHECK:      cast {{.*}}6.000  (6 unsafe
+
+// JSON: "no_strict_aliasing_translation_units": 2
+
+//--- a.cpp
+char16_t aChars[2];
+const unsigned short *a16() {
+  return reinterpret_cast<const unsigned short *>(aChars);
+}
+unsigned *a32() { return reinterpret_cast<unsigned *>(aChars); }
+
+//--- b.cpp
+char16_t bChars[2];
+const unsigned short *b16() {
+  return reinterpret_cast<const unsigned short *>(bChars);
+}
+unsigned *b32() { return reinterpret_cast<unsigned *>(bChars); }
+
+//--- c.cpp
+char16_t cChars[2];
+const unsigned short *c16() {
+  return reinterpret_cast<const unsigned short *>(cChars);
+}
+unsigned *c32() { return reinterpret_cast<unsigned *>(cChars); }
+
+//--- d.cpp
+char16_t dChars[2];
+const unsigned short *d16() {
+  return reinterpret_cast<const unsigned short *>(dChars);
+}
+unsigned *d32() { return reinterpret_cast<unsigned *>(dChars); }
+
+//--- config.yaml
+version: 1

@@ -158,7 +158,7 @@ static int G[4];
 void outer(B *b) { b->f(G); }
 
 //--- src/decoy.cpp
-struct T { int x; };
+struct T { int x, y; };
 struct B { virtual int f(int *p); };
 struct Decoy : B { int f(int *p) override; };
 int B::f(int *p) { return reinterpret_cast<T *>(p)->x; }

@@ -481,6 +481,11 @@ struct UnsafetyScoreResult final : AnalysisResult {
   /// marker entities: they have no Overflow obligation.
   unsigned SignedOverflowDefined = 0;
 
+  /// How many translation units drop the aliasing rules
+  /// (TranslationUnitFacts::RelaxedAliasing, -fno-strict-aliasing), counted
+  /// by their marker entities.
+  unsigned RelaxedAliasing = 0;
+
   /// The fingerprints of the extraction configurations of the translation
   /// units (TranslationUnitFacts::ExtractionConfig), each with how many used
   /// it: those not counted used none.
@@ -505,6 +510,7 @@ struct UnsafetyScoreResult final : AnalysisResult {
            Entities == O.Entities && ListsDefined == O.ListsDefined &&
            Charges == O.Charges && SystemRoots == O.SystemRoots &&
            SignedOverflowDefined == O.SignedOverflowDefined &&
+           RelaxedAliasing == O.RelaxedAliasing &&
            ExtractionConfigs == O.ExtractionConfigs &&
            Annotations == O.Annotations;
   }

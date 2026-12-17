@@ -962,6 +962,12 @@ struct TranslationUnitFacts {
   /// no Overflow obligation but those of `INT_MIN / -1` and `INT_MIN % -1`.
   /// Reports note how many translation units did.
   bool SignedOverflowDefined = false;
+  /// Whether the aliasing rules are dropped (-fno-strict-aliasing,
+  /// CodeGenOptions::RelaxedAliasing), so that a pointer cast between
+  /// integer types of the same representation has no Cast obligation
+  /// (UnsafetyScoreModel.md, Casts). Reports note how many translation units
+  /// did.
+  bool RelaxedAliasing = false;
   /// The fingerprint of the extraction configuration the translation unit
   /// used (`--ssaf-unsafety-config`, UnsafetyScoreExtractionConfig.h), empty
   /// if none, so that results of different configurations are told apart.
@@ -970,6 +976,7 @@ struct TranslationUnitFacts {
   bool operator==(const TranslationUnitFacts &O) const {
     return SystemRoots == O.SystemRoots &&
            SignedOverflowDefined == O.SignedOverflowDefined &&
+           RelaxedAliasing == O.RelaxedAliasing &&
            ExtractionConfig == O.ExtractionConfig;
   }
 };
