@@ -46,6 +46,8 @@ template <> struct MappingTraits<RawExtractionConfig> {
     IO.mapOptional("boundary_functions", R.C.BoundaryFunctions);
     IO.mapOptional("extent_views", R.C.ExtentViews);
     IO.mapOptional("callable_wrappers", R.C.CallableWrappers);
+    IO.mapOptional("gc_managed_types", R.C.GcManagedTypes);
+    IO.mapOptional("static_storage_types", R.C.StaticStorageTypes);
   }
 };
 } // namespace llvm::yaml
@@ -111,16 +113,94 @@ SmartPointerKnowledge::Kind
 SmartPointerKnowledge::kindOf(const CXXRecordDecl *RD) const {
   if (!C || !RD)
     return {};
-  auto [It, Inserted] = Kinds.try_emplace(RD->getCanonicalDecl());
-  if (Inserted) {
-    std::string Name = className(RD);
-    It->second.NeverNull = llvm::is_contained(C->NeverNull, Name);
-    It->second.Trapped = llvm::is_contained(C->Trapped, Name);
-    It->second.Nullable = llvm::is_contained(C->Nullable, Name);
-    It->second.ExtentView = llvm::is_contained(C->ExtentViews, Name);
-    It->second.CallableWrapper = llvm::is_contained(C->CallableWrappers, Name);
+  RD = RD->getCanonicalDecl();
+  if (auto It = Kinds.find(RD); It != Kinds.end())
+    return It->second;
+  std::string Name = className(RD);
+  Kind K;
+  K.NeverNull = llvm::is_contained(C->NeverNull, Name);
+  K.Trapped = llvm::is_contained(C->Trapped, Name);
+  K.Nullable = llvm::is_contained(C->Nullable, Name);
+  K.ExtentView = llvm::is_contained(C->ExtentViews, Name);
+  K.CallableWrapper = llvm::is_contained(C->CallableWrappers, Name);
+  K.StaticStorage = llvm::is_contained(C->StaticStorageTypes, Name);
+  K.GcManaged = llvm::is_contained(C->GcManagedTypes, Name);
+  // A class derived from a collected one is collected (as far as the
+  // translation unit defines the class).
+  if (!K.GcManaged && !C->GcManagedTypes.empty())
+    if (const CXXRecordDecl *Def = RD->getDefinition())
+      K.GcManaged = llvm::any_of(Def->bases(), [&](const CXXBaseSpecifier &B) {
+        return kindOf(B.getType()->getAsCXXRecordDecl()).GcManaged;
+      });
+  Kinds[RD] = K;
+  return K;
+}
+
+bool SmartPointerKnowledge::isGcManaged(const Expr *E) const {
+  if (!C || C->GcManagedTypes.empty())
+    return false;
+  QualType T = E->getType();
+  if (T->isPointerType())
+    T = T->getPointeeType();
+  else if (!E->isGLValue() && !T->isReferenceType())
+    return false;
+  return kindOf(T.getNonReferenceType()->getAsCXXRecordDecl()).GcManaged;
+}
+
+bool SmartPointerKnowledge::isFromStaticStorageType(const Expr *E) const {
+  if (!C || C->StaticStorageTypes.empty())
+    return false;
+  auto IsListed = [&](QualType T) {
+    if (T->isPointerType())
+      T = T->getPointeeType();
+    return kindOf(T.getNonReferenceType()->getAsCXXRecordDecl()).StaticStorage;
+  };
+  // Through copies (a copy holds what the original does) and temporaries.
+  while (true) {
+    E = E->IgnoreParens();
+    if (const auto *FE = dyn_cast<FullExpr>(E))
+      E = FE->getSubExpr();
+    else if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
+      E = MTE->getSubExpr();
+    else if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E))
+      E = BTE->getSubExpr();
+    else if (const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
+             ICE && llvm::is_contained({CK_NoOp, CK_LValueToRValue,
+                                        CK_ConstructorConversion,
+                                        CK_UserDefinedConversion},
+                                       ICE->getCastKind()))
+      E = ICE->getSubExpr();
+    else if (const auto *Copy = dyn_cast<CXXConstructExpr>(E);
+             Copy && Copy->getNumArgs() >= 1 &&
+             Copy->getConstructor()->isCopyOrMoveConstructor())
+      E = Copy->getArg(0);
+    else
+      break;
   }
-  return It->second;
+  QualType T = E->getType();
+  if (T->isRecordType() && IsListed(T))
+    return true;
+  if (T->isIntegralOrEnumerationType() || T->isRealFloatingType())
+    return false;
+  // A field of one (not a reference member, bound to anything).
+  if (const auto *ME = dyn_cast<MemberExpr>(E))
+    return isa<FieldDecl>(ME->getMemberDecl()) &&
+           !ME->getMemberDecl()->getType()->isReferenceType() &&
+           IsListed(ME->getBase()->getType());
+  // What a member function called on one returns: a pointer or a view of
+  // what it holds, not another object it makes (`createCFString()` returns
+  // a RetainPtr to a fresh string).
+  if (!T->isPointerType() && !lifetimes::isGslPointerType(T))
+    return false;
+  if (const auto *Member = dyn_cast<CXXMemberCallExpr>(E))
+    return Member->getImplicitObjectArgument() &&
+           IsListed(Member->getImplicitObjectArgument()->getType());
+  if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(E);
+      Op && Op->getNumArgs() &&
+      isa_and_nonnull<CXXMethodDecl>(Op->getDirectCallee()) &&
+      cast<CXXMethodDecl>(Op->getDirectCallee())->isInstance())
+    return IsListed(Op->getArg(0)->getType());
+  return false;
 }
 
 bool SmartPointerKnowledge::knowsExtent(QualType T) const {

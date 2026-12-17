@@ -553,13 +553,15 @@ LifetimeSafetyModel::findProven(const FunctionDecl &FD,
       bool Invalidated = U.By;
       auto [It, New] = At.try_emplace(U.Loc, Result.Reports.size());
       if (New) {
-        Result.Reports.push_back({U.Loc, NoDelete, Invalidated});
+        Result.Reports.push_back({U.Loc, NoDelete, Invalidated, U.E});
         continue;
       }
       LifetimeProofs::Report &R = Result.Reports[It->second];
       if (!NoDelete)
         R.NoDelete = nullptr;
       R.Invalidated &= Invalidated;
+      if (R.Used != U.E)
+        R.Used = nullptr;
     }
     if (!Borrows || Reported)
       return;

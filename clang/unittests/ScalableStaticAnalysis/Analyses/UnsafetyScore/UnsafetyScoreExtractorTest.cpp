@@ -382,6 +382,8 @@ struct UnsafetyScoreExtractorTest : TestFixture {
       Facts.push_back("live:borrow");
     else if (A.Lifetime == Mechanism::ObjCArc)
       Facts.push_back("live:objc-arc");
+    else if (A.Lifetime == Mechanism::GcManaged)
+      Facts.push_back("live:gc-managed");
     for (const ConditionalVerdict &V : A.Conditional)
       Facts.push_back("if:" + toString(V.By).str());
     if (A.Escape == Mechanism::StaticStorage)
@@ -8579,6 +8581,200 @@ int c(void *p) { return lib::heap::free(p); }
                 .Reason,
             "lib::heap::*");
   EXPECT_THAT(annotationsOf("c"), IsEmpty());
+}
+
+/// Writes \p Text to a temporary configuration file that \p Opts names, and
+/// returns its path (empty if it cannot).
+static std::string writeConfig(SSAFOptions &Opts, StringRef Text) {
+  llvm::SmallString<128> Path;
+  int FD;
+  if (llvm::sys::fs::createTemporaryFile("unsafety-config", "yaml", FD, Path))
+    return "";
+  llvm::raw_fd_ostream OS(FD, /*shouldClose=*/true);
+  OS << Text;
+  Opts.UnsafetyConfig = std::string(Path);
+  return std::string(Path);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, GcManagedTypesOfTheConfig) {
+  std::string Path = writeConfig(Opts, "version: 1\n"
+                                       "gc_managed_types: [ \"gc::Cell\" ]\n");
+  ASSERT_FALSE(Path.empty());
+  extract(R"cpp(
+namespace gc {
+struct Cell { int x; };
+struct Object : Cell { int y; };
+template <class T> struct Typed : Object {};
+struct Handle { Cell *get() const [[clang::lifetimebound]]; ~Handle(); };
+} // namespace gc
+struct Plain { int x; };
+struct PHandle { Plain *get() const [[clang::lifetimebound]]; ~PHandle(); };
+gc::Cell *global;
+void take(gc::Cell *);
+void takeVoid(const void *);
+void takeRef(gc::Object &);
+void takePtrRef(gc::Cell *&);
+void takePlain(Plain *);
+int deref(gc::Object *o) { return o->x + (*o).y; }
+int derived(gc::Typed<int> *t) { return t->x; }
+int casted(void *p) { return static_cast<gc::Object *>(p)->y; }
+int plain(Plain *p) { return p->x; }
+void store(gc::Cell *c) { global = c; }
+void pass(gc::Object *o, Plain *p) { take(o); takeVoid(o); takeRef(*o); takePlain(p); }
+void passOn(gc::Cell *c) { takePtrRef(c); }
+void (*fp)(gc::Cell *);
+void indirect(gc::Cell *c) { fp(c); }
+int afterScope() { gc::Cell *c; { gc::Handle h; c = h.get(); } return c->x; }
+int plainAfterScope() { Plain *c; { PHandle h; c = h.get(); } return c->x; }
+namespace std {
+template <class T> struct vector {
+  vector(); ~vector();
+  T *data();
+  T &operator[](unsigned long);
+  void push_back(const T &);
+};
+} // namespace std
+int elementRef(std::vector<gc::Cell *> &v) {
+  gc::Cell *&r = v[0]; v.push_back(nullptr); return r->x;
+}
+int elementPtr(std::vector<gc::Cell *> &v) {
+  gc::Cell **p = v.data(); v.push_back(nullptr); return (*p)->x;
+}
+int interior(gc::Object *o) { int *q = &o->y; return *q; }
+)cpp",
+          LifetimeSafetyArgs);
+  llvm::sys::fs::remove(Path);
+  // The collector keeps a cell (or an object of a derived class, a cast's
+  // result too) alive: its dereferences' Lifetime obligations are
+  // discharged and not exported; the Null and Cast obligations stay.
+  EXPECT_THAT(withoutLocations(lifetimes(obligationsOf("deref"))),
+              ElementsAre("lifetime=gc-managed", "lifetime=gc-managed"));
+  EXPECT_THAT(withoutLocations(obligationsOf("derived")),
+              UnorderedElementsAre("null", "lifetime=gc-managed"));
+  EXPECT_THAT(
+      withoutLocations(obligationsOf("casted")),
+      UnorderedElementsAre("null", "cast=exported:0", "lifetime=gc-managed"));
+  // Not another class.
+  EXPECT_THAT(withoutLocations(obligationsOf("plain")),
+              UnorderedElementsAre("null", "lifetime=exported:0"));
+  // Storing a cell still escapes.
+  EXPECT_THAT(withoutLocations(obligationsOf("store")),
+              ElementsAre("escape=exported:0"));
+  // Passing a cell, whatever the parameter, or the object a reference
+  // designates, or one a reference to a pointer passes.
+  EXPECT_THAT(unresolvedOf("pass"),
+              ElementsAre("take:0=pointer,live:gc-managed",
+                          "takeVoid:0=pointer,live:gc-managed",
+                          "takeRef:0=reference,live:gc-managed",
+                          "takePlain:0=pointer"));
+  EXPECT_THAT(unresolvedOf("passOn"),
+              ElementsAre("takePtrRef:0=reference,live:gc-managed"));
+  EXPECT_THAT(unresolvedOf("indirect"),
+              ElementsAre("indirect:0=pointer,live:gc-managed"));
+  // A use the lifetime safety analysis reports dangling is discharged too.
+  EXPECT_THAT(
+      withoutLocations(lifetimes(obligationsOf("afterScope"))),
+      UnorderedElementsAre("lifetime=gc-managed", "lifetime=gc-managed"));
+  EXPECT_THAT(reportedOf("afterScope"), testing::SizeIs(1));
+  EXPECT_THAT(withoutLocations(lifetimes(obligationsOf("plainAfterScope"))),
+              UnorderedElementsAre("lifetime", "lifetime"));
+  // Not a use of a pointer to a cell loaded from storage the borrow is of
+  // (an element of the vector, which push_back frees); its dereference is.
+  EXPECT_THAT(withoutLocations(lifetimes(obligationsOf("elementRef"))),
+              UnorderedElementsAre("lifetime", "lifetime=gc-managed"));
+  EXPECT_THAT(reportedOf("elementRef"), testing::SizeIs(1));
+  EXPECT_THAT(withoutLocations(lifetimes(obligationsOf("elementPtr"))),
+              testing::Contains("lifetime"));
+  EXPECT_THAT(reportedOf("elementPtr"), testing::SizeIs(1));
+  // Nor a pointer into a cell (`o->y` dereferences the cell; `*q` is
+  // exported, as any part of what a parameter points to).
+  EXPECT_THAT(
+      withoutLocations(lifetimes(obligationsOf("interior"))),
+      UnorderedElementsAre("lifetime=gc-managed", "lifetime=exported:0"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, StaticStorageTypesOfTheConfig) {
+  std::string Path =
+      writeConfig(Opts, "version: 1\n"
+                        "static_storage_types: [ lib::Lit, lib::SpanLit ]\n"
+                        "static_storage_wrappers:\n"
+                        "  - lib::operator\"\"_sl\n");
+  ASSERT_FALSE(Path.empty());
+  extract(R"cpp(
+struct [[gsl::Pointer]] View { const char *b, *e; };
+namespace lib {
+struct Lit {
+  const char *p;
+  const char *characters() const { return p; }
+  operator const char *() const { return p; }
+  View span() const { return {p, p}; }
+};
+} // namespace lib
+struct Other { const char *p; const char *characters() const { return p; } };
+const char *global;
+View globalView;
+lib::Lit globalLit;
+void use(const char *);
+void useView(View);
+void chars(lib::Lit l) { global = l.characters(); }
+void conv(lib::Lit l) { global = l; }
+void field(const lib::Lit &l) { global = l.p; }
+void through(const lib::Lit *l) { global = l->characters(); }
+void local() { lib::Lit l{"abc"}; global = l.characters(); }
+void temporary() { global = lib::Lit{"abc"}.characters(); }
+void view(lib::Lit l) { globalView = l.span(); }
+void copy(lib::Lit l) { globalLit = l; }
+void pass(lib::Lit l) { use(l.characters()); useView(l.span()); }
+void other(Other o) { global = o.characters(); }
+void into(lib::Lit &l, const char *q) { l.p = q; }
+namespace lib {
+struct Box { const char *p; };
+struct SpanLit {
+  View v;
+  Box make() const;
+};
+SpanLit operator""_sl(const char *, unsigned long);
+} // namespace lib
+using lib::operator""_sl;
+lib::Box globalBox;
+void sinkSpan(lib::SpanLit);
+void made(lib::SpanLit l) { globalBox = l.make(); }
+void literal() { sinkSpan("abc"_sl); }
+)cpp");
+  llvm::sys::fs::remove(Path);
+  // What is obtained from a Lit, wherever it is, points to static storage.
+  for (StringRef F :
+       {"chars", "conv", "field", "local", "temporary", "view", "copy"})
+    EXPECT_THAT(withoutLocations(obligationsOf(F)),
+                ElementsAre("escape=static-storage"))
+        << F.str();
+  // Through a pointer to it too, which is dereferenced.
+  EXPECT_THAT(withoutLocations(obligationsOf("through")),
+              UnorderedElementsAre("escape=static-storage", "null",
+                                   "lifetime=exported:0"));
+  EXPECT_THAT(callsOf("pass"),
+              ElementsAre(testing::HasSubstr("0:live:static,static"),
+                          testing::HasSubstr("0:live:static,static")));
+  // Not what is obtained from another class, nor what is stored into one.
+  EXPECT_THAT(withoutLocations(obligationsOf("other")),
+              ElementsAre("escape=opaque:0"));
+  EXPECT_THAT(withoutLocations(obligationsOf("into")),
+              ElementsAre("escape=exported:1"));
+  // Nor another object a member function makes.
+  EXPECT_THAT(withoutLocations(obligationsOf("made")),
+              ElementsAre("escape=opaque:0"));
+  // What a static storage wrapper makes of a literal holds no pointers,
+  // more than the type says (it holds a view): what a callee that is not
+  // known loads through it is decided too.
+  const UnsafetyScoreEntitySummary *Literal = summaryOf(declNamed("literal"));
+  ASSERT_TRUE(Literal);
+  const CallSite *Sink = nullptr;
+  for (const CallSite &C : Literal->Calls)
+    if (C.Callee && nameOf(*C.Callee) == "sinkSpan")
+      Sink = &C;
+  ASSERT_TRUE(Sink);
+  ASSERT_THAT(Sink->Arguments, testing::SizeIs(1));
+  EXPECT_EQ(Sink->Arguments[0].Opaque, Mechanism::StaticStorage);
 }
 
 TEST_F(UnsafetyScoreExtractorTest,

@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 23 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 24 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -179,6 +179,7 @@ give the conditions.
 | `webkit-retained` | discharged, conditional | lifetime |
 | `webkit-borrow` | trapped | lifetime |
 | `objc-arc` | discharged | lifetime, escape (of an Objective-C object) |
+| `gc-managed` | discharged | lifetime (of an object of a `gc_managed_types` class of the extraction configuration) |
 | `sanitizer` | trapped | null, bounds, overflow, div-by-zero, shift, conversion, nullability conversions |
 | `trapv` | trapped | overflow |
 | `hardening` | trapped | bounds, precondition, null of smart pointers |
@@ -252,8 +253,10 @@ give the conditions.
   `consteval` function or literal operator: the pointers of a constant
   expression only point to objects of static storage duration), and what a
   `static_storage_wrappers` function of the extraction configuration makes
-  of static storage (see [The project's library](#the-projects-library)):
-  `f("abc"_s)`, `g(unsafeSpan("abc"))`. When what the argument points to
+  of static storage, and what is obtained from an object of a
+  `static_storage_types` class, wherever the object is (see
+  [The project's library](#the-projects-library)):
+  `f("abc"_s)`, `g(unsafeSpan("abc"))`, `h(lit.characters())`. When what the argument points to
   holds no pointers either (`nullptr`, a string literal; for an immediate
   invocation, when no pointer of its type points to a type holding
   pointers, as a global `int *` may be changed), it also decides the
@@ -318,6 +321,12 @@ give the conditions.
 - `objc-arc`: automatic reference counting keeps the Objective-C object (or
   block) alive (see [Objective-C](#objective-c)). A rule of the language, in
   force wherever the translation unit is compiled with `-fobjc-arc`.
+- `gc-managed`: the pointer (or the object a reference designates) is, by
+  its type, to an object of a `gc_managed_types` class of the extraction
+  configuration, or of a class derived from one: a tracing garbage
+  collector that scans the stack conservatively keeps it alive while the
+  code has its address (see [The project's library](#the-projects-library)).
+  Trusted, as the configuration is.
 - `webkit-borrow`: what the pointer (or view) points to is borrowed through
   a live `WTF::Borrow`, whose object stops the program rather than
   reallocating or freeing its buffer (see [Invalidation](#invalidation)). A
@@ -1092,6 +1101,8 @@ allocators: [ "WTF::fastMalloc", "WTF::FastMalloc::malloc" ]
 boundary_functions: [ "bmalloc::*", "pas_*", "WTF::fastFree" ]
 extent_views: [ "WTF::StringView", "WTF::ASCIILiteral" ]
 callable_wrappers: [ "WTF::Function", "WTF::CompletionHandler" ]
+gc_managed_types: [ "JSC::JSCell" ]
+static_storage_types: [ "WTF::ASCIILiteral" ]
 ```
 
 Names are qualified class (or class template) and function names, without
@@ -1130,6 +1141,53 @@ given: its casts are not exported, nor is what its calls do with its
 parameters forwarded; both are charged once in it (`"abc"_span8` viewing the
 characters as bytes).
 
+A `static_storage_types` class only holds pointers to static storage
+(`WTF::ASCIILiteral`, whose constructors only take literals): what is
+obtained from an object of it is `static-storage`, wherever the object is
+(a local variable, a parameter, a temporary, a `static constexpr` one): a
+field read of it, what a member function, operator or conversion called
+on it returns if it is a pointer or a view (`lit.characters()`,
+`lit.span()`, `(const char *)lit`; not an integer, nor another object it
+makes, as the RetainPtr of `createCFString()`), or the object itself as a
+value (`f(lit)`, `g = lit`).
+The class itself is matched, not one derived from it. What is stored into
+such an object is charged as any store, and so is what a member function
+of the class is given. Nothing checks that the class keeps its promise: a
+factory that takes any pointer (`ASCIILiteral::fromLiteralUnsafe`) is
+trusted as the entry is.
+
+A `gc_managed_types` class has its objects kept alive by a tracing garbage
+collector that scans the stack (and registers) conservatively (JSC's
+`JSC::JSCell`): an object of it, or of a class derived from it (as far as
+the translation unit defines the class), is alive while the code has its
+address. The type of the pointer decides (that of the object a reference
+designates), however the code got it: the result of a cast is (the cast is
+charged on its own), a `void *` or an integer encoding a pointer is not.
+Only a pointer to such an object is: not one into it (`&cell->m_x`, an
+element of a vector it holds, its out-of-line storage), whose type is
+another. Every object of the class is taken to be allocated by the
+collector (not a local variable, nor an element of a container).
+`gc-managed` discharges:
+
+- the Lifetime obligation of dereferencing such a pointer (`cell->m`,
+  `*cell`), in the body: it is not exported, so a parameter of such a type
+  exports no Lifetime obligation, and neither does a pointer loaded through
+  another one (`p->m_cell->m`);
+- the Lifetime obligation of passing one to a call (or the object a
+  reference designates; a reference to such a pointer too), whatever the
+  parameter's type (`const void *`), including to a callee that is not
+  known (an indirect or unresolved call);
+- the Lifetime obligation of a use of one the lifetime safety analysis
+  reports dangling or invalidated (after the scope of a handle it was got
+  from, say), when a variable of its own holds the pointer or it is
+  computed: not one loaded from storage the borrow may be of (a reference
+  to a vector's element, `*pp`); the report still withdraws the
+  `lifetime-safety` credit of the function's other pointers.
+
+Storing such a pointer is still an escape: storage the collector does not
+trace (the `malloc` heap, a global) does not keep the object alive. Its
+Null, Cast and other obligations are unchanged.
+
 An `allocators` function returns a fresh allocation, as `malloc` does (the
 allocation attributes of a function of the project are not trusted): a cast
 of what it returns is charged where it is written, and storing it is
@@ -1160,10 +1218,12 @@ with the obligations it decides (`never_null WTF::Ref at ...: unchecked
 an entry that decides nothing (misspelled, or never dereferenced) is not
 listed. What the other entries decide is shown by the mechanism they enable
 (`known-non-null`, `webkit-ref-counted`, `webkit-checked`,
-`static-storage`; an `allocators` entry also keeps casts in the body,
+`static-storage`, `gc-managed`, which only `gc_managed_types` enables; an
+`allocators` entry also keeps casts in the body,
 which the report does not count), and is not told apart from what the
-mechanism decides by itself: a `static_storage_wrappers` or `guardians`
-entry naming a function that does not keep its promise lowers the score
+mechanism decides by itself: a `static_storage_wrappers`,
+`static_storage_types` or `guardians`
+entry naming a function (or class) that does not keep its promise lowers the score
 without the report naming the entry. Review those entries as code. Each translation unit records the fingerprint of the
 file (16 hexadecimal digits of its SHA-256): reports show the
 configurations, warn when the translation units of a link unit used
@@ -1652,6 +1712,8 @@ baseline, which lists the configuration sections that changed (see
 | Compiling with ARC (`-fobjc-arc`) | `discharged:objc-arc` in the category breakdown; each read of `__unsafe_unretained` storage and `__bridge` of a C pointer stays unsafe |
 | System roots | The `system roots` line, warnings |
 | The extraction configuration (`--ssaf-unsafety-config`): `never_null_pointers`, `trapped_pointers`, `nullable_pointers`, `guardians`, `static_storage_wrappers`, `allocators`, `extent_views`, `callable_wrappers` | `extraction configuration <fingerprint>` in the header, a warning if translation units differ, `extraction_config_changed` in a delta; what its entries decide as `configured` or `configured-trap` in "Trusted annotations" and the `unchecked_annotation` credit |
+| `gc_managed_types` of the extraction configuration | `discharged:gc-managed` in the lifetime breakdown (JSON: the `gc-managed` mechanism in `matrix`, `"lt": "gc-managed"` in summaries); not listed per entry |
+| `static_storage_types` of the extraction configuration | More `discharged:static-storage` (escape, lifetime); not listed per entry |
 | `boundary_functions` of the extraction configuration | The "Boundary functions" section (what is charged in them), a warning when a pattern matches more than a tenth of the functions |
 | `-fwrapv` | `-fwrapv: signed overflow is defined in N of M translation units` in the header |
 | Analysis version | "the analysis changed (version N)", a warning |

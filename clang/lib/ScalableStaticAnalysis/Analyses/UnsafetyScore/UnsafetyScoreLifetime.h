@@ -149,6 +149,9 @@ struct LifetimeProofs {
     /// Whether every borrow reported used there is invalidated: one that
     /// dangles makes it a dangling use (ReportedUse orders Dangling last).
     bool Invalidated = false;
+    /// The expression used there, for a use after the scope or an
+    /// invalidation, if every borrow reported there is used by it.
+    const Expr *Used = nullptr;
   };
 
   llvm::DenseSet<const Expr *> Dereferences;

@@ -1038,11 +1038,11 @@ static llvm::Error readObligations(const llvm::json::Value &V, size_t NumFiles,
 static llvm::Error readKnowledge(const Object &Obj,
                                  std::initializer_list<Mechanism> Escapes,
                                  bool IfWithLifetimeSafety, CallArgument &A) {
-  if (llvm::Error Err =
-          readMechanism(Obj, keys::Lifetime,
-                        {Mechanism::LifetimeSafety, Mechanism::StaticStorage,
-                         Mechanism::WebKitBorrow, Mechanism::ObjCArc},
-                        A.Lifetime))
+  if (llvm::Error Err = readMechanism(
+          Obj, keys::Lifetime,
+          {Mechanism::LifetimeSafety, Mechanism::StaticStorage,
+           Mechanism::WebKitBorrow, Mechanism::ObjCArc, Mechanism::GcManaged},
+          A.Lifetime))
     return Err;
   if (llvm::Error Err =
           readConditional(Obj,

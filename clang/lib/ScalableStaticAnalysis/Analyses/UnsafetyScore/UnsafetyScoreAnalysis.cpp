@@ -1247,7 +1247,8 @@ void Charger::buildParameterGraph() {
         Edge E{*To,
                A.Lifetime == Mechanism::StaticStorage ||
                    A.Lifetime == Mechanism::WebKitBorrow ||
-                   A.Lifetime == Mechanism::ObjCArc,
+                   A.Lifetime == Mechanism::ObjCArc ||
+                   A.Lifetime == Mechanism::GcManaged,
                EscapeBy != Mechanism::None ||
                    (!A.ForwardsOpaque && keepsEscapes(Fn, *A.Forwards)),
                A.Into != Mechanism::None,

@@ -215,6 +215,19 @@ enum class Mechanism : uint8_t {
   /// nor the escape of a block, whose captured C++ pointers ARC does not keep
   /// alive. A rule of the language, not conditional.
   ObjCArc,
+  /// A tracing garbage collector that scans the stack (and registers)
+  /// conservatively keeps the object alive: it is of a class the extraction
+  /// configuration names in `gc_managed_types`, or of a class derived from
+  /// one, by the type of the pointer (or the object a reference designates)
+  /// used, however the code got it (a cast included, which is charged on
+  /// its own). Decides the Lifetime obligations of dereferencing it, of
+  /// passing it (CallArgument::Lifetime), and of a use of it the lifetime
+  /// safety analysis reports (held by a variable of its own, not loaded from
+  /// storage the borrow may be of), so that none is exported. Not the Escape
+  /// obligation of storing it: storage the collector does not trace (the
+  /// heap of `malloc`) does not keep it alive. Nothing checks the
+  /// configuration.
+  GcManaged,
   /// The pointer is a pointer field of the object a member function of a
   /// class annotated as owning what its pointer fields point to
   /// (`[[gsl::Owner]]`, or Swift's `SWIFT_SELF_CONTAINED`) is called on: the

@@ -1,0 +1,94 @@
+// The classes of the extraction configuration's gc_managed_types (and those
+// derived from them) are kept alive by a collector scanning the stack: the
+// Lifetime obligations of dereferencing and passing a pointer to one are
+// discharged (gc-managed), and not exported, but storing it still escapes.
+// What is obtained from an object of a class of static_storage_types is
+// static storage, wherever the object is. Without the configuration, all
+// are charged.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 %t/a.cpp \
+// DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
+// RUN: %{extract} --ssaf-unsafety-config=%t/config.yaml \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.json
+// RUN: clang-ssaf-linker %t/a.json -o %t/a-lu.json
+// RUN: clang-ssaf-analyzer %t/a-lu.json -o %t/a-wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/a-wpa.json --text --top=0 -o %t/a.txt
+// RUN: FileCheck %s --input-file=%t/a.txt
+// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.json
+// RUN: %{extract} --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/b.json
+// RUN: clang-ssaf-linker %t/b.json -o %t/b-lu.json
+// RUN: clang-ssaf-analyzer %t/b-lu.json -o %t/b-wpa.json -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/b-wpa.json --text --top=0 -o %t/b.txt
+// RUN: FileCheck %s --check-prefix=NONE --input-file=%t/b.txt
+
+// A key the extractor does not know is an error.
+// RUN: not %{extract} --ssaf-unsafety-config=%t/bad.yaml \
+// RUN:   --ssaf-compilation-unit-id=c --ssaf-tu-summary-file=%t/c.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=BAD
+// BAD: error: invalid unsafety score extraction configuration
+// BAD: unknown key 'gc_managed_type'
+
+// The call passing a cell to `peek` decides its exported Lifetime obligation.
+// SUMMARY: "lt":"gc-managed"
+
+// Charged: storing the cell and the local buffer (twice), and `p->x`.
+// CHECK:      extraction configuration {{[0-9a-f]+}} (1 of 1 translation units)
+// CHECK:          escape {{.*}}3.000  (3 unsafe)
+// CHECK-NEXT:       discharged:static-storage               4  credit 4.000
+// CHECK-NEXT:       unsafe                                  3
+// CHECK-NEXT:     lifetime {{.*}}1.000  (1 unsafe)
+// CHECK-NEXT:       discharged:gc-managed                   3  credit 3.000
+// CHECK-NEXT:       unsafe                                  1
+
+// NONE:           escape {{.*}}6.000  (6 unsafe)
+// NONE-NEXT:        unsafe                                  6
+// NONE-NEXT:      lifetime {{.*}}2.000  (2 unsafe)
+// NONE-NEXT:        unsafe                                  2
+
+//--- config.yaml
+version: 1
+gc_managed_types: [ "gc::Cell" ]
+static_storage_types: [ "lib::Lit" ]
+
+//--- bad.yaml
+version: 1
+gc_managed_type: [ "gc::Cell" ]
+
+//--- a.cpp
+namespace gc {
+struct Cell { int x; };
+struct Object : Cell { int y; };
+} // namespace gc
+namespace lib {
+struct Lit {
+  const char *p;
+  const char *characters() const { return p; }
+  operator const char *() const { return p; }
+};
+} // namespace lib
+struct Plain { int x; };
+gc::Object *make();
+Plain *makePlain();
+gc::Cell *cells;
+const char *names;
+static int peek(const void *p) { return *static_cast<const char *>(p); }
+static int deref(gc::Object *o) { return o->x + o->y + peek(o); }
+static void store(gc::Cell *c) { cells = c; }
+static void keep(lib::Lit l) { names = l.characters(); names = l; }
+static void keepLocal() { lib::Lit l{"abc"}; names = l.characters(); names = l.p; }
+static void keepOther(const char *q) { names = q; }
+static void into(lib::Lit &l, const char *q) { l.p = q; }
+int run() {
+  char buf[4] = {};
+  gc::Object *o = make();
+  store(o);
+  keep(lib::Lit{"k"});
+  keepLocal();
+  keepOther(buf);
+  lib::Lit l{"y"};
+  into(l, buf);
+  Plain *p = makePlain();
+  return deref(o) + p->x;
+}

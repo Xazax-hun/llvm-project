@@ -996,9 +996,15 @@ private:
   /// so no value of the function's own: a string literal, what an immediate
   /// function returns given nothing the caller provides, or what a static
   /// storage wrapper of the configuration makes of static storage
-  /// (`"abc"_s`; not of a local buffer).
+  /// (`"abc"_s`; not of a local buffer), or what is obtained from an object
+  /// of a static storage type of the configuration (`lit.characters()`,
+  /// whatever `lit` is; the object itself is followed as any).
   bool isStaticStorage(const Stmt *S) const {
     if (isa<StringLiteral>(S))
+      return true;
+    if (const auto *E = dyn_cast<Expr>(S);
+        E && Config && !isa<DeclRefExpr>(E->IgnoreParenImpCasts()) &&
+        Config->isFromStaticStorageType(E))
       return true;
     const auto *Call = dyn_cast<CallExpr>(S);
     const FunctionDecl *Callee = Call ? Call->getDirectCallee() : nullptr;

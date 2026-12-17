@@ -30,6 +30,13 @@
 //                                           # as std::span does
 //   callable_wrappers: [ "WTF::Function" ]  # holds a closure, as
 //                                           # std::function does
+//   gc_managed_types: [ "JSC::JSCell" ]     # a tracing collector scanning
+//                                           # the stack keeps objects of
+//                                           # these classes (and derived
+//                                           # ones) alive
+//   static_storage_types:                   # what an object of these
+//     [ "WTF::ASCIILiteral" ]               # classes holds is static
+//                                           # storage
 //
 // Names are qualified, without template arguments, as clang prints them
 // (`WTF::Ref`, `(anonymous namespace)::Ptr` for a class of an anonymous
@@ -88,6 +95,13 @@ struct ExtractionConfig {
   /// Classes that hold a closure they are constructed from, as
   /// `std::function` does (isCallableWrapper).
   std::vector<std::string> CallableWrappers;
+  /// Classes whose objects (and those of classes derived from them) a
+  /// tracing garbage collector that scans the stack conservatively keeps
+  /// alive while a pointer to them is in use (isGcManaged).
+  std::vector<std::string> GcManagedTypes;
+  /// Classes whose objects only hold pointers to static storage, wherever
+  /// the object is (isFromStaticStorageType).
+  std::vector<std::string> StaticStorageTypes;
   /// The first 16 hexadecimal digits of the SHA-256 of the file.
   std::string Fingerprint;
 
@@ -117,6 +131,10 @@ public:
     /// An extent view, a callable wrapper (not smart pointers).
     bool ExtentView = false;
     bool CallableWrapper = false;
+    /// A class of gc_managed_types, or derived from one; a class of
+    /// static_storage_types.
+    bool GcManaged = false;
+    bool StaticStorage = false;
     bool any() const { return NeverNull || Trapped || Nullable; }
   };
   Kind kindOf(const CXXRecordDecl *RD) const;
@@ -131,6 +149,21 @@ public:
   /// standard callable wrapper (`std::function`), or a callable wrapper of
   /// the configuration.
   bool isCallableWrapper(const CXXRecordDecl *RD) const;
+
+  /// \returns whether what the value \p E points to (for a glvalue not of
+  /// pointer type, the object it designates) is an object of a class of
+  /// gc_managed_types, or of a class derived from one, by its type
+  /// (Mechanism::GcManaged): the collector keeps it alive while the program
+  /// has its address.
+  bool isGcManaged(const Expr *E) const;
+
+  /// \returns whether \p E, seen through copies and temporaries, is an
+  /// object of a class of static_storage_types, or a value obtained from
+  /// one: a field read of it, or the pointer or view a member function (a
+  /// conversion, an operator) called on it returns. Every pointer such an
+  /// object holds is static storage (Mechanism::StaticStorage), wherever
+  /// the object is.
+  bool isFromStaticStorageType(const Expr *E) const;
 
   /// \returns whether known-non-null follows the null checks of \p T or \p
   /// RD: a nullable pointer of the configuration.

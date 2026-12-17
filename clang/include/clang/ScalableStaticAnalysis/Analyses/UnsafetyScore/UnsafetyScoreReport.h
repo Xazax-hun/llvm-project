@@ -456,7 +456,18 @@ constexpr unsigned NumObligationCategories =
 /// counted, nor is a cast a system macro spells with what it converts
 /// (`CFSTR("abc")`). An object constructed in a fresh allocation
 /// (`new (malloc(n)) T`) is a fresh allocation.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 23;
+/// Version 24: the extraction configuration may name the classes a tracing
+/// garbage collector that scans the stack keeps alive (`gc_managed_types`):
+/// the Lifetime obligations of dereferencing, passing and (as the lifetime
+/// safety analysis reports) using a pointer to an object of such a class,
+/// or of a class derived from one, are discharged (Mechanism::GcManaged,
+/// key "lt" value "gc-managed") and not exported; storing it still
+/// escapes. It may name classes whose objects only hold static storage
+/// (`static_storage_types`): what is obtained from such an object (a field,
+/// the pointer or view a member function or conversion called on it
+/// returns, the object itself as a value) is static storage, wherever the
+/// object is.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 24;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {

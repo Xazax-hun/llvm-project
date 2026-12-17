@@ -2558,7 +2558,8 @@ private:
         bool Pointer = isDataPointerType(Value->getType());
         Level = Pointer ? ValueLevel::Pointer : ValueLevel::Inner;
         bool StaticValue =
-            Pointer && !staticStorageOf(Value, ValueLevel::Pointer).isNull();
+            Pointer ? !staticStorageOf(Value, ValueLevel::Pointer).isNull()
+                    : Pointers.isFromStaticStorageType(Value);
         Static = Static && StaticValue;
         StaticOrFresh =
             StaticOrFresh &&
@@ -2900,6 +2901,9 @@ private:
       if (E->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull))
         return Ctx.VoidTy;
       if (isa<ObjCStringLiteral>(E))
+        return E->getType()->getPointeeType();
+      // What an object of a static storage type of the configuration holds.
+      if (E->getType()->isPointerType() && Pointers.isFromStaticStorageType(E))
         return E->getType()->getPointeeType();
       // Of either operand, the one that holds pointers.
       if (const auto *CO = dyn_cast<ConditionalOperator>(E)) {
@@ -4241,6 +4245,13 @@ private:
             (Arg.ParamType->isObjCObjectPointerType() ||
              Arg.ParamType->isBlockPointerType())) {
           A.Lifetime = Mechanism::ObjCArc;
+        } else if ((isPointerLike(Arg.ParamType) ||
+                    Arg.ParamType->isReferenceType()) &&
+                   Pointers.isGcManaged(Arg.Arg->IgnoreParenImpCasts())) {
+          // The collector keeps the object alive during the call, whatever
+          // the parameter's type (`const void *`, a reference to the pointer
+          // as for any pointer-like parameter).
+          A.Lifetime = Mechanism::GcManaged;
         } else if (isPointerLike(Arg.ParamType)) {
           if (isDataPointerType(Arg.ParamType) && Reach != StaticReach::None) {
             A.Lifetime = Mechanism::StaticStorage;
@@ -4485,6 +4496,18 @@ private:
     QualType T = E->getType();
     if (E->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull))
       return StaticReach::All;
+    StaticReach R = staticReachOf(E, T, Depth);
+    // An object of a static storage type of the configuration, or what is
+    // obtained from one, as an immediate invocation's result, unless what
+    // made it says more (`"abc"_s` of a wrapper holds no pointers).
+    if (R != StaticReach::All && Pointers.isFromStaticStorageType(E))
+      return std::max(R, immediateReach(T));
+    return R;
+  }
+
+  /// staticReach of \p E, of type \p T, seen through copies, but for what the
+  /// configuration's static storage types hold.
+  StaticReach staticReachOf(const Expr *E, QualType T, unsigned Depth) const {
     QualType Static;
     if (isDataPointerType(T))
       Static = staticStorageOf(E, ValueLevel::Pointer);
@@ -4605,13 +4628,38 @@ private:
   /// Adds the Lifetime obligation of a use of a dangling or invalidated
   /// borrow the lifetime safety analysis reports, charged in the body (model:
   /// Invalidation), which records which it is. An invalidation by a call of
-  /// a function declared `NODELETE` trusts it, unchecked.
+  /// a function declared `NODELETE` trusts it, unchecked. A use of a
+  /// pointer to (or reference designating) an object the collector keeps
+  /// alive is discharged: what the borrow's end ended was not that object.
   void addReported(const LifetimeProofs::Report &R) {
+    // The analysis reports the access (`c->x`), or the pointer used.
+    const Expr *Used = R.Used ? R.Used->IgnoreParenImpCasts() : nullptr;
+    if (const auto *ME = dyn_cast_or_null<MemberExpr>(Used))
+      Used = ME->getBase();
+    else if (const auto *UO = dyn_cast_or_null<UnaryOperator>(Used);
+             UO && UO->getOpcode() == UO_Deref)
+      Used = UO->getSubExpr();
+    else if (const auto *ASE = dyn_cast_or_null<ArraySubscriptExpr>(Used))
+      Used = ASE->getBase();
+    // A pointer to a cell loaded from storage the borrow may be of (through
+    // a reference to a vector's element) is not the collector's to keep:
+    // only one a variable of its own holds, or a value computed.
+    if (Used)
+      Used = Used->IgnoreParenImpCasts();
+    if (Used && Used->isGLValue() && Used->getType()->isPointerType()) {
+      const auto *DRE = dyn_cast<DeclRefExpr>(Used);
+      const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
+      if (!VD || VD->getType()->isReferenceType())
+        Used = nullptr;
+    }
+    bool Collected = Used && Pointers.isGcManaged(Used);
     std::optional<EntityId> NoDelete =
-        R.NoDelete ? trustUnchecked(R.NoDelete, /*Holder=*/false)
-                   : std::nullopt;
+        R.NoDelete && !Collected ? trustUnchecked(R.NoDelete, /*Holder=*/false)
+                                 : std::nullopt;
     if (add(ObligationCategory::Lifetime, R.Loc,
-            NoDelete ? Mechanism::UncheckedAnnotation : Mechanism::None)) {
+            Collected  ? Mechanism::GcManaged
+            : NoDelete ? Mechanism::UncheckedAnnotation
+                       : Mechanism::None)) {
       Out.Obligations.back().Trusts = NoDelete;
       Out.Obligations.back().Reported =
           R.Invalidated ? ReportedUse::Invalidated : ReportedUse::Dangling;
@@ -4653,12 +4701,18 @@ private:
   }
 
   /// Adds the Lifetime obligation of \p Site using what \p Pointer points
-  /// to: an Objective-C object or block ARC retains discharges it, the
-  /// invariant of an owner (\p Owned) does unless something else proves it.
+  /// to: an Objective-C object or block ARC retains discharges it, and so
+  /// does an object of a class the collector keeps alive (by the type of
+  /// the pointer, however it got it); the invariant of an owner (\p Owned)
+  /// does unless something else proves it.
   void addLifetime(const Expr *Site, const Expr *Pointer, SourceLocation Loc,
                    bool Owned = false) {
     if (isRetainedByARC(Pointer)) {
       add(ObligationCategory::Lifetime, Loc, Mechanism::ObjCArc);
+      return;
+    }
+    if (Pointers.isGcManaged(Pointer)) {
+      add(ObligationCategory::Lifetime, Loc, Mechanism::GcManaged);
       return;
     }
     if (add(ObligationCategory::Lifetime, Loc,

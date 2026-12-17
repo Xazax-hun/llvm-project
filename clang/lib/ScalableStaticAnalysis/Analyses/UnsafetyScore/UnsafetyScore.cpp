@@ -105,6 +105,7 @@ Verdict ssaf::getVerdict(Mechanism M) {
   case Mechanism::WebKitRefCounted:
   case Mechanism::WebKitRetained:
   case Mechanism::ObjCArc:
+  case Mechanism::GcManaged:
   case Mechanism::OwnerInvariant:
   case Mechanism::StaticStorage:
   case Mechanism::OwnStorage:
@@ -191,6 +192,8 @@ llvm::StringRef ssaf::toString(Mechanism M) {
     return "webkit-borrow";
   case Mechanism::ObjCArc:
     return "objc-arc";
+  case Mechanism::GcManaged:
+    return "gc-managed";
   case Mechanism::OwnerInvariant:
     return "owner-invariant";
   case Mechanism::StaticStorage:
@@ -326,6 +329,7 @@ std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
       .Case("webkit-retained", Mechanism::WebKitRetained)
       .Case("webkit-borrow", Mechanism::WebKitBorrow)
       .Case("objc-arc", Mechanism::ObjCArc)
+      .Case("gc-managed", Mechanism::GcManaged)
       .Case("owner-invariant", Mechanism::OwnerInvariant)
       .Case("static-storage", Mechanism::StaticStorage)
       .Case("own-storage", Mechanism::OwnStorage)
