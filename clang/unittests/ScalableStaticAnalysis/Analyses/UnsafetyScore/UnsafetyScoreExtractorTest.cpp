@@ -8596,6 +8596,176 @@ static std::string writeConfig(SSAFOptions &Opts, StringRef Text) {
   return std::string(Path);
 }
 
+TEST_F(UnsafetyScoreExtractorTest, FreshAllocationThroughALocal) {
+  extract(R"cpp(
+# 1 "system.h" 3
+typedef unsigned long size_t;
+extern "C" void *malloc(size_t);
+void *operator new(size_t, void *p) noexcept;
+# 6 "input.cc" 2
+void *plain(size_t);
+void take(int *&);
+void read(int *);
+struct T { int x; };
+struct V {
+  int *m_buffer;
+  T *m_t;
+  void allocate(size_t n, bool c) {
+    int *newBuffer = nullptr;
+    if (c)
+      newBuffer = static_cast<int *>(malloc(n));
+    else
+      newBuffer = new int[n];
+    if (!newBuffer)
+      return;
+    m_buffer = newBuffer;
+  }
+  void rehash(size_t n) {
+    int *table = static_cast<int *>(malloc(n));
+    m_buffer = table;
+    read(table);
+    [&] { read(table); }();
+  }
+  void cast(size_t n) {
+    void *raw = malloc(n);
+    m_buffer = static_cast<int *>(raw);
+  }
+  void placed() {
+    void *mem = malloc(sizeof(T));
+    m_t = new (mem) T;
+  }
+  void copied() {
+    int *p = new int;
+    int *q = p;
+    m_buffer = q;
+  }
+  void sameBody() {
+    int *p = new int;
+    int *q = new int;
+    take(q);
+    m_buffer = p;
+  }
+  void sameBodyChanged() {
+    int *p = new int;
+    int *q = new int;
+    take(q);
+    m_buffer = q;
+  }
+  void reassigned(int *other) {
+    int *p = new int;
+    p = other;
+    m_buffer = p;
+  }
+  void conditional(int *other, bool c) {
+    int *p = new int;
+    if (c)
+      p = other;
+    m_buffer = p;
+  }
+  void addressTaken() {
+    int *p = new int;
+    int **pp = &p;
+    m_buffer = p;
+  }
+  void byReference() {
+    int *p = new int;
+    take(p);
+    m_buffer = p;
+  }
+  void referenceBound() {
+    int *p = new int;
+    int *&r = p;
+    m_buffer = p;
+  }
+  void assignmentBound(int *other) {
+    int *p = new int;
+    int *&r = (p = new int);
+    r = other;
+    m_buffer = p;
+  }
+  void incremented() {
+    int *p = new int[2];
+    ++p;
+    m_buffer = p;
+  }
+  void shifted() {
+    int *p = new int[2];
+    p += 1;
+    m_buffer = p;
+  }
+  void lambdaWrites(int *other) {
+    int *p = new int;
+    [&] { p = other; }();
+    m_buffer = p;
+  }
+  void notAllocated(size_t n) {
+    int *p = static_cast<int *>(plain(n));
+    m_buffer = p;
+  }
+  void parameter(int *p) {
+    p = new int;
+    m_buffer = p;
+  }
+  void staticLocal() {
+    static int *p = new int;
+    m_buffer = p;
+  }
+  void cycle(int *other) {
+    int *p = new int;
+    int *q = p;
+    p = q;
+    q = other;
+    m_buffer = p;
+  }
+};
+)cpp");
+  // A local only given fresh allocations (or null) holds one wherever it is
+  // read: storing it lets nothing escape, through casts, a placement `new`
+  // or a copy to another such local.
+  for (const char *Name : {"V::allocate", "V::rehash", "V::cast", "V::placed",
+                           "V::copied", "V::sameBody"})
+    EXPECT_THAT(ofCategory(obligationsOf(Name), "escape"),
+                ElementsAre(testing::HasSubstr("=fresh-allocation")))
+        << Name;
+  // A local given anything else, or that may change in another way (its
+  // address taken, a reference bound to it or to its assignment, passed by
+  // reference, incremented, assigned in a lambda), a parameter, a static
+  // local, or one given only what is not known to be fresh, does not (the
+  // store of `r = other` and of the static local's initializer are escapes
+  // of their own).
+  for (const char *Name :
+       {"V::reassigned", "V::conditional", "V::addressTaken", "V::byReference",
+        "V::referenceBound", "V::assignmentBound", "V::incremented",
+        "V::shifted", "V::lambdaWrites", "V::notAllocated", "V::parameter",
+        "V::staticLocal", "V::cycle", "V::sameBodyChanged"})
+    EXPECT_THAT(
+        ofCategory(obligationsOf(Name), "escape"),
+        Contains(testing::AllOf(testing::HasSubstr("=into:this"),
+                                testing::Not(testing::HasSubstr("fresh")))))
+        << Name;
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ConfiguredAllocationThroughALocal) {
+  std::string Path =
+      writeConfig(Opts, "version: 1\nallocators: [ \"lib::allocate\" ]\n");
+  ASSERT_FALSE(Path.empty());
+  extract(R"cpp(
+namespace lib {
+void *allocate(unsigned long);
+}
+struct V {
+  int *m_buffer;
+  void grow(unsigned long n) {
+    int *newBuffer = static_cast<int *>(lib::allocate(n));
+    m_buffer = newBuffer;
+  }
+};
+)cpp");
+  llvm::sys::fs::remove(Path);
+  EXPECT_THAT(ofCategory(obligationsOf("V::grow"), "escape"),
+              ElementsAre(testing::HasSubstr("=configured")));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, GcManagedTypesOfTheConfig) {
   std::string Path = writeConfig(Opts, "version: 1\n"
                                        "gc_managed_types: [ \"gc::Cell\" ]\n");

@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 24 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 25 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -942,8 +942,21 @@ points only to static storage or is null, and is `fresh-allocation` if all
 it stores is that or a fresh allocation (`g = new T`, `m_buffer =
 static_cast<T *>(malloc(n))`): the heap memory the function allocated is
 its own to give away (`configured` if an `allocators` function allocated
-it, see [The project's library](#the-projects-library)). Escapes that depend on a parameter
-are exported. A null pointer constant and a value-initialization store
+it, see [The project's library](#the-projects-library)). So is the value of a
+local pointer variable (not a parameter, not static, not `__block`) whose
+initializer and every assignment, anywhere in the function and the lambdas
+in it, give it a fresh allocation or null, at least one a fresh allocation,
+and that nothing else may change: every other use only reads it (or
+captures it by reference in a lambda); its address is not taken, no
+reference (not even a const one) binds it or the result of an assignment to
+it, it is not incremented or offset in place (`T *newBuffer =
+static_cast<T *>(malloc(n)); m_buffer = newBuffer;`). Whatever path reaches
+the store, it then holds a fresh allocation, null, or (uninitialized) no
+valid pointer at all. Reading it elsewhere (passing it by value, storing it
+twice) does not disqualify it: each store is decided alike, so one
+allocation stored twice is accepted as fresh at both stores (two owners),
+an imprecision accepted for an estimate.
+Escapes that depend on a parameter are exported. A null pointer constant and a value-initialization store
 nothing; a braced list stores its elements; what a constant initializer
 stores points only to static storage; what `new` allocates escapes with its
 pointer only (what it holds escapes where it is initialized). An integer a
@@ -1488,7 +1501,7 @@ notes after the table give the exceptions.
 | Transformation | Invariant? |
 |---|---|
 | Reformatting, renaming, reordering declarations | Yes |
-| Splitting or joining expressions, introducing locals (`int *q = p;`) | Yes, in general (a fresh allocation is told by the expression stored: `g = new int` is one, `int *p = new int; g = p;` an unsafe escape) |
+| Splitting or joining expressions, introducing locals (`int *q = p;`) | Yes, in general (a fresh allocation is told by the expression stored, or by a local only ever given fresh allocations or null: `g = new int` and `int *p = new int; g = p;` are both one, while `int *p = c ? new int : q; g = p;` is an unsafe escape) |
 | Moving code to another file or translation unit of the same link unit | Yes |
 | Number of translation units that include a header | Yes, with exceptions |
 | Number of template instantiations | Yes, with exceptions |
@@ -1822,9 +1835,10 @@ Notes:
   (`__attribute__((malloc))`, `alloc_size`) and the `allocators` of the
   extraction configuration are trusted to return memory the function owns,
   unchecked: a cast of what they return is charged in the body, and storing
-  it is no escape (`fresh-allocation`, `configured`). A `new` given anything
-  but a pointer to construct in (an arena by reference: `new (arena) T`) is
-  taken to allocate, whatever its `operator new` does.
+  it is no escape (`fresh-allocation`, `configured`), also through a local
+  only given fresh allocations or null (see [Escapes](#escapes)). A `new`
+  given anything but a pointer to construct in (an arena by reference: `new
+  (arena) T`) is taken to allocate, whatever its `operator new` does.
 - **Views**: a const member function of a view of the project is trusted not
   to change the view unless the class has a mutable field.
 - **Lifetime safety** is trusted (see [Lifetime safety](#lifetime-safety)):

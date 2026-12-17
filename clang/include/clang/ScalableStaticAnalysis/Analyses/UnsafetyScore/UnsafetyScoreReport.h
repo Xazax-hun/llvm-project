@@ -467,7 +467,12 @@ constexpr unsigned NumObligationCategories =
 /// the pointer or view a member function or conversion called on it
 /// returns, the object itself as a value) is static storage, wherever the
 /// object is.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 24;
+/// Version 25: storing the value of a local pointer variable that is only
+/// given fresh allocations or null, at least one fresh allocation, and that
+/// nothing else changes (its address is not taken, no reference binds it, it
+/// is not incremented), is storing a fresh allocation (`T *p = new T; m_p =
+/// p;`): Mechanism::FreshAllocation, or Mechanism::Configured.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 25;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {

@@ -251,6 +251,68 @@ private:
   llvm::DenseSet<const Expr *> Callees;
 };
 
+/// Finds, in one scan of the whole body of a function or block (lambdas and
+/// blocks in it included), the values each local pointer variable is
+/// assigned, and the variables that may change otherwise (isFreshLocal):
+/// every use of a variable must load its value, or be the left-hand side of
+/// an assignment whose result is only loaded or discarded
+/// (noteUnaliasedResults), or capture it by reference in a lambda, whose
+/// body is scanned too. Anything else, taking its address, binding a
+/// reference to it, passing it by reference, incrementing it, means the
+/// variable may hold something else.
+class FreshLocalFinder : public ConstDynamicRecursiveASTVisitor {
+public:
+  FreshLocalFinder() {
+    ShouldVisitTemplateInstantiations = true;
+    ShouldVisitImplicitCode = true;
+  }
+
+  bool VisitStmt(const Stmt *S) override {
+    noteUnaliasedResults(S, Unaliased);
+    return true;
+  }
+  bool VisitImplicitCastExpr(const ImplicitCastExpr *ICE) override {
+    if (ICE->getCastKind() == CK_LValueToRValue)
+      Allowed.insert(ICE->getSubExpr()->IgnoreParens());
+    return true;
+  }
+  bool VisitBinaryOperator(const BinaryOperator *BO) override {
+    const auto *DRE = dyn_cast<DeclRefExpr>(BO->getLHS()->IgnoreParens());
+    const auto *V = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
+    if (BO->getOpcode() != BO_Assign || !V || !isCandidate(V) ||
+        (BO->isGLValue() && !Unaliased.contains(BO)))
+      return true;
+    Assigned[V].push_back(BO->getRHS());
+    Allowed.insert(DRE);
+    return true;
+  }
+  bool TraverseLambdaExpr(const LambdaExpr *L) override {
+    for (auto [C, Init] : llvm::zip(L->captures(), L->capture_inits()))
+      if (Init && C.capturesVariable() && C.getCaptureKind() == LCK_ByRef)
+        Allowed.insert(Init->IgnoreParens());
+    return ConstDynamicRecursiveASTVisitor::TraverseLambdaExpr(L);
+  }
+  bool VisitDeclRefExpr(const DeclRefExpr *DRE) override {
+    const auto *V = dyn_cast<VarDecl>(DRE->getDecl());
+    if (V && isCandidate(V) && !Allowed.contains(DRE))
+      Changed.insert(V);
+    return true;
+  }
+
+  /// The values each variable is assigned.
+  llvm::DenseMap<const VarDecl *, llvm::SmallVector<const Expr *, 1>> Assigned;
+  /// The variables that may change other than by those assignments.
+  llvm::DenseSet<const VarDecl *> Changed;
+
+private:
+  static bool isCandidate(const VarDecl *V) {
+    return V->hasLocalStorage() && V->getType()->isPointerType();
+  }
+
+  llvm::DenseSet<const Expr *> Allowed;
+  llvm::DenseSet<const Expr *> Unaliased;
+};
+
 /// Finds whether a declaration has an expression (a default argument, an
 /// argument of an attribute or of a template in a type) or names a
 /// declaration as a template argument: all a collector may record about a
@@ -2472,6 +2534,80 @@ private:
            });
   }
 
+  /// \returns whether the pointer \p E is a fresh allocation, which is the
+  /// function's own (SmartPointerKnowledge::isFreshAllocation), or an object
+  /// constructed in one, or the value of a local variable that only ever
+  /// holds those or null (isFreshLocal); \p Allocator is set to an allocator
+  /// of the configuration it trusts, if any.
+  bool isFreshValue(const Expr *E, const FunctionDecl **Allocator) {
+    E = E->IgnoreImplicit()->IgnoreParenCasts();
+    if (const auto *New = dyn_cast<CXXNewExpr>(E);
+        New && New->getNumPlacementArgs())
+      return llvm::all_of(New->placement_arguments(), [&](const Expr *Arg) {
+        return !Arg->getType()->isPointerType() || isFreshValue(Arg, Allocator);
+      });
+    if (Pointers.isFreshAllocation(E, Allocator))
+      return true;
+    const auto *DRE = dyn_cast<DeclRefExpr>(E);
+    const auto *V = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
+    return V && isFreshLocal(V, Allocator);
+  }
+
+  /// \returns whether \p V is a local pointer variable (not a parameter,
+  /// not static, not `__block`, not a reference) that is given only fresh
+  /// allocations or null (isFreshValue), at least one fresh allocation, and
+  /// whose value nothing else changes (FreshLocalFinder), so that any value
+  /// it has where it is read is one of those. It is decided once, a
+  /// variable whose decision is being made (`p = q; q = p;`) is not one.
+  bool isFreshLocal(const VarDecl *V, const FunctionDecl **Allocator) {
+    auto [It, Inserted] = FreshLocals.try_emplace(V, false, nullptr);
+    if (!Inserted) {
+      if (It->second.first && It->second.second && Allocator)
+        *Allocator = It->second.second;
+      return It->second.first;
+    }
+    QualType T = V->getType();
+    if (isa<ParmVarDecl>(V) || !V->hasLocalStorage() || V->isInitCapture() ||
+        V->isExceptionVariable() || V->hasAttr<BlocksAttr>() ||
+        !T->isPointerType() || T->isDependentType() || T.isVolatileQualified())
+      return false;
+    const auto *Owner = dyn_cast_or_null<Decl>(V->getParentFunctionOrMethod());
+    const Stmt *Body = Owner ? Owner->getBody() : nullptr;
+    if (!Body)
+      return false;
+    bool AnyFresh = false;
+    const FunctionDecl *Configured = nullptr;
+    auto IsFresh = [&](const Expr *Value) {
+      if (isNullPointer(Value))
+        return true;
+      const FunctionDecl *By = nullptr;
+      if (!isFreshValue(Value, &By))
+        return false;
+      AnyFresh = true;
+      Configured = Configured ? Configured : By;
+      return true;
+    };
+    if (const Expr *Init = V->getInit(); Init && !IsFresh(Init))
+      return false;
+    // One scan per body, for all its variables: a scan per variable would
+    // be quadratic in generated functions with thousands of locals.
+    std::unique_ptr<FreshLocalFinder> &Finder = FreshLocalFinders[Body];
+    if (!Finder) {
+      Finder = std::make_unique<FreshLocalFinder>();
+      Finder->TraverseStmt(Body);
+    }
+    // IsFresh may scan other bodies, which leaves *Finder where it is.
+    const FreshLocalFinder &F = *Finder;
+    if (F.Changed.contains(V) || !llvm::all_of(F.Assigned.lookup(V), IsFresh) ||
+        !AnyFresh)
+      return false;
+    // isFreshValue may have grown the map.
+    FreshLocals[V] = {true, Configured};
+    if (Configured && Allocator)
+      *Allocator = Configured;
+    return true;
+  }
+
   /// Adds the Escape obligation, at \p Loc, of storing \p Init where it
   /// outlives the function (into the object a member function is called on
   /// if \p IntoThis, ExportKind::Into): one for the store, whatever it
@@ -2518,8 +2654,9 @@ private:
     ValueLevel Level = ValueLevel::Inner;
     bool Static = true;
     // Whether each value is static storage or a fresh allocation, which is
-    // the function's own (`m_buffer = static_cast<T *>(malloc(n))`), and
-    // the allocator of the configuration trusted to return one.
+    // the function's own (`m_buffer = static_cast<T *>(malloc(n))`, or a
+    // local only given those, isFreshValue), and the allocator of the
+    // configuration trusted to return one.
     bool StaticOrFresh = true;
     const FunctionDecl *Allocator = nullptr;
     for (const Stored &S : Inits) {
@@ -2563,9 +2700,7 @@ private:
         Static = Static && StaticValue;
         StaticOrFresh =
             StaticOrFresh &&
-            (StaticValue ||
-             (Pointer && Pointers.isFreshAllocation(Value->IgnoreParenCasts(),
-                                                    &Allocator)));
+            (StaticValue || (Pointer && isFreshValue(Value, &Allocator)));
       }
     }
     if (Values.empty()) {
@@ -4993,6 +5128,14 @@ private:
   /// The union member accesses that are stored to, which do not read them
   /// (noteUnionWrite).
   llvm::DenseSet<const Expr *> UnionWrites;
+  /// Whether each local variable decided is one that only holds fresh
+  /// allocations or null (isFreshLocal), and an allocator of the
+  /// configuration it trusts.
+  llvm::DenseMap<const VarDecl *, std::pair<bool, const FunctionDecl *>>
+      FreshLocals;
+  /// The scan of each body a variable of isFreshLocal is a local of.
+  llvm::DenseMap<const Stmt *, std::unique_ptr<FreshLocalFinder>>
+      FreshLocalFinders;
   /// The constructions of the bases and members of the object the current
   /// contributor, a constructor, constructs (and of the object itself, by a
   /// delegating constructor).
