@@ -434,21 +434,27 @@ struct UnsafetyScoreExtractorTest : TestFixture {
 
   /// \returns the obligations of every contributor decided by trusting an
   /// owner class, as "category@line:column class", with the class they
-  /// trust (Obligation::Trusts), and likewise the arguments of the calls
-  /// whose Lifetime obligations it decides (CallArgument::Owner), as
-  /// "argument@line:column class" of the call.
+  /// trust (Obligation::Trusts; "std" for an Escape obligation a standard
+  /// smart pointer discharges, which names none), and likewise the
+  /// arguments of the calls whose Lifetime obligations it decides
+  /// (CallArgument::Owner), as "argument@line:column class" of the call.
   std::vector<std::string> ownerInvariantObligations() {
     std::vector<std::string> Result;
     for (const auto &[Id, S] :
          getData(Summary)[UnsafetyScoreEntitySummary::summaryName()])
       for (const Obligation &O :
            static_cast<const UnsafetyScoreEntitySummary &>(*S).Obligations) {
-        EXPECT_EQ(trustsAnnotation(O.By), O.Trusts.has_value());
+        bool OwnedEscape = O.By == Mechanism::OwnerInvariant &&
+                           O.Category == ObligationCategory::Escape;
+        if (!OwnedEscape)
+          EXPECT_EQ(trustsAnnotation(O.By), O.Trusts.has_value());
         if (O.By == Mechanism::OwnerInvariant)
-          Result.push_back(
-              llvm::formatv("{0}@{1}:{2} {3}", toString(O.Category), O.Line,
-                            O.Column, O.Trusts ? classNameOf(*O.Trusts) : "?")
-                  .str());
+          Result.push_back(llvm::formatv("{0}@{1}:{2} {3}",
+                                         toString(O.Category), O.Line, O.Column,
+                                         O.Trusts      ? classNameOf(*O.Trusts)
+                                         : OwnedEscape ? "std"
+                                                       : "?")
+                               .str());
       }
     for (const auto &[Id, S] :
          getData(Summary)[UnsafetyScoreEntitySummary::summaryName()])
@@ -7153,11 +7159,16 @@ struct Task {
 Task co(int *p, int n) { co_return; }
 struct C { Task m(); };
 Task C::m() { co_return; }
+struct [[gsl::Owner]] Buf { char *d; };
+Task owned(Buf b) { co_return; }
 )cpp");
   // The frame keeps each parameter holding a pointer (its escape is up to
-  // the callers), and `this`.
+  // the callers), and `this`. An owner kept owns what it points to.
   EXPECT_THAT(obligationsOf("co"), ElementsAre("escape@28:14=exported:0"));
   EXPECT_THAT(obligationsOf("C::m"), ElementsAre("escape@30:9"));
+  EXPECT_THAT(obligationsOf("owned"),
+              ElementsAre("escape@32:16=owner-invariant"));
+  EXPECT_THAT(ownerInvariantObligations(), ElementsAre("escape@32:16 Buf"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, ReturnedClosuresCapturingLocals) {
@@ -9146,6 +9157,113 @@ int weak(const lib::Weak<lib::Impl> &w) { return w.get()->x; }
   // pointer (`WTF::RefPtr`, `WTF::String`) may hold null, even its own.
   EXPECT_THAT(withoutLocations(obligationsOf("lib::Str::length")),
               UnorderedElementsAre("null", "lifetime=owner-invariant"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OwnersStoredAreNotEscapes) {
+  std::string Path = writeConfig(
+      Opts, "version: 1\nowner_types: [ \"lib::Ref\", \"lib::Str\" ]\n");
+  ASSERT_FALSE(Path.empty());
+  extract(R"cpp(
+# 1 "system.h" 3
+namespace std {
+template <class T> struct default_delete { void operator()(T *) const; };
+template <class T, class D = default_delete<T>> struct unique_ptr {
+  unique_ptr();
+  unique_ptr(T *);
+  T *p;
+  D d;
+};
+template <class T> struct shared_ptr { T *p; void *c; };
+template <class T> struct weak_ptr { T *p; void *c; };
+template <class T, class... A> unique_ptr<T> make_unique(A &&...);
+template <class T, class... A> shared_ptr<T> make_shared(A &&...);
+} // namespace std
+void *operator new(unsigned long, void *) noexcept;
+# 15 "input.cc"
+namespace lib {
+struct Impl { int *x; };
+template <class T> struct Ref { T *m_ptr; };
+template <class T> struct Weak { T *m_ptr; };
+struct Str { Ref<Impl> m_impl; };
+struct [[gsl::Pointer]] View { const char *data; };
+} // namespace lib
+struct Pair { lib::Str s; lib::Ref<lib::Impl> r; };
+struct Mixed { lib::Str s; int *raw; };
+struct WithView { lib::Str s; lib::View v; };
+struct Pooled { void *pool; void operator()(int *) const; };
+template <class T> struct [[gsl::Owner]] Box { T *p; };
+struct [[gsl::Owner]] Buffer { char *data; };
+lib::Str gs; lib::Ref<lib::Impl> gr; Pair gp; Buffer gb;
+std::unique_ptr<lib::Impl> gu; std::shared_ptr<lib::Impl> gsp;
+lib::Weak<lib::Impl> gw; std::weak_ptr<lib::Impl> gwp; lib::View gv;
+Mixed gm; WithView gwv; std::unique_ptr<int, Pooled> gpu; Box<int *> gbi;
+void str(lib::Str s) { gs = s; }
+void ref(lib::Ref<lib::Impl> &&r) { gr = static_cast<lib::Ref<lib::Impl> &&>(r); }
+void pair(Pair p) { gp = p; }
+void buffer(Buffer b) { gb = b; }
+void unique(std::unique_ptr<lib::Impl> u) { gu = u; }
+void shared(std::shared_ptr<lib::Impl> s) { gsp = s; }
+void weak(lib::Weak<lib::Impl> w) { gw = w; }
+void stdWeak(std::weak_ptr<lib::Impl> w) { gwp = w; }
+void view(lib::View v) { gv = v; }
+void mixed(Mixed m) { gm = m; }
+void withView(WithView w) { gwv = w; }
+void deleter(std::unique_ptr<int, Pooled> u) { gpu = u; }
+void elements(Box<int *> b) { gbi = b; }
+void adopt(lib::Impl *p) { gu = std::unique_ptr<lib::Impl>(p); }
+void adoptRef(lib::Impl *p) { gr = lib::Ref<lib::Impl>{p}; }
+struct Setter {
+  lib::Str m_s;
+  Mixed m_m;
+  void setS(const lib::Str &s) { m_s = s; }
+  void setM(const Mixed &m) { m_m = m; }
+};
+template <class T> struct Vec {
+  T *m_end;
+  void append(const T &v) { new (m_end) T(v); }
+};
+void appendStr(Vec<lib::Str> &v, const lib::Str &s) { v.append(s); }
+void appendPtr(Vec<int *> &v, int *p) { v.append(p); }
+void made(int *p) { gu = std::make_unique<lib::Impl>(lib::Impl{p}); }
+void madeCopy() { int x; lib::Impl i{&x}; gu = std::make_unique<lib::Impl>(i); }
+void madeEmpty() { gu = std::make_unique<lib::Impl>(); }
+std::shared_ptr<lib::Str> gss;
+void madeOwned(lib::Str s) { gss = std::make_shared<lib::Str>(s); }
+)cpp");
+  llvm::sys::fs::remove(Path);
+  // An owner class (of the configuration, annotated, or a standard smart
+  // pointer), or what holds only owners, keeps alive what it points to:
+  // storing it, copied or moved, lets no pointer escape. The store is an
+  // Escape obligation the owner invariant discharges, one per store.
+  for (const char *Name :
+       {"str", "ref", "pair", "buffer", "unique", "shared", "Setter::setS",
+        "Vec<lib::Str>::append", "madeOwned"})
+    EXPECT_THAT(ofCategory(obligationsOf(Name), "escape"),
+                ElementsAre(testing::EndsWith("=owner-invariant")))
+        << Name;
+  // It names the outermost owner class, the first of an aggregate; a
+  // standard smart pointer names none.
+  EXPECT_THAT(ownerInvariantObligations(),
+              UnorderedElementsAre(
+                  "escape@35:27 lib::Str", "escape@36:40 lib::Ref<lib::Impl>",
+                  "escape@37:24 lib::Str", "escape@38:28 Buffer",
+                  "escape@39:48 std", "escape@40:49 std",
+                  "escape@53:38 lib::Str", "escape@58:29 lib::Str",
+                  "escape@66:34 lib::Str"));
+  // Not a weak pointer, a view, a raw pointer beside an owner, a deleter
+  // holding a pointer, the elements of an annotated class template (a
+  // container), nor the raw pointer a smart pointer adopts or what a
+  // standard factory constructs its object from.
+  for (const char *Name :
+       {"weak", "stdWeak", "view", "mixed", "withView", "deleter", "elements",
+        "adopt", "adoptRef", "Setter::setM", "Vec<int *>::append", "made",
+        "madeCopy"})
+    EXPECT_THAT(
+        ofCategory(obligationsOf(Name), "escape"),
+        ElementsAre(testing::Not(testing::EndsWith("=owner-invariant"))))
+        << Name;
+  // A factory given nothing stores nothing.
+  EXPECT_THAT(ofCategory(obligationsOf("madeEmpty"), "escape"), IsEmpty());
 }
 
 TEST_F(UnsafetyScoreExtractorTest, GcManagedTypesOfTheConfig) {

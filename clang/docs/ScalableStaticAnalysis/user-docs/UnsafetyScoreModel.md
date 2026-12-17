@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 28 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 29 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -211,7 +211,7 @@ give the conditions.
 | `static-storage` | discharged | lifetime and escape (outer level) |
 | `own-storage` | discharged | `into` exports, escape (into the object, of what is reached only through it) |
 | `fresh-allocation` | discharged | escape (of a fresh allocation) |
-| `owner-invariant` | discharged | null and lifetime (of a field of `this`), lifetime (of what an object of an owner class keeps alive) |
+| `owner-invariant` | discharged | null and lifetime (of a field of `this`), lifetime (of what an object of an owner class keeps alive), escape (of a store of what owner classes own) |
 | `unchecked-annotation` | discharged | escape (of an argument), null (of a result declared non-null), lifetime (of an invalidation by a `NODELETE` call) |
 | `configured` | discharged | null (of a never-null smart pointer of the extraction configuration), escape (of what an `allocators` function returns) |
 | `configured-trap` | trapped | null (of a trapped smart pointer of the extraction configuration) |
@@ -312,8 +312,10 @@ give the conditions.
 - `owner-invariant`: the pointer (or standard smart pointer) is a field of
   `this` in an owner class; or, for its Lifetime obligations, a pointer read
   out of an object of an owner class that is alive, as a dereference or as
-  the argument of a call (see [Owner invariants](#owner-invariants)). The
-  class is trusted, and the report lists it.
+  the argument of a call (see [Owner invariants](#owner-invariants)); or,
+  for an Escape obligation, what is stored lets no pointer escape but what
+  owner classes own (see [Escapes](#escapes)). The class is trusted, and
+  the report lists it.
 - `unchecked-annotation`: an annotation of code outside the link unit, which
   nothing can check, is trusted (see [Annotations](#annotations)); so is
   WebKit's `NODELETE` of a function the translation unit defines that frees
@@ -1006,6 +1008,34 @@ pointer is converted to (`(uintptr_t)p`) is stored as the pointer, while a
 store computed from what is stored already (`g += n`, `g = g + n`) is not an
 escape.
 
+What an owner class owns does not escape where an object of it is stored:
+the owner keeps it alive itself, sharing or taking over its ownership, so
+the copy cannot dangle. The owners are the classes of `owner_types` and those
+annotated `[[gsl::Owner]]` (see [Owner invariants](#owner-invariants)) outside
+system code, and `std::unique_ptr` and `std::shared_ptr`. Their own pointer
+fields do not count, nor what the type arguments of a class of the
+configuration or of a smart pointer hold (`RefPtr<Node>`): a smart pointer's
+type argument is what it points to. What they hold otherwise still counts:
+another field or base that holds pointers, a `std::unique_ptr`'s deleter, and
+the type arguments of an annotated class template, which may be a container's
+elements (`Box<int *>`; the standard containers are system code, and keep
+their rule). So a `WTF::String` or a `Ref<T>` stored into a global, appended
+to a container (`new (NotNull, end()) T(value)` in `Vector::append`), or set
+in a field (`m_str = str`), copied or moved, is no Escape obligation, nor is a
+struct holding only such owners. A struct holding a raw pointer, a view or a
+weak pointer (`WeakPtr`, `std::weak_ptr`) beside an owner still is one, and
+so is the raw pointer a smart pointer adopts (`g = std::unique_ptr<T>(p)`,
+`m_ptr = RefPtr<T>(p)`), and so is what a standard factory constructs the
+object it returns from (`g = std::make_unique<T>(&x)`, as `new T(&x)` would
+store). As for the owner invariant, the class is trusted unchecked, and
+the report shows it: a store letting no pointer escape but what owner
+classes own is one Escape obligation, discharged by `owner-invariant` and
+naming the outermost owner class stored (the first, of an aggregate holding
+several), whatever else the store holds; the report credits that class
+with it (see [Owner invariants](#owner-invariants)). A standard smart
+pointer, which no summary locates, is named by none: its stores are only
+counted among the `owner-invariant` credits of the Escape category.
+
 A store into the object a member function is called on (a field of `this`,
 or what it holds by value, as a member initializer or a setter stores) is an
 escape only if that object outlives the caller, which only the caller knows:
@@ -1045,7 +1075,7 @@ The system function models are deliberately coarse:
   standard holder that may keep pointers: a smart pointer, `std::function`,
   `std::any`, or a container or `std::optional` one of whose type arguments
   holds pointers (`std::vector<int *>`, not `std::string`). The call is one
-  escape, whatever it is given: `gv.push_back(Rec{&x, &c})` and
+  escape, whatever it is given but owners (above): `gv.push_back(Rec{&x, &c})` and
   `gv.emplace_back(p, q)` into a global vector cost one each, and so does an
   lvalue the container may keep by reference (`emplace_back(x)` into a vector
   of `std::reference_wrapper`);
@@ -1218,7 +1248,10 @@ trusted to keep alive what its pointer fields point to. The class itself
 is matched (any specialization of a listed template), not one derived from
 it. Unlike an annotated class, it is not trusted to keep them non-null (a
 `RefPtr` or a `String` may hold null): the Null obligations of its own
-fields stay in its member functions. WebKit's `SWIFT_SELF_CONTAINED` now means Swift's `Escapable` (a
+fields stay in its member functions. Storing an object of it lets nothing
+it owns escape, what its type arguments hold included (see
+[Escapes](#escapes)): list a container only if its elements hold no
+pointer that may dangle. WebKit's `SWIFT_SELF_CONTAINED` now means Swift's `Escapable` (a
 `WeakPtr` is too), which says nothing of ownership: its owners are listed
 here.
 

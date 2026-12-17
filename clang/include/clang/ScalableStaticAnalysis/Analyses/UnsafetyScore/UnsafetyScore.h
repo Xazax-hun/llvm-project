@@ -243,7 +243,10 @@ enum class Mechanism : uint8_t {
   /// The Lifetime obligations of a pointer read out of any object of such a
   /// class that is alive (a field of it, what a `lifetimebound` accessor
   /// returns) are too: of dereferencing it, and those a callee exports for
-  /// it as an argument (CallArgument::Owner).
+  /// it as an argument (CallArgument::Owner). So is the Escape obligation of
+  /// a store letting no pointer escape but what owner classes own
+  /// (PointerHolders::holdsEscaping), naming the outermost owner class
+  /// stored, or none for a standard smart pointer, which no summary locates.
   OwnerInvariant,
   /// The pointer only holds addresses of objects of static storage duration
   /// (string literals, variables that are not thread-local, functions), or

@@ -865,7 +865,8 @@ static llvm::Error readOptionalParam(const Object &Obj, llvm::StringRef Key,
 /// Reads what an obligation (or body charge) of \p Category decided by \p By
 /// trusts, at key "trusts" of \p Obj, into
 /// \p Out: what trusting an annotation decides (trustsAnnotation) names what
-/// it trusts, and only that: an owner class, Null and Lifetime obligations;
+/// it trusts, and only that: an owner class, Null, Lifetime and Escape
+/// obligations (an Escape one names none for a standard smart pointer);
 /// an unchecked annotation, Null, Escape and Lifetime (`NODELETE`) ones; an
 /// entry of the extraction configuration, Null ones (a class) and Escape
 /// ones (an allocator, Configured only).
@@ -894,17 +895,19 @@ static llvm::Error readTrusts(const Object &Obj, ObligationCategory Category,
   bool Unchecked = By == Mechanism::UncheckedAnnotation;
   bool Configured =
       By == Mechanism::Configured || By == Mechanism::ConfiguredTrap;
+  bool OwnedEscape =
+      By == Mechanism::OwnerInvariant && Category == ObligationCategory::Escape;
   bool Allowed = Category == ObligationCategory::Null ||
                  (!Configured && Category == ObligationCategory::Lifetime) ||
                  ((Unchecked || By == Mechanism::Configured) &&
-                  Category == ObligationCategory::Escape);
-  if (!Out || !Allowed)
+                  Category == ObligationCategory::Escape) ||
+                 OwnedEscape;
+  if ((!Out && !OwnedEscape) || !Allowed)
     return makeSawButExpectedError(
         Obj, "a %s obligation with a key 'trusts', with 'by' being '%s'",
-        Unchecked                         ? "null, lifetime or escape"
-        : By == Mechanism::Configured     ? "null or escape"
+        By == Mechanism::Configured       ? "null or escape"
         : By == Mechanism::ConfiguredTrap ? "null"
-                                          : "null or lifetime",
+                                          : "null, lifetime or escape",
         toString(By).str().c_str());
   return llvm::Error::success();
 }

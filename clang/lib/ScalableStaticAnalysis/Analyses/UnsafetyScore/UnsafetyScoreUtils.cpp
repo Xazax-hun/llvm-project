@@ -147,6 +147,54 @@ bool PointerHolders::holdsBesidesObjects(QualType T) {
   return WithoutObjects->holds(T);
 }
 
+void PointerHolders::setOwnership(
+    std::function<Ownership(const CXXRecordDecl *)> Classify) {
+  Escaping.reset(new PointerHolders(Counted));
+  Escaping->Classify = std::move(Classify);
+}
+
+bool PointerHolders::holdsEscaping(QualType T) {
+  return Escaping ? Escaping->holds(T) : holds(T);
+}
+
+const CXXRecordDecl *PointerHolders::findOwner(QualType T) {
+  if (!Escaping)
+    return nullptr;
+  llvm::SmallPtrSet<const RecordDecl *, 8> Seen;
+  return findOwner(T, Seen);
+}
+
+const CXXRecordDecl *
+PointerHolders::findOwner(QualType T,
+                          llvm::SmallPtrSetImpl<const RecordDecl *> &Seen) {
+  if (T.isNull() || T->isDependentType())
+    return nullptr;
+  T = T.getCanonicalType();
+  while (const ArrayType *AT = T->getAsArrayTypeUnsafe())
+    T = AT->getElementType().getCanonicalType();
+  const auto *RD = dyn_cast_or_null<CXXRecordDecl>(T->getAsRecordDecl());
+  if (!RD || !Seen.insert(RD->getCanonicalDecl()).second || !holds(T))
+    return nullptr;
+  if (Escaping->Classify(RD) != Ownership::None)
+    return RD;
+  if (lifetimes::isStdCallableWrapperType(RD))
+    return nullptr;
+  const CXXRecordDecl *Found = nullptr;
+  if (ownsWhatItPointsTo(RD)) {
+    if (const auto *Spec = dyn_cast<ClassTemplateSpecializationDecl>(RD))
+      forEachTypeArgument(Spec, [&](QualType Arg) {
+        if (!Found)
+          Found = findOwner(Arg, Seen);
+      });
+    return Found;
+  }
+  if (const RecordDecl *Def = RD->getDefinition())
+    anyFieldOrBaseType(*Def, [&](QualType FT) {
+      return (Found = findOwner(FT, Seen)) != nullptr;
+    });
+  return Found;
+}
+
 bool PointerHolders::holds(const RecordDecl *RD) {
   if (auto It = Memo.find(RD); It != Memo.end())
     return It->second;
@@ -160,8 +208,32 @@ bool PointerHolders::holds(const RecordDecl *RD) {
   bool Holds = false;
   const auto *CRD = dyn_cast<CXXRecordDecl>(RD);
   const auto *Spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(CRD);
+  Ownership Owned = CRD && Classify ? Classify(CRD) : Ownership::None;
+  auto TypeArguments = [&](bool SkipFirst) {
+    if (!Spec)
+      return;
+    forEachTypeArgument(Spec, [&](QualType Arg) {
+      if (!SkipFirst)
+        Holds = Holds || holds(Arg);
+      SkipFirst = false;
+    });
+  };
   if (CRD && lifetimes::isStdCallableWrapperType(CRD)) {
     Holds = true;
+  } else if (Owned == Ownership::SmartPointer) {
+    TypeArguments(/*SkipFirst=*/true);
+  } else if (Owned != Ownership::None) {
+    // Its own pointer fields point to what it owns.
+    if (const RecordDecl *Def = RD->getDefinition())
+      Holds = anyFieldOrBaseType(*Def, [&](QualType T) {
+        T = T.getCanonicalType();
+        return !T->isObjectPointerType() && !T->isObjCObjectPointerType() &&
+               !T->isBlockPointerType() && holds(T);
+      });
+    else
+      Holds = true;
+    if (Owned == Ownership::PointeesAndElements)
+      TypeArguments(/*SkipFirst=*/false);
   } else if (CRD && ownsWhatItPointsTo(CRD)) {
     if (!Spec)
       Holds = true;

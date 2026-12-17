@@ -1796,12 +1796,16 @@ private:
   /// parameters in its frame: one for each that holds pointers
   /// (PointerHolders), at the parameter, exported to the calls as an escape
   /// of what they pass would be; and one for `this`, if it has one, charged
-  /// in its body as storing `this` is.
+  /// in its body as storing `this` is. One holding pointers only an owner
+  /// class owns is discharged by it (addOwnedEscape).
   void addCoroutineEscapes(const FunctionDecl &FD) {
     for (const ParmVarDecl *P : FD.parameters()) {
       QualType T = P->getType();
-      if (!Holders.holds(T))
+      if (!Holders.holdsEscaping(T)) {
+        if (Holders.holds(T))
+          addOwnedEscape(P->getLocation(), Holders.findOwner(T));
         continue;
+      }
       ValueLevel Level = T->isReferenceType()       ? ValueLevel::Object
                          : T->isObjectPointerType() ? ValueLevel::Pointer
                                                     : ValueLevel::Inner;
@@ -2552,18 +2556,50 @@ private:
   /// \returns whether storing the value of \p E lets a pointer escape: it
   /// is a pointer, or holds one (PointerHolders), or is a block literal
   /// capturing what holds one (its type does not show what it captures).
-  bool storesPointer(const Expr *E) {
+  /// If \p Escaping, what an owner class owns is not counted
+  /// (PointerHolders::holdsEscaping): storing the owner keeps it alive.
+  bool storesPointer(const Expr *E, bool Escaping = false) {
+    auto Holds = [&](QualType T) {
+      return Escaping ? Holders.holdsEscaping(T) : Holders.holds(T);
+    };
     const auto *Block = dyn_cast<BlockExpr>(E->IgnoreParenImpCasts());
     // A pointer to an Objective-C object is one, though ARC retains it
     // (addEscapes).
     if (!Block)
-      return Holders.holds(E->getType()) ||
-             E->getType()->isObjCObjectPointerType();
+      return Holds(E->getType()) || E->getType()->isObjCObjectPointerType();
     const BlockDecl *BD = Block->getBlockDecl();
     return BD->capturesCXXThis() ||
            llvm::any_of(BD->captures(), [&](const BlockDecl::Capture &C) {
-             return C.isByRef() || Holders.holds(C.getVariable()->getType());
+             return C.isByRef() || Holds(C.getVariable()->getType());
            });
+  }
+
+  /// \returns whether storing the value of \p E lets no pointer escape only
+  /// because an owner class owns what it holds (storesPointer with and
+  /// without Escaping disagree); \p Owner is set to that class
+  /// (PointerHolders::findOwner), if found.
+  bool storesOwned(const Expr *E, const CXXRecordDecl *&Owner) {
+    if (storesPointer(E, /*Escaping=*/true) || !storesPointer(E))
+      return false;
+    if (const auto *Block = dyn_cast<BlockExpr>(E->IgnoreParenImpCasts())) {
+      for (const BlockDecl::Capture &C : Block->getBlockDecl()->captures())
+        if ((Owner = Holders.findOwner(C.getVariable()->getType())))
+          break;
+    } else {
+      Owner = Holders.findOwner(E->getType());
+    }
+    return true;
+  }
+
+  /// Adds the Escape obligation, at \p Loc, of a store that lets no pointer
+  /// escape only because the owner class \p Owner (if found; storesOwned)
+  /// owns what is stored, discharged by it (Mechanism::OwnerInvariant) and
+  /// naming it, so that the report shows what it is trusted for. A standard
+  /// smart pointer, which no summary locates, is named by none.
+  void addOwnedEscape(SourceLocation Loc, const CXXRecordDecl *Owner) {
+    if (add(ObligationCategory::Escape, Loc, Mechanism::OwnerInvariant) &&
+        Owner && !isTrackedSmartPointer(Owner))
+      Out.Obligations.back().Trusts = trustOwner(Owner);
   }
 
   /// \returns whether the pointer \p E is a fresh allocation, which is the
@@ -2679,6 +2715,8 @@ private:
   /// stored before conversions to `void *` or integers (ARC infers
   /// `__strong` for it, also as a template argument). Each value decides on
   /// its own: the obligation is about those ARC does not retain, if any.
+  /// If only what owner classes own would escape, the obligation is
+  /// discharged by the first of them (addOwnedEscape).
   void addEscapes(llvm::ArrayRef<Stored> Inits, SourceLocation Loc,
                   bool IntoThis = false, bool Constant = false) {
     llvm::SmallVector<const Expr *, 1> Values;
@@ -2691,6 +2729,10 @@ private:
     // configuration trusted to return one.
     bool StaticOrFresh = true;
     const FunctionDecl *Allocator = nullptr;
+    // Whether a value lets no pointer escape only as an owner class owns
+    // what it holds (storesOwned), and the first such class.
+    bool Owned = false;
+    const CXXRecordDecl *Owner = nullptr;
     for (const Stored &S : Inits) {
       if (S.Init->isInstantiationDependent())
         continue;
@@ -2714,8 +2756,14 @@ private:
       }
       for (const Expr *Kept : Escaped) {
         const Expr *Value = withoutErasure(Kept);
-        if (!storesPointer(Value))
+        if (!storesPointer(Value, /*Escaping=*/true)) {
+          const CXXRecordDecl *ValueOwner = nullptr;
+          if (storesOwned(Value, ValueOwner)) {
+            Owned = true;
+            Owner = Owner ? Owner : ValueOwner;
+          }
           continue;
+        }
         QualType Into = S.Into.isNull() ? Kept->getType() : S.Into;
         if (Ctx.getLangOpts().ObjCAutoRefCount &&
             Into->isObjCObjectPointerType() &&
@@ -2739,6 +2787,8 @@ private:
       if (!Retained.empty())
         addValueObligation(ObligationCategory::Escape, Loc, Retained,
                            ValueLevel::Pointer, Mechanism::ObjCArc, IntoThis);
+      else if (Owned)
+        addOwnedEscape(Loc, Owner);
       return;
     }
     Mechanism By = Constant || Static ? Mechanism::StaticStorage
@@ -2828,6 +2878,16 @@ private:
                       PLE->getInitializedFieldInUnion());
     if (const auto *Loop = dyn_cast<ArrayInitLoopExpr>(E))
       return escapedValues(Loop->getCommonExpr()->getSourceExpr(), References);
+    // A standard factory constructs the object the smart pointer it returns
+    // owns from what it is given (`std::make_unique<T>(&x)`), which its type
+    // does not show, as a smart pointer adopts a raw pointer (below).
+    if (const auto *Call = dyn_cast<CallExpr>(E);
+        Call && isStdSmartPointerFactory(Call->getDirectCallee())) {
+      llvm::SmallVector<const Expr *, 1> Values;
+      for (const Expr *Arg : Call->arguments())
+        llvm::append_range(Values, escapedValues(Arg));
+      return Values;
+    }
     const auto *Construct = dyn_cast<CXXConstructExpr>(E);
     if (!Construct)
       return {E};
@@ -2869,6 +2929,17 @@ private:
     for (const Expr *Arg : Construct->arguments())
       llvm::append_range(Values, escapedValues(Arg));
     return Values;
+  }
+
+  /// \returns whether \p FD is a standard function constructing an object
+  /// owned by the smart pointer it returns from its arguments
+  /// (`std::make_unique`, `std::make_shared`, `std::allocate_shared`).
+  bool isStdSmartPointerFactory(const FunctionDecl *FD) const {
+    if (!FD || !FD->isInStdNamespace() || !FD->getIdentifier() ||
+        !System.isSystem(FD))
+      return false;
+    return llvm::is_contained({"make_unique", "make_shared", "allocate_shared"},
+                              FD->getName());
   }
 
   /// \returns whether \p Construct constructs a smart pointer sharing the
@@ -5463,6 +5534,24 @@ private:
     SaferCppModel SaferCpp(Ctx);
     const SystemRoots &System = Roots;
     PointerHolders Holders(Ctx.getLangOpts().ObjCAutoRefCount);
+    // What an owner class owns does not escape where an object of it is
+    // stored: a standard smart pointer, an owner class of the configuration,
+    // or one annotated outside system code (of whose class templates, the
+    // elements may be containers', which may hold pointers).
+    Holders.setOwnership([&](const CXXRecordDecl *RD) {
+      using Ownership = PointerHolders::Ownership;
+      if (isTrackedSmartPointer(RD))
+        return Ownership::SmartPointer;
+      if (!isOwnerClass(RD, Pointers))
+        return Ownership::None;
+      if (Pointers.kindOf(RD).Owner)
+        return Ownership::Pointees;
+      if (System.isSystem(RD))
+        return Ownership::None;
+      return isa<ClassTemplateSpecializationDecl>(RD)
+                 ? Ownership::PointeesAndElements
+                 : Ownership::Pointees;
+    });
     SourcePaths Paths(Ctx);
     // As extractAndAddSummaries (SSAFAnalysesCommon.h; keep the two in sync),
     // but for the files each summary refers to.

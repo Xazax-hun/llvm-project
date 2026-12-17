@@ -158,7 +158,7 @@
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-owner-invariant-without-trusts.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-OWNER-WITHOUT-TRUSTS
-// CHECK-OWNER-WITHOUT-TRUSTS: but expected a null or lifetime obligation with a key 'trusts', with 'by' being 'owner-invariant'
+// CHECK-OWNER-WITHOUT-TRUSTS: but expected a null, lifetime or escape obligation with a key 'trusts', with 'by' being 'owner-invariant'
 
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-trusts-without-owner-invariant.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CHECK-TRUSTS-WITHOUT-OWNER

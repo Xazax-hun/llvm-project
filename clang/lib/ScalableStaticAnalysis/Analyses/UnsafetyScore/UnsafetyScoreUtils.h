@@ -23,6 +23,7 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 namespace clang {
@@ -110,7 +111,8 @@ void forEachTypeArgument(const ClassTemplateSpecializationDecl *Spec,
 /// (`std::function`) do, an owner (a container, a string, a smart pointer)
 /// if one of its type arguments does (what it points to itself lives as long
 /// as it does), or if it is not a template (`std::any`), and so does an
-/// incomplete class. Shared by the contributors of a translation unit.
+/// incomplete class. Shared by the contributors of a translation unit, which
+/// also ask it what lets a pointer escape where it is stored (holdsEscaping).
 class PointerHolders {
 public:
   /// Which Objective-C object pointers hold one.
@@ -126,13 +128,49 @@ public:
   /// Objective-C object pointers (which have no Bounds).
   bool holdsBesidesObjects(QualType T);
 
+  /// How a class is trusted to own what it points to, as far as storing an
+  /// object of it lets pointers escape.
+  enum class Ownership {
+    /// Not trusted: as holds says.
+    None,
+    /// What its pointer fields point to (an owner class of the extraction
+    /// configuration): only its other fields and bases may hold pointers.
+    Pointees,
+    /// As Pointees, but the values of its type arguments are its elements,
+    /// which may hold pointers (an annotated owner class template, which
+    /// may be a container).
+    PointeesAndElements,
+    /// What it points to (a `std::unique_ptr` or `std::shared_ptr`): only
+    /// its type arguments after the first (a deleter) may hold pointers.
+    SmartPointer,
+  };
+
+  /// Sets what \p Classify says of each class for holdsEscaping.
+  void setOwnership(std::function<Ownership(const CXXRecordDecl *)> Classify);
+
+  /// \returns whether storing a value of type \p T where it outlives the
+  /// function lets a pointer escape: as holds, but what an owner class
+  /// (setOwnership) owns does not, as the owner keeps it alive itself
+  /// (UnsafetyScoreModel.md, Escapes).
+  bool holdsEscaping(QualType T);
+
+  /// \returns the outermost owner class (setOwnership) found in a value of
+  /// type \p T holding pointers, looking where holds does (its fields and
+  /// bases, the type arguments of a standard owner): the class trusted when
+  /// storing the value lets no pointer escape though it holds some.
+  const CXXRecordDecl *findOwner(QualType T);
+
 private:
   explicit PointerHolders(Objects Counted) : Counted(Counted) {}
 
   bool holds(const RecordDecl *RD);
+  const CXXRecordDecl *
+  findOwner(QualType T, llvm::SmallPtrSetImpl<const RecordDecl *> &Seen);
 
   Objects Counted;
+  std::function<Ownership(const CXXRecordDecl *)> Classify;
   std::unique_ptr<PointerHolders> WithoutObjects;
+  std::unique_ptr<PointerHolders> Escaping;
   unsigned Cycles = 0;
   llvm::DenseMap<const RecordDecl *, bool> Memo;
   llvm::SmallPtrSet<const RecordDecl *, 8> Visiting;

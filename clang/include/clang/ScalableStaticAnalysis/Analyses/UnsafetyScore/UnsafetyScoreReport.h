@@ -505,7 +505,20 @@ constexpr unsigned NumObligationCategories =
 /// type is none. A cast removing qualifiers that the explicit cast enclosing
 /// it adds back (`reinterpret_cast<const U *>(const_cast<T *>(p))`) is not a
 /// Cast obligation.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 28;
+/// Version 29: storing an object of an owner class (of `owner_types`, or
+/// annotated outside system code) or a `std::unique_ptr` or
+/// `std::shared_ptr` lets none of the pointers it owns escape: its own
+/// pointer fields, and what the type arguments of a class of the
+/// configuration or a smart pointer (but a deleter) hold; those of an
+/// annotated class template may be a container's elements, which still do.
+/// Such a store, or of an object holding only owners (a `String` and a
+/// `Ref`), is an Escape obligation discharged by Mechanism::OwnerInvariant,
+/// naming the outermost owner class stored (none for a standard smart
+/// pointer), so the report credits the class with it; one holding a raw
+/// pointer, a view or a weak pointer beside them is still charged. What a
+/// standard factory (`std::make_unique`, `std::make_shared`) constructs its
+/// object from escapes where its result is stored.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 29;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {
@@ -727,8 +740,8 @@ struct UnsafetyScoreReport {
     uint64_t Penalty = 0;
   };
   /// What an owner class is trusted for (Mechanism::OwnerInvariant): the
-  /// obligations of dereferencing its pointer fields in its member functions
-  /// that it discharges, and what they would cost otherwise. The
+  /// obligations it discharges (dereferencing what it keeps alive, storing
+  /// what it owns), and what they would cost otherwise. The
   /// specializations of a class template share its name and definition, so
   /// they are credited together.
   struct OwnerInvariantCredit {

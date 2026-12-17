@@ -1,0 +1,76 @@
+// What an owner class owns does not escape where an object of it is stored:
+// the store is an Escape obligation the owner invariant discharges, naming
+// the class (of the configuration's owner_types, or annotated), so that the
+// report credits it with the store, as it does for its Lifetime
+// obligations. A standard smart pointer names no class: its stores show in
+// the totals only. A store of a raw pointer beside an owner is charged.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/sys \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore %t/a.cpp \
+// RUN:   --ssaf-unsafety-config=%t/extract.yaml \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.summary.json
+// RUN: clang-ssaf-format --encoding --pretty %t/a.summary.json \
+// RUN:   -o %t/a.summary.pretty.json
+// RUN: clang-ssaf-linker %t/a.summary.json -o %t/a.lu.json
+// RUN: clang-ssaf-analyzer %t/a.lu.json --pretty -o %t/a.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/a.wpa.json --text --top=0 -o %t/a.txt
+// RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/a.summary.pretty.json
+// RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/a.txt
+
+// SUMMARY:      "by": "owner-invariant",
+// SUMMARY-NEXT: "c": 55,
+// SUMMARY-NEXT: "k": "escape",
+// SUMMARY-NEXT: "l": 8,
+// SUMMARY-NEXT: "trusts": {
+// The standard smart pointer names no class (its credit is among the four
+// of TEXT below).
+// SUMMARY:      "c": 43,
+// SUMMARY-NEXT: "k": "escape",
+// SUMMARY-NEXT: "l": 11
+// SUMMARY-NEXT: }
+// SUMMARY:      "c": 43,
+// SUMMARY-NEXT: "k": "escape",
+// SUMMARY-NEXT: "l": 12
+
+// TEXT:      escape                                          1.000  (1 unsafe)
+// TEXT-NEXT:   discharged:owner-invariant              4  credit 4.000
+// TEXT-NEXT:   unsafe                                  1
+// TEXT:      Owner invariants (trusted)
+// TEXT-NEXT:   Str                                             2.000  (2 discharged)
+// TEXT-NEXT:     defined at {{.*}}a.cpp:4:8
+// TEXT-NEXT:   Ref                                             1.000  (1 discharged)
+// TEXT-NEXT:     defined at {{.*}}a.cpp:3:27
+// TEXT-EMPTY:
+// TEXT-NEXT: Trusted annotations
+
+// RUN: sed -e 's/"by":"owner-invariant","c":43,"k":"escape"/"by":"owner-invariant","c":43,"k":"null"/' \
+// RUN:   %t/a.summary.json > %t/bad.summary.json
+// RUN: not clang-ssaf-format %t/bad.summary.json -o %t/bad.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=BAD
+// BAD: but expected a null, lifetime or escape obligation with a key 'trusts', with 'by' being 'owner-invariant'
+
+//--- extract.yaml
+version: 1
+owner_types: [ "Ref", "Str" ]
+
+//--- sys/memory
+namespace std {
+template <class T> struct unique_ptr { T *p; };
+} // namespace std
+
+//--- a.cpp
+#include <memory>
+struct Impl { int *x; };
+template <class T> struct Ref { T *m_ptr; };
+struct Str { Ref<Impl> m_impl; };
+struct Mixed { Str s; int *raw; };
+Str gs; Ref<Impl> gr; Mixed gm;
+std::unique_ptr<Impl> gu;
+struct Setter { Str m_s; void set(const Str &s) { m_s = s; } };
+void str(Str s) { gs = s; }
+void ref(Ref<Impl> r) { gr = r; }
+void unique(std::unique_ptr<Impl> u) { gu = u; }
+void mixed() { int x; Mixed m{{}, &x}; gm = m; }

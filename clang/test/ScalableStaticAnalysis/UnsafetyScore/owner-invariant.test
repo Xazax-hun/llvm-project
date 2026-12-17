@@ -83,7 +83,7 @@
 // TEXT-NEXT:     defined at vec.h:1:45
 // TEXT-NOT:    Plain
 
-// JSON:      "analysis_version": 28,
+// JSON:      "analysis_version": 29,
 // JSON:      "owner_invariant": "4000"
 // JSON:      "owner_invariants": [
 // JSON-NEXT:   {
@@ -128,7 +128,7 @@
 // RUN: not clang-ssaf-format --type wpa \
 // RUN:   %S/Inputs/wpa-owner-invariant-without-trusts.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=WITHOUT-TRUSTS
-// WITHOUT-TRUSTS: but expected a null or lifetime obligation with a key 'trusts', with 'by' being 'owner-invariant'
+// WITHOUT-TRUSTS: but expected a null, lifetime or escape obligation with a key 'trusts', with 'by' being 'owner-invariant'
 
 //--- sys/sysown.h
 struct [[gsl::Owner]] SysOwner {
