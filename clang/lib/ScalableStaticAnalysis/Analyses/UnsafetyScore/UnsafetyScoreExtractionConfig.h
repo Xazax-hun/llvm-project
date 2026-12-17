@@ -37,6 +37,9 @@
 //   static_storage_types:                   # what an object of these
 //     [ "WTF::ASCIILiteral" ]               # classes holds is static
 //                                           # storage
+//   owner_types: [ "WTF::RefPtr" ]          # keeps alive what its pointer
+//                                           # fields point to, as
+//                                           # `[[gsl::Owner]]` says
 //
 // Names are qualified, without template arguments, as clang prints them
 // (`WTF::Ref`, `(anonymous namespace)::Ptr` for a class of an anonymous
@@ -102,6 +105,9 @@ struct ExtractionConfig {
   /// Classes whose objects only hold pointers to static storage, wherever
   /// the object is (isFromStaticStorageType).
   std::vector<std::string> StaticStorageTypes;
+  /// Classes trusted to keep alive what their pointer fields point to, as
+  /// those annotated `[[gsl::Owner]]` are (Mechanism::OwnerInvariant).
+  std::vector<std::string> OwnerTypes;
   /// The first 16 hexadecimal digits of the SHA-256 of the file.
   std::string Fingerprint;
 
@@ -135,6 +141,8 @@ public:
     /// static_storage_types.
     bool GcManaged = false;
     bool StaticStorage = false;
+    /// A class of owner_types.
+    bool Owner = false;
     bool any() const { return NeverNull || Trapped || Nullable; }
   };
   Kind kindOf(const CXXRecordDecl *RD) const;

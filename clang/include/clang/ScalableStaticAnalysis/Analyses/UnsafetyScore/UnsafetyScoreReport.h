@@ -472,7 +472,19 @@ constexpr unsigned NumObligationCategories =
 /// nothing else changes (its address is not taken, no reference binds it, it
 /// is not incremented), is storing a fresh allocation (`T *p = new T; m_p =
 /// p;`): Mechanism::FreshAllocation, or Mechanism::Configured.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 25;
+/// Version 26: the owner invariant covers any object of an owner class, not
+/// only `this`: a pointer field of the object (`o.m_ptr`), or what an
+/// accessor of the class whose object is `lifetimebound` returns
+/// (`s.impl()`, `r.get()`, `*r`, a view), seen through functions only
+/// returning their argument, keeps the object's lifetime when the object is
+/// alive (a parameter, a local, a temporary, what a pointer points to). The
+/// Lifetime obligation of dereferencing it, of accessing through the view,
+/// and that a callee exports for it as an argument (CallArgument::Owner,
+/// ChargedObligation::LifetimeTrusts, key "lo") are discharged
+/// (Mechanism::OwnerInvariant); its Null obligation is not. The extraction
+/// configuration may name owner classes (`owner_types`), which discharge no
+/// Null obligation, not even of `this->m_ptr`.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 26;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {

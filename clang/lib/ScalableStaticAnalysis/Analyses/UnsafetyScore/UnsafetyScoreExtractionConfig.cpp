@@ -48,6 +48,7 @@ template <> struct MappingTraits<RawExtractionConfig> {
     IO.mapOptional("callable_wrappers", R.C.CallableWrappers);
     IO.mapOptional("gc_managed_types", R.C.GcManagedTypes);
     IO.mapOptional("static_storage_types", R.C.StaticStorageTypes);
+    IO.mapOptional("owner_types", R.C.OwnerTypes);
   }
 };
 } // namespace llvm::yaml
@@ -125,6 +126,7 @@ SmartPointerKnowledge::kindOf(const CXXRecordDecl *RD) const {
   K.CallableWrapper = llvm::is_contained(C->CallableWrappers, Name);
   K.StaticStorage = llvm::is_contained(C->StaticStorageTypes, Name);
   K.GcManaged = llvm::is_contained(C->GcManagedTypes, Name);
+  K.Owner = llvm::is_contained(C->OwnerTypes, Name);
   // A class derived from a collected one is collected (as far as the
   // translation unit defines the class).
   if (!K.GcManaged && !C->GcManagedTypes.empty())

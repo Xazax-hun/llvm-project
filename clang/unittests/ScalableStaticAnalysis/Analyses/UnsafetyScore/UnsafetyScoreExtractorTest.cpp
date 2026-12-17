@@ -384,6 +384,8 @@ struct UnsafetyScoreExtractorTest : TestFixture {
       Facts.push_back("live:objc-arc");
     else if (A.Lifetime == Mechanism::GcManaged)
       Facts.push_back("live:gc-managed");
+    else if (A.Lifetime == Mechanism::OwnerInvariant)
+      Facts.push_back("live:owner");
     for (const ConditionalVerdict &V : A.Conditional)
       Facts.push_back("if:" + toString(V.By).str());
     if (A.Escape == Mechanism::StaticStorage)
@@ -432,7 +434,9 @@ struct UnsafetyScoreExtractorTest : TestFixture {
 
   /// \returns the obligations of every contributor decided by trusting an
   /// owner class, as "category@line:column class", with the class they
-  /// trust (Obligation::Trusts).
+  /// trust (Obligation::Trusts), and likewise the arguments of the calls
+  /// whose Lifetime obligations it decides (CallArgument::Owner), as
+  /// "argument@line:column class" of the call.
   std::vector<std::string> ownerInvariantObligations() {
     std::vector<std::string> Result;
     for (const auto &[Id, S] :
@@ -446,6 +450,18 @@ struct UnsafetyScoreExtractorTest : TestFixture {
                             O.Column, O.Trusts ? classNameOf(*O.Trusts) : "?")
                   .str());
       }
+    for (const auto &[Id, S] :
+         getData(Summary)[UnsafetyScoreEntitySummary::summaryName()])
+      for (const CallSite &C :
+           static_cast<const UnsafetyScoreEntitySummary &>(*S).Calls)
+        for (const CallArgument &A : C.Arguments) {
+          EXPECT_EQ(A.Lifetime == Mechanism::OwnerInvariant,
+                    A.Owner.has_value());
+          if (A.Owner)
+            Result.push_back(llvm::formatv("argument@{0}:{1} {2}", C.Line,
+                                           C.Column, classNameOf(*A.Owner))
+                                 .str());
+        }
     return Result;
   }
 };
@@ -7955,8 +7971,12 @@ int outside(Box &b) { return *b.p; }
                   "lifetime@8:26 Box", "null@9:26 Box", "lifetime@9:26 Box",
                   "null@10:18 Box", "lifetime@10:18 Box", "null@11:25 Box",
                   "lifetime@11:25 Box",
-                  // `other->`, not what `other` points to.
-                  "null@15:37 Box", "lifetime@15:37 Box"));
+                  // `other->`; of what the other object points to, only
+                  // the Lifetime obligation (ofOther, ofOtherField,
+                  // ofStatic, outside).
+                  "null@15:37 Box", "lifetime@15:37 Box", "lifetime@14:38 Box",
+                  "lifetime@15:31 Box", "lifetime@16:40 Box",
+                  "lifetime@22:30 Box"));
   // Indexing and arithmetic compute what may leave what the class owns.
   EXPECT_THAT(
       obligationsOf("Box::index"),
@@ -7964,12 +7984,16 @@ int outside(Box &b) { return *b.p; }
   EXPECT_THAT(
       obligationsOf("Box::offset"),
       UnorderedElementsAre("bounds@13:29", "null@13:25", "lifetime@13:25"));
-  // The class says nothing about other objects, locals, lambdas,
-  // constructors and destructors.
-  EXPECT_THAT(obligationsOf("Box::ofOther"),
-              UnorderedElementsAre("null@14:38", "lifetime@14:38=opaque:0"));
+  // The class keeps what the pointer fields of another object point to
+  // alive as long as that object (a parameter, what a pointer points to),
+  // but whether they are null is up to that object. It says nothing about
+  // locals, lambdas, constructors and destructors.
+  EXPECT_THAT(
+      obligationsOf("Box::ofOther"),
+      UnorderedElementsAre("null@14:38", "lifetime@14:38=owner-invariant"));
   EXPECT_THAT(obligationsOf("Box::ofOtherField"),
-              UnorderedElementsAre("null@15:31", "lifetime@15:31",
+              UnorderedElementsAre("null@15:31",
+                                   "lifetime@15:31=owner-invariant",
                                    "null@15:37=owner-invariant",
                                    "lifetime@15:37=owner-invariant"));
   EXPECT_THAT(withoutLocations(obligationsOf("Box::local")),
@@ -7988,6 +8012,117 @@ int outside(Box &b) { return *b.p; }
   EXPECT_EQ(Class->OwnerInvariant->Column, 23u);
   EXPECT_FALSE(summaryOf(declNamed("Node")) &&
                summaryOf(declNamed("Node"))->OwnerInvariant);
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantOfOtherObjects) {
+  extract(R"cpp(
+#define OWNED __attribute__((swift_attr("import_owned")))
+struct Impl { int x; void ref(); };
+inline void refIfNotNull(Impl *p) { if (p) p->ref(); }
+struct Traits { static Impl *unwrap(Impl *const &p) { return p; } };
+struct OWNED Ptr {
+  Ptr(const Ptr &o) : m_ptr(o.m_ptr) { refIfNotNull(Traits::unwrap(o.m_ptr)); }
+  Impl *get() const [[clang::lifetimebound]] { return m_ptr; }
+  Impl &operator*() const [[clang::lifetimebound]] { return *m_ptr; }
+  Impl *m_ptr;
+};
+struct Holder { Ptr p; };
+void use(Impl *p);
+void useRef(Impl &r);
+Ptr make();
+int field(const Ptr &o) { return o.m_ptr->x; }
+int accessor(Ptr o) { return o.get()->x; }
+int local() { Ptr p = make(); return p.get()->x; }
+int temporary() { return make().get()->x; }
+int member(const Holder &h) { return h.p.get()->x; }
+void pass(const Ptr &o) { use(o.get()); useRef(*o); }
+)cpp");
+  EXPECT_THAT(ownerInvariantObligations(),
+              UnorderedElementsAre(
+                  // The copy constructor reads what the other object holds
+                  // (seen through `unwrap`), alive as long as it is.
+                  "argument@7:40 Ptr",
+                  // A parameter, by reference or by value, a local, a
+                  // temporary, a field of a parameter.
+                  "lifetime@16:41 Ptr", "lifetime@17:37 Ptr",
+                  "lifetime@18:45 Ptr", "lifetime@19:38 Ptr",
+                  "lifetime@20:47 Ptr",
+                  // (`*m_ptr` of `this`, as before.)
+                  "null@9:61 Ptr", "lifetime@9:61 Ptr",
+                  // Passing a pointer, and an object a reference designates.
+                  "argument@21:27 Ptr", "argument@21:41 Ptr"));
+  // Nothing is left for the callers of the copy constructor to decide about
+  // what the other object points to; whether it is null is the callee's.
+  EXPECT_THAT(callsOf("Ptr::Ptr"),
+              testing::Contains(testing::StartsWith(
+                  "direct:refIfNotNull@7:40 0:live:owner")));
+  EXPECT_THAT(withoutLocations(obligationsOf("field")),
+              UnorderedElementsAre("null", "lifetime=owner-invariant"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantNotOfWhatMayBeGone) {
+  extract(R"cpp(
+#define OWNED __attribute__((swift_attr("import_owned")))
+struct Impl { int x; };
+struct OWNED Ptr {
+  Impl *get() const [[clang::lifetimebound]] { return m_ptr; }
+  Impl *m_ptr;
+};
+struct Plain {
+  Impl *get() const [[clang::lifetimebound]] { return m_ptr; }
+  Impl *m_ptr;
+};
+const Ptr &global();
+Ptr gPtr;
+int plain(const Plain &o) { return o.get()->x; }
+int fromCall() { return global().get()->x; }
+int localRef() { const Ptr &r = global(); return r.get()->x; }
+int ofGlobal() { return gPtr.get()->x; }
+int kept(const Ptr &o) { Impl *p = o.get(); return p->x; }
+int captured(const Ptr &o) { return [&o] { return o.get()->x; }(); }
+int throughPointer(const Ptr *o) { return o->m_ptr->x; }
+)cpp");
+  // Only what a pointer to an owner points to is kept alive by it; the
+  // pointer is charged where it is dereferenced (`o->`), once.
+  EXPECT_THAT(ownerInvariantObligations(),
+              UnorderedElementsAre("lifetime@20:51 Ptr"));
+  EXPECT_THAT(obligationsOf("throughPointer"),
+              UnorderedElementsAre("null@20:44", "lifetime@20:44=exported:0",
+                                   "null@20:51",
+                                   "lifetime@20:51=owner-invariant"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantNotOfInvalidatedUses) {
+  extract(R"cpp(
+struct Impl { int x; };
+struct [[gsl::Owner]] Box {
+  Box();
+  ~Box();
+  Impl *get() const [[clang::lifetimebound]] { return m_ptr; }
+  Impl *m_ptr;
+};
+int invalidated() {
+  Box b;
+  Impl *p = b.get();
+  b.~Box();
+  return p->x;
+}
+int freedBehindItsBack() {
+  Box b;
+  delete b.get();
+  return b.get()->x;
+}
+)cpp");
+  // What the owner held may be gone once it is destroyed: the use the
+  // lifetime safety analysis reports is charged, and the owner does not
+  // decide the dereference of what a variable keeps.
+  EXPECT_THAT(reportedOf("invalidated"), ElementsAre("invalidated@13:13"));
+  EXPECT_THAT(lifetimes(obligationsOf("invalidated")),
+              testing::Not(Contains(testing::EndsWith("=owner-invariant"))));
+  // Freeing what the owner owns behind its back breaks the invariant the
+  // class is trusted for, which is not looked for (as for `this`).
+  EXPECT_THAT(ownerInvariantObligations(),
+              UnorderedElementsAre("lifetime@18:17 Box"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantOfWhichClasses) {
@@ -8764,6 +8899,41 @@ struct V {
   llvm::sys::fs::remove(Path);
   EXPECT_THAT(ofCategory(obligationsOf("V::grow"), "escape"),
               ElementsAre(testing::HasSubstr("=configured")));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, OwnerTypesOfTheConfig) {
+  std::string Path = writeConfig(
+      Opts, "version: 1\nowner_types: [ \"lib::Ptr\", \"lib::Str\" ]\n");
+  ASSERT_FALSE(Path.empty());
+  extract(R"cpp(
+namespace lib {
+struct Impl { int x; };
+template <class T> struct Ptr {
+  T *get() const [[clang::lifetimebound]] { return m_ptr; }
+  T *m_ptr;
+};
+template <class T> struct Weak {
+  T *get() const [[clang::lifetimebound]] { return m_ptr; }
+  T *m_ptr;
+};
+struct Str {
+  int length() const { return m_impl->x; }
+  Impl *m_impl;
+};
+} // namespace lib
+int owned(const lib::Ptr<lib::Impl> &p) { return p.get()->x; }
+int weak(const lib::Weak<lib::Impl> &w) { return w.get()->x; }
+)cpp");
+  llvm::sys::fs::remove(Path);
+  // The configuration names the classes that keep what they point to alive
+  // (an `Escapable` one, `WeakPtr` say, need not), as an annotation would.
+  EXPECT_THAT(ownerInvariantObligations(),
+              UnorderedElementsAre("lifetime@17:57 lib::Ptr<lib::Impl>",
+                                   "lifetime@13:37 lib::Str"));
+  // Unlike an annotation, it does not say they are not null: a smart
+  // pointer (`WTF::RefPtr`, `WTF::String`) may hold null, even its own.
+  EXPECT_THAT(withoutLocations(obligationsOf("lib::Str::length")),
+              UnorderedElementsAre("null", "lifetime=owner-invariant"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, GcManagedTypesOfTheConfig) {

@@ -307,6 +307,9 @@ struct ChargedObligation {
   unsigned Counts = 0;
   /// Call: what decides the Lifetime Argument exports.
   Mechanism LifetimeBy = Mechanism::None;
+  /// Call: the owner class whose invariant decides them (LifetimeBy is
+  /// OwnerInvariant, CallArgument::Owner).
+  std::optional<EntityId> LifetimeTrusts;
   /// Call: what decides the Escape Argument exports (for a callee that is
   /// not known, UncheckedAnnotation if a `noescape` trusted unchecked does).
   Mechanism EscapeBy = Mechanism::None;
@@ -351,12 +354,12 @@ struct ChargedObligation {
 
   bool operator==(const ChargedObligation &O) const {
     return std::tie(Origin, At, Category, By, Reported, Conditional, Trusts,
-                    Callee, Param, Counts, LifetimeBy, EscapeBy, IntoBy,
-                    OpaqueBy, Forwards, Owners, Roots) ==
+                    Callee, Param, Counts, LifetimeBy, LifetimeTrusts, EscapeBy,
+                    IntoBy, OpaqueBy, Forwards, Owners, Roots) ==
            std::tie(O.Origin, O.At, O.Category, O.By, O.Reported, O.Conditional,
                     O.Trusts, O.Callee, O.Param, O.Counts, O.LifetimeBy,
-                    O.EscapeBy, O.IntoBy, O.OpaqueBy, O.Forwards, O.Owners,
-                    O.Roots);
+                    O.LifetimeTrusts, O.EscapeBy, O.IntoBy, O.OpaqueBy,
+                    O.Forwards, O.Owners, O.Roots);
   }
 };
 

@@ -230,13 +230,20 @@ enum class Mechanism : uint8_t {
   GcManaged,
   /// The pointer is a pointer field of the object a member function of a
   /// class annotated as owning what its pointer fields point to
-  /// (`[[gsl::Owner]]`, or Swift's `SWIFT_SELF_CONTAINED`) is called on: the
+  /// (`[[gsl::Owner]]`, Swift's `import_owned`, or a class of owner_types of
+  /// the extraction configuration) is called on: the
   /// class is trusted to keep them valid, as an annotation is (the obligation
   /// names it, Obligation::Trusts). Only the Null and Lifetime obligations of
   /// dereferencing `this->p` itself, for a field p the class itself
   /// declares, in its own non-static member functions other than its
   /// constructors and destructor, are so decided, and the Null obligation
-  /// of dereferencing a standard smart pointer field (model: Owner invariants).
+  /// of dereferencing a standard smart pointer field (model: Owner invariants);
+  /// for a class only owner_types names, which may hold null, only the
+  /// Lifetime ones.
+  /// The Lifetime obligations of a pointer read out of any object of such a
+  /// class that is alive (a field of it, what a `lifetimebound` accessor
+  /// returns) are too: of dereferencing it, and those a callee exports for
+  /// it as an argument (CallArgument::Owner).
   OwnerInvariant,
   /// The pointer only holds addresses of objects of static storage duration
   /// (string literals, variables that are not thread-local, functions), or
@@ -568,9 +575,13 @@ struct CallArgument {
   /// them for a callee the analysis vouches for too
   /// (FunctionDefinition::LifetimeVouched); StaticStorage when it only
   /// points to objects of static storage duration; WebKitBorrow when it only
-  /// holds loans of a live `WTF::Borrow`. The last two decide them whatever
-  /// the callee.
+  /// holds loans of a live `WTF::Borrow`; OwnerInvariant when it is read out
+  /// of an object of an owner class alive during the call (\c Owner). The
+  /// last three decide them whatever the callee.
   Mechanism Lifetime = Mechanism::None;
+  /// With a Lifetime of OwnerInvariant, the owner class trusted to keep
+  /// alive what the argument points to (or designates, or views).
+  std::optional<EntityId> Owner = std::nullopt;
   /// What conditional mechanisms would decide about the Lifetime
   /// obligations, as Obligation::Conditional. Only consulted when
   /// \c Lifetime is None, or LifetimeSafety and the callee is not vouched
@@ -635,10 +646,10 @@ struct CallArgument {
   std::optional<EntityId> NoEscape = std::nullopt;
 
   bool operator==(const CallArgument &Other) const {
-    return std::tie(Param, Lifetime, Conditional, Escape, Opaque, Into,
+    return std::tie(Param, Lifetime, Owner, Conditional, Escape, Opaque, Into,
                     Forwards, ForwardsOpaque, ForwardsLocal, ForwardsAlso,
                     ForwardsView, IfUnknown, NoEscape) ==
-           std::tie(Other.Param, Other.Lifetime, Other.Conditional,
+           std::tie(Other.Param, Other.Lifetime, Other.Owner, Other.Conditional,
                     Other.Escape, Other.Opaque, Other.Into, Other.Forwards,
                     Other.ForwardsOpaque, Other.ForwardsLocal,
                     Other.ForwardsAlso, Other.ForwardsView, Other.IfUnknown,

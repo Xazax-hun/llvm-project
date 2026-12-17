@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 25 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 26 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -58,8 +58,9 @@ a guardian of their argument, functions (literal operators among them)
 whose result points into what their argument does, and functions that
 return a fresh allocation (`allocators`) or are a boundary, charged at
 their definition rather than at their calls (`boundary_functions`), classes
-a garbage collector keeps alive (`gc_managed_types`) and classes whose
-objects only hold static storage (`static_storage_types`, see
+a garbage collector keeps alive (`gc_managed_types`), classes whose
+objects only hold static storage (`static_storage_types`) and classes
+that keep alive what their pointer fields point to (`owner_types`, see
 [The project's library](UnsafetyScoreModel.md#the-projects-library)). Use the
 same file for every translation unit: the report shows its fingerprint and
 the entries it trusted, and warns if the translation units differ.

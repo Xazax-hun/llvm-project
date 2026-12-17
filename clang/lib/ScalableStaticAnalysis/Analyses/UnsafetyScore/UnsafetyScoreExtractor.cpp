@@ -120,13 +120,13 @@ const FieldDecl *getFieldOfThis(const Expr *E, const CXXRecordDecl &Owner) {
 }
 
 /// \returns whether \p RD says it owns what its pointer fields point to:
-/// `[[gsl::Owner]]` or Swift's `SWIFT_SELF_CONTAINED`, which is
+/// `[[gsl::Owner]]` or Swift's (former) `SWIFT_SELF_CONTAINED`, which is
 /// `swift_attr("import_owned")`. Only \p RD itself is asked (as an
 /// instantiation of a template so annotated is, too), not the template it
 /// specializes as lifetimes::isGslOwnerType does: an explicit or partial
 /// specialization is a class of its own, which says nothing unless
 /// annotated.
-bool isOwnerClass(const CXXRecordDecl *RD) {
+bool isAnnotatedOwnerClass(const CXXRecordDecl *RD) {
   if (RD->isUnion() || RD->isLambda())
     return false;
   return RD->hasAttr<OwnerAttr>() ||
@@ -134,6 +134,17 @@ bool isOwnerClass(const CXXRecordDecl *RD) {
                       [](const SwiftAttrAttr *A) {
                         return A->getAttribute() == "import_owned";
                       });
+}
+
+/// \returns whether \p RD is annotated as owning what its pointer fields
+/// point to (isAnnotatedOwnerClass), or the extraction configuration says
+/// so (owner_types). A class of the configuration is only trusted to keep
+/// them alive, not to keep them non-null (smart pointers may be null).
+bool isOwnerClass(const CXXRecordDecl *RD,
+                  const SmartPointerKnowledge &Pointers) {
+  if (RD->isUnion() || RD->isLambda())
+    return false;
+  return isAnnotatedOwnerClass(RD) || Pointers.kindOf(RD).Owner;
 }
 
 /// \returns whether a jump may reach into \p S: whether it contains a label,
@@ -342,7 +353,8 @@ public:
 /// no body here (most contributors of a translation unit), nothing in them
 /// is recorded, and the function is not a member function of an owner class
 /// (whose entity collect adds).
-bool collectsNothing(llvm::ArrayRef<const NamedDecl *> Decls) {
+bool collectsNothing(llvm::ArrayRef<const NamedDecl *> Decls,
+                     const SmartPointerKnowledge &Pointers) {
   for (const NamedDecl *D : Decls) {
     const auto *FD = dyn_cast<FunctionDecl>(D);
     if (!FD || FD->doesThisDeclarationHaveABody())
@@ -353,7 +365,7 @@ bool collectsNothing(llvm::ArrayRef<const NamedDecl *> Decls) {
       return false;
   }
   const auto *MD = dyn_cast<CXXMethodDecl>(Decls[0]);
-  return !MD || !MD->isInstance() || !isOwnerClass(MD->getParent());
+  return !MD || !MD->isInstance() || !isOwnerClass(MD->getParent(), Pointers);
 }
 
 /// \returns whether \p FD is the call operator of a type-erased callable,
@@ -670,7 +682,7 @@ public:
       addDefinition(FD);
     }
     if (const auto *RD = dyn_cast<CXXRecordDecl>(Contributor);
-        RD && RD->isThisDeclarationADefinition() && isOwnerClass(RD))
+        RD && RD->isThisDeclarationADefinition() && isOwnerClass(RD, Pointers))
       if (std::optional<FileLocation> L = locate(RD->getLocation()))
         Out.OwnerInvariant = {L->File, L->Line, L->Column, L->Expansion};
     Traps.enter(Contributor);
@@ -695,13 +707,19 @@ public:
     // defines for it (nor could a report locate it).
     Owner = nullptr;
     OwnerId.reset();
+    OwnerKeepsNonNull = false;
+    InCoroutine = FD && FD->doesThisDeclarationHaveABody() &&
+                  isa<CoroutineBodyStmt>(FD->getBody());
     if (const auto *MD = dyn_cast_or_null<CXXMethodDecl>(FD);
         MD && MD->isInstance() &&
         !isa<CXXConstructorDecl, CXXDestructorDecl>(MD) &&
         !isa_and_nonnull<CoroutineBodyStmt>(MD->getBody()) &&
-        isOwnerClass(MD->getParent()) && !System.isSystem(MD->getParent()))
-      if ((OwnerId = AddEntity(MD->getParent())))
+        isOwnerClass(MD->getParent(), Pointers) &&
+        !System.isSystem(MD->getParent()))
+      if ((OwnerId = AddEntity(MD->getParent()))) {
         Owner = MD->getParent();
+        OwnerKeepsNonNull = isAnnotatedOwnerClass(Owner);
+      }
     if (const auto *Ctor = dyn_cast_or_null<CXXConstructorDecl>(FD))
       for (const CXXCtorInitializer *Init : Ctor->inits())
         if (const auto *Construct = dyn_cast_if_present<CXXConstructExpr>(
@@ -2127,7 +2145,7 @@ private:
           Object = MCE->getImplicitObjectArgument();
         bool Owned = By == Mechanism::None &&
                      Pre.Category == ObligationCategory::Null && Object &&
-                     isOwnedSmartPointer(Object);
+                     OwnerKeepsNonNull && isOwnedSmartPointer(Object);
         if (Owned)
           By = Mechanism::OwnerInvariant;
         // A null check of a smart pointer discharges the Null obligation of
@@ -4415,6 +4433,21 @@ private:
           else if (Proven && Proven->Arguments.contains(Arg.Arg))
             A.Lifetime = Mechanism::LifetimeSafety;
         }
+        // What an object of an owner class keeps alive (`f(o.m_ptr)`,
+        // `f(s.impl())`, `g(*r)`) is alive during the call, the object being
+        // alive (trustOwnerOf): the owner's invariant decides, whatever the
+        // callee. What proves it otherwise is preferred.
+        if (A.Lifetime == Mechanism::None && !Call.EmittedElsewhere) {
+          bool Value =
+              isPointerLike(Arg.ParamType) || isViewType(Arg.ParamType);
+          bool Object = !Value && Arg.ParamType->isReferenceType() &&
+                        !isViewType(Arg.ParamType.getNonReferenceType());
+          if (Value || Object)
+            if ((A.Owner = trustOwnerOf(Arg.Arg, Object))) {
+              A.Lifetime = Mechanism::OwnerInvariant;
+              A.Conditional.clear();
+            }
+        }
         // An object pointer passed, or an object a reference designates,
         // that outlives any storage decides the callee's escapes of it; a
         // pointer a reference designates may change.
@@ -4821,27 +4854,31 @@ private:
         add(ObligationCategory::Null, Loc,
             Trapped                         ? Mechanism::Sanitizer
             : Configured != Mechanism::None ? Configured
-            : Owned                         ? Mechanism::OwnerInvariant
+            : Owned && OwnerKeepsNonNull    ? Mechanism::OwnerInvariant
                                             : Mechanism::None)) {
       Obligation &O = Out.Obligations.back();
       if (!Trapped && Configured != Mechanism::None) {
         if (!(O.Trusts = trustConfigured(Class)))
           O.By = Mechanism::None;
-      } else if (Owned && !Trapped) {
+      } else if (Owned && OwnerKeepsNonNull && !Trapped) {
         O.Trusts = OwnerId;
       }
       NullObligations.push_back({Site, Pointer, Out.Obligations.size() - 1});
     }
-    addLifetime(Site, Pointer, Loc, Owned);
+    addLifetime(Site, Pointer, Loc, Owned,
+                !Owned && !isa<ArraySubscriptExpr>(Site) ? trustOwnerOf(Pointer)
+                                                         : std::nullopt);
   }
 
   /// Adds the Lifetime obligation of \p Site using what \p Pointer points
   /// to: an Objective-C object or block ARC retains discharges it, and so
   /// does an object of a class the collector keeps alive (by the type of
-  /// the pointer, however it got it); the invariant of an owner (\p Owned)
-  /// does unless something else proves it.
+  /// the pointer, however it got it); the invariant of an owner (\p Owned,
+  /// or the class \p Keeper, see trustOwnerOf) does unless something else
+  /// proves it.
   void addLifetime(const Expr *Site, const Expr *Pointer, SourceLocation Loc,
-                   bool Owned = false) {
+                   bool Owned = false,
+                   std::optional<EntityId> Keeper = std::nullopt) {
     if (isRetainedByARC(Pointer)) {
       add(ObligationCategory::Lifetime, Loc, Mechanism::ObjCArc);
       return;
@@ -4850,10 +4887,12 @@ private:
       add(ObligationCategory::Lifetime, Loc, Mechanism::GcManaged);
       return;
     }
+    if (Owned)
+      Keeper = OwnerId;
     if (add(ObligationCategory::Lifetime, Loc,
-            Owned ? Mechanism::OwnerInvariant : Mechanism::None)) {
-      if (Owned)
-        Out.Obligations.back().Trusts = OwnerId;
+            Keeper ? Mechanism::OwnerInvariant : Mechanism::None)) {
+      if (Keeper)
+        Out.Obligations.back().Trusts = Keeper;
       // Blocks are analyzed on their own, so the analysis of the contributor
       // does not prove what they dereference.
       if (!EmittedElsewhere)
@@ -4913,11 +4952,16 @@ private:
   /// the view \p View, as a dereference of the pointer it holds has (see
   /// getAccessedView). It has no Null obligation: the Bounds obligation of
   /// accessing an empty view covers a view holding null. Through a pointer to
-  /// the view (`p->front()`), nothing decides it.
+  /// the view (`p->front()`), nothing decides it; a view an owner's accessor
+  /// returns (`s.span8()[i]`) is decided by the owner (trustOwnerOf).
   void addViewAccess(const Expr *Site, const Expr *View, SourceLocation Loc) {
-    if (!add(ObligationCategory::Lifetime, Loc) ||
+    std::optional<EntityId> Keeper =
+        View->getType()->isPointerType() ? std::nullopt : trustOwnerOf(View);
+    if (!add(ObligationCategory::Lifetime, Loc,
+             Keeper ? Mechanism::OwnerInvariant : Mechanism::None) ||
         View->getType()->isPointerType() || EmittedElsewhere)
       return;
+    Out.Obligations.back().Trusts = Keeper;
     LifetimeObligations.push_back({Site, View, Out.Obligations.size() - 1});
   }
 
@@ -4956,6 +5000,180 @@ private:
     if (!Owner || EmittedElsewhere)
       return nullptr;
     return getFieldOfThis(E, *Owner);
+  }
+
+  /// \returns the entity of the owner class whose invariant keeps alive what
+  /// the pointer (or view) value \p E points to, or, if \p Object, the
+  /// object the glvalue \p E designates (Mechanism::OwnerInvariant). That is
+  /// a pointer field of an object of the class, or what an accessor of the
+  /// class whose object is `lifetimebound` returns (`s.impl()`, `r.get()`,
+  /// `*r`, `r->`), seen through functions only returning their argument
+  /// (`unwrap(o.m_ptr)`); the object must be alive (isAliveOwner). Not in
+  /// code emitted elsewhere (blocks) nor in a coroutine, which may run once
+  /// the object is gone.
+  std::optional<EntityId> trustOwnerOf(const Expr *E, bool Object = false) {
+    if (EmittedElsewhere || InCoroutine)
+      return std::nullopt;
+    for (unsigned Depth = 0; E && Depth < 8; ++Depth) {
+      E = E->IgnoreParens();
+      if (const auto *ICE = dyn_cast<ImplicitCastExpr>(E)) {
+        switch (ICE->getCastKind()) {
+        case CK_LValueToRValue:
+        case CK_UserDefinedConversion:
+        case CK_NoOp:
+        case CK_DerivedToBase:
+        case CK_UncheckedDerivedToBase:
+          E = ICE->getSubExpr();
+          continue;
+        default:
+          return std::nullopt;
+        }
+      }
+      if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E)) {
+        E = MTE->getSubExpr();
+        continue;
+      }
+      if (Object) {
+        // `*p`: what p points to.
+        if (const auto *UO = dyn_cast<UnaryOperator>(E);
+            UO && UO->getOpcode() == UO_Deref) {
+          E = UO->getSubExpr();
+          Object = false;
+          continue;
+        }
+        if (!E->isGLValue() || E->getType()->isPointerType())
+          return std::nullopt;
+      } else if (!E->getType()->isObjectPointerType() &&
+                 !isViewType(E->getType())) {
+        return std::nullopt;
+      }
+      if (const auto *ME = dyn_cast<MemberExpr>(E)) {
+        const auto *Field = dyn_cast<FieldDecl>(ME->getMemberDecl());
+        if (Object || !Field || !Field->getType()->isObjectPointerType() ||
+            !isAliveOwner(ME->getBase(), Field->getParent()))
+          return std::nullopt;
+        return trustOwner(Field->getParent());
+      }
+      const auto *Call = dyn_cast<CallExpr>(E);
+      if (!Call)
+        return std::nullopt;
+      if (const Expr *Arg = getReturnedArgument(Call)) {
+        E = Arg;
+        continue;
+      }
+      // An accessor of the class whose object is `lifetimebound`.
+      const auto *MD = dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee());
+      if (!MD || !MD->isImplicitObjectMemberFunction() ||
+          !lifetimes::getImplicitObjectParamLifetimeBoundAttr(MD))
+        return std::nullopt;
+      const Expr *Of = nullptr;
+      if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(Call))
+        Of = MCE->getImplicitObjectArgument();
+      else if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(Call);
+               Op && Op->getNumArgs() >= 1)
+        Of = Op->getArg(0);
+      if (!Of || !isAliveOwner(Of, MD->getParent()))
+        return std::nullopt;
+      return trustOwner(MD->getParent());
+    }
+    return std::nullopt;
+  }
+
+  /// \returns the entity of \p RD if it is an owner class it trusts: one of
+  /// the scored code, defined.
+  std::optional<EntityId> trustOwner(const RecordDecl *R) {
+    const auto *RD = dyn_cast_or_null<CXXRecordDecl>(R);
+    if (!RD || !RD->hasDefinition() || !isOwnerClass(RD, Pointers) ||
+        System.isSystem(RD))
+      return std::nullopt;
+    return AddEntity(RD);
+  }
+
+  /// \returns whether \p Base, the object (or pointer to it) of a member
+  /// access or call of the class \p Class, is an object alive where it is
+  /// used, as far as its owner invariant is concerned: a parameter (by
+  /// value, or a reference, which designates an object alive during the
+  /// call), a local variable (not a reference, nor captured), a temporary,
+  /// what a pointer other than `this` points to (whose dereference has its
+  /// own Lifetime obligation), a field of such an object, or `this` where
+  /// the invariant of \p Class is trusted for it (getOwnField). A global
+  /// may be changed by any call, and a reference from elsewhere (one a call
+  /// returns, a local reference) may be dangling, which nothing charges.
+  bool isAliveOwner(const Expr *Base, const RecordDecl *Class) const {
+    for (unsigned Depth = 0; Base && Depth < 8; ++Depth) {
+      Base = Base->IgnoreParens();
+      if (const auto *ICE = dyn_cast<ImplicitCastExpr>(Base);
+          ICE && (ICE->getCastKind() == CK_NoOp ||
+                  ICE->getCastKind() == CK_DerivedToBase ||
+                  ICE->getCastKind() == CK_UncheckedDerivedToBase)) {
+        Base = ICE->getSubExpr();
+        continue;
+      }
+      if (const auto *UO = dyn_cast<UnaryOperator>(Base);
+          UO && UO->getOpcode() == UO_Deref &&
+          !Base->getType()->isPointerType())
+        Base = UO->getSubExpr()->IgnoreParenImpCasts();
+      if (Base->getType()->isPointerType())
+        return isThis(Base) ? Owner && declaresSameEntity(Owner, Class) : true;
+      if (isa<MaterializeTemporaryExpr, CXXBindTemporaryExpr,
+              CXXTemporaryObjectExpr>(Base) ||
+          Base->isPRValue())
+        return true;
+      if (const auto *DRE = dyn_cast<DeclRefExpr>(Base)) {
+        const auto *V = dyn_cast<VarDecl>(DRE->getDecl());
+        if (!V || DRE->refersToEnclosingVariableOrCapture())
+          return false;
+        return isa<ParmVarDecl>(V) ||
+               (V->hasLocalStorage() && !V->getType()->isReferenceType());
+      }
+      const auto *ME = dyn_cast<MemberExpr>(Base);
+      const auto *Field =
+          ME ? dyn_cast<FieldDecl>(ME->getMemberDecl()) : nullptr;
+      if (!Field || Field->getType()->isReferenceType())
+        return false;
+      Base = ME->getBase();
+      Class = Field->getParent();
+    }
+    return false;
+  }
+
+  /// \returns the argument of \p Call that the function it calls only
+  /// returns (`T *unwrap(T *const &p) { return p; }`), as a pointer.
+  static const Expr *getReturnedArgument(const CallExpr *Call) {
+    const FunctionDecl *Callee = Call->getDirectCallee();
+    const FunctionDecl *Def = nullptr;
+    if (const auto *MD = dyn_cast_or_null<CXXMethodDecl>(Callee);
+        MD && MD->isVirtual())
+      return nullptr;
+    if (!Callee || !Callee->getReturnType()->isObjectPointerType() ||
+        !Callee->hasBody(Def))
+      return nullptr;
+    const auto *Body = dyn_cast_or_null<CompoundStmt>(Def->getBody());
+    const auto *Return = Body && Body->size() == 1
+                             ? dyn_cast<ReturnStmt>(Body->body_front())
+                             : nullptr;
+    const Expr *Value = Return ? Return->getRetValue() : nullptr;
+    while (Value) {
+      Value = Value->IgnoreParens();
+      const auto *ICE = dyn_cast<ImplicitCastExpr>(Value);
+      if (!ICE ||
+          !llvm::is_contained({CK_LValueToRValue, CK_NoOp, CK_DerivedToBase,
+                               CK_UncheckedDerivedToBase},
+                              ICE->getCastKind()))
+        break;
+      Value = ICE->getSubExpr();
+    }
+    const auto *DRE = dyn_cast_or_null<DeclRefExpr>(Value);
+    const auto *Param = DRE ? dyn_cast<ParmVarDecl>(DRE->getDecl()) : nullptr;
+    if (!Param || Param->getDeclContext() != Def ||
+        !Param->getType().getNonReferenceType()->isObjectPointerType())
+      return nullptr;
+    unsigned I = Param->getFunctionScopeIndex();
+    // The object of a member operator is its first argument.
+    if (isa<CXXOperatorCallExpr>(Call) && isa<CXXMethodDecl>(Def) &&
+        cast<CXXMethodDecl>(Def)->isImplicitObjectMemberFunction())
+      ++I;
+    return I < Call->getNumArgs() ? Call->getArg(I) : nullptr;
   }
 
   /// Adds the Overflow obligation of signed addition, subtraction,
@@ -5081,6 +5299,13 @@ private:
   /// (Mechanism::OwnerInvariant), and its entity.
   const CXXRecordDecl *Owner = nullptr;
   std::optional<EntityId> OwnerId;
+  /// Whether \c Owner is trusted to keep its pointer fields non-null too:
+  /// one annotated so (isAnnotatedOwnerClass), not one only the extraction
+  /// configuration names (owner_types: `WTF::RefPtr` may hold null).
+  bool OwnerKeepsNonNull = false;
+  /// Whether the current contributor is a coroutine, whose parameters (a
+  /// reference among them) and locals may be gone once it resumes.
+  bool InCoroutine = false;
   /// The aggregate initializations (semantic forms) charged already.
   llvm::DenseSet<const Expr *> AggregateInits;
   /// The Null obligations of the current contributor: the dereference, the
@@ -5292,7 +5517,7 @@ private:
         continue;
       // Nor are the declarations of a function without a body here that
       // would record nothing (most contributors).
-      if (collectsNothing(Decls)) {
+      if (collectsNothing(Decls, Pointers)) {
 #ifndef NDEBUG
         UnsafetyScoreEntitySummary Skipped;
         bool Added = false;
@@ -5424,9 +5649,12 @@ private:
       for (CallSite &C : S.Calls) {
         if (C.Callee)
           F(*C.Callee);
-        for (CallArgument &A : C.Arguments)
+        for (CallArgument &A : C.Arguments) {
           if (A.NoEscape)
             F(*A.NoEscape);
+          if (A.Owner)
+            F(*A.Owner);
+        }
       }
       for (TrustedDeclaration &T : S.TrustedDeclarations)
         F(T.Decl);

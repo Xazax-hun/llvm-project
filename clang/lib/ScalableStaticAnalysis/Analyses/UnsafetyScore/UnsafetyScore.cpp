@@ -704,8 +704,11 @@ void mergeArgument(CallArgument &Into, const CallArgument *From) {
   static const CallArgument Unknown{0};
   const CallArgument &Other = From ? *From : Unknown;
   std::vector<ConditionalVerdict> None;
+  Mechanism IntoLifetime = Into.Lifetime;
   mergeVerdict(Into.Lifetime, Into.Conditional, Other.Lifetime,
                Other.Conditional);
+  Into.Owner = mergeTrusts(Into.Lifetime, IntoLifetime, Into.Owner,
+                           Other.Lifetime, Other.Owner);
   mergeVerdict(Into.Escape, None, Other.Escape, {});
   mergeVerdict(Into.Opaque, None, Other.Opaque, {});
   mergeVerdict(Into.Into, None, Other.Into, {});

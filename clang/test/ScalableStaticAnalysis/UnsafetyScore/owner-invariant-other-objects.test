@@ -1,0 +1,56 @@
+// An owner class keeps alive what the pointer fields of any of its objects
+// point to while the object is alive, not only those of `this`: the copy
+// constructor passing what the other object holds to a function
+// dereferencing it decides the Lifetime obligation at that call (naming the
+// class, "lo"), so the callers copying an object are not charged for it. A
+// class making no claim forwards it to them. The report credits the class
+// with the call.
+
+// RUN: rm -rf %t
+// RUN: split-file %s %t
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 \
+// RUN:   --ssaf-extract-summaries=UnsafetyScore %t/a.cpp \
+// RUN:   --ssaf-compilation-unit-id=a --ssaf-tu-summary-file=%t/a.summary.json
+// RUN: clang-ssaf-linker %t/a.summary.json -o %t/a.lu.json
+// RUN: clang-ssaf-analyzer %t/a.lu.json --pretty -o %t/a.wpa.json \
+// RUN:   -a UnsafetyScoreResult
+// RUN: clang-ssaf-unsafety-report %t/a.wpa.json --text --top=0 -o %t/a.txt
+// RUN: FileCheck %s --check-prefix=WPA --input-file=%t/a.wpa.json
+// RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/a.txt
+
+// WPA:      "l": 9,
+// WPA-NEXT: "lo": {
+// WPA:      "lt": "owner-invariant",
+// WPA-NEXT: "origin": "call",
+
+// What the copy of the class making no claim forwards is exported to the
+// callers of copyPlain (an API whose callers are not scored), not what that
+// of Ptr does.
+// TEXT:      lifetime                                        0.000  (0 unsafe)
+// TEXT-NEXT:   discharged:owner-invariant              1  credit 1.000
+// TEXT-NEXT:   not-counted                             1  credit 1.000
+// TEXT:      Owner invariants (trusted)
+// TEXT-NEXT:   Ptr                                             1.000  (1 discharged)
+
+// The readers check that the class comes with "owner-invariant", and that
+// "owner-invariant" names it.
+// RUN: sed -e 's/"lt":"owner-invariant"/"lt":"static-storage"/' \
+// RUN:   %t/a.summary.json > %t/bad.summary.json
+// RUN: not clang-ssaf-format %t/bad.summary.json -o %t/bad.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=BAD
+// BAD: an entity id at key 'lo', with 'lt' being 'owner-invariant'
+
+//--- a.cpp
+#define OWNED __attribute__((swift_attr("import_owned")))
+struct Impl { int x; void ref(); };
+inline void refIfNotNull(Impl *p) { if (p) p->ref(); }
+struct Plain {
+  Plain(const Plain &o) : m_ptr(o.m_ptr) { refIfNotNull(o.m_ptr); }
+  Impl *m_ptr;
+};
+struct OWNED Ptr {
+  Ptr(const Ptr &o) : m_ptr(o.m_ptr) { refIfNotNull(o.m_ptr); }
+  Impl *m_ptr;
+};
+void copy(const Ptr &o) { Ptr c(o); }
+void copyPlain(const Plain &o) { Plain c(o); }

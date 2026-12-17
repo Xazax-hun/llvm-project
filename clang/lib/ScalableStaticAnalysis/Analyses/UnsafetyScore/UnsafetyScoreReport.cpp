@@ -668,8 +668,12 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
     if (V != Verdict::Unsafe) {
       Add((toString(V) + ":" + toString(M)).str(),
           {P.Count, 0, WeightOf(P.Count)});
-      if (M == Mechanism::OwnerInvariant && Ch.Trusts && !F.Excluded)
-        creditOwner(*Ch.Trusts, P.Count, WeightOf(P.Count));
+      // A call's argument names the owner class apart (what it trusts is a
+      // `noescape`).
+      std::optional<EntityId> Owner =
+          Ch.Origin == ChargeOrigin::Body ? Ch.Trusts : Ch.LifetimeTrusts;
+      if (M == Mechanism::OwnerInvariant && Owner && !F.Excluded)
+        creditOwner(*Owner, P.Count, WeightOf(P.Count));
       if (M == Mechanism::UncheckedAnnotation && Ch.Trusts && !F.Excluded)
         creditUnchecked(*Ch.Trusts,
                         P.Category == ObligationCategory::Escape ? "noescape"

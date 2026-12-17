@@ -138,6 +138,7 @@ static void payOncePerCategory(ChargedObligation &C, ExportCounts &Row) {
       Row[A] = 0;
       if (A == ExportCounts::LifetimeArgument) {
         C.LifetimeBy = Mechanism::None;
+        C.LifetimeTrusts = std::nullopt;
         C.Conditional.clear();
       } else {
         C.EscapeBy = Mechanism::None;
@@ -598,9 +599,14 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
     }
   for (Function &F : R.Functions)
     for (Call &C : F.Calls)
-      for (CallArgument &A : C.Arguments)
+      for (CallArgument &A : C.Arguments) {
         if (A.NoEscape && !R.Trusted.count(*A.NoEscape))
           A.NoEscape.reset();
+        if (A.Owner && !OwnerClasses.contains(*A.Owner)) {
+          A.Lifetime = Mechanism::None;
+          A.Owner.reset();
+        }
+      }
   EntitySets Unions(&R.Owners);
   TrustOrder Order{R};
   sortAndMerge(R.Body, Unions,
@@ -888,14 +894,18 @@ void Charger::mergeCharge(ChargedObligation &Into,
         Copy(Other, Into);
     };
     Adopt({ExportCounts::LifetimeArgument}, &ChargedObligation::LifetimeBy,
-          &ChargedObligation::Conditional);
+          &ChargedObligation::LifetimeTrusts, &ChargedObligation::Conditional);
     Adopt({ExportCounts::EscapeArgument}, &ChargedObligation::EscapeBy,
           &ChargedObligation::Trusts);
     Adopt({ExportCounts::EscapeInto}, &ChargedObligation::IntoBy);
     Adopt({ExportCounts::LifetimeOpaque, ExportCounts::EscapeOpaque},
           &ChargedObligation::OpaqueBy);
+    Mechanism IntoLifetimeBy = Into.LifetimeBy;
     mergeVerdict(Into.LifetimeBy, Into.Conditional, Other.LifetimeBy,
                  Other.Conditional);
+    Into.LifetimeTrusts =
+        mergeTrusts(Into.LifetimeBy, IntoLifetimeBy, Into.LifetimeTrusts,
+                    Other.LifetimeBy, Other.LifetimeTrusts, TrustOrder{Graph});
     std::vector<ConditionalVerdict> None;
     Mechanism IntoEscapeBy = Into.EscapeBy;
     mergeVerdict(Into.EscapeBy, None, Other.EscapeBy, None);
@@ -1003,7 +1013,7 @@ void Charger::run(UnsafetyScoreResult &Out) {
   for (const std::vector<EntityId> &Set : OwnerTable)
     Referred.insert(Set.begin(), Set.end());
   for (const ChargedObligation &C : Charges)
-    for (std::optional<EntityId> Id : {C.Callee, C.Trusts})
+    for (std::optional<EntityId> Id : {C.Callee, C.Trusts, C.LifetimeTrusts})
       if (Id)
         Referred.insert(*Id);
   // The annotations reports list, trusted or not, and the functions they
@@ -1248,7 +1258,8 @@ void Charger::buildParameterGraph() {
                A.Lifetime == Mechanism::StaticStorage ||
                    A.Lifetime == Mechanism::WebKitBorrow ||
                    A.Lifetime == Mechanism::ObjCArc ||
-                   A.Lifetime == Mechanism::GcManaged,
+                   A.Lifetime == Mechanism::GcManaged ||
+                   A.Lifetime == Mechanism::OwnerInvariant,
                EscapeBy != Mechanism::None ||
                    (!A.ForwardsOpaque && keepsEscapes(Fn, *A.Forwards)),
                A.Into != Mechanism::None,
@@ -1458,6 +1469,7 @@ void Charger::chargeCalls() {
       Charge.OpaqueBy = Mechanism::None;
     if (!Charge.Forwards && !Row[ExportCounts::LifetimeArgument]) {
       Charge.LifetimeBy = Mechanism::None;
+      Charge.LifetimeTrusts = std::nullopt;
       Charge.Conditional.clear();
     }
     if (!Charge.Forwards && !Row[ExportCounts::EscapeArgument]) {
@@ -1475,6 +1487,7 @@ void Charger::chargeCalls() {
   };
   auto Knows = [](ChargedObligation &Charge, const CallArgument &A) {
     Charge.LifetimeBy = A.Lifetime;
+    Charge.LifetimeTrusts = A.Owner;
     Charge.Conditional = A.Conditional;
     Charge.EscapeBy = A.Escape;
     Charge.IntoBy = A.Into;

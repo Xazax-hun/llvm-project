@@ -177,7 +177,10 @@
 // forwards is a view, CallArgument::ForwardsView) and unknown
 // (CallArgument::IfUnknown, what it passes a callee that may not be known:
 // "pointer", "object" or "reference"; with it, noescape names the declaration
-// whose `noescape` is trusted, CallArgument::NoEscape). The arguments of a call
+// whose `noescape` is trusted, CallArgument::NoEscape). A lifetime of
+// "owner-invariant" comes with "lo", the owner class trusted
+// (CallArgument::Owner; in a charge of a call,
+// ChargedObligation::LifetimeTrusts). The arguments of a call
 // are sorted by parameter: the args are those of explicit parameters, each with
 // its param unless it is its position in the args (and the reader rejects a
 // param that is), and this that of the implicit object, without param. An
@@ -246,6 +249,7 @@ constexpr llvm::StringLiteral Escape = "es";
 constexpr llvm::StringLiteral Into = "in";
 constexpr llvm::StringLiteral OpaqueBy = "oq";
 constexpr llvm::StringLiteral NoEscape = "ne";
+constexpr llvm::StringLiteral LifetimeOwner = "lo";
 constexpr llvm::StringLiteral ExportCounts = "ec";
 constexpr llvm::StringLiteral LifetimeVouched = "lv";
 constexpr llvm::StringLiteral Reported = "rp";
@@ -442,6 +446,8 @@ static Object serializeArgument(const CallArgument &A,
   Object Arg;
   if (A.Lifetime != Mechanism::None)
     Arg[keys::Lifetime] = toString(A.Lifetime);
+  if (A.Owner)
+    Arg[keys::LifetimeOwner] = ToJSON(*A.Owner);
   serializeConditional(Arg, A.Conditional);
   if (A.Escape != Mechanism::None)
     Arg[keys::Escape] = toString(A.Escape);
@@ -1032,18 +1038,37 @@ static llvm::Error readObligations(const llvm::json::Value &V, size_t NumFiles,
 /// is \p Position unless "param" (another explicit parameter) says, or, if
 /// \p Position is ImplicitObjectParam, that at "this", without "param".
 /// Reads what the argument \p A knows of what it passes: the mechanisms
-/// at keys "lt", "es" (one of \p Escapes), "oq" and "in", and what
-/// conditional mechanisms decide ("if"), also with a "lt" of lifetime safety
-/// if \p IfWithLifetimeSafety.
+/// at keys "lt" (with "lo" the owner class trusted for "owner-invariant"),
+/// "es" (one of \p Escapes), "oq" and "in", and what conditional mechanisms
+/// decide ("if"), also with a "lt" of lifetime safety if
+/// \p IfWithLifetimeSafety.
 static llvm::Error readKnowledge(const Object &Obj,
                                  std::initializer_list<Mechanism> Escapes,
-                                 bool IfWithLifetimeSafety, CallArgument &A) {
-  if (llvm::Error Err = readMechanism(
-          Obj, keys::Lifetime,
-          {Mechanism::LifetimeSafety, Mechanism::StaticStorage,
-           Mechanism::WebKitBorrow, Mechanism::ObjCArc, Mechanism::GcManaged},
-          A.Lifetime))
+                                 bool IfWithLifetimeSafety,
+                                 JSONFormat::EntityIdFromJSONFn FromJSON,
+                                 CallArgument &A) {
+  if (llvm::Error Err =
+          readMechanism(Obj, keys::Lifetime,
+                        {Mechanism::LifetimeSafety, Mechanism::StaticStorage,
+                         Mechanism::WebKitBorrow, Mechanism::ObjCArc,
+                         Mechanism::GcManaged, Mechanism::OwnerInvariant},
+                        A.Lifetime))
     return Err;
+  if (const llvm::json::Value *Owner = Obj.get(keys::LifetimeOwner)) {
+    const Object *IdObj = Owner->getAsObject();
+    if (!IdObj || A.Lifetime != Mechanism::OwnerInvariant)
+      return makeSawButExpectedError(
+          *Owner, "an entity id at key 'lo', with 'lt' being '%s'",
+          toString(Mechanism::OwnerInvariant).str().c_str());
+    llvm::Expected<EntityId> Id = FromJSON(*IdObj);
+    if (!Id)
+      return Id.takeError();
+    A.Owner = *Id;
+  } else if (A.Lifetime == Mechanism::OwnerInvariant) {
+    return makeSawButExpectedError(
+        Obj, "a key 'lo', with 'lt' being '%s'",
+        toString(Mechanism::OwnerInvariant).str().c_str());
+  }
   if (llvm::Error Err =
           readConditional(Obj,
                           A.Lifetime != Mechanism::None &&
@@ -1085,8 +1110,9 @@ readArgument(const llvm::json::Value &V, unsigned Position,
   }
   // What lifetime safety credits only decides for a callee it vouches for:
   // what conditional mechanisms decide is kept with it.
-  if (llvm::Error Err = readKnowledge(*Obj, {Mechanism::StaticStorage},
-                                      /*IfWithLifetimeSafety=*/true, A))
+  if (llvm::Error Err =
+          readKnowledge(*Obj, {Mechanism::StaticStorage},
+                        /*IfWithLifetimeSafety=*/true, FromJSON, A))
     return std::move(Err);
   if (llvm::Error Err = readOptionalParam(*Obj, keys::Forwards, A.Forwards))
     return std::move(Err);
@@ -1645,6 +1671,8 @@ static Object serializeCharge(const ChargedObligation &C,
   case ChargeOrigin::Call:
     if (C.LifetimeBy != Mechanism::None)
       Obj[keys::Lifetime] = toString(C.LifetimeBy);
+    if (C.LifetimeTrusts)
+      Obj[keys::LifetimeOwner] = ToJSON(*C.LifetimeTrusts);
     serializeConditional(Obj, C.Conditional);
     if (C.EscapeBy != Mechanism::None)
       Obj[keys::Escape] = toString(C.EscapeBy);
@@ -1854,12 +1882,12 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
     break;
   }
   case ChargeOrigin::Call: {
-    Allowed.append({keys::Lifetime, "if", keys::Escape, "trusts", keys::Into,
-                    keys::OpaqueBy, keys::Forwards});
+    Allowed.append({keys::Lifetime, keys::LifetimeOwner, "if", keys::Escape,
+                    "trusts", keys::Into, keys::OpaqueBy, keys::Forwards});
     CallArgument A{0};
     if (llvm::Error Err = readKnowledge(
             *Obj, {Mechanism::StaticStorage, Mechanism::UncheckedAnnotation},
-            /*IfWithLifetimeSafety=*/false, A))
+            /*IfWithLifetimeSafety=*/false, FromJSON, A))
       return std::move(Err);
     if (llvm::Error Err =
             readOptionalUnsigned(*Obj, keys::Forwards, A.Forwards))
@@ -1881,6 +1909,7 @@ readCharge(const llvm::json::Value &V, size_t NumFiles, size_t NumRows,
           toString(Mechanism::UncheckedAnnotation).str().c_str());
     }
     C.LifetimeBy = A.Lifetime;
+    C.LifetimeTrusts = A.Owner;
     C.EscapeBy = A.Escape;
     C.IntoBy = A.Into;
     C.OpaqueBy = A.Opaque;
@@ -2087,6 +2116,13 @@ deserializeResult(const Object &Obj, const JSONFormat::RawMembers &Raw,
         return makeSawButExpectedError(
             V, "a charge trusting one of 'entities' with a key '%s'",
             Owner ? "owner_invariant" : "trusted_at");
+    }
+    if (C->LifetimeTrusts) {
+      const ChargedEntity *E = Result->getEntity(*C->LifetimeTrusts);
+      if (!E || !E->OwnerInvariant)
+        return makeSawButExpectedError(
+            V, "a charge trusting one of 'entities' with a key "
+               "'owner_invariant'");
     }
     if (!Result->Charges.empty() && !(Result->Charges.back().key() < C->key()))
       return makeSawButExpectedError(V, "charges sorted by key and unique");

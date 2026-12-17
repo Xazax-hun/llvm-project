@@ -138,6 +138,7 @@ void ssaf::dropCallsCarryingNothing(
           return false;
         if (!S[ExportCounts::LifetimeArgument]) {
           A.Lifetime = Mechanism::None;
+          A.Owner = std::nullopt;
           A.Conditional.clear();
         }
         if (!S[ExportCounts::EscapeArgument])

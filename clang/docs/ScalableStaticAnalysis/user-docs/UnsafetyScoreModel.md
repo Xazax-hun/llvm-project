@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 25 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 26 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -170,7 +170,7 @@ give the conditions.
 | `static-storage` | discharged | lifetime and escape (outer level) |
 | `own-storage` | discharged | `into` exports, escape (into the object, of what is reached only through it) |
 | `fresh-allocation` | discharged | escape (of a fresh allocation) |
-| `owner-invariant` | discharged | null and lifetime |
+| `owner-invariant` | discharged | null and lifetime (of a field of `this`), lifetime (of what an object of an owner class keeps alive) |
 | `unchecked-annotation` | discharged | escape (of an argument), null (of a result declared non-null), lifetime (of an invalidation by a `NODELETE` call) |
 | `configured` | discharged | null (of a never-null smart pointer of the extraction configuration), escape (of what an `allocators` function returns) |
 | `configured-trap` | trapped | null (of a trapped smart pointer of the extraction configuration) |
@@ -269,9 +269,10 @@ give the conditions.
 - `fresh-allocation`: what is stored is a fresh allocation (see
   [Escapes](#escapes)).
 - `owner-invariant`: the pointer (or standard smart pointer) is a field of
-  `this` in an owner class (see
-  [Owner invariants](#owner-invariants)). The class is trusted, and the report
-  lists it.
+  `this` in an owner class; or, for its Lifetime obligations, a pointer read
+  out of an object of an owner class that is alive, as a dereference or as
+  the argument of a call (see [Owner invariants](#owner-invariants)). The
+  class is trusted, and the report lists it.
 - `unchecked-annotation`: an annotation of code outside the link unit, which
   nothing can check, is trusted (see [Annotations](#annotations)); so is
   WebKit's `NODELETE` of a function the translation unit defines that frees
@@ -1116,6 +1117,7 @@ extent_views: [ "WTF::StringView", "WTF::ASCIILiteral" ]
 callable_wrappers: [ "WTF::Function", "WTF::CompletionHandler" ]
 gc_managed_types: [ "JSC::JSCell" ]
 static_storage_types: [ "WTF::ASCIILiteral" ]
+owner_types: [ "WTF::RefPtr", "WTF::Ref", "WTF::String" ]
 ```
 
 Names are qualified class (or class template) and function names, without
@@ -1168,6 +1170,16 @@ such an object is charged as any store, and so is what a member function
 of the class is given. Nothing checks that the class keeps its promise: a
 factory that takes any pointer (`ASCIILiteral::fromLiteralUnsafe`) is
 trusted as the entry is.
+
+An `owner_types` class is an owner class, as one annotated
+`[[gsl::Owner]]` is (see [Owner invariants](#owner-invariants)): it is
+trusted to keep alive what its pointer fields point to. The class itself
+is matched (any specialization of a listed template), not one derived from
+it. Unlike an annotated class, it is not trusted to keep them non-null (a
+`RefPtr` or a `String` may hold null): the Null obligations of its own
+fields stay in its member functions. WebKit's `SWIFT_SELF_CONTAINED` now means Swift's `Escapable` (a
+`WeakPtr` is too), which says nothing of ownership: its owners are listed
+here.
 
 A `gc_managed_types` class has its objects kept alive by a tracing garbage
 collector that scans the stack (and registers) conservatively (JSC's
@@ -1439,11 +1451,14 @@ call knows about a struct is not looked into: the Lifetime obligation is an
 
 ### Owner invariants
 
-A class annotated `[[gsl::Owner]]` or `SWIFT_SELF_CONTAINED` (on the class
-itself, or on the template it instantiates; an explicit or partial
-specialization only if annotated itself; API notes may add the attribute) is
-trusted to keep its own pointer fields valid. In its non-static member functions, the Null and Lifetime
-obligations of `this->p` (`*p`, `p->m`, `p->*m`, `p->f()`) are discharged.
+A class annotated `[[gsl::Owner]]` or `swift_attr("import_owned")` (the
+former `SWIFT_SELF_CONTAINED`; on the class itself, or on the template it
+instantiates; an explicit or partial specialization only if annotated
+itself; API notes may add the attribute), or listed in `owner_types` of the
+extraction configuration (see [The project's library](#the-projects-library)),
+is trusted to keep its own pointer fields valid. In its non-static member functions, the Null and Lifetime
+obligations of `this->p` (`*p`, `p->m`, `p->*m`, `p->f()`) are discharged
+(for an `owner_types` class, only the Lifetime ones, here and below).
 The Null obligation of dereferencing the class's own `std::unique_ptr` or
 `std::shared_ptr` field `m` (`*m`, `m->f()`, `m.operator*()`, and `m[i]` of a
 smart pointer to an array) is discharged too, and so are the Null and Lifetime
@@ -1454,8 +1469,9 @@ A `std::unique_ptr` whose deleter names a fancy `pointer` type is not credited.
 The following are excluded:
 
 - constructors, destructors, coroutines, lambdas and blocks;
-- derived classes (also through a using-declaration), and fields of other
-  objects;
+- derived classes (also through a using-declaration), and the Null
+  obligations of fields of other objects (their Lifetime obligations are
+  discharged as below);
 - `p[i]` and `*(p + 1)` of raw pointer fields, elements of arrays of smart
   pointers (`a[0]->f()`), fields of anonymous struct or union members, and
   fields reached through a copy of `this`;
@@ -1474,7 +1490,53 @@ A non-null value assigned in the same function, such as
 `m = std::make_unique<T>()`, `m.reset(new T)` or `p = new T`, is proven by
 `known-non-null` instead, until something might change the field again.
 
-The report lists every owner class with its credit. A Null obligation that a
+The class keeps what any of its objects points to alive as long as the
+object is, not only `this`. A pointer read out of an object of the class
+is one of:
+
+- a pointer field of it (`o.m_ptr`, `p->m_ptr`);
+- what an accessor of the class whose object is `lifetimebound` returns: a
+  pointer (`s.impl()`, `r.get()`, `r->m`, `operator T *`), a view, or, for
+  a reference parameter, an object (`*r`, `operator T &`);
+- what a function only returning its argument returns, given one of these
+  (`unwrap(o.m_ptr)`, a function whose body is `return p;`).
+
+Where the object is alive, the Lifetime obligation of dereferencing such a
+pointer (`o.m_ptr->x`, `*s.impl()`), of accessing an element through such
+a view, and that a callee exports for it as an argument (`f(o.m_ptr)`,
+`hash(key.impl())`, `useRef(*r)`) are discharged by `owner-invariant`,
+naming the class; they are not exported. So a copy constructor
+`RefPtr(const RefPtr &o) : m_ptr(refIfNotNull(o.m_ptr))` exports nothing
+for `o`, and copying a `RefPtr` costs its callers nothing. The object is
+alive when it is:
+
+- a parameter (by value, or a reference, which designates an object alive
+  during the call), a local variable (not a reference, nor captured by a
+  lambda), a temporary (alive until the end of the full expression);
+- what a pointer other than `this` points to (`p->m_ptr`, `(*p).m_ptr`):
+  the dereference of the pointer has its own Lifetime obligation, which
+  stays (charged once, for the object);
+- `this` in a member function of the class where the class is trusted for
+  `this` (above);
+- a field of an object alive (`h.p.get()`, `this->m_impl.get()` in a member
+  function of an owner class).
+
+A reference that may be dangling, which nothing charges, is not: one a call
+returns (`global().get()`), a local reference, a capture by reference. Nor
+is a global or static object, which any call may change. Neither is code a
+block or a coroutine runs, which may run once the object is gone, nor a
+pointer kept in a variable (`T *p = r.get(); ...; p->x`): what changes the
+owner in between may free it. The lifetime safety analysis reports a use
+of such a pointer after the owner is destroyed (or, for the standard
+containers, changed), which is charged (see [Invalidation](#invalidation)).
+The Null obligation of such a dereference is not discharged: a `RefPtr`
+may be null. As for `this`, the class is trusted for what is done to the
+object behind its back, which is not looked for: a call given the pointer
+and the object (`f(r.get(), r)`) may make the object let go of what the
+pointer points to, and `delete r.get(); r->x` is discharged.
+
+The report lists every owner class with its credit, that of call arguments
+included. A Null obligation that a
 null check discharges (`known-non-null`, as in `p ? *p : 0` or `if (m) m->f()`)
 does not credit the class; for a raw pointer field, the class still discharges
 the Lifetime obligation.
