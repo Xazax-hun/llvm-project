@@ -9447,6 +9447,49 @@ void literal() { sinkSpan("abc"_sl); }
   EXPECT_EQ(Sink->Arguments[0].Opaque, Mechanism::StaticStorage);
 }
 
+TEST_F(UnsafetyScoreExtractorTest, StaticStorageTypesInGenericLambdas) {
+  // A variable of the function used in a generic lambda is traced through
+  // the lambda's template, where the capture of a lambda in it is
+  // initialized by an expression of no type (a ParenListExpr).
+  std::string Path =
+      writeConfig(Opts, "version: 1\nstatic_storage_types: [ lib::Lit ]\n");
+  ASSERT_FALSE(Path.empty());
+  extract(R"cpp(
+template <class T, class F> int use(T, F);
+int deref(int *p) {
+  int *areas = p;
+  auto g = [&](auto pred) { return use(areas, [pred] { return pred(); }); };
+  return *areas;
+}
+)cpp");
+  llvm::sys::fs::remove(Path);
+  // The use in the lambda may change `areas`: it is the function's own.
+  EXPECT_THAT(withoutLocations(obligationsOf("deref")),
+              UnorderedElementsAre("null", "lifetime"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, TranslationUnitsWithErrors) {
+  // A translation unit with errors is scored but for the code in error.
+  extract(R"cpp(
+int deref(int *p) { return *p; }
+void bad() { undeclared(); }
+)cpp");
+  EXPECT_THAT(withoutLocations(obligationsOf("deref")),
+              UnorderedElementsAre("null", "lifetime=exported:0"));
+  EXPECT_TRUE(translationUnitFacts());
+}
+
+TEST_F(UnsafetyScoreExtractorTest, TranslationUnitsWithFatalErrors) {
+  // One with a fatal error (a header not found), whose AST Sema stopped
+  // building, is not scored at all.
+  extract(R"cpp(
+#include "missing.h"
+int deref(int *p) { return *p; }
+)cpp");
+  EXPECT_FALSE(summaryOf(declNamed("deref")));
+  EXPECT_FALSE(translationUnitFacts());
+}
+
 TEST_F(UnsafetyScoreExtractorTest,
        FunctionsSystemCodeDeclaresAndTheProjectDefines) {
   // `/sys/lib.h` declares `libfn`, which the project defines: it is the

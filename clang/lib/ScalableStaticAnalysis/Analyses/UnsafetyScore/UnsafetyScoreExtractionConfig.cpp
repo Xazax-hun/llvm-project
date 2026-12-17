@@ -142,6 +142,8 @@ bool SmartPointerKnowledge::isGcManaged(const Expr *E) const {
   if (!C || C->GcManagedTypes.empty())
     return false;
   QualType T = E->getType();
+  if (T.isNull())
+    return false;
   if (T->isPointerType())
     T = T->getPointeeType();
   else if (!E->isGLValue() && !T->isReferenceType())
@@ -180,6 +182,10 @@ bool SmartPointerKnowledge::isFromStaticStorageType(const Expr *E) const {
       break;
   }
   QualType T = E->getType();
+  // An expression of a template that has no type (a ParenListExpr: the
+  // initializer of a capture of a lambda in a generic lambda) is of none.
+  if (T.isNull())
+    return false;
   if (T->isRecordType() && IsListed(T))
     return true;
   if (T->isIntegralOrEnumerationType() || T->isRealFloatingType())

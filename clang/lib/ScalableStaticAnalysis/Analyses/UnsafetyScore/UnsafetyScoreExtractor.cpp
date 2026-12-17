@@ -5493,6 +5493,11 @@ public:
 
 private:
   void HandleTranslationUnit(ASTContext &Ctx) override {
+    // After a fatal error (a header not found) Sema stops building the AST
+    // and leaves parts of it without types: nothing is scored. Other errors
+    // leave the rest of the translation unit to score.
+    if (Ctx.getDiagnostics().hasFatalErrorOccurred())
+      return;
     const SourceManager &SM = Ctx.getSourceManager();
     // The roots the compilation implies, and those the project trusts.
     std::vector<SystemRoot> Derived;
