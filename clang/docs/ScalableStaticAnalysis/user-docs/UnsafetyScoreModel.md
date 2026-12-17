@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 26 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 27 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -1470,8 +1470,8 @@ The following are excluded:
 
 - constructors, destructors, coroutines, lambdas and blocks;
 - derived classes (also through a using-declaration), and the Null
-  obligations of fields of other objects (their Lifetime obligations are
-  discharged as below);
+  obligations of fields of other objects (the Lifetime obligations of both
+  are discharged as below);
 - `p[i]` and `*(p + 1)` of raw pointer fields, elements of arrays of smart
   pointers (`a[0]->f()`), fields of anonymous struct or union members, and
   fields reached through a copy of `this`;
@@ -1507,8 +1507,11 @@ a view, and that a callee exports for it as an argument (`f(o.m_ptr)`,
 `hash(key.impl())`, `useRef(*r)`) are discharged by `owner-invariant`,
 naming the class; they are not exported. So a copy constructor
 `RefPtr(const RefPtr &o) : m_ptr(refIfNotNull(o.m_ptr))` exports nothing
-for `o`, and copying a `RefPtr` costs its callers nothing. The object is
-alive when it is:
+for `o`, and copying a `RefPtr` costs its callers nothing. The credit of a
+view accessor (`s.span8()[i]` of a `String`) trusts that the object owns
+the buffer the view points to, so a constructor that makes it not
+(`String::createWithoutCopying`, viewing the caller's buffer) is trusted
+where the object is constructed. The object is alive when it is:
 
 - a parameter (by value, or a reference, which designates an object alive
   during the call), a local variable (not a reference, nor captured by a
@@ -1516,10 +1519,12 @@ alive when it is:
 - what a pointer other than `this` points to (`p->m_ptr`, `(*p).m_ptr`):
   the dereference of the pointer has its own Lifetime obligation, which
   stays (charged once, for the object);
-- `this` in a member function of the class where the class is trusted for
-  `this` (above);
+- `this` in a member function (of any class, `p.get()->x` for a field
+  `RefPtr<T> p`): its caller pays for the object, as for a reference
+  parameter (not in a constructor, a destructor, or a lambda capturing
+  `this`, which may be called once the object is gone);
 - a field of an object alive (`h.p.get()`, `this->m_impl.get()` in a member
-  function of an owner class).
+  function).
 
 A reference that may be dangling, which nothing charges, is not: one a call
 returns (`global().get()`), a local reference, a capture by reference. Nor

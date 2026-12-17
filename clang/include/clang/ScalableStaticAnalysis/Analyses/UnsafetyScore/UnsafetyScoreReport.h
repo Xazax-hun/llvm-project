@@ -484,7 +484,11 @@ constexpr unsigned NumObligationCategories =
 /// (Mechanism::OwnerInvariant); its Null obligation is not. The extraction
 /// configuration may name owner classes (`owner_types`), which discharge no
 /// Null obligation, not even of `this->m_ptr`.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 26;
+/// Version 27: `this` is an alive object in any member function, not only in
+/// one of the owner class: its caller pays for the object as for a reference
+/// parameter (`p.get()->x` for a field `RefPtr<T> p` of any class). Not in
+/// constructors, destructors, and the call operators of lambdas.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 27;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {

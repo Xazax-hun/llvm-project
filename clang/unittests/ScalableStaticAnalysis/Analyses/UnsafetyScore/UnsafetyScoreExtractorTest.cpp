@@ -8125,6 +8125,34 @@ int freedBehindItsBack() {
               UnorderedElementsAre("lifetime@18:17 Box"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantOfFieldsOfThis) {
+  extract(R"cpp(
+#define OWNED __attribute__((swift_attr("import_owned")))
+struct Impl { int x; };
+struct OWNED Ptr {
+  Impl *get() const [[clang::lifetimebound]] { return m_ptr; }
+  Impl *m_ptr;
+};
+struct W {
+  Ptr p;
+  W() { (void)p.get()->x; }
+  ~W() { (void)p.get()->x; }
+  int f() const { return p.get()->x; }
+  auto later() { return [this] { return p.get()->x; }; }
+};
+int viaParam(const W &w) { return w.p.get()->x; }
+)cpp");
+  // The object `this` points to is alive during a member function of any
+  // class, as one a reference parameter designates is: the caller pays for
+  // it. Not in a constructor or destructor, whose fields may not be
+  // constructed or be destroyed, nor in a lambda capturing `this`, which may
+  // be called once the object is gone.
+  EXPECT_THAT(ownerInvariantObligations(),
+              UnorderedElementsAre("lifetime@12:33 Ptr", "lifetime@15:44 Ptr"));
+  EXPECT_THAT(withoutLocations(obligationsOf("W::f")),
+              UnorderedElementsAre("null", "lifetime=owner-invariant"));
+}
+
 TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantOfWhichClasses) {
   extract(R"cpp(
 struct [[gsl::Owner]] Base { int *p; };
@@ -8156,13 +8184,14 @@ int use(Holder<int> &a, Holder<long> &b, SwiftHolder<int> &c) {
   return a.get() + b.get() + c.get();
 }
 )cpp");
-  // Not the fields of a base, nor classes that do not say they own them.
+  // Not the fields of a base, nor classes that do not say they own them;
+  // the base keeps what its fields point to alive as long as `*this` is.
   EXPECT_THAT(ownerInvariantObligations(),
               UnorderedElementsAre(
-                  "null@12:22 SelfContained", "lifetime@12:22 SelfContained",
-                  "null@20:20 Holder<int>", "lifetime@20:20 Holder<int>",
-                  "null@20:20 Holder<long>", "lifetime@20:20 Holder<long>",
-                  "null@25:20 SwiftHolder<int>",
+                  "lifetime@4:22 Base", "null@12:22 SelfContained",
+                  "lifetime@12:22 SelfContained", "null@20:20 Holder<int>",
+                  "lifetime@20:20 Holder<int>", "null@20:20 Holder<long>",
+                  "lifetime@20:20 Holder<long>", "null@25:20 SwiftHolder<int>",
                   "lifetime@25:20 SwiftHolder<int>"));
 }
 

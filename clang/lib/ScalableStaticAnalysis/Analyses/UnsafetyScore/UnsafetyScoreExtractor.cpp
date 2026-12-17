@@ -710,6 +710,10 @@ public:
     OwnerKeepsNonNull = false;
     InCoroutine = FD && FD->doesThisDeclarationHaveABody() &&
                   isa<CoroutineBodyStmt>(FD->getBody());
+    const auto *Method = dyn_cast_or_null<CXXMethodDecl>(FD);
+    ThisAlive = Method && Method->isImplicitObjectMemberFunction() &&
+                !isa<CXXConstructorDecl, CXXDestructorDecl>(Method) &&
+                !Method->getParent()->isLambda();
     if (const auto *MD = dyn_cast_or_null<CXXMethodDecl>(FD);
         MD && MD->isInstance() &&
         !isa<CXXConstructorDecl, CXXDestructorDecl>(MD) &&
@@ -5050,7 +5054,7 @@ private:
       if (const auto *ME = dyn_cast<MemberExpr>(E)) {
         const auto *Field = dyn_cast<FieldDecl>(ME->getMemberDecl());
         if (Object || !Field || !Field->getType()->isObjectPointerType() ||
-            !isAliveOwner(ME->getBase(), Field->getParent()))
+            !isAliveOwner(ME->getBase()))
           return std::nullopt;
         return trustOwner(Field->getParent());
       }
@@ -5072,7 +5076,7 @@ private:
       else if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(Call);
                Op && Op->getNumArgs() >= 1)
         Of = Op->getArg(0);
-      if (!Of || !isAliveOwner(Of, MD->getParent()))
+      if (!Of || !isAliveOwner(Of))
         return std::nullopt;
       return trustOwner(MD->getParent());
     }
@@ -5090,16 +5094,17 @@ private:
   }
 
   /// \returns whether \p Base, the object (or pointer to it) of a member
-  /// access or call of the class \p Class, is an object alive where it is
-  /// used, as far as its owner invariant is concerned: a parameter (by
-  /// value, or a reference, which designates an object alive during the
-  /// call), a local variable (not a reference, nor captured), a temporary,
-  /// what a pointer other than `this` points to (whose dereference has its
-  /// own Lifetime obligation), a field of such an object, or `this` where
-  /// the invariant of \p Class is trusted for it (getOwnField). A global
-  /// may be changed by any call, and a reference from elsewhere (one a call
-  /// returns, a local reference) may be dangling, which nothing charges.
-  bool isAliveOwner(const Expr *Base, const RecordDecl *Class) const {
+  /// access or call of an owner class, is an object alive where it is used,
+  /// as far as its owner invariant is concerned: a parameter (by value, or a
+  /// reference, which designates an object alive during the call), a local
+  /// variable (not a reference, nor captured), a temporary, what a pointer
+  /// other than `this` points to (whose dereference has its own Lifetime
+  /// obligation), a field of such an object, or `this` where the object is
+  /// alive throughout the contributor (ThisAlive), its caller paying for it
+  /// as for a reference parameter. A global may be changed by any call, and
+  /// a reference from elsewhere (one a call returns, a local reference) may
+  /// be dangling, which nothing charges.
+  bool isAliveOwner(const Expr *Base) const {
     for (unsigned Depth = 0; Base && Depth < 8; ++Depth) {
       Base = Base->IgnoreParens();
       if (const auto *ICE = dyn_cast<ImplicitCastExpr>(Base);
@@ -5114,7 +5119,7 @@ private:
           !Base->getType()->isPointerType())
         Base = UO->getSubExpr()->IgnoreParenImpCasts();
       if (Base->getType()->isPointerType())
-        return isThis(Base) ? Owner && declaresSameEntity(Owner, Class) : true;
+        return !isThis(Base) || ThisAlive;
       if (isa<MaterializeTemporaryExpr, CXXBindTemporaryExpr,
               CXXTemporaryObjectExpr>(Base) ||
           Base->isPRValue())
@@ -5132,7 +5137,6 @@ private:
       if (!Field || Field->getType()->isReferenceType())
         return false;
       Base = ME->getBase();
-      Class = Field->getParent();
     }
     return false;
   }
@@ -5303,6 +5307,12 @@ private:
   /// one annotated so (isAnnotatedOwnerClass), not one only the extraction
   /// configuration names (owner_types: `WTF::RefPtr` may hold null).
   bool OwnerKeepsNonNull = false;
+  /// Whether `*this` is alive throughout the current contributor, as the
+  /// object a reference parameter designates is: in a member function, not
+  /// a constructor or destructor (whose fields may not be constructed yet,
+  /// or be destroyed already), nor the call operator of a lambda (which may
+  /// be called once the object whose `this` it captures is gone).
+  bool ThisAlive = false;
   /// Whether the current contributor is a coroutine, whose parameters (a
   /// reference among them) and locals may be gone once it resumes.
   bool InCoroutine = false;
