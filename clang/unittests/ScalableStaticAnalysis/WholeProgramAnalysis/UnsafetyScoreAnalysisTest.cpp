@@ -315,17 +315,17 @@ TEST_F(UnsafetyScoreAnalysisTest, ReportedUsesSayWhichReport) {
   body("t<int>", Lifetime, 2).Reported = ReportedUse::Dangling;
   body("t<int>", Lifetime, 3);
   // The copy whose verdict is kept says which report it is: an unsafe
-  // dangling use and an invalidation by a `NODELETE` call, trusted...
+  // dangling use and an invalidation of a collected object, credited...
   body("t<int>", Lifetime, 4).Reported = ReportedUse::Dangling;
-  body("t<long>", Lifetime, 4, Mechanism::UncheckedAnnotation).Reported =
+  body("t<long>", Lifetime, 4, Mechanism::GcManaged).Reported =
       ReportedUse::Invalidated;
   // ... an unsafe invalidated use and one credited where it dangles ...
   body("t<int>", Lifetime, 5).Reported = ReportedUse::Invalidated;
-  body("t<long>", Lifetime, 5, Mechanism::UncheckedAnnotation).Reported =
+  body("t<long>", Lifetime, 5, Mechanism::GcManaged).Reported =
       ReportedUse::Dangling;
   // ... and an unsafe use not reported.
   body("t<int>", Lifetime, 6);
-  body("t<long>", Lifetime, 6, Mechanism::UncheckedAnnotation).Reported =
+  body("t<long>", Lifetime, 6, Mechanism::GcManaged).Reported =
       ReportedUse::Invalidated;
   EXPECT_EQ(charges(),
             (Charges{"body:lifetime@1", "body:lifetime@2", "body:lifetime@3",
@@ -1266,25 +1266,23 @@ TEST_F(UnsafetyScoreAnalysisTest, CallsReachingNoDefinitionChargeArguments) {
 TEST_F(UnsafetyScoreAnalysisTest,
        AnnotationsOutsideTheLinkUnitWhereUnresolved) {
   // An escape a callee that may not be known may do, decided by the
-  // callee's `noescape`, trusted unchecked.
+  // `noescape` of the function the call names, trusted unchecked.
   auto Trusting = [&](llvm::StringRef Fn, unsigned Line, llvm::StringRef Decl) {
     CallArgument A{0};
     A.IfUnknown = UnknownArgument::Reference;
     A.NoEscape = entity(Decl);
     summary(Fn).TrustedDeclarations.push_back(
-        {entity(Decl), Decl.str(), false, {0, Line + 100, 6, 0}});
+        {entity(Decl), false, {0, Line + 100, 6, 0}});
     return std::vector<CallArgument>{A};
   };
-  // Credited where nothing defines `ext`; two callers see it declared in
-  // two places, the first of which locates it.
+  // Credited where nothing defines `ext`.
   call("a", "ext", 10, Trusting("a", 10, "ext"));
-  call("b", "ext", 5, Trusting("b", 5, "ext"));
   // `lib` is defined: what it exports applies (its own annotation is
   // checked, or not, as any of the link unit), and nothing is credited.
   exported("lib", Escape, 1, 0);
   call("a", "lib", 20, Trusting("a", 20, "lib"));
   // Trusting a declaration no summary locates decides nothing.
-  body("a", Escape, 30, Mechanism::UncheckedAnnotation).Trusts =
+  body("a", Null, 30, Mechanism::UncheckedAnnotation).Trusts =
       entity("nowhere");
   CallArgument Nowhere{0};
   Nowhere.IfUnknown = UnknownArgument::Reference;
@@ -1304,24 +1302,22 @@ TEST_F(UnsafetyScoreAnalysisTest,
   exported("bare", Escape, 2, 0);
   TrustsResult(60, "bare");
   summary("a").TrustedDeclarations.push_back(
-      {entity("bare"), "bare", false, {0, 160, 6, 0}});
+      {entity("bare"), false, {0, 160, 6, 0}});
   // Located by a summary after the one trusting it.
   body("a", Null, 70, Mechanism::UncheckedAnnotation).Trusts = entity("later");
   summary("z").TrustedDeclarations.push_back(
-      {entity("later"), "later", false, {0, 170, 6, 0}});
+      {entity("later"), false, {0, 170, 6, 0}});
   EXPECT_EQ(charges(),
-            (Charges{"body:escape@30", "body:null@50=unchecked-annotation",
+            (Charges{"body:null@30", "body:null@50=unchecked-annotation",
                      "body:null@60=unchecked-annotation",
                      "body:null@70=unchecked-annotation",
-                     "call@5#0 [escape=1] escape=unchecked-annotation",
                      "call@10#0 [escape=1] escape=unchecked-annotation",
                      "call@20#0 [escape=1]", "call@40#0 [escape=1]",
                      "call@55#0 [escape=1]", "call@60#0 [escape=1]"}));
   const ChargedEntity *Ext = R.getEntity(entity("ext"));
   ASSERT_TRUE(Ext);
-  EXPECT_EQ(Ext->Name, "ext");
   ASSERT_TRUE(Ext->TrustedAt);
-  EXPECT_EQ(Ext->TrustedAt->Line, 105u);
+  EXPECT_EQ(Ext->TrustedAt->Line, 110u);
   const ChargedEntity *Lib = R.getEntity(entity("lib"));
   ASSERT_TRUE(Lib);
   EXPECT_FALSE(Lib->TrustedAt);
@@ -1575,7 +1571,6 @@ TEST_F(UnsafetyScoreAnalysisTest, CallsNameTheirCallee) {
   EXPECT_EQ(R.Charges[1].Callee, entity("adopt"));
   // The entities, which reports name from their USRs, in their files.
   ASSERT_TRUE(R.getEntity(entity("trusted")));
-  EXPECT_EQ(R.getEntity(entity("trusted"))->Name, "");
   EXPECT_EQ(R.getEntity(entity("trusted"))->File, 0u);
   EXPECT_TRUE(R.getEntity(entity("use")));
 }

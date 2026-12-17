@@ -50,7 +50,7 @@
 // RUN:   %t/a.summary.json > %t/bad.summary.json
 // RUN: not clang-ssaf-format %t/bad.summary.json -o %t/bad.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=BAD
-// BAD: but expected a null, lifetime or escape obligation with a key 'trusts', with 'by' being 'owner-invariant'
+// BAD: but expected a lifetime or escape obligation with a key 'trusts', with 'by' being 'owner-invariant'
 
 //--- extract.yaml
 version: 1

@@ -88,10 +88,8 @@ namespace ssaf {
 ///    goto`, no call to a `returns_twice` function such as `setjmp`, and it
 ///    is not a coroutine;
 ///  - the analysis reports no dangling or invalidated borrow anywhere in the
-///    function, but those a call of a function declared `NODELETE`
-///    invalidates (which are trusted, Report::NoDelete). Any other report
-///    withdraws every lifetime credit of the function: that is simpler than
-///    finding what it is about, and rewards fixing it;
+///    function. A report withdraws every lifetime credit of the function:
+///    that is simpler than finding what it is about, and rewards fixing it;
 ///  - the origin of the pointer (or of what the view views) where the
 ///    dereference evaluates it holds at least one loan, and every loan it
 ///    holds is of storage the analysis models the end of: a variable of the
@@ -141,11 +139,6 @@ struct LifetimeProofs {
     /// Where it is used: the use, the return, or (for a borrow stored into
     /// a field or a global) the borrow or the invalidation.
     SourceLocation Loc;
-    /// For an invalidation by a call of a function declared `NODELETE`
-    /// (getNoDeleteDeclaration), which is trusted: the declaration that
-    /// carries the annotation; only if every borrow reported used there is
-    /// so invalidated.
-    const FunctionDecl *NoDelete = nullptr;
     /// Whether every borrow reported used there is invalidated: one that
     /// dangles makes it a dangling use (ReportedUse orders Dangling last).
     bool Invalidated = false;

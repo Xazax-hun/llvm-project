@@ -537,7 +537,7 @@ LifetimeSafetyModel::findProven(const FunctionDecl &FD,
     if (SemaMax && Cfg.getNumBlockIDs() > SemaMax)
       Credits = false;
     bool Reported = false;
-    // The uses reported, even trusted, are not credited.
+    // The uses reported are not credited.
     llvm::DenseSet<const Expr *> Used;
     // One obligation per use, however many borrows of it are reported.
     llvm::DenseMap<SourceLocation, size_t> At;
@@ -546,19 +546,15 @@ LifetimeSafetyModel::findProven(const FunctionDecl &FD,
         Used.insert(U.E->IgnoreParenImpCasts());
       if (!U.Charged)
         continue;
-      const FunctionDecl *NoDelete =
-          U.By ? getNoDeleteDeclaration(*U.By) : nullptr;
-      Reported |= !NoDelete;
+      Reported = true;
       // Only the invalidations say what invalidated the borrow.
       bool Invalidated = U.By;
       auto [It, New] = At.try_emplace(U.Loc, Result.Reports.size());
       if (New) {
-        Result.Reports.push_back({U.Loc, NoDelete, Invalidated, U.E});
+        Result.Reports.push_back({U.Loc, Invalidated, U.E});
         continue;
       }
       LifetimeProofs::Report &R = Result.Reports[It->second];
-      if (!NoDelete)
-        R.NoDelete = nullptr;
       R.Invalidated &= Invalidated;
       if (R.Used != U.E)
         R.Used = nullptr;

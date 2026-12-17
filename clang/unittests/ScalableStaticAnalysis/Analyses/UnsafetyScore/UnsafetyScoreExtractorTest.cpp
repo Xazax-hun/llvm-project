@@ -300,9 +300,8 @@ struct UnsafetyScoreExtractorTest : TestFixture {
       std::string Decl = "?";
       for (const TrustedDeclaration &D : S->TrustedDeclarations)
         if (Id && D.Decl == *Id)
-          Decl = llvm::formatv("{0}@{1}:{2}",
-                               D.Name.empty() ? readableNameOf(D.Decl) : D.Name,
-                               D.At.Line, D.At.Column);
+          Decl = llvm::formatv("{0}@{1}:{2}", readableNameOf(D.Decl), D.At.Line,
+                               D.At.Column);
       return Decl;
     };
     for (const Obligation &O : S->Obligations)
@@ -607,157 +606,15 @@ void div(int i, int j, unsigned u, double d) {
 
 TEST_F(UnsafetyScoreExtractorTest, DivisorsCheckedAgainstZero) {
   extract(R"cpp(
-int checks(int a, int b, unsigned u) {
-  int r = 0;
-  if (b != 0) r += a / b;
-  if (!b) return r;
-  r += a % b;
-  r += u > 0 ? a / u : 0;
-  return r;
-}
-int others(int a, int b, int c) {
-  int r = b == 0 ? 0 : a / b;
-  if (0 > c || c < 0) r += a / c;
-  if (__builtin_expect(c, 1)) r += a / c;
-  return r;
-}
-int divided(int a, int b) { return a / b + a % b; }
-int assigned(int a, int b) {
-  int d = 4;
-  int r = a / d;
-  d = b;
-  r += a / d;
-  if (b) { d = b; r += a / d; }
-  return r;
-}
-int changed(int a, int b, int *p) {
-  int r = 0;
-  if (b) {
-    b = *p;
-    r += a / b;
-  }
-  if (b >= 1) r += a / b;
-  if (b) r /= b;
-  return r;
-}
-int untracked(int a, int b, int c, int *s) {
-  int r = 0;
-  if (b) r += a / b;
-  int *q = &b;
-  if (c) r += a / c;
-  ++c;
-  if (s[0]) r += a / s[0];
-  return r;
-}
-void block(int a, int b) {
-  if (b) ^{ (void)(a / b); }();
-}
-int minimum(int a, int b) {
+int checked(int a, int b) {
   if (b) return a / b;
   return 0;
 }
-)cpp",
-          {"-fblocks"});
-  auto DivByZero = [&](StringRef Fn) {
-    std::vector<std::string> Out;
-    for (const std::string &O : obligationsOf(Fn))
-      if (StringRef(O).starts_with("div-by-zero"))
-        Out.push_back(O);
-    return Out;
-  };
-  // Checked on every path before the division, and nothing changes the
-  // divisor in between: `if (b != 0)`, `if (!b) return`, `u > 0 ?`,
-  // `b == 0 ?`, `c < 0` either way round, `__builtin_expect`.
-  EXPECT_THAT(DivByZero("checks"),
-              ElementsAre("div-by-zero@4:22=known-nonzero",
-                          "div-by-zero@6:10=known-nonzero",
-                          "div-by-zero@7:18=known-nonzero"));
-  EXPECT_THAT(DivByZero("others"),
-              ElementsAre("div-by-zero@11:26=known-nonzero",
-                          "div-by-zero@12:30=known-nonzero",
-                          "div-by-zero@13:38=known-nonzero"));
-  // A division by b proves b nonzero after it.
-  EXPECT_THAT(
-      DivByZero("divided"),
-      ElementsAre("div-by-zero@16:38", "div-by-zero@16:46=known-nonzero"));
-  // A nonzero constant, or a variable known to be nonzero, assigned.
-  EXPECT_THAT(DivByZero("assigned"),
-              ElementsAre("div-by-zero@19:13=known-nonzero",
-                          "div-by-zero@21:10",
-                          "div-by-zero@22:26=known-nonzero"));
-  // An assignment in between, or a test the analysis does not read
-  // (`b >= 1`); a compound division is credited.
-  EXPECT_THAT(DivByZero("changed"),
-              ElementsAre("div-by-zero@29:12", "div-by-zero@31:22",
-                          "div-by-zero@32:12=known-nonzero"));
-  // A variable whose address is taken or that is incremented, an element of
-  // an array, and a block are not followed.
-  EXPECT_THAT(DivByZero("untracked"),
-              ElementsAre("div-by-zero@37:17", "div-by-zero@39:17",
-                          "div-by-zero@41:20"));
-  EXPECT_THAT(DivByZero("block"), ElementsAre("div-by-zero@45:22"));
-  // INT_MIN / -1 stays an overflow obligation.
-  EXPECT_THAT(obligationsOf("minimum"),
-              UnorderedElementsAre("div-by-zero@48:19=known-nonzero",
-                                   "overflow@48:19"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, DivisorsConvertedOrJumpedOver) {
-  extract(R"cpp(
-int narrowed(int a, int b) {
-  if (b) {
-    char c = b;
-    return a / c;
-  }
-  return 0;
-}
-int widened(int a, short s) {
-  if (s) {
-    long l = s;
-    return a / l;
-  }
-  return 0;
-}
-int lambda(int a, int b) {
-  auto reset = [&] { b = 0; };
-  if (b) {
-    reset();
-    return a / b;
-  }
-  return 0;
-}
-int jumped(int a, int b) {
-  if (!b) goto out;
-  return a / b;
-out:
-  return 0;
-}
-enum E { Zero, One };
-int enumerated(int a, E e) {
-  if (e) return a / e;
-  return 0;
-}
 )cpp");
-  auto DivByZero = [&](StringRef Fn) {
-    std::vector<std::string> Out;
-    for (const std::string &O : obligationsOf(Fn))
-      if (StringRef(O).starts_with("div-by-zero"))
-        Out.push_back(O);
-    return Out;
-  };
-  // Converting a nonzero integer to a narrower type may give 0; to a wider
-  // one, it does not.
-  EXPECT_THAT(DivByZero("narrowed"), ElementsAre("div-by-zero@5:14"));
-  EXPECT_THAT(DivByZero("widened"),
-              ElementsAre("div-by-zero@12:14=known-nonzero"));
-  // A lambda capturing the divisor by reference may change it.
-  EXPECT_THAT(DivByZero("lambda"), ElementsAre("div-by-zero@20:14"));
-  // The checks are followed over the control flow, a goto included.
-  EXPECT_THAT(DivByZero("jumped"),
-              ElementsAre("div-by-zero@26:12=known-nonzero"));
-  // An unscoped enumeration is an integer like any other.
-  EXPECT_THAT(DivByZero("enumerated"),
-              ElementsAre("div-by-zero@32:19=known-nonzero"));
+  // Only a nonzero constant divisor is credited: a check is not followed.
+  // INT_MIN / -1 stays an overflow obligation.
+  EXPECT_THAT(obligationsOf("checked"),
+              UnorderedElementsAre("div-by-zero@3:19", "overflow@3:19"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, SignedLeftShiftBeforeCXX20) {
@@ -1999,14 +1856,14 @@ struct [[gsl::Owner]] Box {
   int unchecked() { return *p; }
 };
 )cpp");
-  // The check discharges the Null obligation; the class still vouches for
-  // the lifetime.
+  // The check discharges the Null obligation, which the class does not; the
+  // class vouches for the lifetime.
   EXPECT_THAT(obligationsOf("Box::checked"),
               UnorderedElementsAre("null@4:30=known-non-null",
                                    "lifetime@4:30=owner-invariant"));
-  EXPECT_THAT(obligationsOf("Box::unchecked"),
-              UnorderedElementsAre("null@5:28=owner-invariant",
-                                   "lifetime@5:28=owner-invariant"));
+  EXPECT_THAT(
+      obligationsOf("Box::unchecked"),
+      UnorderedElementsAre("null@5:28", "lifetime@5:28=owner-invariant"));
   // Only what the class discharges trusts it.
   const UnsafetyScoreEntitySummary *Checked =
       summaryOf(declNamed("Box::checked"));
@@ -2369,30 +2226,6 @@ struct UnsafetyScoreLibraryTest : UnsafetyScoreExtractorTest {
     return obligationsOf(Function);
   }
 };
-
-constexpr StringRef OwnerUse = R"cpp(
-#include "std.h"
-struct S { unsigned m; };
-struct [[gsl::Owner]] Box {
-  std::unique_ptr<S> u;
-  unsigned get() { return (*u).m; }
-};
-)cpp";
-
-TEST_F(UnsafetyScoreLibraryTest, OwnerInvariantOfUncheckedSmartPointer) {
-  EXPECT_THAT(library("", OwnerUse, "Box::get"),
-              ElementsAre("null@6:28=owner-invariant"));
-}
-
-TEST_F(UnsafetyScoreLibraryTest, HardeningWinsOverOwnerInvariant) {
-  // A library that checks for null traps it, and the class is not trusted.
-  EXPECT_THAT(library("CHECKED_SMART", OwnerUse, "Box::get"),
-              ElementsAre("null@6:28=hardening"));
-  const UnsafetyScoreEntitySummary *Get = summaryOf(declNamed("Box::get"));
-  ASSERT_TRUE(Get);
-  for (const Obligation &O : Get->Obligations)
-    EXPECT_FALSE(O.Trusts);
-}
 
 TEST_F(UnsafetyScoreLibraryTest, UncheckedLibrary) {
   // `at` throws instead. Only the constant index into `std::array` is known
@@ -3283,9 +3116,9 @@ int toGlobal() { int x = 0; int *p = &x; global = &x; later(); return *p; }
 
 /// A mock of a standard container, whose mutations the analysis models as
 /// invalidating what borrows its elements, of classes with a destructor
-/// declared NODELETE, of WebKit's Borrow (wtf/Borrow.h, wtf/CanBorrow.h), of
-/// containers implementing CanBorrow, directly or as WTF::Vector does (through
-/// private bases), and of a view.
+/// declared NODELETE (not trusted), of WebKit's Borrow (wtf/Borrow.h,
+/// wtf/CanBorrow.h), of containers implementing CanBorrow, directly or as
+/// WTF::Vector does (through private bases), and of a view.
 constexpr const char *InvalidationMocks = R"cpp(
 namespace std {
 template <class T> struct vector {
@@ -3377,25 +3210,17 @@ TEST_F(UnsafetyScoreExtractorTest, InvalidationsAreCharged) {
               ElementsAre("lifetime@71:77", "lifetime@71:77#1"));
   EXPECT_THAT(lifetimes(obligationsOf("fine")),
               ElementsAre("lifetime@72:76=lifetime-safety"));
-  // Unless what invalidates it, a destructor (called explicitly or by
-  // std::destroy_at), is declared NODELETE, which is trusted unchecked (no
-  // checker runs when compiling) where the annotation is, if it has a body.
+  // Also where what invalidates it, a destructor (called explicitly or by
+  // std::destroy_at), is declared WebKit's NODELETE, which is not trusted.
+  EXPECT_THAT(lifetimes(obligationsOf("destroyed")),
+              ElementsAre("lifetime@73:62", "lifetime@73:62#1"));
+  EXPECT_THAT(trustsOf("destroyed"), IsEmpty());
+  EXPECT_THAT(lifetimes(obligationsOf("destroyedAt")),
+              ElementsAre("lifetime@74:75", "lifetime@74:75#1"));
   EXPECT_THAT(
-      lifetimes(obligationsOf("destroyed")),
-      ElementsAre("lifetime@73:62", "lifetime@73:62#1=unchecked-annotation"));
-  // The trusted annotation is on the declaration in the class.
-  EXPECT_THAT(trustsOf("destroyed"),
-              ElementsAre("lifetime@73:62 Buf::~Buf@12:61"));
-  EXPECT_THAT(
-      lifetimes(obligationsOf("destroyedAt")),
-      ElementsAre("lifetime@74:75", "lifetime@74:75#1=unchecked-annotation"));
-  // What it trusts does not withdraw the credit of the rest of the function,
-  // only of the use reported.
-  EXPECT_THAT(lifetimes(obligationsOf("others")),
-              ElementsAre("lifetime@75:83", "lifetime@75:88=lifetime-safety",
-                          "lifetime@75:83#1=unchecked-annotation"));
-  EXPECT_TRUE(summaryOf(declNamed("others"))->Definition->LifetimeVouched);
-  // Not without a body, nor a function freeing what it is given.
+      lifetimes(obligationsOf("others")),
+      ElementsAre("lifetime@75:83", "lifetime@75:88", "lifetime@75:83#1"));
+  EXPECT_FALSE(summaryOf(declNamed("others"))->Definition->LifetimeVouched);
   EXPECT_THAT(lifetimes(obligationsOf("undefined")),
               ElementsAre("lifetime@76:74", "lifetime@76:74#1"));
   EXPECT_THAT(lifetimes(obligationsOf("released")),
@@ -3404,8 +3229,7 @@ TEST_F(UnsafetyScoreExtractorTest, InvalidationsAreCharged) {
   // A dangling borrow reported is charged too, at the return.
   EXPECT_THAT(lifetimes(obligationsOf("dangling")),
               ElementsAre("lifetime@78:37"));
-  // The obligations of reported uses say which report they are, trusted or
-  // not.
+  // The obligations of reported uses say which report they are.
   EXPECT_THAT(reportedOf("grown"), ElementsAre("invalidated@71:77#1"));
   EXPECT_THAT(reportedOf("destroyed"), ElementsAre("invalidated@73:62#1"));
   EXPECT_THAT(reportedOf("dangling"), ElementsAre("dangling@78:37"));
@@ -3419,12 +3243,11 @@ TEST_F(UnsafetyScoreExtractorTest, InvalidationsDoNotNeedTheWarnings) {
   EXPECT_THAT(lifetimes(obligationsOf("grown")),
               ElementsAre("lifetime@71:77", "lifetime@71:77#1"));
   EXPECT_THAT(lifetimes(obligationsOf("fine")), ElementsAre("lifetime@72:76"));
+  EXPECT_THAT(lifetimes(obligationsOf("destroyed")),
+              ElementsAre("lifetime@73:62", "lifetime@73:62#1"));
   EXPECT_THAT(
-      lifetimes(obligationsOf("destroyed")),
-      ElementsAre("lifetime@73:62", "lifetime@73:62#1=unchecked-annotation"));
-  EXPECT_THAT(lifetimes(obligationsOf("others")),
-              ElementsAre("lifetime@75:83", "lifetime@75:88",
-                          "lifetime@75:83#1=unchecked-annotation"));
+      lifetimes(obligationsOf("others")),
+      ElementsAre("lifetime@75:83", "lifetime@75:88", "lifetime@75:83#1"));
   EXPECT_FALSE(summaryOf(declNamed("others"))->Definition->LifetimeVouched);
   EXPECT_THAT(lifetimes(obligationsOf("released")),
               ElementsAre("lifetime@77:55", "lifetime@77:55#1"));
@@ -4664,14 +4487,10 @@ typedef int *_Nonnull (*Fn)(void);
 Fn get_fn(void);
 int use() { return *get_fn()(); }
 )cpp");
-  // The callee names no declaration holding the pointer: the trust is
-  // listed as that of an unknown callee.
-  EXPECT_THAT(obligationsOf("use"),
-              testing::Contains("null@4:21=unchecked-annotation"));
-  const UnsafetyScoreEntitySummary *S = summaryOf(declNamed("use"));
-  ASSERT_EQ(S->TrustedDeclarations.size(), 1u);
-  EXPECT_EQ(S->TrustedDeclarations[0].Name, "(indirect callee)");
-  EXPECT_TRUE(S->TrustedDeclarations[0].Holder);
+  // The callee names no declaration holding the pointer: nothing is trusted,
+  // and the non-null result is charged at the call.
+  EXPECT_THAT(obligationsOf("use"), testing::Contains("null@4:21"));
+  EXPECT_TRUE(summaryOf(declNamed("use"))->TrustedDeclarations.empty());
 }
 
 TEST_F(UnsafetyScoreExtractorTest, NonNullAttributes) {
@@ -6607,55 +6426,44 @@ void calls(void (*fp)(__attribute__((noescape)) int *, int *), int *p) {
 }
 )cpp",
           {"-std=c++20", "-Wlifetime-safety-noescape"});
-  // `noescape` in the type of the callee is trusted unchecked, as that of
-  // the parameter holding the pointer: the escape of the argument it is
-  // given is decided by it, the rest forwarded. That the callee may end the
-  // object it is given is the callee's own: the lifetime of what the call
-  // passes is decided by what it passes.
+  // `noescape` in the type of the callee, which nothing checks, is not
+  // trusted: what the arguments pass is charged as for any unknown callee.
   EXPECT_THAT(callsOf("calls"),
               ElementsAre("indirect@3:3 0:forwards=1 1:forwards=1"));
   EXPECT_THAT(unresolvedOf("calls"),
-              ElementsAre("indirect:0=pointer,noescape", "indirect:1=pointer"));
-  // A parameter is named, from its entity, by its function and index.
-  EXPECT_THAT(trustsOf("calls"),
-              ElementsAre("escape@3:3 calls::(parameter 0)@2:19"));
+              ElementsAre("indirect:0=pointer", "indirect:1=pointer"));
+  EXPECT_THAT(trustsOf("calls"), IsEmpty());
 }
 
-TEST_F(UnsafetyScoreExtractorTest, AnnotationsOutsideTheLinkUnit) {
+TEST_F(UnsafetyScoreExtractorTest, NoEscapeOfDeclarationsOutsideTheLinkUnit) {
   extract(R"cpp(
 struct Pair { int *a; int *b; };
 using Fn = void (*)(__attribute__((noescape)) Pair *);
 struct S { Fn field; };
 Fn get();
-Fn arr[2];
 int global;
 void ext(__attribute__((noescape)) Pair *, __attribute__((noescape)) int *);
-void calls(S s, S *ps, Pair *q) {
-  Fn local = get();
+struct C { C(__attribute__((noescape)) int *); };
+void calls(S s, Pair *q, int *p) {
   s.field(q);
-  ps->field(q);
-  (*local)(q);
   get()(q);
-  arr[0](q);
   ext(q, &global);
+  C c(p);
 }
 )cpp",
-          {"-std=c++20", "-fblocks"});
-  // What holds the pointer called (a field, a local, through `*`) is trusted
-  // for the annotation of its type; a pointer computed otherwise (a call
-  // result, an array element) is not credited. What proves an escape
-  // harmless (a pointer to static storage) is preferred to the annotation.
-  EXPECT_THAT(ofCategory(obligationsOf("calls"), "escape"), IsEmpty());
-  EXPECT_THAT(unresolvedOf("calls"),
-              ElementsAre("indirect:0=pointer,noescape",
-                          "indirect:0=pointer,noescape",
-                          "indirect:0=pointer,noescape", "indirect:0=pointer",
-                          "indirect:0=pointer", "ext:0=pointer,noescape",
-                          "ext:1=pointer,live:static,static"));
-  EXPECT_THAT(trustsOf("calls"), ElementsAre("escape@11:3 S::field@4:15",
-                                             "escape@12:3 S::field@4:15",
-                                             "escape@13:3 calls::local@10:6",
-                                             "escape@16:3 ext@8:6"));
+          {"-std=c++20"});
+  // `noescape` on a parameter of a function or constructor the call names,
+  // which the link unit may not define, is trusted unchecked (and listed);
+  // in the type of a pointer called, whatever holds it, it is not. What
+  // proves an escape harmless (a pointer to static storage) is preferred to
+  // the annotation.
+  EXPECT_THAT(
+      unresolvedOf("calls"),
+      ElementsAre("indirect:0=pointer", "indirect:0=pointer",
+                  "ext:0=pointer,noescape", "ext:1=pointer,live:static,static",
+                  "C::C:0=pointer,noescape", "C::C:this=reference,own"));
+  EXPECT_THAT(trustsOf("calls"),
+              ElementsAre("escape@12:3 ext@7:6", "escape@13:5 C::C@8:12"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, EscapesToGlobalsAndFields) {
@@ -7177,13 +6985,13 @@ auto dangling() { int x = 0; return [&x] { return x; }; }
 auto implicit() { int x = 0; return [&] { return x; }; }
 auto referee(int &r) { return [&r] { return r; }; }
 auto copied() { int x = 0; return [x] { return x; }; }
+auto local() { int x = 0; auto l = [&x] { return x; }; return l; }
 )cpp");
   // A closure returned that refers to a local dangles, which the lifetime
-  // safety analysis reports too.
-  EXPECT_THAT(obligationsOf("dangling"),
-              ElementsAre("escape@2:39", "lifetime@2:37"));
-  EXPECT_THAT(obligationsOf("implicit"),
-              ElementsAre("escape@3:38", "lifetime@3:37"));
+  // safety analysis reports: one Lifetime obligation, no Escape one.
+  EXPECT_THAT(obligationsOf("dangling"), ElementsAre("lifetime@2:37"));
+  EXPECT_THAT(obligationsOf("implicit"), ElementsAre("lifetime@3:37"));
+  EXPECT_THAT(obligationsOf("local"), ElementsAre("lifetime@6:63"));
   EXPECT_THAT(obligationsOf("referee"), IsEmpty());
   EXPECT_THAT(obligationsOf("copied"), IsEmpty());
 }
@@ -7598,9 +7406,9 @@ TEST_F(UnsafetyScoreExtractorTest, ClosuresFlowingIntoWhatIsReturned) {
 # 1 "system.h" 3
 namespace std {
 template <class T> struct function {
-  function();
-  template <class F> function(F);
-  template <class F> function &operator=(F);
+  function() {}
+  template <class F> function(F) {}
+  template <class F> function &operator=(F) { return *this; }
 };
 } // namespace std
 # 10 "input.cc"
@@ -7611,17 +7419,49 @@ std::function<void()> assigned() { int x = 0; std::function<void()> f; f = [&x] 
 W aggregate() { int x = 0; return W{[&x] { ++x; }}; }
 auto initCapture() { int x = 0; return [&r = x] { ++r; }; }
 int computed() { int x = 0; auto l = [&x](int) { return x; }; return l(0); }
+std::function<void()> direct() { int x = 0; return [&x] { ++x; }; }
 )cpp");
-  // A lambda returned, or the initializer of a local variable returned
-  // (a lambda, or a wrapper constructed from one), is looked at: not what is
-  // assigned to the variable, what an aggregate returned holds, nor what a
-  // call of it computes.
-  EXPECT_THAT(obligationsOf("local"), ElementsAre("escape@12:38"));
-  EXPECT_THAT(obligationsOf("wrapped"), ElementsAre("escape@13:74"));
-  for (const char *Fn : {"assigned", "aggregate"})
+  // Returning a closure is no escape: what the lifetime safety analysis
+  // reports of it (a lambda, also converted to `std::function`, returned or
+  // kept in a local variable returned) is a Lifetime obligation.
+  for (const char *Fn : {"local", "wrapped", "assigned", "aggregate",
+                         "initCapture", "computed", "direct"})
     EXPECT_THAT(ofCategory(obligationsOf(Fn), "escape"), IsEmpty()) << Fn;
-  EXPECT_THAT(obligationsOf("initCapture"), ElementsAre("escape@16:42"));
-  EXPECT_THAT(ofCategory(obligationsOf("computed"), "escape"), IsEmpty());
+  EXPECT_THAT(obligationsOf("local"), ElementsAre("lifetime@12:58"));
+  EXPECT_THAT(obligationsOf("wrapped"), ElementsAre("lifetime@13:94"));
+  EXPECT_THAT(obligationsOf("initCapture"), ElementsAre("lifetime@16:40"));
+  EXPECT_THAT(obligationsOf("computed"), IsEmpty());
+  EXPECT_THAT(obligationsOf("direct"), ElementsAre("lifetime@18:52"));
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ClosuresReturnedThroughOtherWrappers) {
+  extract(R"cpp(
+namespace WTF {
+struct CallableBase { virtual ~CallableBase() {} virtual void call() = 0; };
+template <class F> struct Callable : CallableBase {
+  F f;
+  Callable(F f) : f(f) {}
+  void call() override { f(); }
+};
+struct Function {
+  template <class F> Function(F f) : impl(new Callable<F>(f)) {}
+  Function(Function &&o) : impl(o.impl) { o.impl = nullptr; }
+  CallableBase *impl;
+};
+} // namespace WTF
+WTF::Function direct() { int x = 0; return [&x] { ++x; }; }
+WTF::Function local() { int x = 0; WTF::Function f = [&x] { ++x; }; return f; }
+WTF::Function copied() { int x = 0; return [x] { (void)x; }; }
+WTF::Function referee(int &r) { return [&r] { ++r; }; }
+)cpp");
+  // A wrapper that is not a system one, storing the closure (on the heap),
+  // hides it from the lifetime safety analysis: returning it, converted
+  // directly or kept in a local variable, is one Escape obligation, at the
+  // capture, and nothing else.
+  EXPECT_THAT(obligationsOf("direct"), ElementsAre("escape@15:46"));
+  EXPECT_THAT(obligationsOf("local"), ElementsAre("escape@16:56"));
+  EXPECT_THAT(ofCategory(obligationsOf("copied"), "escape"), IsEmpty());
+  EXPECT_THAT(ofCategory(obligationsOf("referee"), "escape"), IsEmpty());
 }
 
 TEST_F(UnsafetyScoreExtractorTest, CFunctionsKeepingPointers) {
@@ -8160,15 +8000,13 @@ int outside(Box &b) { return *b.p; }
 )cpp");
   EXPECT_THAT(ownerInvariantObligations(),
               UnorderedElementsAre(
-                  // get, viaThis, member, call, paren.
-                  "null@7:28 Box", "lifetime@7:28 Box", "null@8:26 Box",
-                  "lifetime@8:26 Box", "null@9:26 Box", "lifetime@9:26 Box",
-                  "null@10:18 Box", "lifetime@10:18 Box", "null@11:25 Box",
-                  "lifetime@11:25 Box",
-                  // `other->`; of what the other object points to, only
-                  // the Lifetime obligation (ofOther, ofOtherField,
-                  // ofStatic, outside).
-                  "null@15:37 Box", "lifetime@15:37 Box", "lifetime@14:38 Box",
+                  // get, viaThis, member, call, paren: only the Lifetime
+                  // obligation, whose null is up to the code.
+                  "lifetime@7:28 Box", "lifetime@8:26 Box", "lifetime@9:26 Box",
+                  "lifetime@10:18 Box", "lifetime@11:25 Box",
+                  // `other->`, and what the other object points to
+                  // (ofOther, ofOtherField, ofStatic, outside).
+                  "lifetime@15:37 Box", "lifetime@14:38 Box",
                   "lifetime@15:31 Box", "lifetime@16:40 Box",
                   "lifetime@22:30 Box"));
   // Indexing and arithmetic compute what may leave what the class owns.
@@ -8179,17 +8017,15 @@ int outside(Box &b) { return *b.p; }
       obligationsOf("Box::offset"),
       UnorderedElementsAre("bounds@13:29", "null@13:25", "lifetime@13:25"));
   // The class keeps what the pointer fields of another object point to
-  // alive as long as that object (a parameter, what a pointer points to),
-  // but whether they are null is up to that object. It says nothing about
-  // locals, lambdas, constructors and destructors.
+  // alive as long as that object (a parameter, what a pointer points to).
+  // It says nothing about locals, lambdas, constructors and destructors.
   EXPECT_THAT(
       obligationsOf("Box::ofOther"),
       UnorderedElementsAre("null@14:38", "lifetime@14:38=owner-invariant"));
-  EXPECT_THAT(obligationsOf("Box::ofOtherField"),
-              UnorderedElementsAre("null@15:31",
-                                   "lifetime@15:31=owner-invariant",
-                                   "null@15:37=owner-invariant",
-                                   "lifetime@15:37=owner-invariant"));
+  EXPECT_THAT(
+      obligationsOf("Box::ofOtherField"),
+      UnorderedElementsAre("null@15:31", "lifetime@15:31=owner-invariant",
+                           "null@15:37", "lifetime@15:37=owner-invariant"));
   EXPECT_THAT(withoutLocations(obligationsOf("Box::local")),
               UnorderedElementsAre("null", "lifetime"));
   // (The constructor also stores `q` in the object, an escape; and `*p` is
@@ -8242,7 +8078,7 @@ void pass(const Ptr &o) { use(o.get()); useRef(*o); }
                   "lifetime@18:45 Ptr", "lifetime@19:38 Ptr",
                   "lifetime@20:47 Ptr",
                   // (`*m_ptr` of `this`, as before.)
-                  "null@9:61 Ptr", "lifetime@9:61 Ptr",
+                  "lifetime@9:61 Ptr",
                   // Passing a pointer, and an object a reference designates.
                   "argument@21:27 Ptr", "argument@21:41 Ptr"));
   // Nothing is left for the callers of the copy constructor to decide about
@@ -8382,10 +8218,8 @@ int use(Holder<int> &a, Holder<long> &b, SwiftHolder<int> &c) {
   // the base keeps what its fields point to alive as long as `*this` is.
   EXPECT_THAT(ownerInvariantObligations(),
               UnorderedElementsAre(
-                  "lifetime@4:22 Base", "null@12:22 SelfContained",
-                  "lifetime@12:22 SelfContained", "null@20:20 Holder<int>",
-                  "lifetime@20:20 Holder<int>", "null@20:20 Holder<long>",
-                  "lifetime@20:20 Holder<long>", "null@25:20 SwiftHolder<int>",
+                  "lifetime@4:22 Base", "lifetime@12:22 SelfContained",
+                  "lifetime@20:20 Holder<int>", "lifetime@20:20 Holder<long>",
                   "lifetime@25:20 SwiftHolder<int>"));
 }
 
@@ -8440,9 +8274,8 @@ int use(Holder<int> &a, Holder<char> &b, Holder<int *> &c, Holder<short> &d,
   // partial specialization is a class of its own, which says nothing unless
   // annotated itself.
   EXPECT_THAT(ownerInvariantObligations(),
-              UnorderedElementsAre(
-                  "null@4:20 Holder<int>", "lifetime@4:20 Holder<int>",
-                  "null@16:24 Holder<short>", "lifetime@16:24 Holder<short>"));
+              UnorderedElementsAre("lifetime@4:20 Holder<int>",
+                                   "lifetime@16:24 Holder<short>"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantNotInCoroutines) {
@@ -8482,9 +8315,9 @@ struct [[gsl::Owner]] Box {
   // A coroutine may resume once the object is gone; `(*this).p` is
   // `this->p`.
   EXPECT_THAT(ownerInvariantObligations(),
-              UnorderedElementsAre("null@31:24 Box", "lifetime@31:24 Box"));
+              UnorderedElementsAre("lifetime@31:24 Box"));
   EXPECT_THAT(obligationsOf("Box::co"),
-              testing::Contains(testing::StartsWith("null@30:")));
+              testing::Contains(testing::StartsWith("lifetime@30:")));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantNotOfSystemClasses) {
@@ -8506,75 +8339,6 @@ int Sys::get() { return *p; }
   EXPECT_THAT(ownerInvariantObligations(), testing::IsEmpty());
   EXPECT_THAT(withoutLocations(obligationsOf("Sys::get")),
               UnorderedElementsAre("null", "lifetime"));
-}
-
-TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantOfOwnSmartPointerFields) {
-  extract((SmartPointers + R"cpp(
-namespace std {
-template <class T> struct unique_ptr<T[]> {
-  T *p;
-  T &operator[](decltype(sizeof 0) i) const;
-  explicit operator bool() const;
-};
-} // namespace std
-struct S { int v; void f(); };
-struct [[gsl::Owner]] Box {
-  std::unique_ptr<S> u;
-  std::shared_ptr<S> s;
-  std::unique_ptr<int[]> a;
-  std::unique_ptr<S> &r;
-  Box *other;
-  int deref() const { return (*u).v; }
-  void call() { u->f(); s->f(); }
-  int index(int i) { return a[i]; }
-  int viaThis() { return (*this).u->v + this->s->v; }
-  int checked() { return u ? u->v : 0; }
-  int ofOther(const Box &b) { return b.u->v; }
-  int ofOtherField() { return other->u->v; }
-  int ofReference() { return r->v; }
-  static int ofStatic(Box &b) { return b.u->v; }
-  int lambda() { return [this] { return u->v; }(); }
-  Box(std::unique_ptr<S> &q) : r(q) { u->f(); }
-  ~Box() { u->f(); }
-};
-struct [[gsl::Owner]] Derived : Box {
-  int get() { return u->v; }
-};
-struct Plain {
-  std::unique_ptr<S> u;
-  int get() { return u->v; }
-};
-)cpp")
-              .str());
-  // Only Null obligations: a smart pointer's dereference has no Lifetime
-  // obligation of its own.
-  EXPECT_THAT(ownerInvariantObligations(),
-              UnorderedElementsAre(
-                  // deref, call, index, viaThis; not lambda.
-                  "null@36:31 Box", "null@37:18 Box", "null@37:26 Box",
-                  "null@38:32 Box", "null@39:35 Box", "null@39:48 Box",
-                  // `other->`, not what `other->u` points to.
-                  "null@42:36 Box", "lifetime@42:36 Box"));
-  // Indexing keeps its Bounds obligation.
-  EXPECT_THAT(
-      obligationsOf("Box::index"),
-      UnorderedElementsAre("bounds@38:32", "null@38:32=owner-invariant"));
-  // A check wins over the owner invariant, and trusts nothing.
-  EXPECT_THAT(obligationsOf("Box::checked"),
-              UnorderedElementsAre("null@40:31=known-non-null"));
-  const UnsafetyScoreEntitySummary *Checked =
-      summaryOf(declNamed("Box::checked"));
-  ASSERT_TRUE(Checked);
-  for (const Obligation &O : Checked->Obligations)
-    EXPECT_FALSE(O.Trusts);
-  // Not other objects, smart pointers a reference field designates, static
-  // member functions, constructors, destructors, the fields of a base, or
-  // classes that do not say they own them.
-  for (StringRef F : {"Box::ofOther", "Box::ofReference", "Box::ofStatic",
-                      "Box::Box", "Box::~Box", "Derived::get", "Plain::get"})
-    EXPECT_THAT(nullObligations(obligationsOf(F)),
-                ElementsAre(testing::Not(testing::HasSubstr("="))))
-        << F;
 }
 
 // A smart pointer with what makes it null, and what makes one non-null.
@@ -8614,19 +8378,7 @@ TEST_F(UnsafetyScoreExtractorTest, OwnerInvariantForFieldsMadeNull) {
 struct [[gsl::Owner]] Box {
   std::unique_ptr<S> u;
   S *p;
-  int reset() { u.reset(); return u->v; }
-  int resetNull() { u.reset(nullptr); return u->v; }
-  int release() { delete u.release(); return u->v; }
-  int assignNull() { u = nullptr; return u->v; }
-  int assignEmpty() { u = {}; return u->v; }
-  int moved() { std::unique_ptr<S> t = std::move(u); return u->v; }
-  int exchanged() { std::exchange(u, nullptr); return u->v; }
-  int swapped(std::unique_ptr<S> &o) { u.swap(o); return u->v; }
-  int swappedInto(std::unique_ptr<S> &o) { o.swap(u); return u->v; }
-  int before() { int v = u->v; u.reset(); return v; }
-  int inLambda() { [this] { u.reset(); }(); return u->v; }
   int deleted() { delete p; return p->v; }
-  int deletedGet() { delete u.get(); return u->v; }
   int assignedNull() { p = nullptr; return p->v; }
   int assignedZero() { p = 0; return p->v; }
   int freed() { free(p); return p->v; }
@@ -8636,14 +8388,10 @@ struct [[gsl::Owner]] Box {
 )cpp")
               .str());
   // What a member function does to a field is part of what the class is
-  // trusted for: the dereference after it is still discharged, whether the
-  // field is a raw pointer or a smart pointer.
-  for (StringRef F :
-       {"Box::reset", "Box::resetNull", "Box::release", "Box::assignNull",
-        "Box::assignEmpty", "Box::moved", "Box::exchanged", "Box::swapped",
-        "Box::swappedInto", "Box::before", "Box::inLambda", "Box::deleted",
-        "Box::deletedGet", "Box::assignedNull", "Box::assignedZero",
-        "Box::freed", "Box::destroyed", "Box::other"})
+  // trusted for: the Lifetime obligation of the dereference after it is
+  // still discharged.
+  for (StringRef F : {"Box::deleted", "Box::assignedNull", "Box::assignedZero",
+                      "Box::freed", "Box::destroyed", "Box::other"})
     EXPECT_THAT(obligationsOf(F),
                 testing::Contains(testing::EndsWith("=owner-invariant")))
         << F;
@@ -8683,36 +8431,6 @@ int locals() {
   EXPECT_THAT(nullObligations(obligationsOf("locals")),
               ElementsAre(testing::EndsWith("=known-non-null"),
                           testing::EndsWith("=known-non-null")));
-}
-
-TEST_F(UnsafetyScoreExtractorTest,
-       OwnerInvariantOfSmartPointerFieldsOtherwise) {
-  extract((SmartPointers + R"cpp(
-struct S { int v; };
-struct [[gsl::Owner]] Box {
-  std::unique_ptr<S> u;
-  int get() { return u.get()->v; }
-  int star() { return u.operator*().v; }
-  int arrow() { return u.operator->()->v; }
-  int checked() { return u ? u.operator*().v : 0; }
-};
-)cpp")
-              .str());
-  // `u.get()->` dereferences the pointer the field holds; an explicit call
-  // of the operator dereferences the smart pointer (and `u.operator->()->`
-  // both).
-  EXPECT_THAT(obligationsOf("Box::get"),
-              UnorderedElementsAre("null@25:29=owner-invariant",
-                                   "lifetime@25:29=owner-invariant"));
-  EXPECT_THAT(obligationsOf("Box::star"),
-              UnorderedElementsAre("null@26:25=owner-invariant"));
-  EXPECT_THAT(obligationsOf("Box::arrow"),
-              UnorderedElementsAre("null@27:26=owner-invariant",
-                                   "null@27:38=owner-invariant",
-                                   "lifetime@27:38=owner-invariant"));
-  // A check discharges an explicit call too.
-  EXPECT_THAT(obligationsOf("Box::checked"),
-              UnorderedElementsAre("null@28:32=known-non-null"));
 }
 
 TEST_F(UnsafetyScoreExtractorTest, FilesAreEntities) {

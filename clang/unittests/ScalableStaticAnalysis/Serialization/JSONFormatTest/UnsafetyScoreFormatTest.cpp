@@ -43,8 +43,7 @@ protected:
     if (R.Owners.empty())
       R.Owners = {{F}, {F, G}, {G}};
     if (R.Entities.empty())
-      R.Entities = {{F, "f", 0, false},
-                    {G, "ns::(anonymous namespace)::g", 1, true}};
+      R.Entities = {{F, 0, false}, {G, 1, true}};
     // Charges trusting a declaration trust g, holding a pointer declared at
     // b.h:6:3.
     for (ChargedObligation &C : R.Charges)
@@ -124,7 +123,6 @@ TEST_F(UnsafetyScoreFormatTest, RoundTrips) {
   EXPECT_EQ(Got->Counts, R.Counts);
   ASSERT_EQ(Got->Owners.size(), 3u);
   ASSERT_EQ(Got->Entities.size(), 2u);
-  EXPECT_EQ(Got->Entities[1].Name, "ns::(anonymous namespace)::g");
   EXPECT_EQ(Got->Entities[1].File, 1u);
   EXPECT_TRUE(Got->Entities[1].Internal);
   EXPECT_EQ(Got->Owners[1].size(), 2u);
@@ -184,7 +182,7 @@ TEST_F(UnsafetyScoreFormatTest, RoundTripsTrustedDeclarations) {
   UnsafetyScoreResult R = sample();
   ChargedObligation Trusting;
   Trusting.At = {0, 8, 1, 0, 0};
-  Trusting.Category = ObligationCategory::Escape;
+  Trusting.Category = ObligationCategory::Null;
   Trusting.By = Mechanism::UncheckedAnnotation;
   Trusting.Owners = 0;
   // roundTrip makes it trust g, holding a pointer declared at b.h:6:3.
@@ -366,7 +364,7 @@ TEST_F(UnsafetyScoreFormatTest, IdTableHasTheReferencedEntities) {
     if (C.Origin != ChargeOrigin::Body)
       C.Callee = F;
   R.Owners = {{F}, {F, G}, {G}};
-  R.Entities = {{F, "f", 0, false}, {G, "g", 1, false}};
+  R.Entities = {{F, 0, false}, {G, 1, false}};
   getData(Suite).emplace(UnsafetyScoreResult::analysisName(),
                          std::make_unique<UnsafetyScoreResult>(std::move(R)));
   ASSERT_THAT_ERROR(JSONFormat().writeWPASuite(Suite, makePath("wpa.json")),

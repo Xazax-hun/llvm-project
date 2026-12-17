@@ -100,52 +100,25 @@ bool isChargedArrow(const Expr *E) {
          !getLibraryPrecondition(Call).empty();
 }
 
-/// \returns the field \p E designates if it is `this->m` (or `m`,
-/// `(*this).m`) for a field m that \p Owner declares itself.
-const FieldDecl *getFieldOfThis(const Expr *E, const CXXRecordDecl &Owner) {
-  const auto *ME = dyn_cast<MemberExpr>(E->IgnoreParenImpCasts());
-  if (!ME)
-    return nullptr;
-  // `this->p`, or `(*this).p`.
-  const Expr *Base = ME->getBase()->IgnoreParens();
-  if (const auto *UO = dyn_cast<UnaryOperator>(Base);
-      !ME->isArrow() && UO && UO->getOpcode() == UO_Deref)
-    Base = UO->getSubExpr();
-  if (!isThis(Base))
-    return nullptr;
-  const auto *Field = dyn_cast<FieldDecl>(ME->getMemberDecl());
-  return Field && Field->getParent()->getCanonicalDecl() ==
-                      Owner.getCanonicalDecl()
-             ? Field
-             : nullptr;
-}
-
 /// \returns whether \p RD says it owns what its pointer fields point to:
 /// `[[gsl::Owner]]` or Swift's (former) `SWIFT_SELF_CONTAINED`, which is
-/// `swift_attr("import_owned")`. Only \p RD itself is asked (as an
-/// instantiation of a template so annotated is, too), not the template it
-/// specializes as lifetimes::isGslOwnerType does: an explicit or partial
-/// specialization is a class of its own, which says nothing unless
-/// annotated.
-bool isAnnotatedOwnerClass(const CXXRecordDecl *RD) {
+/// `swift_attr("import_owned")`, or the extraction configuration says so
+/// (owner_types). Only \p RD itself is asked (as an instantiation of a
+/// template so annotated is, too), not the template it specializes as
+/// lifetimes::isGslOwnerType does: an explicit or partial specialization is
+/// a class of its own, which says nothing unless annotated. An owner is only
+/// trusted to keep them alive, not to keep them non-null (an empty
+/// container, a smart pointer, may hold null).
+bool isOwnerClass(const CXXRecordDecl *RD,
+                  const SmartPointerKnowledge &Pointers) {
   if (RD->isUnion() || RD->isLambda())
     return false;
   return RD->hasAttr<OwnerAttr>() ||
          llvm::any_of(RD->specific_attrs<SwiftAttrAttr>(),
                       [](const SwiftAttrAttr *A) {
                         return A->getAttribute() == "import_owned";
-                      });
-}
-
-/// \returns whether \p RD is annotated as owning what its pointer fields
-/// point to (isAnnotatedOwnerClass), or the extraction configuration says
-/// so (owner_types). A class of the configuration is only trusted to keep
-/// them alive, not to keep them non-null (smart pointers may be null).
-bool isOwnerClass(const CXXRecordDecl *RD,
-                  const SmartPointerKnowledge &Pointers) {
-  if (RD->isUnion() || RD->isLambda())
-    return false;
-  return isAnnotatedOwnerClass(RD) || Pointers.kindOf(RD).Owner;
+                      }) ||
+         Pointers.kindOf(RD).Owner;
 }
 
 /// \returns whether a jump may reach into \p S: whether it contains a label,
@@ -324,50 +297,6 @@ private:
   llvm::DenseSet<const Expr *> Allowed;
   llvm::DenseSet<const Expr *> Unaliased;
 };
-
-/// Finds whether a declaration has an expression (a default argument, an
-/// argument of an attribute or of a template in a type) or names a
-/// declaration as a template argument: all a collector may record about a
-/// declaration of a function that has no body. Traverses at least what the
-/// collector does.
-class DeclarationContentFinder : public ConstDynamicRecursiveASTVisitor {
-public:
-  DeclarationContentFinder() { ShouldVisitTemplateInstantiations = true; }
-
-  bool TraverseStmt(const Stmt *S) override {
-    Found = Found || S;
-    return !Found;
-  }
-  bool TraverseTemplateArgumentLoc(const TemplateArgumentLoc &TAL) override {
-    Found =
-        Found || TAL.getArgument().getKind() == TemplateArgument::Declaration;
-    return !Found &&
-           ConstDynamicRecursiveASTVisitor::TraverseTemplateArgumentLoc(TAL);
-  }
-
-  bool Found = false;
-};
-
-/// \returns whether collecting the declarations \p Decls of a contributor
-/// provably records nothing and adds no entity, so that the summary is empty
-/// and need not be collected: they are declarations of a function that has
-/// no body here (most contributors of a translation unit), nothing in them
-/// is recorded, and the function is not a member function of an owner class
-/// (whose entity collect adds).
-bool collectsNothing(llvm::ArrayRef<const NamedDecl *> Decls,
-                     const SmartPointerKnowledge &Pointers) {
-  for (const NamedDecl *D : Decls) {
-    const auto *FD = dyn_cast<FunctionDecl>(D);
-    if (!FD || FD->doesThisDeclarationHaveABody())
-      return false;
-    DeclarationContentFinder Finder;
-    Finder.TraverseDecl(D);
-    if (Finder.Found)
-      return false;
-  }
-  const auto *MD = dyn_cast<CXXMethodDecl>(Decls[0]);
-  return !MD || !MD->isInstance() || !isOwnerClass(MD->getParent(), Pointers);
-}
 
 /// \returns whether \p FD is the call operator of a type-erased callable,
 /// as `std::function`, whose callee is not known.
@@ -554,14 +483,14 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
     /// The parameter it initializes, and its type.
     unsigned Param;
     QualType ParamType;
-    /// For a call whose callee may not be known, the declaration whose
-    /// `noescape` on the parameter is trusted unchecked, if any
-    /// (CallArgument::NoEscape).
-    std::optional<EntityId> NoEscape = std::nullopt;
     /// Whether the parameter is given a part of what Arg designates (a base
     /// or member an implicit copy constructor copies): an argument only
     /// computed from it (CallArgument::ForwardsOpaque).
     bool Part = false;
+    /// For a call of a function the link unit may not define, the
+    /// declaration whose `noescape` on the parameter is trusted unchecked, if
+    /// any (CallArgument::NoEscape).
+    std::optional<EntityId> NoEscape = std::nullopt;
   };
   /// A call recorded in Out.Calls, whose arguments are yet to be decided.
   struct PendingCall {
@@ -628,14 +557,11 @@ public:
       const SystemRoots &System, PointerHolders &Holders, SourcePaths &Paths,
       bool RelaxedAliasing,
       llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity,
-      llvm::function_ref<std::optional<EntityId>(llvm::StringRef)>
-          AddUnknownCallee,
       UnsafetyScoreEntitySummary &Out)
       : Ctx(Ctx), SM(Ctx.getSourceManager()), Traps(Traps), Library(Library),
         SafeBuffers(SafeBuffers), Lifetimes(Lifetimes), SaferCpp(SaferCpp),
         Pointers(Pointers), System(System), Holders(Holders), Paths(Paths),
-        RelaxedAliasing(RelaxedAliasing), AddEntity(AddEntity),
-        AddUnknownCallee(AddUnknownCallee), Out(Out) {
+        RelaxedAliasing(RelaxedAliasing), AddEntity(AddEntity), Out(Out) {
     ShouldVisitTemplateInstantiations = true;
     ShouldVisitImplicitCode = false;
   }
@@ -690,7 +616,6 @@ public:
         Out.OwnerInvariant = {L->File, L->Line, L->Column, L->Expansion};
     Traps.enter(Contributor);
     NullObligations.clear();
-    DivisorObligations.clear();
     LifetimeObligations.clear();
     BoundsObligations.clear();
     CastObligations.clear();
@@ -708,25 +633,12 @@ public:
     // the class owns, and a coroutine may resume once the object is gone. A
     // class of a system header is not trusted for what the scored code
     // defines for it (nor could a report locate it).
-    Owner = nullptr;
-    OwnerId.reset();
-    OwnerKeepsNonNull = false;
     InCoroutine = FD && FD->doesThisDeclarationHaveABody() &&
                   isa<CoroutineBodyStmt>(FD->getBody());
     const auto *Method = dyn_cast_or_null<CXXMethodDecl>(FD);
     ThisAlive = Method && Method->isImplicitObjectMemberFunction() &&
                 !isa<CXXConstructorDecl, CXXDestructorDecl>(Method) &&
                 !Method->getParent()->isLambda();
-    if (const auto *MD = dyn_cast_or_null<CXXMethodDecl>(FD);
-        MD && MD->isInstance() &&
-        !isa<CXXConstructorDecl, CXXDestructorDecl>(MD) &&
-        !isa_and_nonnull<CoroutineBodyStmt>(MD->getBody()) &&
-        isOwnerClass(MD->getParent(), Pointers) &&
-        !System.isSystem(MD->getParent()))
-      if ((OwnerId = AddEntity(MD->getParent()))) {
-        Owner = MD->getParent();
-        OwnerKeepsNonNull = isAnnotatedOwnerClass(Owner);
-      }
     if (const auto *Ctor = dyn_cast_or_null<CXXConstructorDecl>(FD))
       for (const CXXCtorInitializer *Init : Ctor->inits())
         if (const auto *Construct = dyn_cast_if_present<CXXConstructExpr>(
@@ -794,14 +706,6 @@ public:
         O.Trusts.reset();
       }
     }
-    Sites.clear();
-    for (auto [Site, Divisor, Index] : DivisorObligations)
-      Sites.try_emplace(Site, Divisor);
-    llvm::DenseSet<const Expr *> NonZero = analyzeNonZero(FD, Sites, Ctx);
-    // A check wins over a sanitizer.
-    for (auto [Site, Divisor, Index] : DivisorObligations)
-      if (NonZero.contains(Site))
-        Out.Obligations[Index].By = Mechanism::KnownNonZero;
     ParameterOrigins Origins(FD, &Pointers);
     if (!FD) {
       finishCalls(nullptr, nullptr, Origins);
@@ -1282,13 +1186,11 @@ public:
         break;
       {
         std::optional<llvm::APSInt> Divisor = constantValue(RHS);
-        if ((!Divisor || Divisor->isZero()) &&
-            add(ObligationCategory::DivByZero, Loc,
-                trappedBy(SanitizerKind::IntegerDivideByZero, Loc)
-                    ? Mechanism::Sanitizer
-                    : Mechanism::None) &&
-            !Divisor)
-          DivisorObligations.push_back({BO, RHS, Out.Obligations.size() - 1});
+        if (!Divisor || Divisor->isZero())
+          add(ObligationCategory::DivByZero, Loc,
+              trappedBy(SanitizerKind::IntegerDivideByZero, Loc)
+                  ? Mechanism::Sanitizer
+                  : Mechanism::None);
         // INT_MIN / -1 overflows.
         if (IsSigned && signedWidth(LHS) >= Width &&
             (Divisor ? Divisor->isAllOnes() && Divisor->isSigned()
@@ -1818,32 +1720,32 @@ private:
       add(ObligationCategory::Escape, FD.getLocation());
   }
 
-  /// Adds an Escape obligation if the function may return \p Value, a
-  /// lambda (possibly converted, to a `std::function` say) capturing by
-  /// reference a variable of automatic storage duration that is not a
-  /// reference (or binding an init-capture by reference to storage of the
-  /// contributor's own): the variable ends when the function returns, so the
-  /// closure dangles whoever calls it, as a struct returned holding the
-  /// address of a local does (the use of a capture in the closure's body is
-  /// no dereference). Only what is returned is looked at, and the
-  /// initializer of a local variable returned, not what is assigned to it.
-  /// Returning is not an escape otherwise (UnsafetyScoreModel.md, Escapes).
+  /// Adds an Escape obligation if the function may return \p Value, a lambda
+  /// capturing by reference a variable of automatic storage duration that is
+  /// not a reference (or binding an init-capture by reference to storage of
+  /// the contributor's own), converted by a constructor of a class that is
+  /// not a system one (a `WTF::Function`, any wrapper storing the callable):
+  /// the closure dangles whoever calls it. Only what is returned is looked
+  /// at, and the initializer of a local variable returned. The lifetime
+  /// safety analysis reports the lambda itself, and one a system wrapper
+  /// (`std::function`) converts, so those are not charged here again.
   void addReturnedClosureEscape(const Expr *Value) {
     const Expr *E = Value;
-    bool Followed = false;
+    bool Followed = false, Wrapped = false;
     while (true) {
       E = E->IgnoreImplicit()->IgnoreParens();
       if (const auto *Construct = dyn_cast<CXXConstructExpr>(E);
           Construct && Construct->getNumArgs() == 1) {
+        const CXXRecordDecl *RD = Construct->getConstructor()->getParent();
+        Wrapped = Wrapped || (!RD->isLambda() && !System.isSystem(RD));
         E = Construct->getArg(0);
       } else if (const auto *Cast = dyn_cast<CastExpr>(E)) {
         E = Cast->getSubExpr();
       } else if (const auto *DRE = dyn_cast<DeclRefExpr>(E); DRE && !Followed) {
-        // A local variable returned: its initializer.
         const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
         if (!VD || !VD->isLocalVarDecl() || VD->getType()->isReferenceType() ||
             !VD->getInit())
-          break;
+          return;
         E = VD->getInit();
         Followed = true;
       } else {
@@ -1851,21 +1753,18 @@ private:
       }
     }
     const auto *L = dyn_cast<LambdaExpr>(E);
-    if (!L || L->isInstantiationDependent())
+    if (!Wrapped || !L || L->isInstantiationDependent())
       return;
     for (const LambdaCapture &C : L->captures()) {
-      if (!C.capturesVariable())
-        continue;
-      const auto *VD = dyn_cast<VarDecl>(C.getCapturedVar());
-      if (!VD)
-        continue;
-      bool Dangles =
-          VD->isInitCapture()
-              ? VD->getType()->isReferenceType() && VD->getInit() &&
-                    classifyStorage(VD->getInit()) == StoreTarget::Own
-              : C.getCaptureKind() == LCK_ByRef && VD->hasLocalStorage() &&
-                    !VD->getType()->isReferenceType();
-      if (Dangles) {
+      const auto *VD = C.capturesVariable()
+                           ? dyn_cast<VarDecl>(C.getCapturedVar())
+                           : nullptr;
+      if (VD &&
+          (VD->isInitCapture()
+               ? VD->getType()->isReferenceType() && VD->getInit() &&
+                     classifyStorage(VD->getInit()) == StoreTarget::Own
+               : C.getCaptureKind() == LCK_ByRef && VD->hasLocalStorage() &&
+                     !VD->getType()->isReferenceType())) {
         add(ObligationCategory::Escape,
             C.isImplicit() ? L->getCaptureDefaultLoc() : C.getLocation());
         return;
@@ -2151,29 +2050,19 @@ private:
           Library.stopsOnViolation(Pre.Callee))
         By = Mechanism::Hardening;
       if (Pre.Category != ObligationCategory::Bounds) {
-        // A smart pointer field of an owner class is trusted as a raw
-        // pointer field is (Mechanism::OwnerInvariant): the library's
-        // checks, and null checks, are preferred. The smart pointer is the
-        // first argument of `*u`, or the object of `u.operator*()`.
+        // The smart pointer is the first argument of `*u`, or the object of
+        // `u.operator*()`.
         const Expr *Object = nullptr;
         if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(E);
             Op && Op->getNumArgs() >= 1)
           Object = Op->getArg(0);
         else if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(E))
           Object = MCE->getImplicitObjectArgument();
-        bool Owned = By == Mechanism::None &&
-                     Pre.Category == ObligationCategory::Null && Object &&
-                     OwnerKeepsNonNull && isOwnedSmartPointer(Object);
-        if (Owned)
-          By = Mechanism::OwnerInvariant;
         // A null check of a smart pointer discharges the Null obligation of
         // its dereference, as one of a raw pointer does.
         if (add(Pre.Category, Loc, By) &&
-            Pre.Category == ObligationCategory::Null && Object) {
-          if (Owned)
-            Out.Obligations.back().Trusts = OwnerId;
+            Pre.Category == ObligationCategory::Null && Object)
           NullObligations.push_back({E, Object, Out.Obligations.size() - 1});
-        }
         continue;
       }
       addBounds(Loc, By);
@@ -2437,47 +2326,17 @@ private:
     return std::nullopt;
   }
 
-  /// Notes, for the arguments \p Args of a call whose callee may not be
-  /// known, the parameters declared `noescape` (\p IsNoEscape), whose
-  /// annotation is trusted unchecked as that of \p Trusted (trustUnchecked;
-  /// \p Holder if it holds the pointer called), if any.
-  void noteNoEscape(llvm::MutableArrayRef<PendingArgument> Args,
-                    llvm::function_ref<bool(unsigned)> IsNoEscape,
-                    const NamedDecl *Trusted, bool Holder) {
-    if (!Trusted)
-      return;
-    for (PendingArgument &Arg : Args)
-      if (IsNoEscape(Arg.Param))
-        Arg.NoEscape = trustUnchecked(Trusted, Holder);
-  }
-
-  /// As noteNoEscape, for an indirect call \p Call, whose callee's type
-  /// \p Proto declares the parameters `noescape`, trusted as the declaration
-  /// holding the pointer (getCalleeHolder), if the call names one.
-  void noteNoEscape(const CallExpr *Call,
-                    llvm::MutableArrayRef<PendingArgument> Args,
-                    const FunctionProtoType *Proto) {
-    if (Proto)
-      noteNoEscape(
-          Args,
-          [&](unsigned I) {
-            return I < Proto->getNumParams() &&
-                   Proto->getExtParameterInfo(I).isNoEscape();
-          },
-          getCalleeHolder(Call), /*Holder=*/true);
-  }
-
-  /// As noteNoEscape, for a call of \p Callee, which the link unit may not
-  /// define, trusted as its declaration if no definition is found.
+  /// Notes, for the arguments \p Args of a call of \p Callee, which the link
+  /// unit may not define, the parameters declared `noescape`, whose
+  /// annotation is trusted unchecked as that of \p Callee (trustUnchecked)
+  /// if no definition is found. That in the type of a pointer to a function
+  /// or block called is not: no declaration says what is called.
   void noteNoEscape(const FunctionDecl &Callee,
                     llvm::MutableArrayRef<PendingArgument> Args) {
-    noteNoEscape(
-        Args,
-        [&](unsigned I) {
-          return I < Callee.getNumParams() &&
-                 Callee.getParamDecl(I)->hasAttr<NoEscapeAttr>();
-        },
-        &Callee, /*Holder=*/false);
+    for (PendingArgument &Arg : Args)
+      if (Arg.Param < Callee.getNumParams() &&
+          Callee.getParamDecl(Arg.Param)->hasAttr<NoEscapeAttr>())
+        Arg.NoEscape = trustUnchecked(&Callee, /*Holder=*/false);
   }
 
   /// \returns the declaration holding the pointer to a function, member
@@ -2516,7 +2375,7 @@ private:
     std::optional<EntityId> Id = L ? AddEntity(D) : std::nullopt;
     if (Id)
       TrustedDeclarations.insert(
-          {*Id, "", hasInternalLinkage(D),
+          {*Id, hasInternalLinkage(D),
            DeclarationLocation{L->File, L->Line, L->Column, L->Expansion},
            Holder});
     return Id;
@@ -2532,25 +2391,6 @@ private:
     if (const CXXRecordDecl *Def = RD->getDefinition())
       RD = Def;
     return trustUnchecked(RD, /*Holder=*/false);
-  }
-
-  /// \returns the entity standing for the callee of the indirect call at
-  /// \p Loc that names no declaration holding the pointer
-  /// (getUnknownCalleeUSR), whose type's annotations are trusted unchecked,
-  /// located at the call, if it has a location.
-  std::optional<EntityId> trustUnknownCallee(SourceLocation Loc) {
-    std::optional<FileLocation> L = locate(Loc);
-    if (!L)
-      return std::nullopt;
-    std::optional<EntityId> Id = AddUnknownCallee(
-        getUnknownCalleeUSR(Files[L->File], L->Line, L->Column, L->Expansion));
-    if (!Id)
-      return std::nullopt;
-    TrustedDeclarations.insert(
-        {*Id, "(indirect callee)", /*Internal=*/false,
-         DeclarationLocation{L->File, L->Line, L->Column, L->Expansion},
-         /*Holder=*/true});
-    return Id;
   }
 
   /// \returns whether storing the value of \p E lets a pointer escape: it
@@ -4164,18 +4004,15 @@ private:
       Pending.Unknown = !isa<BlockExpr>(
           Call->getCallee()->IgnoreParenImpCasts()->IgnoreImplicit());
       if (Pending.Unknown && !Signature) {
-        noteNoEscape(Call, Pending.Args, getCalleePrototype(Call));
         // The non-null result the type of the callee declares is trusted,
         // as that of the declaration holding the pointer, if the call names
-        // one, or else as that of an unknown callee (`get_fn()()`). (A
-        // type-erased callable's result is only `_Nonnull` by instantiating
-        // a system template.)
+        // one; else it is charged (`get_fn()()`). (A type-erased callable's
+        // result is only `_Nonnull` by instantiating a system template.)
         if (declaresNonNullResult(Call)) {
-          if (const DeclaratorDecl *Holder = getCalleeHolder(Call))
-            addTrustedNonNullResult(Loc, trustUnchecked(Holder,
-                                                        /*Holder=*/true));
-          else
-            addTrustedNonNullResult(Loc, trustUnknownCallee(Loc));
+          const DeclaratorDecl *Holder = getCalleeHolder(Call);
+          addTrustedNonNullResult(
+              Loc,
+              Holder ? trustUnchecked(Holder, /*Holder=*/true) : std::nullopt);
         }
       }
       // The object of a call through a member pointer (`o` in `(o.*f)(x)`);
@@ -4208,11 +4045,11 @@ private:
   /// of code the link unit does not have as trusted for saying the result
   /// of a call is non-null (UnsafetyScoreModel.md, Annotations). The result is
   /// trusted as any value declared non-null; the obligation, discharged, only
-  /// makes the trust visible.
+  /// makes the trust visible. Without a declaration to list, it is charged.
   void addTrustedNonNullResult(SourceLocation Loc,
                                std::optional<EntityId> Trusted) {
-    if (Trusted &&
-        add(ObligationCategory::Null, Loc, Mechanism::UncheckedAnnotation))
+    if (add(ObligationCategory::Null, Loc,
+            Trusted ? Mechanism::UncheckedAnnotation : Mechanism::None))
       Out.Obligations.back().Trusts = Trusted;
   }
 
@@ -4377,7 +4214,7 @@ private:
             if (Copies)
               Pending.Args.push_back({Source, 0,
                                       Inner->getParamDecl(0)->getType(),
-                                      std::nullopt, /*Part=*/true});
+                                      /*Part=*/true});
             addCallSite(CallKind::Direct, Inner, Loc, std::move(Pending),
                         &Ordinal);
           }
@@ -4880,10 +4717,9 @@ private:
 
   /// Adds the Lifetime obligation of a use of a dangling or invalidated
   /// borrow the lifetime safety analysis reports, charged in the body (model:
-  /// Invalidation), which records which it is. An invalidation by a call of
-  /// a function declared `NODELETE` trusts it, unchecked. A use of a
-  /// pointer to (or reference designating) an object the collector keeps
-  /// alive is discharged: what the borrow's end ended was not that object.
+  /// Invalidation), which records which it is. A use of a pointer to (or
+  /// reference designating) an object the collector keeps alive is discharged:
+  /// what the borrow's end ended was not that object.
   void addReported(const LifetimeProofs::Report &R) {
     // The analysis reports the access (`c->x`), or the pointer used.
     const Expr *Used = R.Used ? R.Used->IgnoreParenImpCasts() : nullptr;
@@ -4906,17 +4742,10 @@ private:
         Used = nullptr;
     }
     bool Collected = Used && Pointers.isGcManaged(Used);
-    std::optional<EntityId> NoDelete =
-        R.NoDelete && !Collected ? trustUnchecked(R.NoDelete, /*Holder=*/false)
-                                 : std::nullopt;
     if (add(ObligationCategory::Lifetime, R.Loc,
-            Collected  ? Mechanism::GcManaged
-            : NoDelete ? Mechanism::UncheckedAnnotation
-                       : Mechanism::None)) {
-      Out.Obligations.back().Trusts = NoDelete;
+            Collected ? Mechanism::GcManaged : Mechanism::None))
       Out.Obligations.back().Reported =
           R.Invalidated ? ReportedUse::Invalidated : ReportedUse::Dangling;
-    }
   }
 
   /// Adds the obligations of \p Site dereferencing \p Pointer. \p Trapped
@@ -4925,7 +4754,6 @@ private:
   /// became non-null.
   void addDereference(const Expr *Site, const Expr *Pointer, SourceLocation Loc,
                       bool Trapped) {
-    bool Owned = !isa<ArraySubscriptExpr>(Site) && isOwnedPointer(Pointer);
     // What a smart pointer of the extraction configuration gives: never null,
     // or checked by it (a check that traps, as the hardened library's).
     // The obligation names the class it trusts.
@@ -4939,30 +4767,24 @@ private:
         add(ObligationCategory::Null, Loc,
             Trapped                         ? Mechanism::Sanitizer
             : Configured != Mechanism::None ? Configured
-            : Owned && OwnerKeepsNonNull    ? Mechanism::OwnerInvariant
                                             : Mechanism::None)) {
       Obligation &O = Out.Obligations.back();
-      if (!Trapped && Configured != Mechanism::None) {
-        if (!(O.Trusts = trustConfigured(Class)))
-          O.By = Mechanism::None;
-      } else if (Owned && OwnerKeepsNonNull && !Trapped) {
-        O.Trusts = OwnerId;
-      }
+      if (!Trapped && Configured != Mechanism::None &&
+          !(O.Trusts = trustConfigured(Class)))
+        O.By = Mechanism::None;
       NullObligations.push_back({Site, Pointer, Out.Obligations.size() - 1});
     }
-    addLifetime(Site, Pointer, Loc, Owned,
-                !Owned && !isa<ArraySubscriptExpr>(Site) ? trustOwnerOf(Pointer)
-                                                         : std::nullopt);
+    addLifetime(Site, Pointer, Loc,
+                isa<ArraySubscriptExpr>(Site) ? std::nullopt
+                                              : trustOwnerOf(Pointer));
   }
 
   /// Adds the Lifetime obligation of \p Site using what \p Pointer points
   /// to: an Objective-C object or block ARC retains discharges it, and so
   /// does an object of a class the collector keeps alive (by the type of
-  /// the pointer, however it got it); the invariant of an owner (\p Owned,
-  /// or the class \p Keeper, see trustOwnerOf) does unless something else
-  /// proves it.
+  /// the pointer, however it got it); the invariant of an owner (the class
+  /// \p Keeper, see trustOwnerOf) does unless something else proves it.
   void addLifetime(const Expr *Site, const Expr *Pointer, SourceLocation Loc,
-                   bool Owned = false,
                    std::optional<EntityId> Keeper = std::nullopt) {
     if (isRetainedByARC(Pointer)) {
       add(ObligationCategory::Lifetime, Loc, Mechanism::ObjCArc);
@@ -4972,8 +4794,6 @@ private:
       add(ObligationCategory::Lifetime, Loc, Mechanism::GcManaged);
       return;
     }
-    if (Owned)
-      Keeper = OwnerId;
     if (add(ObligationCategory::Lifetime, Loc,
             Keeper ? Mechanism::OwnerInvariant : Mechanism::None)) {
       if (Keeper)
@@ -5048,43 +4868,6 @@ private:
       return;
     Out.Obligations.back().Trusts = Keeper;
     LifetimeObligations.push_back({Site, View, Out.Obligations.size() - 1});
-  }
-
-  /// \returns whether \p Pointer is the value of a pointer field that the
-  /// owner class whose member function is collected declares, of the object
-  /// it is called on (see Mechanism::OwnerInvariant). Code emitted elsewhere
-  /// (blocks) may run once the object is gone.
-  bool isOwnedPointer(const Expr *Pointer) const {
-    // `u.get()` (or `u.operator->()`) is the pointer the smart pointer field
-    // `u` holds.
-    if (const auto *Get =
-            dyn_cast<CXXMemberCallExpr>(Pointer->IgnoreParenImpCasts())) {
-      const CXXMethodDecl *MD = Get->getMethodDecl();
-      return MD && MD->getNumParams() == 0 &&
-             ((MD->getIdentifier() && MD->getName() == "get") ||
-              MD->getOverloadedOperator() == OO_Arrow) &&
-             isOwnedSmartPointer(Get->getImplicitObjectArgument());
-    }
-    const FieldDecl *Field = getOwnField(Pointer);
-    return Field && Field->getType()->isObjectPointerType();
-  }
-
-  /// \returns whether \p SmartPointer is a standard smart pointer field (one
-  /// the known-non-null analysis tracks) that the owner class whose member
-  /// function is collected declares, of the object it is called on.
-  bool isOwnedSmartPointer(const Expr *SmartPointer) const {
-    const FieldDecl *Field = getOwnField(SmartPointer);
-    return Field && isTrackedSmartPointer(Field->getType());
-  }
-
-  /// \returns the field \p E designates if it is `this->m` (or `m`,
-  /// `(*this).m`) for a field m the owner class whose member function is
-  /// collected declares itself (see Mechanism::OwnerInvariant). Code
-  /// emitted elsewhere (blocks) may run once the object is gone.
-  const FieldDecl *getOwnField(const Expr *E) const {
-    if (!Owner || EmittedElsewhere)
-      return nullptr;
-    return getFieldOfThis(E, *Owner);
   }
 
   /// \returns the entity of the owner class whose invariant keeps alive what
@@ -5374,7 +5157,6 @@ private:
   /// (-fno-strict-aliasing; isUncheckedPointeeConversion).
   bool RelaxedAliasing;
   llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddEntity;
-  llvm::function_ref<std::optional<EntityId>(llvm::StringRef)> AddUnknownCallee;
   UnsafetyScoreEntitySummary &Out;
   const NamedDecl *Root = nullptr;
   /// See UnsafetyScoreEntitySummary::TrustedDeclarations: those trusted,
@@ -5382,15 +5164,6 @@ private:
   std::set<TrustedDeclaration> TrustedDeclarations;
   /// The function or block whose return statements are being traversed.
   const Decl *ReturnContext = nullptr;
-  /// The owner class whose member function the current contributor is, if
-  /// it trusts the class to keep its pointer fields valid
-  /// (Mechanism::OwnerInvariant), and its entity.
-  const CXXRecordDecl *Owner = nullptr;
-  std::optional<EntityId> OwnerId;
-  /// Whether \c Owner is trusted to keep its pointer fields non-null too:
-  /// one annotated so (isAnnotatedOwnerClass), not one only the extraction
-  /// configuration names (owner_types: `WTF::RefPtr` may hold null).
-  bool OwnerKeepsNonNull = false;
   /// Whether `*this` is alive throughout the current contributor, as the
   /// object a reference parameter designates is: in a member function, not
   /// a constructor or destructor (whose fields may not be constructed yet,
@@ -5407,11 +5180,6 @@ private:
   /// a conversion to a pointer declared non-null, the value converted (twice)
   /// and the index.
   std::vector<std::tuple<const Expr *, const Expr *, size_t>> NullObligations;
-  /// The DivByZero obligations of the current contributor whose divisor is
-  /// not a constant: the division, its divisor, and the index of the
-  /// obligation in Out.
-  std::vector<std::tuple<const Expr *, const Expr *, size_t>>
-      DivisorObligations;
   /// The Lifetime obligations of the current contributor, likewise.
   std::vector<std::tuple<const Expr *, const Expr *, size_t>>
       LifetimeObligations;
@@ -5591,23 +5359,6 @@ private:
       EntityDecls.try_emplace(Id, D->getCanonicalDecl());
       return It->second = Id;
     };
-    auto AddUnknownCallee =
-        [&](llvm::StringRef USR) -> std::optional<EntityId> {
-      return addProvisional(EntityName(USR.str(), "", {}),
-                            EntityLinkageType::External);
-    };
-    auto MakeCollector =
-        [&](llvm::function_ref<std::optional<EntityId>(const NamedDecl *)> AddE,
-            llvm::function_ref<std::optional<EntityId>(llvm::StringRef)> AddU,
-            UnsafetyScoreEntitySummary &S, ArrayRef<const NamedDecl *> Decls) {
-          auto C = std::make_unique<ObligationCollector>(
-              Ctx, Traps, Library, SafeBuffers, Lifetimes, SaferCpp, Pointers,
-              System, Holders, Paths, RelaxedAliasing, AddE, AddU, S);
-          for (const NamedDecl *D : Decls)
-            C->collect(D);
-          C->finish();
-          return C;
-        };
     // Adds the summary of the entity \p Name, unless another took it.
     auto Claim = [&](const EntityName &Name, const NamedDecl *D,
                      std::unique_ptr<UnsafetyScoreEntitySummary> Summary,
@@ -5636,29 +5387,13 @@ private:
       // Templates are skipped, but their instantiations are handled.
       if (Decls[0]->isTemplated())
         continue;
-      // Nor are the declarations of a function without a body here that
-      // would record nothing (most contributors).
-      if (collectsNothing(Decls, Pointers)) {
-#ifndef NDEBUG
-        UnsafetyScoreEntitySummary Skipped;
-        bool Added = false;
-        auto NoEntity = [&](const NamedDecl *) -> std::optional<EntityId> {
-          Added = true;
-          return std::nullopt;
-        };
-        auto NoUnknownCallee = [&](llvm::StringRef) -> std::optional<EntityId> {
-          Added = true;
-          return std::nullopt;
-        };
-        MakeCollector(NoEntity, NoUnknownCallee, Skipped, Decls);
-        assert(!Added && Skipped.empty() &&
-               "collectsNothing skipped a contributor that records something");
-#endif
-        continue;
-      }
       auto Summary = std::make_unique<UnsafetyScoreEntitySummary>();
-      std::unique_ptr<ObligationCollector> Collector =
-          MakeCollector(AddEntity, AddUnknownCallee, *Summary, Decls);
+      auto Collector = std::make_unique<ObligationCollector>(
+          Ctx, Traps, Library, SafeBuffers, Lifetimes, SaferCpp, Pointers,
+          System, Holders, Paths, RelaxedAliasing, AddEntity, *Summary);
+      for (const NamedDecl *D : Decls)
+        Collector->collect(D);
+      Collector->finish();
       // A definition is kept even if it records nothing: reports count the
       // functions the link unit scores, charged or not, and it tells the
       // whole-program step that the link unit defines the function. The calls

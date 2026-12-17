@@ -158,10 +158,6 @@ enum class Mechanism : uint8_t {
   /// The pointer is non-null on every path reaching the dereference (or the
   /// conversion to a pointer declared non-null).
   KnownNonNull,
-  /// The divisor, a local variable or parameter, is nonzero on every path
-  /// reaching the division (or remainder): it was compared against zero, or
-  /// divided by, and nothing since changed it.
-  KnownNonZero,
   /// The index is a constant within the bounds of the array.
   ConstantIndex,
   /// A sanitizer that cannot recover checks the operation.
@@ -228,25 +224,19 @@ enum class Mechanism : uint8_t {
   /// heap of `malloc`) does not keep it alive. Nothing checks the
   /// configuration.
   GcManaged,
-  /// The pointer is a pointer field of the object a member function of a
-  /// class annotated as owning what its pointer fields point to
+  /// A class annotated as owning what its pointer fields point to
   /// (`[[gsl::Owner]]`, Swift's `import_owned`, or a class of owner_types of
-  /// the extraction configuration) is called on: the
-  /// class is trusted to keep them valid, as an annotation is (the obligation
-  /// names it, Obligation::Trusts). Only the Null and Lifetime obligations of
-  /// dereferencing `this->p` itself, for a field p the class itself
-  /// declares, in its own non-static member functions other than its
-  /// constructors and destructor, are so decided, and the Null obligation
-  /// of dereferencing a standard smart pointer field (model: Owner invariants);
-  /// for a class only owner_types names, which may hold null, only the
-  /// Lifetime ones.
-  /// The Lifetime obligations of a pointer read out of any object of such a
-  /// class that is alive (a field of it, what a `lifetimebound` accessor
-  /// returns) are too: of dereferencing it, and those a callee exports for
-  /// it as an argument (CallArgument::Owner). So is the Escape obligation of
-  /// a store letting no pointer escape but what owner classes own
-  /// (PointerHolders::holdsEscaping), naming the outermost owner class
-  /// stored, or none for a standard smart pointer, which no summary locates.
+  /// the extraction configuration) is trusted to keep them valid, as an
+  /// annotation is (the obligation names it, Obligation::Trusts), not
+  /// non-null (an empty owner may hold null; model: Owner invariants): the
+  /// Lifetime obligations of a pointer read out of an object of such a class
+  /// that is alive (a field of it, `this->p` included where `this` is alive,
+  /// or what a `lifetimebound` accessor returns), of dereferencing it, and
+  /// those a callee exports for it as an argument (CallArgument::Owner). So is
+  /// the Escape obligation of a store letting no pointer escape but what
+  /// owner classes own (PointerHolders::holdsEscaping), naming the outermost
+  /// owner class stored, or none for a standard smart pointer, which no
+  /// summary locates.
   OwnerInvariant,
   /// The pointer only holds addresses of objects of static storage duration
   /// (string literals, variables that are not thread-local, functions), or
@@ -273,17 +263,17 @@ enum class Mechanism : uint8_t {
   /// is Configured instead, trusting the allocator.
   FreshAllocation,
   /// An annotation of code outside the link unit, which nothing can check,
-  /// is trusted (model: Annotations, Outside the link unit):
-  /// the Escape obligation of an argument of a parameter declared
-  /// `noescape`, at a call of a function the link unit does not define or
-  /// through a pointer to a function or a block (CallArgument::NoEscape).
-  /// So is WebKit's `NODELETE`, wherever the function is (no checker runs
-  /// when compiling), if the translation unit has its body and it frees
-  /// no memory: the Lifetime obligation of a use of a borrow that a call of
-  /// it invalidates (model: Invalidation).
-  /// The charge names the declaration trusted (Obligation::Trusts), which
-  /// the summary locates (UnsafetyScoreEntitySummary::TrustedDeclarations),
-  /// so that reports list what each is credited.
+  /// is trusted (model: Annotations, Outside the link unit): the Null
+  /// obligation of the result a function the link unit does not define, or
+  /// the type of a pointer to a function or block a named declaration holds,
+  /// declares non-null; the Escape obligation of an argument of a parameter
+  /// declared `noescape` at a call of a function (or constructor) the link
+  /// unit does not define (CallArgument::NoEscape; not through a pointer to
+  /// a function or block, whose type no declaration of a callee carries).
+  /// The charge names the declaration trusted
+  /// (Obligation::Trusts), which the summary locates
+  /// (UnsafetyScoreEntitySummary::TrustedDeclarations), so that reports list
+  /// what each is credited.
   UncheckedAnnotation,
   /// The extraction configuration (`--ssaf-unsafety-config`) says the smart
   /// pointer whose `operator->` (or `operator*`, or accessor) gives the
@@ -456,8 +446,8 @@ struct Obligation {
   /// For an obligation decided by trusting what an annotation says (\c By is
   /// one of trustsAnnotation), the entity annotated: the owner class; the
   /// function not defined in the link unit, or the variable, parameter or
-  /// field holding the pointer to a function or block called; the
-  /// `NODELETE` function; the class (template) of the extraction
+  /// field holding the pointer to a function or block called; the class
+  /// (template) of the extraction
   /// configuration. Reports list what each such
   /// entity is credited, for reviewers to audit.
   std::optional<EntityId> Trusts = std::nullopt;
@@ -641,11 +631,10 @@ struct CallArgument {
   /// For a call whose callee may not be known, what the argument passes, if
   /// a callee may do anything with it that only the caller can make safe.
   std::optional<UnknownArgument> IfUnknown = std::nullopt;
-  /// With IfUnknown: the declaration whose `noescape` on the parameter is
-  /// trusted unchecked (Mechanism::UncheckedAnnotation, see Annotations
-  /// outside the link unit), which decides the Escape obligation of an
-  /// unknown callee: the function the call names, or what holds the pointer
-  /// to the function or block called.
+  /// With IfUnknown: the function the call names, which the link unit may
+  /// not define, whose `noescape` on the parameter is trusted unchecked
+  /// (Mechanism::UncheckedAnnotation, see Annotations outside the link unit)
+  /// to decide the Escape obligation if no definition is found.
   std::optional<EntityId> NoEscape = std::nullopt;
 
   bool operator==(const CallArgument &Other) const {
@@ -900,10 +889,6 @@ struct FunctionDefinition {
 /// locate what they credit it.
 struct TrustedDeclaration {
   EntityId Decl;
-  /// Its readable name if its entity is no declaration's ("(indirect
-  /// callee)", getUnknownCalleeUSR); otherwise empty, and reports name it
-  /// from its entity (nameEntitiesFromUSRs in UnsafetyScoreReport.h).
-  std::string Name;
   /// As UnsafetyScoreEntitySummary::Internal.
   bool Internal = false;
   /// Where the contributor sees it declared, as for Obligation.
@@ -913,7 +898,7 @@ struct TrustedDeclaration {
   /// than being a function the link unit does not define.
   bool Holder = false;
 
-  auto asTuple() const { return std::tie(Decl, At, Name, Internal, Holder); }
+  auto asTuple() const { return std::tie(Decl, At, Internal, Holder); }
   bool operator==(const TrustedDeclaration &O) const {
     return asTuple() == O.asTuple();
   }
@@ -989,23 +974,6 @@ struct TranslationUnitFacts {
 /// linkage, so that linking keeps one for each translation unit.
 constexpr llvm::StringLiteral TranslationUnitMarkerUSR =
     "@ssaf@unsafety-score@tu";
-
-/// The prefix of the USRs of the entities that stand for the callee of an
-/// indirect call naming no declaration that holds the pointer called
-/// (`get_fn()()`), whose non-null result the type of the callee declares:
-/// the obligation trusting it names it (Obligation::Trusts), so that reports
-/// list the trust as that of an unknown callee, located at the call. One for
-/// each call (getUnknownCalleeUSR); it has no summary, and has external
-/// linkage, so that linking keeps one for the copies of the call.
-constexpr llvm::StringLiteral UnknownCalleeUSRPrefix =
-    "@ssaf@unsafety-score@unknown-callee@";
-
-/// \returns the USR of the entity standing for the callee of the indirect
-/// call at line \p Line, column \p Column and expansion \p Expansion of the
-/// file \p Path: UnknownCalleeUSRPrefix followed by the first 128 bits of
-/// the SHA-256 of them, in lowercase hexadecimal.
-std::string getUnknownCalleeUSR(llvm::StringRef Path, unsigned Line,
-                                unsigned Column, uint64_t Expansion);
 
 /// The prefix of the USRs of file entities: the entity of a file is named by
 /// its real path's hash (getFileEntityUSR), and its summary has nothing but

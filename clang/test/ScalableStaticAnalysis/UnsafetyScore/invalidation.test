@@ -1,8 +1,8 @@
 // The score runs the lifetime safety analysis itself, whatever the warnings:
 // each use of a borrow it reports invalidated (here, after `push_back`, or a
 // destructor call) is one more Lifetime obligation, with or without
-// -Wlifetime-safety; one invalidated by a call of a function declared
-// NODELETE is trusted, unchecked, and listed. What only borrows a live
+// -Wlifetime-safety, also where a function declared NODELETE (not trusted)
+// invalidates it. What only borrows a live
 // WTF::Borrow of a class implementing CanBorrow is trapped (webkit-borrow),
 // without the warnings too: a dereference, and an argument, whatever the
 // callee (`read` is defined without the analysis, so it vouches for
@@ -35,49 +35,32 @@
 // RUN: FileCheck %s --check-prefix=OFF --input-file=%t/off.txt
 
 // `grown` and `destroyed` dereference `p` (unsafe: the analysis reports the
-// function, and the use), and use it invalidated (unsafe, and trusted
-// NODELETE). `fine` dereferences a local (lifetime-safety). `local`
+// function, and the use), and use it invalidated (unsafe, NODELETE
+// included). `fine` dereferences a local (lifetime-safety). `local`
 // dereferences what its Borrow borrows (`v->`, twice, and `*`), and passes it
 // to `read`, whose dereference it exports. (`read`'s export is also charged
 // to its callers outside the link unit, not counted.) The reported uses are
 // shown apart.
-// ON:      lifetime                                        3.000  (3 unsafe)
+// ON:      lifetime                                        4.000  (4 unsafe)
 // ON-NEXT:   discharged:lifetime-safety{{ +}}1  credit 1.000
-// ON-NEXT:   discharged:unchecked-annotation{{ +}}1  credit 1.000
-// ON-NEXT:     of which reported invalidated 1
 // ON-NEXT:   not-counted{{ +}}1  credit 1.000
 // ON-NEXT:   trapped:webkit-borrow{{ +}}4  credit 4.000
-// ON-NEXT:   unsafe{{ +}}3
-// ON-NEXT:     of which reported invalidated 1
-// ON:      Trusted annotations
-// ON-NEXT:   nodelete Buf::~Buf at {{.*}}mocks.h:10:42: unchecked (no checker runs), 1.000 points (1 obligation)
+// ON-NEXT:   unsafe{{ +}}4
+// ON-NEXT:     of which reported invalidated 2
+// ON-NOT:  Trusted annotations
 
-// JSON:      "check": "not-checked",
-// JSON-NEXT: "column": 42,
-// JSON-NEXT: "credit": "1000",
-// JSON-NEXT: "file": "{{.*}}mocks.h",
-// JSON-NEXT: "kind": "nodelete",
-
-// JSON:      "discharged:unchecked-annotation": {
-// JSON-NEXT:   "credit": "1000",
-// JSON-NEXT:   "obligations": "1",
-// JSON-NEXT:   "penalty": "0",
-// JSON-NEXT:   "reported": {
-// JSON-NEXT:     "invalidated": "1"
+// JSON:      "reported": {
+// JSON-NEXT:     "invalidated": "2"
 // JSON-NEXT:   }
-// JSON-NEXT: },
 
-// Without the warnings, the same is charged, trusted and trapped; only
-// `fine` is not credited.
-// OFF:      lifetime                                        4.000  (4 unsafe)
-// OFF-NEXT:   discharged:unchecked-annotation{{ +}}1  credit 1.000
-// OFF-NEXT:     of which reported invalidated 1
+// Without the warnings, the same is charged and trapped; only `fine` is not
+// credited.
+// OFF:      lifetime                                        5.000  (5 unsafe)
 // OFF-NEXT:   not-counted{{ +}}1  credit 1.000
 // OFF-NEXT:   trapped:webkit-borrow{{ +}}4  credit 4.000
-// OFF-NEXT:   unsafe{{ +}}4
-// OFF-NEXT:     of which reported invalidated 1
-// OFF:      Trusted annotations
-// OFF-NEXT:   nodelete Buf::~Buf at {{.*}}mocks.h:10:42: unchecked (no checker runs), 1.000 points (1 obligation)
+// OFF-NEXT:   unsafe{{ +}}5
+// OFF-NEXT:     of which reported invalidated 2
+// OFF-NOT:  Trusted annotations
 
 //--- mocks.h
 namespace std {

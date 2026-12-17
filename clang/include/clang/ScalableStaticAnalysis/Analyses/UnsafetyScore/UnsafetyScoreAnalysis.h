@@ -135,9 +135,10 @@
 // callee whose parameter exports one Lifetime, one Bounds and one Escape
 // Argument obligation (for a pointer), or one Escape
 // Argument obligation (for a reference), decided by what the argument knows
-// as for a known callee, its Escape also by a `noescape` trusted unchecked
-// (CallArgument::NoEscape, Mechanism::UncheckedAnnotation, naming the
-// declaration in the charge's Trusts, if a summary locates it). An argument
+// as for a known callee, its Escape also by the `noescape` of the function
+// the call names, trusted unchecked (CallArgument::NoEscape,
+// Mechanism::UncheckedAnnotation, naming the declaration in the charge's
+// Trusts, if a summary locates it). An argument
 // forwarding a parameter of the caller exports what it does not decide, as
 // for a known callee. The declaration such a call names, if it says the
 // result is non-null, is listed as trusted with a Null obligation of the
@@ -379,10 +380,6 @@ struct ChargePart {
 /// An entity the charges refer to, as its summary names it.
 struct ChargedEntity {
   EntityId Id;
-  /// The name of a declaration trusted unchecked that is not a contributor
-  /// (TrustedDeclaration::Name). Empty for the others, which reports name
-  /// from their USRs (nameEntitiesFromUSRs in UnsafetyScoreReport.h).
-  std::string Name;
   /// The file of the definition of a function, or of a class (where an owner
   /// class is defined), or where a declaration trusted unchecked is
   /// declared: an index into UnsafetyScoreResult::Files.
@@ -407,10 +404,10 @@ struct ChargedEntity {
   bool Defined = false;
 
   bool operator==(const ChargedEntity &O) const {
-    return std::tie(Id, Name, File, Internal, OwnerInvariant, TrustedAt,
+    return std::tie(Id, File, Internal, OwnerInvariant, TrustedAt,
                     TrustedHolder, Defined) ==
-           std::tie(O.Id, O.Name, O.File, O.Internal, O.OwnerInvariant,
-                    O.TrustedAt, O.TrustedHolder, O.Defined);
+           std::tie(O.Id, O.File, O.Internal, O.OwnerInvariant, O.TrustedAt,
+                    O.TrustedHolder, O.Defined);
   }
 };
 

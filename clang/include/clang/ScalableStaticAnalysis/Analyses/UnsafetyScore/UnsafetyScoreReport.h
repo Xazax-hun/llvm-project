@@ -158,19 +158,17 @@
 // "outside-link-unit" ("unchecked (outside the link unit)" in text) for a
 // function the call names, or "callee-unknown" ("unchecked (callee
 // unknown)") for what holds the pointer to a function or block called (see
-// ChargedEntity::TrustedAt): for each declaration trusted and
-// kind ("noescape", "nonnull"), how many obligations outside excluded files
-// it discharges and what they would cost ("nonnull": one per call whose
-// result it declares non-null). The `lifetimebound` annotations of a
-// function the link unit defines are listed as "unchecked": they are trusted
-// wherever the function is. So is WebKit's `NODELETE` on a function whose
-// call invalidates a borrow (kind "nodelete", at the declaration carrying
-// it), listed as "not-checked" ("unchecked (no checker runs)" in text) with
-// what it discharges. What the entries of the extraction configuration
-// decide (Mechanism::Configured, ConfiguredTrap) is listed as "configured"
-// ("unchecked (extraction configuration)" in text), and its boundary
-// functions (AnnotationKind::Boundary) in their own section, with what is
-// charged in them.
+// ChargedEntity::TrustedAt): for each declaration trusted and kind
+// ("noescape" of a function the call names, "nonnull"), how many obligations
+// outside excluded files it discharges and what they would cost ("nonnull":
+// one per call whose result it declares non-null). The
+// `lifetimebound` annotations of a function the link unit defines are listed
+// as "unchecked": they are trusted wherever the function is. What the entries
+// of the extraction configuration decide (Mechanism::Configured,
+// ConfiguredTrap) is listed as "configured" ("unchecked (extraction
+// configuration)" in text), and its boundary functions
+// (AnnotationKind::Boundary) in their own section, with what is charged in
+// them.
 //
 // Allowlist entries match the readable names of entities, decoded from their
 // USRs (getReadableNameFromUSR): qualified names
@@ -341,11 +339,12 @@ constexpr unsigned NumObligationCategories =
 /// parameter, its calls' included (ExportCounts::capPerSlot); of its own
 /// Bounds, Cast and Union obligations for a parameter, the first is exported
 /// and the others are charged in its body. A divisor
-/// checked against zero is credited (Mechanism::KnownNonZero). The score
+/// checked against zero is credited (until version 30). The score
 /// runs the lifetime safety analysis itself, whatever the warnings: each use
 /// of a dangling or invalidated borrow it reports is a Lifetime obligation
-/// (trusted if a `NODELETE` call, of a function with a body that frees no
-/// memory, invalidates it), and what a `WTF::Borrow` borrows is trapped
+/// (trusted until version 30 if a `NODELETE` call, of a function with a body
+/// that frees no memory, invalidates it), and what a `WTF::Borrow` borrows is
+/// trapped
 /// (Mechanism::WebKitBorrow) without the warnings too; only the
 /// lifetime-safety credit needs -Wlifetime-safety-use-after-scope. The
 /// copies of a function local to its translation unit in a header (a lambda
@@ -518,7 +517,21 @@ constexpr unsigned NumObligationCategories =
 /// pointer, a view or a weak pointer beside them is still charged. What a
 /// standard factory (`std::make_unique`, `std::make_shared`) constructs its
 /// object from escapes where its result is stored.
-constexpr unsigned UnsafetyScoreAnalysisVersion = 29;
+/// Version 30: fewer special credits. A divisor checked against zero, a
+/// `NODELETE` invalidating a borrow and the invariant of an annotated owner
+/// class (for the Null obligations of its own fields) are no longer
+/// credited. `noescape` in the type of a pointer to a function or block
+/// called is no longer trusted; that of a function or constructor the call
+/// names and the link unit does not define still is (listed). Nor is the
+/// non-null result the type of a callee no named declaration holds declares
+/// (`get_fn()()`). A closure
+/// returned that captures a local by reference is one Lifetime obligation
+/// where the lifetime safety analysis reports it (the lambda itself, or
+/// converted by a system wrapper such as `std::function`), no longer an
+/// Escape obligation too; converted by a constructor of another class (a
+/// `WTF::Function`), which the analysis does not see through, it is one
+/// Escape obligation.
+constexpr unsigned UnsafetyScoreAnalysisVersion = 30;
 
 /// A pattern of the configuration: a path or a name (see the file comment).
 class ScorePattern {
@@ -761,12 +774,10 @@ struct UnsafetyScoreReport {
     /// "noescape", "nonnull" (`_Nonnull` or `returns_nonnull` on the result
     /// of a function outside the link unit, or of the type of a pointer to a
     /// function or block; one obligation per call relying on it),
-    /// "lifetimebound", "nodelete" (WebKit's `NODELETE` on a function whose
-    /// call invalidates a borrow; one obligation per use it invalidates),
-    /// "owner" for an owner class, or "never_null" and "trapped" for a smart
-    /// pointer of the extraction configuration (one obligation per
-    /// dereference it decides), "allocator" for an allocator of the
-    /// extraction configuration (one obligation per store of what it
+    /// "lifetimebound", "owner" for an owner class, or "never_null" and
+    /// "trapped" for a smart pointer of the extraction configuration (one
+    /// obligation per dereference it decides), "allocator" for an allocator of
+    /// the extraction configuration (one obligation per store of what it
     /// returns).
     std::string Kind;
     /// The readable name of the function (with its file if it has internal
@@ -791,12 +802,11 @@ struct UnsafetyScoreReport {
     /// not run), "unchecked" for a `lifetimebound` or
     /// an owner class, or, for an annotation of code outside the link unit,
     /// "outside-link-unit" (a function the link unit does not define) or
-    /// "callee-unknown" (the type of a pointer to a function or block),
-    /// "not-checked" for a `NODELETE`, wherever the function is, and
+    /// "callee-unknown" (the type of a pointer to a function or block), and
     /// "configured" for an entry of the extraction configuration.
     std::string Check;
-    /// For an annotation outside the link unit, a `NODELETE` and an entry
-    /// of the extraction configuration: the
+    /// For an annotation outside the link unit and an entry of the
+    /// extraction configuration: the
     /// obligations outside excluded files it discharges, and what they would
     /// cost otherwise.
     uint64_t Obligations = 0;
@@ -941,9 +951,8 @@ std::string getReadableNameFromUSR(llvm::StringRef USR,
                                    llvm::StringRef Suffix = "");
 
 /// \returns the names of the entities of \p Result, indexed like
-/// Result.Entities: ChargedEntity::Name, or for those that have none
-/// (functions, classes and the declarations trusted unchecked), the name
-/// getReadableNameFromUSR decodes from their entity name in \p Ids.
+/// Result.Entities: the name getReadableNameFromUSR decodes from their
+/// entity name in \p Ids.
 std::vector<std::string> nameEntitiesFromUSRs(const UnsafetyScoreResult &Result,
                                               const EntityIdTable &Ids);
 

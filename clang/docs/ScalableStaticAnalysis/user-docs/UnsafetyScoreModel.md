@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 29 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 30 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -205,14 +205,13 @@ give the conditions.
 | Mechanism | Verdict | Decides |
 |---|---|---|
 | `known-non-null` | discharged | null |
-| `known-nonzero` | discharged | div-by-zero |
 | `constant-index` | discharged | bounds |
 | `lifetime-safety` | discharged | lifetime |
 | `static-storage` | discharged | lifetime and escape (outer level) |
 | `own-storage` | discharged | `into` exports, escape (into the object, of what is reached only through it) |
 | `fresh-allocation` | discharged | escape (of a fresh allocation) |
-| `owner-invariant` | discharged | null and lifetime (of a field of `this`), lifetime (of what an object of an owner class keeps alive), escape (of a store of what owner classes own) |
-| `unchecked-annotation` | discharged | escape (of an argument), null (of a result declared non-null), lifetime (of an invalidation by a `NODELETE` call) |
+| `owner-invariant` | discharged | lifetime (of what an object of an owner class keeps alive), escape (of a store of what owner classes own) |
+| `unchecked-annotation` | discharged | escape (of an argument of a `noescape` parameter of a function the call names), null (of a result declared non-null) |
 | `configured` | discharged | null (of a never-null smart pointer of the extraction configuration), escape (of what an `allocators` function returns) |
 | `configured-trap` | trapped | null (of a trapped smart pointer of the extraction configuration) |
 | `webkit-ref-counted` | discharged, conditional | lifetime |
@@ -271,19 +270,6 @@ give the conditions.
   check discharges the Null obligation of a smart pointer's dereference
   even where `hardening` would also trap it, and that of an owner's field,
   which `owner-invariant` would otherwise discharge.
-- `known-nonzero`: the divisor of `a / b` or `a % b` (or `/=`, `%=`) is a
-  local variable or parameter whose address is never taken, and which is
-  only read or assigned (not incremented, not compound-assigned), and it is
-  nonzero on every path to the division: after a check (`if (b)`,
-  `if (b != 0)`, `if (!b) return;`, `b == 0 ? 0 : a / b`, `b > 0`, `b < 0`,
-  either way round), after an earlier division by it, or after assigning it a
-  nonzero constant or a variable known to be nonzero, and nothing assigned it
-  since. Converting it to a narrower type (`char c = b;`) may give 0 and
-  forgets that it is nonzero; widening it does not. An unscoped enumeration
-  is an integer like any other. A variable a lambda or block captures is not
-  followed, nor are other tests (`b >= 1`), fields, globals and array
-  elements. A check wins over `sanitizer`. `INT_MIN / -1` stays an `overflow`
-  obligation.
 - `constant-index`: a constant index inside a known array bound.
 - `lifetime-safety`: the lifetime safety analysis vouches for the pointer
   (or the view). See [Lifetime safety](#lifetime-safety). If the warning is
@@ -309,18 +295,16 @@ give the conditions.
   reached through the object itself.
 - `fresh-allocation`: what is stored is a fresh allocation (see
   [Escapes](#escapes)).
-- `owner-invariant`: the pointer (or standard smart pointer) is a field of
-  `this` in an owner class; or, for its Lifetime obligations, a pointer read
-  out of an object of an owner class that is alive, as a dereference or as
-  the argument of a call (see [Owner invariants](#owner-invariants)); or,
+- `owner-invariant`: for its Lifetime obligations, the pointer is read out
+  of an object of an owner class that is alive (`this->p` included), as a
+  dereference or as the argument of a call (see
+  [Owner invariants](#owner-invariants)); or,
   for an Escape obligation, what is stored lets no pointer escape but what
   owner classes own (see [Escapes](#escapes)). The class is trusted, and
   the report lists it.
 - `unchecked-annotation`: an annotation of code outside the link unit, which
-  nothing can check, is trusted (see [Annotations](#annotations)); so is
-  WebKit's `NODELETE` of a function the translation unit defines that frees
-  no memory (see [Invalidation](#invalidation)). The report lists each declaration trusted
-  with its credit.
+  nothing can check, is trusted (see [Annotations](#annotations)). The
+  report lists each declaration trusted with its credit.
 - `webkit-ref-counted` and `webkit-checked`: the WebKit SaferCpp rules for
   ref-counted objects and for `CheckedPtr`-capable objects. They count only
   where the configuration puts the family in force. A dereference is decided
@@ -422,7 +406,7 @@ annotations it needs. A dereference (or an access through a
   a `returns_twice` function such as `setjmp`, and is not a coroutine: the
   CFG does not model their control flow;
 - the analysis reports no dangling or invalidated borrow anywhere in the
-  function, but those it trusts `NODELETE` for: one report withdraws every
+  function: one report withdraws every
   lifetime credit of the function, whatever warnings are enabled; each use it
   reports is charged besides (see [Invalidation](#invalidation));
 - the pointer, where the dereference evaluates it, holds at least one loan,
@@ -487,8 +471,9 @@ records whether it is a use of a dangling borrow (out of scope, returned,
 stored into a field or a global) or of an invalidated one (after an
 invalidating call, a destructor call, `delete`); reports show them apart
 under the `lifetime` outcome they have ("of which reported dangling N,
-reported invalidated M"; JSON `reported` in the matrix cell), the trusted
-`NODELETE` invalidations included.
+reported invalidated M"; JSON `reported` in the matrix cell). An
+invalidation by a call of a function declared WebKit's `NODELETE` is charged
+like any other.
 
 - The score runs the analysis itself, with options of its own, and reports
   nothing: whatever the warnings enabled (`-Wlifetime-safety`, `-w`) and the
@@ -515,18 +500,6 @@ reported invalidated M"; JSON `reported` in the matrix cell), the trusted
   implicit `lifetimebound` attributes to what the analysis run by Sema
   infers them for, before the score extracts, so enabling it with the
   warnings may raise the score.
-- An invalidation by a call of a function declared WebKit's `NODELETE`
-  (`[[clang::annotate("webkit.nodelete")]]`, on it or a method it
-  overrides; for `std::destroy_at`, on the destructor it runs) is trusted,
-  `unchecked-annotation`: the function promises to destroy nothing. Only if
-  the translation unit has its body, for the NoDelete checker to check, and
-  it frees no memory (`free`, `realloc` or `ownership_takes`), which it says
-  it does. WebKit's NoDelete checker does not run when compiling, so the
-  report lists each such function, at the declaration carrying the
-  annotation, with its credit in "Trusted annotations" (kind `nodelete`,
-  `not-checked`: "unchecked (no checker runs)" in text). A trusted
-  invalidation does not withdraw the credit of the rest of the function, only
-  of the use reported.
 
 WebKit's `WTF::Borrow` (`wtf/Borrow.h`) keeps what it borrows from being
 invalidated: while a Borrow of an object exists, the object stops the
@@ -548,9 +521,9 @@ pointer or view passed to a call is credited `webkit-borrow` (trapped) when:
   what `lifetimebound` members of `T` return from it, borrow the Borrow.
   Every value flowing into the pointer must hold a loan, as for
   `lifetime-safety`;
-- `T` implements the CanBorrow protocol: it, or one of its bases (private
-  ones too, as `WTF::Vector`'s), derives from `WTF::CanBorrow` or declares
-  `setIsBorrowed` and `crashIfBorrowed`.
+- `T` implements the CanBorrow protocol, as the WebKit checkers tell it
+  (`isBorrowable`): it, or one of its bases, has a public `crashIfBorrowed`,
+  as deriving from `WTF::CanBorrow` gives.
 
 The analysis reports a use once the Borrow ends. An argument so credited
 decides the Lifetime obligations its callee exports for it, whatever the
@@ -941,10 +914,8 @@ each parameter, with the per-slot maximum of what each would be charged.
   decided by what the call knows about the argument, as the exports of a
   known callee are (static storage, the lifetime analysis, WebKit rules), and
   an argument forwarding a parameter of the caller exports what it does not
-  decide. A `noescape` in the callee's type decides the Escape obligation
-  (`unchecked-annotation`) when the call names the variable, parameter or
-  field holding the pointer (through `*` and `.*`); a call through another
-  expression (a call result, an array element) gets no credit. A pointer
+  decide. A `noescape` in the callee's type is not trusted: no declaration
+  says what is called. A pointer
   offset from a parameter (`p + 1`) forwards it; an argument only computed
   from one (`s.p`, `*pp`) exports what the call does not decide as `opaque`
   exports of it. A pointer only to static storage (a string literal, a
@@ -956,19 +927,22 @@ each parameter, with the per-slot maximum of what each would be charged.
   They are charged like indirect calls, without the base weight for direct
   calls (the object of a member function, and the one a constructor
   constructs, is charged its Escape obligation). A `noescape` on a parameter
-  of the declaration the call names decides the Escape obligation of its
-  argument. The translation unit records, with each call whose callee it
+  of the function or constructor the call names discharges the Escape
+  obligation of its argument, trusted unchecked and listed with what it
+  discharges (see [Annotations](#annotations)), unless what the argument is
+  already decides it. The translation unit records, with each call whose callee it
   does not define, what each argument passes (`"u": "pointer"`
-  or `"reference"`). The whole-program step charges them only if
+  or `"reference"`, and `"ne"` naming the declaration whose `noescape` is
+  trusted). The whole-program step charges them only if
   no reachable function is defined in the link unit; otherwise the callee's
   exports apply, and its own `noescape` gives credit only if checked (see
   [Annotations](#annotations)).
   A `_Nonnull` or `returns_nonnull` result of such a callee (or of an indirect
   call whose function type declares it) is trusted, as any value declared
   non-null is (see [Nullability](#nullability)), and listed with the
-  declaration trusted (the declaration holding the pointer called, or, for
-  an indirect call through another expression such as `get_fn()()`, an
-  "(indirect callee)" entry at the call). A call reaching a definition still
+  declaration trusted (the declaration holding the pointer called). An
+  indirect call through another expression (`get_fn()()`) names no
+  declaration: its result is charged a Null obligation at the call. A call reaching a definition still
   lists it if the definition is not declared to return non-null where it is
   defined (so that its returns are not charged).
 - A cast or union read inside an unknown callee belongs to the callee. It is
@@ -1103,12 +1077,15 @@ analysis exist only where Sema runs it, are about the loans of local storage
 held at function exit rather than about what is stored where, and drop what
 the analysis does not model.
 
-Returning a pointer is not an escape. Returning a lambda (possibly converted
-to `std::function`) that captures a local by reference (or binds an
-init-capture by reference to one) is one escape. Only the returned expression
-itself is looked at, and the initializer of a local variable it names
-(`auto l = [&x] {...}; return l;`), not what is assigned to the variable nor
-what a returned struct holds.
+Returning a pointer is not an escape, nor is returning a lambda that captures
+a local by reference, itself or converted to a system callable wrapper
+(`std::function`): the lifetime safety analysis reports that, and the use it
+reports is a Lifetime obligation (see [Invalidation](#invalidation)). The
+analysis does not see through the constructor of any other class, so a lambda
+capturing a local (or parameter) by reference that such a constructor
+converts where it is returned (`WTF::Function`, `CompletionHandler`, any
+wrapper storing the callable), directly or as the initializer of a local
+variable returned, is one Escape obligation, at the capture.
 
 ### Nullability
 
@@ -1350,44 +1327,29 @@ so ("the extraction configuration changed").
   are listed where their function is defined, with the parameter's index
   (from 0) and name.
 - **Outside the link unit.** An annotation of code that the link unit does not
-  have cannot be checked. Since the score is an estimate, it is trusted, and
-  every such annotation is listed as trusted, with the declaration, its
-  location, the annotation kind and the obligations and points it discharges,
-  aggregated per declaration and kind. Code outside the link unit is a
-  function the link unit
-  does not define (the declaration the call names), a virtual call none of
-  whose overriders it defines (the method the call names), and what a pointer
-  to a function, a member function or a block may point to (the variable,
-  parameter or field holding the pointer that the call names; there is no
-  credit for a call through any other expression). Functions are listed as
-  `outside-link-unit` ("unchecked (outside the link unit)" in text), what
-  holds a pointer as `callee-unknown` ("unchecked (callee unknown)"). The
-  credit:
-  - `noescape` on a parameter: the Escape obligation of the outer level of the
-    argument (the pointer itself, or the object a reference designates, not
-    what it points to), unless static storage already decides it.
-  - `_Nonnull` or `returns_nonnull` on the result: the result is trusted, as
-    any declaration of a value non-null (see [Nullability](#nullability));
-    each call relying on it is listed as one Null obligation it discharges
-    (kind `nonnull`), what dereferencing the result would cost otherwise. A
-    call through an expression that names no holder (`get_fn()()`) is listed
-    as an "(indirect callee)" at the call. The listing is kept even where the
-    link unit defines the function, if the definition is not declared to
-    return non-null where it is defined (its returns are then not charged).
-
-  The credit of an unresolved call applies only if the whole-program step
-  finds no definition: once the link unit defines the function, its own
-  annotations are checked annotations. `_Nonnull` parameters of such callees
-  still charge the callers' conversions, which is what they ask of callers.
-
-  Trusting the type of a pointer to a function still leaves every function it
-  may point to charged:
-  - A function converts to a pointer whose type declares a parameter
-    `noescape` only if its own type declares it too: the types must match,
-    and an explicit cast that forces it is a Cast obligation.
-  - A function whose address is taken is charged its own escapes, at its
-    definition (its body fallback, or its body if a checked `noescape` keeps
-    them there).
+  have cannot be checked. Where a declaration says what is called, it is
+  trusted unchecked and listed. `noescape` on a parameter of a function or
+  constructor the call names that the link unit does not define (or of the
+  method a virtual call none of whose overriders it defines names)
+  discharges the Escape obligation of its argument (kind `noescape`). A
+  `_Nonnull` or `returns_nonnull` result is
+  trusted, as any declaration of a value non-null (see
+  [Nullability](#nullability)): of such a function, and of the type of a
+  pointer to a function, a member function or a block that a named
+  variable, parameter or field holds. Each call relying on it is listed as
+  one Null obligation it
+  discharges (kind `nonnull`), with the declaration and its location, as
+  `outside-link-unit` ("unchecked (outside the link unit)" in text) for a
+  function, `callee-unknown` ("unchecked (callee unknown)") for what holds a
+  pointer. A call through an expression that names no holder (`get_fn()()`)
+  is charged its Null obligation. The listing is kept even where the link
+  unit defines the function, if the definition is not declared to return
+  non-null where it is defined (its returns are then not charged).
+  `noescape` in the type of a pointer to a function or block called is not
+  trusted, whatever holds it: the escape is charged.
+  Once the link unit defines the function, its own annotations are checked
+  annotations. `_Nonnull` parameters of such callees still charge the
+  callers' conversions, which is what they ask of callers.
 - **`lifetimebound`.** Trusted unchecked, as described in
   [Lifetimebound](#lifetimebound).
 - **No credit.** `lifetime_capture_by` is read only on system functions, where
@@ -1530,42 +1492,15 @@ former `SWIFT_SELF_CONTAINED`; on the class itself, or on the template it
 instantiates; an explicit or partial specialization only if annotated
 itself; API notes may add the attribute), or listed in `owner_types` of the
 extraction configuration (see [The project's library](#the-projects-library)),
-is trusted to keep its own pointer fields valid. In its non-static member functions, the Null and Lifetime
-obligations of `this->p` (`*p`, `p->m`, `p->*m`, `p->f()`) are discharged
-(for an `owner_types` class, only the Lifetime ones, here and below).
-The Null obligation of dereferencing the class's own `std::unique_ptr` or
-`std::shared_ptr` field `m` (`*m`, `m->f()`, `m.operator*()`, and `m[i]` of a
-smart pointer to an array) is discharged too, and so are the Null and Lifetime
-obligations of `m.get()->f()` and `*m.get()`. A smart pointer's dereference has
-no Lifetime obligation, and the Bounds obligation of `m[i]` stays. Library
-hardening that traps a null smart pointer is preferred, and so is a null check.
-A `std::unique_ptr` whose deleter names a fancy `pointer` type is not credited.
-The following are excluded:
-
-- constructors, destructors, coroutines, lambdas and blocks;
-- derived classes (also through a using-declaration), and the Null
-  obligations of fields of other objects (the Lifetime obligations of both
-  are discharged as below);
-- `p[i]` and `*(p + 1)` of raw pointer fields, elements of arrays of smart
-  pointers (`a[0]->f()`), fields of anonymous struct or union members, and
-  fields reached through a copy of `this`;
-- classes in system code, and classes no summary locates (each class
-  credited is listed by name and place);
-- Cast and Union obligations.
-
-What a member function does to the fields (`p = nullptr`, `m.reset()`,
-`std::move(m)`) is part of what the class is trusted for, as is what it does
-between calls; the report lists the trusted class. This includes using a
-field the same function has just nulled or freed: `p = nullptr; return *p;`
-and `delete p; return *p;` are discharged by `owner-invariant`. The analysis
-does not look for them, to stay simple.
-
-A non-null value assigned in the same function, such as
-`m = std::make_unique<T>()`, `m.reset(new T)` or `p = new T`, is proven by
-`known-non-null` instead, until something might change the field again.
+is trusted to keep what its pointer fields point to valid, not non-null: an
+empty container's buffer pointer, or a `RefPtr`, may be null. So only
+Lifetime obligations are discharged, and Null obligations stay charged
+(Cast and Union obligations too). Classes in system code, and classes no
+summary locates, are not trusted (each class credited is listed by name and
+place).
 
 The class keeps what any of its objects points to alive as long as the
-object is, not only `this`. A pointer read out of an object of the class
+object is, `this` among them. A pointer read out of an object of the class
 is one of:
 
 - a pointer field of it (`o.m_ptr`, `p->m_ptr`);
@@ -1609,7 +1544,7 @@ owner in between may free it. The lifetime safety analysis reports a use
 of such a pointer after the owner is destroyed (or, for the standard
 containers, changed), which is charged (see [Invalidation](#invalidation)).
 The Null obligation of such a dereference is not discharged: a `RefPtr`
-may be null. As for `this`, the class is trusted for what is done to the
+may be null. The class is trusted for what is done to the
 object behind its back, which is not looked for: a call given the pointer
 and the object (`f(r.get(), r)`) may make the object let go of what the
 pointer points to, and `delete r.get(); r->x` is discharged. Nor is the
@@ -1619,10 +1554,10 @@ what a reference parameter designates, before the field is read, is
 discharged.
 
 The report lists every owner class with its credit, that of call arguments
-included. A Null obligation that a
-null check discharges (`known-non-null`, as in `p ? *p : 0` or `if (m) m->f()`)
-does not credit the class; for a raw pointer field, the class still discharges
-the Lifetime obligation.
+included. Neither indexing (`p[i]`) nor arithmetic (`*(p + 1)`) is credited:
+it computes what may leave what the class owns. Smart pointer fields
+(`m.get()->f()`) are credited only through a `lifetimebound` accessor, as
+above.
 
 ### Deduplication
 
@@ -1661,7 +1596,7 @@ notes after the table give the exceptions.
 - **Splitting expressions.** A local copy keeps the parameter's identity. A
   dereference proves the pointer non-null for later uses, so the second `*p`
   has no unsafe Null obligation in both forms. Flow-sensitive credits
-  (`known-non-null`, `known-nonzero`, `lifetime-safety`) may differ if the
+  (`known-non-null`, `lifetime-safety`) may differ if the
   split changes the control flow, for example by moving code into a loop.
 - **Moving code between translation units.** Unresolved-call charges depend
   only on whether the link unit defines the callee. All translation units must
@@ -1832,7 +1767,7 @@ caller-only categories are:
 
 | Change | Why it is real |
 |---|---|
-| Local checks (`if (!p) return;` on locals, fields, globals or smart pointers, `if (b != 0)` on a local divisor, bounds checks before indexing) | `known-non-null`, `known-nonzero` or `constant-index` proves the obligation. |
+| Local checks (`if (!p) return;` on locals, fields, globals or smart pointers, bounds checks before indexing) | `known-non-null` or `constant-index` proves the obligation. |
 | `_Nonnull` with conversions that are proven or checked | The Null obligation moves to conversions. They are free only where they are proven non-null, or where a trapping nullability sanitizer checks them. |
 | References instead of nullable pointers | A body is charged neither a dereference nor indexing of a reference parameter. The risk moves to where the reference is formed (`*p` at the caller) and where it escapes. |
 | `std::unique_ptr` / `std::shared_ptr` instead of raw owning pointers | A dereference is a Null precondition with no Lifetime obligation. It is trapped where the library's implementation checks it. |
@@ -1863,8 +1798,7 @@ baseline, which lists the configuration sections that changed (see
 | Owner annotations added | "Owner invariants (trusted)", "Trusted annotations" |
 | `noescape` annotations | "Trusted annotations" or "Untrusted annotations (credit withdrawn)" |
 | `lifetimebound` annotations | "Trusted annotations" as `unchecked` |
-| `noescape` on declarations outside the link unit (undefined functions, function pointer types), and the non-null results they declare (`_Nonnull`, `returns_nonnull`) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit (kind `noescape` or `nonnull`); the `unchecked_annotation` credit in JSON |
-| `NODELETE` on functions that invalidate a borrow | "Trusted annotations" as `unchecked (no checker runs)` with their credit (kind `nodelete`); the `unchecked_annotation` credit in JSON |
+| Non-null results declared outside the link unit (`_Nonnull`, `returns_nonnull` on undefined functions, function pointer types) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit (kind `nonnull`); the `unchecked_annotation` credit in JSON |
 | `WTF::Borrow` of classes implementing CanBorrow | `trapped:webkit-borrow` in the category breakdown |
 | `webkit-retained` in force (RetainPtr protectors, `retainPtr(p)`, `adoptNS`, the files the Unretained checkers' expectations list) | `discharged:webkit-retained` in the category breakdown, its counterfactual, the changed section `conditional`; like the other families, the argument of a guardian is decided whatever it is |
 | Compiling with ARC (`-fobjc-arc`) | `discharged:objc-arc` in the category breakdown; each read of `__unsafe_unretained` storage and `__bridge` of a C pointer stays unsafe |
@@ -1891,23 +1825,17 @@ Notes:
   and stay silent on those files.
 - **Owner annotations** (`[[gsl::Owner]]`, `SWIFT_SELF_CONTAINED`) appear in
   "Trusted annotations" as `owner ... unchecked`. They are code, not
-  configuration: the delta lists no section for them. Adding one trusts
-  everything the class's member functions do with its own fields, including
-  obvious misuse such as dereferencing a field just nulled or freed
-  (`p = nullptr; return *p;`, see [Owner invariants](#owner-invariants)); the
-  class is listed in the report.
-- **Annotations outside the link unit** are trusted without any check: anyone
-  can declare an external function or a function pointer type `noescape`.
-  Each is listed per declaration, with what it discharges. They are code,
+  configuration: the delta lists no section for them. Adding one trusts the
+  class to keep what its fields point to alive, including against obvious
+  misuse such as dereferencing a field just freed (`delete p; return *p;`,
+  see [Owner invariants](#owner-invariants)); the class is listed in the
+  report.
+- **Annotations outside the link unit** (non-null results) are trusted
+  without any check: anyone can declare an external function or a function
+  pointer type `_Nonnull`. Each is listed per declaration, with what it discharges. They are code,
   not configuration: the delta lists no section for them. Defining
   the function in the link unit replaces the trust by the checked annotation
   of its definition.
-- **`NODELETE`** is trusted without a check (WebKit's NoDelete checker does
-  not run when compiling) where the translation unit has the function's
-  body and it frees no memory: declaring a mutating member of a container
-  `NODELETE` withdraws the charge of every use invalidated by it. Each such
-  function is listed, at the declaration carrying the annotation, with what
-  it discharges.
 - **`WTF::Borrow`** is credited for any class implementing CanBorrow: the
   credit assumes that the class's mutators call `crashIfBorrowed`. A
   `WTF::Vector` is trapped against reallocation and freeing of its buffer
@@ -1999,7 +1927,7 @@ Notes:
 - **Invalidation** is charged only where the analysis sees it: the members
   of the standard containers it models, not those of the project's
   containers (`WTF::Vector::append`), nor a container given by reference to
-  a call or mutated by a lambda. `NODELETE` is trusted.
+  a call or mutated by a lambda.
 - **Objective-C**: methods are not scored and export nothing (a message is
   charged as a call of a function that is not known, whatever the method
   does), values read through Objective-C method parameters are not trusted
@@ -2047,8 +1975,8 @@ Notes:
   Skipped code containing a label or a `case` of an enclosing `switch` is
   charged, as a jump may reach it (as CodeGen emits it).
 - **Trusted without a check**: owner classes, annotations of code outside the
-  link unit (`noescape` of undefined functions and of function and block
-  pointer types), every `lifetimebound`,
+  link unit (non-null results of undefined functions and of function and
+  block pointer types), every `lifetimebound`,
   `_Nonnull`, `nonnull` and `returns_nonnull` declarations, WebKit
   conditional mechanisms (they assume the checker run is clean outside the
   expectations files, and that what the checkers accept is alive), trapping

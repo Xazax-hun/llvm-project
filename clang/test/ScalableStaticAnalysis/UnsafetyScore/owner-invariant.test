@@ -1,7 +1,8 @@
 // A class that says it owns what its pointer fields point to
 // (`[[gsl::Owner]]`, `SWIFT_SELF_CONTAINED`) is trusted to keep them valid in
-// its member functions: dereferencing its own pointer fields there is
-// discharged by the owner invariant, and the report lists what each such
+// its member functions: the Lifetime obligation of dereferencing its own
+// pointer fields there is discharged by the owner invariant (not the Null
+// one: an empty owner may hold null), and the report lists what each such
 // class is credited, so that reviewers can audit the classes making the
 // claim. Indexing is not credited, nor are classes that make no claim. The
 // specializations of a template, and the copies of inline functions in
@@ -49,10 +50,6 @@
 // SUMMARY:      "d": {{[{]([^}]|[[:space:]])*"c": 7,([^}]|[[:space:]]|[{]([^}]|[[:space:]])*[}])*"l": 5[,[:space:]]}}
 // SUMMARY:      "by": "owner-invariant",
 // SUMMARY-NEXT: "c": {{[0-9]+}},
-// SUMMARY-NEXT: "k": "null",
-// SUMMARY:      "trusts": {
-// SUMMARY:      "by": "owner-invariant",
-// SUMMARY-NEXT: "c": {{[0-9]+}},
 // SUMMARY-NEXT: "k": "lifetime",
 // SUMMARY:      "trusts": {
 // SUMMARY:      "owner_invariant": {
@@ -70,29 +67,30 @@
 // WPA:      "trusts": {
 // WPA:      "owner_invariant": {
 
-// Indexing (3) and the class making no claim (2) cost.
+// Indexing (3), the class making no claim (2) and the Null obligations of
+// the owners' fields (2) cost.
 // TEXT:      Total
-// TEXT-NEXT:   penalty 5.000 points: 5 of 9 obligations cost, 0 indirect calls
+// TEXT-NEXT:   penalty 7.000 points: 7 of 9 obligations cost, 0 indirect calls
 // TEXT:          lifetime                                        2.000  (2 unsafe)
 // TEXT-NEXT:       discharged:owner-invariant              2  credit 2.000
 // TEXT-NEXT:       unsafe                                  2
 // TEXT:      Owner invariants (trusted)
-// TEXT-NEXT:   Buf                                             2.000  (2 discharged)
+// TEXT-NEXT:   Buf                                             1.000  (1 discharged)
 // TEXT-NEXT:     defined at buf.h:3:29
-// TEXT-NEXT:   Vec                                             2.000  (2 discharged)
+// TEXT-NEXT:   Vec                                             1.000  (1 discharged)
 // TEXT-NEXT:     defined at vec.h:1:45
 // TEXT-NOT:    Plain
 
-// JSON:      "analysis_version": 29,
-// JSON:      "owner_invariant": "4000"
+// JSON:      "analysis_version": 30,
+// JSON:      "owner_invariant": "2000"
 // JSON:      "owner_invariants": [
 // JSON-NEXT:   {
 // JSON-NEXT:     "column": 29,
-// JSON-NEXT:     "credit": "2000",
+// JSON-NEXT:     "credit": "1000",
 // JSON-NEXT:     "file": "buf.h",
 // JSON-NEXT:     "line": 3,
 // JSON-NEXT:     "name": "Buf",
-// JSON-NEXT:     "obligations": "2"
+// JSON-NEXT:     "obligations": "1"
 
 // A class of a system header is not trusted for the member functions scored
 // code defines for it out of line: nothing would locate it in the report.
@@ -128,7 +126,7 @@
 // RUN: not clang-ssaf-format --type wpa \
 // RUN:   %S/Inputs/wpa-owner-invariant-without-trusts.json 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=WITHOUT-TRUSTS
-// WITHOUT-TRUSTS: but expected a null, lifetime or escape obligation with a key 'trusts', with 'by' being 'owner-invariant'
+// WITHOUT-TRUSTS: but expected a lifetime or escape obligation with a key 'trusts', with 'by' being 'owner-invariant'
 
 //--- sys/sysown.h
 struct [[gsl::Owner]] SysOwner {

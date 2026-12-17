@@ -1047,13 +1047,13 @@ void Charger::run(UnsafetyScoreResult &Out) {
         File = F.Definition->File;
       else if (F.OwnerInvariant)
         File = F.OwnerInvariant->File;
-      E = ChargedEntity{Id, "", File, F.Internal, F.OwnerInvariant};
+      E = ChargedEntity{Id, File, F.Internal, F.OwnerInvariant};
       E->Defined = F.Definition.has_value();
     }
     if (TrustedUnchecked.contains(Id)) {
       const TrustedDeclaration &D = Graph.Trusted.at(Id);
       if (!E)
-        E = ChargedEntity{Id, D.Name, D.At.File, D.Internal};
+        E = ChargedEntity{Id, D.At.File, D.Internal};
       E->TrustedAt = D.At;
       E->TrustedHolder = D.Holder;
     }

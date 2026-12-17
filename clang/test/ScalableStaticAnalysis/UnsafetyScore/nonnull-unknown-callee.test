@@ -1,6 +1,6 @@
 // The `_Nonnull` result of an indirect call through an expression that names
-// no declaration holding the pointer (`get_fn()()`) is trusted, and listed
-// as that of an "(indirect callee)" at each call.
+// no declaration holding the pointer (`get_fn()()`) is not trusted: each
+// call is charged its Null obligation, and no annotation is listed.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -14,11 +14,9 @@
 // RUN:   --text -o %t/use.txt
 // RUN: FileCheck %s --input-file=%t/use.txt
 
-// CHECK:      null {{.*}}0.000  (0 unsafe)
-// CHECK-NEXT:   discharged:unchecked-annotation{{ +}}2  credit 2.000
-// CHECK:      Trusted annotations
-// CHECK-NEXT:   nonnull (indirect callee) at {{.*}}use.c:3:25: unchecked (callee unknown), 1.000 points (1 obligation)
-// CHECK-NEXT:   nonnull (indirect callee) at {{.*}}use.c:4:25: unchecked (callee unknown), 1.000 points (1 obligation)
+// CHECK:      null {{.*}}2.000  (2 unsafe)
+// CHECK-NEXT:   unsafe{{ +}}2
+// CHECK-NOT:  Trusted annotations
 
 //--- use.c
 typedef int *_Nonnull (*Fn)(void);

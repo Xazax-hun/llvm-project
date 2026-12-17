@@ -326,7 +326,8 @@ protected:
       return It->second;
     EntityId Id = Table.getId(EntityName("c:" + Key, "", {}));
     Ids.emplace(Key, Id);
-    R.Entities.push_back({Id, Name.str(), file(File), Internal});
+    R.Entities.push_back({Id, file(File), Internal});
+    EntityNames[Id] = Name.str();
     llvm::sort(R.Entities, [](const ChargedEntity &L, const ChargedEntity &R) {
       return L.Id < R.Id;
     });
@@ -384,7 +385,10 @@ protected:
         });
     if (!C)
       return C.takeError();
-    return computeUnsafetyScoreReport(R, *C, Top, HeatMap);
+    std::vector<std::string> Names;
+    for (const ChargedEntity &E : R.Entities)
+      Names.push_back(EntityNames.count(E.Id) ? EntityNames.at(E.Id) : "");
+    return computeUnsafetyScoreReport(R, *C, Top, HeatMap, Names);
   }
 
   /// How many files and functions reports rank, all if 0.
@@ -434,6 +438,8 @@ protected:
 
   EntityIdTable Table;
   std::map<std::string, EntityId> Ids;
+  /// The names reports give the entities, as nameEntitiesFromUSRs would.
+  std::map<EntityId, std::string> EntityNames;
   UnsafetyScoreResult R;
   std::string Expectations = "excluded/Old.cpp\n";
 
@@ -1019,24 +1025,22 @@ TEST_F(UnsafetyScoreReportFixture, ShowsTheSystemRoots) {
 
 TEST_F(UnsafetyScoreReportFixture, ShowsReportedUsesApart) {
   // The Lifetime obligations of uses the lifetime safety analysis reports,
-  // dangling or invalidated, unsafe or trusted (an invalidation by a call of
-  // a function declared `NODELETE`), are shown apart under their outcome.
+  // dangling or invalidated, unsafe or discharged (a use of an object the
+  // collector keeps alive), are shown apart under their outcome.
   EntityId F = entity("f");
   body("/p/a.cpp", Lifetime, {F}).Reported = ReportedUse::Dangling;
   body("/p/a.cpp", Lifetime, {F}).Reported = ReportedUse::Invalidated;
   body("/p/a.cpp", Lifetime, {F}).Reported = ReportedUse::Invalidated;
-  ChargedObligation &Trusted =
-      body("/p/a.cpp", Lifetime, {F}, Mechanism::UncheckedAnnotation);
-  Trusted.Reported = ReportedUse::Invalidated;
+  ChargedObligation &Collected =
+      body("/p/a.cpp", Lifetime, {F}, Mechanism::GcManaged);
+  Collected.Reported = ReportedUse::Invalidated;
   body("/p/a.cpp", Lifetime, {F});
   body("/p/a.cpp", Null, {F});
   UnsafetyScoreReport Rep = report("version: 1\n");
   EXPECT_EQ(cell(Rep.Total, "lifetime", "unsafe").Obligations, 4u);
   EXPECT_EQ(Rep.Total.ReportedUses["unsafe"]["dangling"], 1u);
   EXPECT_EQ(Rep.Total.ReportedUses["unsafe"]["invalidated"], 2u);
-  EXPECT_EQ(
-      Rep.Total.ReportedUses["discharged:unchecked-annotation"]["invalidated"],
-      1u);
+  EXPECT_EQ(Rep.Total.ReportedUses["discharged:gc-managed"]["invalidated"], 1u);
   std::string Text;
   llvm::raw_string_ostream OS(Text);
   printText(OS, Rep);
@@ -1143,8 +1147,8 @@ TEST_F(UnsafetyScoreReportFixture, ListsOwnerInvariantsPerClass) {
   auto Class = [&](llvm::StringRef Name, llvm::StringRef USR, unsigned Line) {
     EntityId Id = Table.getId(EntityName(("c:" + USR).str(), "", {}));
     unsigned F = file("/p/Vector.h");
-    R.Entities.push_back(
-        {Id, Name.str(), F, false, DeclarationLocation{F, Line, 8, 0}});
+    R.Entities.push_back({Id, F, false, DeclarationLocation{F, Line, 8, 0}});
+    EntityNames[Id] = Name.str();
     llvm::sort(R.Entities, [](const ChargedEntity &L, const ChargedEntity &R) {
       return L.Id < R.Id;
     });
@@ -1330,25 +1334,29 @@ TEST_F(UnsafetyScoreReportFixture, ListsAnnotationsOutsideTheLinkUnit) {
                       EntityId Decl) {
     body(File, Cat, {Use}, Mechanism::UncheckedAnnotation).Trusts = Decl;
   };
-  Trusting("/p/a.cpp", Escape, Ext);
-  Trusting("/p/a.cpp", Escape, Ext);
   Trusting("/p/a.cpp", Null, Ext);
-  Trusting("/p/a.cpp", Escape, Fp);
+  Trusting("/p/a.cpp", Null, Ext);
+  Trusting("/p/a.cpp", Escape, Ext);
+  Trusting("/p/a.cpp", Null, Fp);
   // What excluded files have is not credited.
-  Trusting("/p/third_party/x.cpp", Escape, Fp);
+  Trusting("/p/third_party/x.cpp", Null, Fp);
   UnsafetyScoreReport Rep = report(R"(
 version: 1
 root: /p
 exclude: [ "third_party/**" ]
-weights: { categories: { escape: 2000 } }
+weights: { categories: { null: 2000 } }
 )");
   EXPECT_EQ(Rep.Total.Penalty, 0u);
-  EXPECT_EQ(cell(Rep.Total, "escape", "discharged:unchecked-annotation").Credit,
+  EXPECT_EQ(cell(Rep.Total, "null", "discharged:unchecked-annotation").Credit,
             6000u);
-  // Per declaration and kind, by place.
+  // Per declaration and kind, by place: `noescape` of a function the call
+  // names, then its non-null result.
   ASSERT_EQ(Rep.Annotations.size(), 3u);
-  const UnsafetyScoreReport::Annotation &N = Rep.Annotations[0];
-  EXPECT_EQ(N.Kind, "noescape");
+  EXPECT_EQ(Rep.Annotations[0].Kind, "noescape");
+  EXPECT_EQ(Rep.Annotations[0].Name, "ext");
+  EXPECT_EQ(Rep.Annotations[0].Credit, 1000u);
+  const UnsafetyScoreReport::Annotation &N = Rep.Annotations[1];
+  EXPECT_EQ(N.Kind, "nonnull");
   EXPECT_EQ(N.Name, "ext");
   EXPECT_EQ(N.File, "ext.h");
   EXPECT_EQ(N.Line, 2u);
@@ -1357,8 +1365,6 @@ weights: { categories: { escape: 2000 } }
   EXPECT_EQ(N.Check, "outside-link-unit");
   EXPECT_EQ(N.Obligations, 2u);
   EXPECT_EQ(N.Credit, 4000u);
-  EXPECT_EQ(Rep.Annotations[1].Kind, "nonnull");
-  EXPECT_EQ(Rep.Annotations[1].Credit, 1000u);
   EXPECT_EQ(Rep.Annotations[2].Name, "S::fp");
   EXPECT_EQ(Rep.Annotations[2].Check, "callee-unknown");
   EXPECT_EQ(Rep.Annotations[2].Obligations, 1u);
@@ -1372,8 +1378,8 @@ weights: { categories: { escape: 2000 } }
   ASSERT_TRUE(Trusted && Trusted->size() == 3);
   EXPECT_EQ((*Trusted)[0].getAsObject()->getString("check"),
             "outside-link-unit");
-  EXPECT_EQ((*Trusted)[0].getAsObject()->getString("obligations"), "2");
-  EXPECT_EQ((*Trusted)[0].getAsObject()->getString("credit"), "4000");
+  EXPECT_EQ((*Trusted)[1].getAsObject()->getString("obligations"), "2");
+  EXPECT_EQ((*Trusted)[1].getAsObject()->getString("credit"), "4000");
   EXPECT_EQ((*Trusted)[2].getAsObject()->getString("check"), "callee-unknown");
 
   std::string Text;
@@ -1381,12 +1387,12 @@ weights: { categories: { escape: 2000 } }
   printText(OS, Rep);
   EXPECT_THAT(Text, HasSubstr("Trusted annotations\n"
                               "  noescape ext at ext.h:2:6: unchecked "
-                              "(outside the link unit), 4.000 points (2 "
-                              "obligations)\n"
-                              "  nonnull ext at ext.h:2:6: unchecked "
                               "(outside the link unit), 1.000 points (1 "
                               "obligation)\n"
-                              "  noescape S::fp at s.h:7:6: unchecked "
+                              "  nonnull ext at ext.h:2:6: unchecked "
+                              "(outside the link unit), 4.000 points (2 "
+                              "obligations)\n"
+                              "  nonnull S::fp at s.h:7:6: unchecked "
                               "(callee unknown), 2.000 points (1 "
                               "obligation)\n"));
 }
@@ -1733,20 +1739,20 @@ TEST(UnsafetyScoreNamesTest, MalformedUSRsEndQuickly) {
   (void)getReadableNameFromUSR(Nested);
 }
 
-TEST(UnsafetyScoreNamesTest, NamesEntitiesWithoutNames) {
+TEST(UnsafetyScoreNamesTest, NamesEntitiesFromUSRs) {
   UnsafetyScoreResult R;
   EntityIdTable Ids;
   EntityId F = Ids.getId(EntityName("c:@N@ns@F@f#", "", {}));
   EntityId T = Ids.getId(EntityName("c:@N@ns@F@g#", "", {}));
-  R.Entities = {ChargedEntity{F, "", std::nullopt, false},
-                ChargedEntity{T, "trusted", std::nullopt, false}};
+  R.Entities = {ChargedEntity{F, std::nullopt, false},
+                ChargedEntity{T, std::nullopt, false}};
   EntityName PName("c:@N@ns@F@f#", "2", {});
   EntityId P = Ids.getId(PName);
-  R.Entities.push_back(ChargedEntity{P, "", std::nullopt, false});
+  R.Entities.push_back(ChargedEntity{P, std::nullopt, false});
   std::vector<std::string> Names = nameEntitiesFromUSRs(R, Ids);
   ASSERT_EQ(Names.size(), 3u);
   EXPECT_EQ(Names[0], "ns::f");
-  EXPECT_EQ(Names[1], "trusted");
+  EXPECT_EQ(Names[1], "ns::g");
   // A parameter is named after its function, by its index from 0.
   EXPECT_EQ(Names[2], "ns::f::(parameter 1)");
 }

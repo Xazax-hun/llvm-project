@@ -102,12 +102,11 @@ bool isFollowedSmartPointer(QualType T, const SmartPointerKnowledge *K) {
 }
 
 /// Finds the automatic variables of the types \p IsCandidate accepts (object
-/// pointers and standard smart pointers, or integers) whose every reference
-/// reads them or is the left-hand side of an assignment whose result is only
-/// read, if used; for a standard smart pointer, observes or assigns it. Any
-/// other reference (taking the address, binding a reference, incrementing,
-/// calling `reset`), or assigning it in a lambda or block, disqualifies the
-/// variable.
+/// pointers and standard smart pointers) whose every reference reads them or
+/// is the left-hand side of an assignment whose result is only read, if used;
+/// for a standard smart pointer, observes or assigns it. Any other reference
+/// (taking the address, binding a reference, incrementing, calling `reset`),
+/// or assigning it in a lambda or block, disqualifies the variable.
 class TrackableVariableFinder : public ConstDynamicRecursiveASTVisitor {
 public:
   TrackableVariableFinder(llvm::function_ref<bool(QualType)> IsCandidate,
@@ -248,10 +247,6 @@ private:
   /// The assignments whose result is used other than by reading it.
   llvm::DenseSet<const Expr *> ResultUsed;
 };
-
-bool isIntegerCandidate(QualType T) {
-  return T->isIntegerType() && !T->isBooleanType();
-}
 
 /// \returns the condition \p Cond branches on once what does not change
 /// which branch is taken on what it tests is stripped (parentheses, implicit
@@ -1029,150 +1024,6 @@ private:
   llvm::DenseSet<const Stmt *> DestroysTemporaries;
 };
 
-/// A forward must-analysis over the CFG of one function: which integer
-/// variables are nonzero at each point. It only tracks the automatic
-/// variables of the function that are only read or assigned
-/// (TrackableVariableFinder), as NonNullAnalysis does, which only their
-/// assignments change.
-class NonZeroAnalysis {
-public:
-  NonZeroAnalysis(const FunctionDecl *FD, const DereferenceSites &Sites,
-                  ASTContext &Ctx)
-      : FD(FD), Sites(Sites), Ctx(Ctx) {}
-
-  llvm::DenseSet<const Expr *> run() {
-    if (!FD || !FD->doesThisDeclarationHaveABody() || Sites.empty())
-      return {};
-    TrackableVariableFinder Finder(isIntegerCandidate, nullptr);
-    Finder.TraverseDecl(FD);
-    for (auto [VD, Trackable] : Finder.Variables)
-      if (Trackable)
-        Index.try_emplace(VD, Index.size());
-    if (llvm::none_of(Sites, [this](const auto &Site) {
-          return variableOf(Site.second).has_value();
-        }))
-      return {};
-
-    CFG::BuildOptions Options;
-    Options.setAllAlwaysAdd();
-    Options.AddInitializers = true;
-    std::unique_ptr<CFG> Graph =
-        CFG::buildCFG(FD, FD->getBody(), &Ctx, Options);
-    if (!Graph)
-      return {};
-    solveMustDataflow(
-        *Graph, Index.size(), [this](auto &&...A) { transfer(A...); },
-        [this](auto &&...A) { refine(A...); });
-    // A site that appears more than once must be nonzero at each.
-    for (const Expr *E : MaybeZero)
-      Result.erase(E);
-    return std::move(Result);
-  }
-
-private:
-  /// \returns the index of the tracked variable \p E reads, if it is one:
-  /// once parentheses and the implicit conversions that keep an integer
-  /// nonzero are stripped (reading it, and converting it to an integer type
-  /// at least as wide; a narrowing conversion may give 0). An unscoped
-  /// enumeration is an integer like any other.
-  std::optional<unsigned> variableOf(const Expr *E) const {
-    while (true) {
-      E = E->IgnoreParens();
-      const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
-      if (!ICE || !(ICE->getCastKind() == CK_LValueToRValue ||
-                    ICE->getCastKind() == CK_NoOp ||
-                    (ICE->getCastKind() == CK_IntegralCast &&
-                     Ctx.getIntWidth(ICE->getType()) >=
-                         Ctx.getIntWidth(ICE->getSubExpr()->getType()))))
-        break;
-      E = ICE->getSubExpr();
-    }
-    const auto *DRE = dyn_cast<DeclRefExpr>(E);
-    const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
-    auto It = VD ? Index.find(VD) : Index.end();
-    if (It == Index.end())
-      return std::nullopt;
-    return It->second;
-  }
-
-  /// \returns whether the integer \p E is nonzero in \p State: a nonzero
-  /// constant, or a tracked variable that is.
-  bool isNonZero(const Expr *E, const llvm::BitVector &State) const {
-    Expr::EvalResult Value;
-    if (!E->isValueDependent() && E->EvaluateAsInt(Value, Ctx))
-      return !Value.Val.getInt().isZero();
-    std::optional<unsigned> V = variableOf(E);
-    return V && State.test(*V);
-  }
-
-  /// \returns whether \p E is an integer constant expression of value 0.
-  bool isZero(const Expr *E) const {
-    Expr::EvalResult Value;
-    return !E->isValueDependent() && E->EvaluateAsInt(Value, Ctx) &&
-           Value.Val.getInt().isZero();
-  }
-
-  void transfer(llvm::BitVector &State, const CFGElement &Elem, bool Record) {
-    std::optional<CFGStmt> CS = Elem.getAs<CFGStmt>();
-    if (!CS)
-      return;
-    const Stmt *S = CS->getStmt();
-    if (const auto *E = dyn_cast<Expr>(S))
-      if (auto Site = Sites.find(E); Site != Sites.end())
-        if (std::optional<unsigned> V = variableOf(Site->second)) {
-          if (Record)
-            (State.test(*V) ? Result : MaybeZero).insert(E);
-          // Had it been zero, the division would have been undefined.
-          State.set(*V);
-        }
-    if (const auto *BO = dyn_cast<BinaryOperator>(S);
-        BO && BO->getOpcode() == BO_Assign)
-      if (std::optional<unsigned> V = variableOf(BO->getLHS()))
-        State[*V] = isNonZero(BO->getRHS(), State);
-    if (const auto *DS = dyn_cast<DeclStmt>(S))
-      for (const Decl *D : DS->decls())
-        if (const auto *VD = dyn_cast<VarDecl>(D))
-          if (auto It = Index.find(VD); It != Index.end())
-            State[It->second] =
-                VD->getInit() && isNonZero(VD->getInit(), State);
-  }
-
-  /// Applies what taking the true or false branch of \p B tells about the
-  /// variable tested by its condition: `b`, `b != 0`, `b == 0`, `b > 0`,
-  /// `b < 0` (either way round), possibly negated.
-  void refine(llvm::BitVector &State, const CFGBlock &B, bool TrueBranch) {
-    const Expr *Cond = getBranchCondition(B);
-    if (!Cond)
-      return;
-    // The branch on which the tested variable is nonzero.
-    bool NonZeroBranch = true;
-    Cond = peelCondition(Cond, NonZeroBranch);
-    std::optional<unsigned> V;
-    if (const auto *BO = dyn_cast<BinaryOperator>(Cond)) {
-      // Either way round, `b < 0` and `0 > b` say the same.
-      if (llvm::is_contained({BO_NE, BO_EQ, BO_GT, BO_LT}, BO->getOpcode())) {
-        if (isZero(BO->getRHS()))
-          V = variableOf(BO->getLHS());
-        else if (isZero(BO->getLHS()))
-          V = variableOf(BO->getRHS());
-        if (BO->getOpcode() == BO_EQ)
-          NonZeroBranch = !NonZeroBranch;
-      }
-    } else {
-      V = variableOf(Cond);
-    }
-    if (V && TrueBranch == NonZeroBranch)
-      State.set(*V);
-  }
-
-  const FunctionDecl *FD;
-  const DereferenceSites &Sites;
-  ASTContext &Ctx;
-  llvm::DenseMap<const VarDecl *, unsigned> Index;
-  llvm::DenseSet<const Expr *> Result;
-  llvm::DenseSet<const Expr *> MaybeZero;
-};
-
 } // namespace
 
 bool ssaf::isTrackedSmartPointer(const CXXRecordDecl *RD) {
@@ -1219,10 +1070,4 @@ ssaf::analyzeNonNull(const FunctionDecl *FD, const DereferenceSites &Sites,
                      const SmartPointerKnowledge &Pointers) {
   return NonNullAnalysis(FD, Sites, Values, Ctx, IsDeclaredNonNull, Pointers)
       .run();
-}
-
-llvm::DenseSet<const Expr *> ssaf::analyzeNonZero(const FunctionDecl *FD,
-                                                  const DereferenceSites &Sites,
-                                                  ASTContext &Ctx) {
-  return NonZeroAnalysis(FD, Sites, Ctx).run();
 }

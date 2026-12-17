@@ -1,4 +1,4 @@
-// Known-non-null and known-nonzero do not follow what the code they track
+// Known-non-null does not follow what the code they track
 // does not show plainly:
 // - the result of an assignment used other than by reading it (a reference
 //   bound to it, `.reset()` called on it, also through a comma or with
@@ -11,7 +11,7 @@
 // - `*p` of a smart pointer gives what it points to, not the pointer it
 //   holds, even when that is a pointer.
 // Discharged: `*p` in ok_assign, refine_ok and Single::f, `*u` in H::f, `*q`
-// in addr_local, `u.operator*()` in unique_ptr_star; `a / b` in ok_div.
+// in addr_local, `u.operator*()` in unique_ptr_star.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -25,9 +25,6 @@
 // RUN: FileCheck %s --input-file=%t/report.txt
 
 // CHECK:      Total
-// CHECK:          div-by-zero {{.*}}2.000  (2 unsafe)
-// CHECK-NEXT:       discharged:known-nonzero                1  credit 1.000
-// CHECK-NEXT:       unsafe                                  2
 // CHECK:          null {{.*}}20.000  (20 unsafe)
 // CHECK-NEXT:       discharged:known-non-null               7  credit 7.000
 // CHECK-NEXT:       unsafe                                 20
@@ -49,17 +46,14 @@ template <class T, class D = default_delete<T>> struct unique_ptr {
 template <class T> unique_ptr<T> make_unique();
 }
 int alias_ptr(int *p) { int x = 1; int *&r = (p = &x); r = nullptr; return *p; }
-int alias_div(int a, int b) { int &r = (b = 1); r = 0; return a / b; }
 int uptr_alias(std::unique_ptr<int> u) { (u = std::make_unique<int>()).reset(); return *u; }
 // Also as the right operand of a comma, or with temporaries destroyed after.
 int alias_comma(int *p, bool c) { int x = 1; int *&r = (c, p = &x); r = nullptr; return *p; }
 int alias_addr_comma(int *p, bool c) { int x = 1; int **pp = &(c, p = &x); *pp = nullptr; return *p; }
-int alias_div_comma(int a, int b, bool c) { int &r = (c, b = 1); r = 0; return a / b; }
 struct Tmp { ~Tmp(); int *get(); };
 int alias_cleanups(int *p) { int *&r = (p = Tmp().get()); if (!p) return 0; r = nullptr; return *p; }
 int uptr_alias_ref(std::unique_ptr<int> u) { std::unique_ptr<int> &r = (u = std::make_unique<int>()); r.reset(); return *u; }
 int ok_assign(int *p) { int x = 1; p = &x; return *p; }
-int ok_div(int a, int b) { b = 1; return a / b; }
 int ok_cond(int *p, int *q) { if ((p = q)) return *p; return 0; }
 int refine_and_reassign(int *p, bool c) {
   if (!(p && (p = nullptr, c))) return 0;

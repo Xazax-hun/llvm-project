@@ -593,11 +593,9 @@ std::string ssaf::getReadableNameFromUSR(llvm::StringRef USR,
 std::vector<std::string>
 ssaf::nameEntitiesFromUSRs(const UnsafetyScoreResult &Result,
                            const EntityIdTable &Ids) {
-  std::vector<std::string> Names;
-  for (const ChargedEntity &E : Result.Entities)
-    Names.push_back(E.Name);
+  std::vector<std::string> Names(Result.Entities.size());
   Ids.forEach([&](const EntityName &Name, EntityId Id) {
-    if (const ChargedEntity *E = Result.getEntity(Id); E && E->Name.empty())
+    if (const ChargedEntity *E = Result.getEntity(Id))
       Names[E - Result.Entities.data()] =
           getReadableNameFromUSR(Name.getUSR(), Name.getSuffix());
   });

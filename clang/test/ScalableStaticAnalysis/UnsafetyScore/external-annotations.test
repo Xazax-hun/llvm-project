@@ -1,15 +1,17 @@
 // Annotations of code outside the link unit cannot be checked, and are
-// trusted: `noescape` on a parameter of a function the link unit does not
-// define (or of the method a virtual call none of whose overriders it
-// defines names), or in the type of a pointer to a function or block a call
-// names the holder of, discharges the escape of the argument; the non-null
-// result of such a callee is trusted as any value declared non-null is, and
-// each call relying on it is one Null obligation it discharges. The report
-// lists each as "unchecked (outside the link unit)" (functions) or
-// "unchecked (callee unknown)" (what holds a pointer) with what it
-// discharges. Once
-// the link unit defines the function, its own annotation is credited only if
-// -Wlifetime-safety-noescape checked it, as any annotation of the link unit.
+// trusted where a declaration says what is called: `noescape` on a
+// parameter of a function the link unit does not define (or of the method a
+// virtual call none of whose overriders it defines names) discharges the
+// escape of the argument; the non-null result of such a callee, or of a
+// pointer to a function a call names the holder of, is trusted as any value
+// declared non-null is, and each call relying on it is one Null obligation
+// it discharges. The report lists each as "unchecked (outside the link
+// unit)" (functions) or "unchecked (callee unknown)" (what holds a pointer)
+// with what it discharges. `noescape` in the type of a pointer to a function
+// or block called is not trusted: the escape of the argument is charged.
+// Once the link unit defines the function, its own `noescape` is credited
+// only if -Wlifetime-safety-noescape checked it, as any annotation of the
+// link unit.
 
 // DEFINE: %{extract} = %clang_cc1 -fsyntax-only -std=c++20 -fblocks -I %t \
 // DEFINE:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod
@@ -52,48 +54,43 @@
 // RUN: %{report} %t/off.wpa.json --format=text -o %t/off.txt
 // RUN: FileCheck %s --check-prefix=OFF --input-file=%t/off.txt
 
-// The escapes of what is given to `ext` (twice), to `fp`, to `B::v` and to
-// the block are discharged by the annotations; so are the results of `make`
-// and `makeFp` (one call each). Each annotation is listed with its credit.
-// UNDEFINED:      escape                                          0.000  (0 unsafe)
-// UNDEFINED-NEXT:   discharged:unchecked-annotation{{ +}}5  credit 5.000
+// The escapes of what is given to `ext` (twice) and to `B::v` are
+// discharged by the annotations, those given to `fp` and to the block
+// charged; so are the results of `make` and `makeFp` (one call each). Each
+// annotation trusted is listed with its credit.
+// UNDEFINED:      escape                                          2.000  (2 unsafe)
+// UNDEFINED-NEXT:   discharged:unchecked-annotation{{ +}}3  credit 3.000
 // UNDEFINED:      null                                            0.000  (0 unsafe)
 // UNDEFINED-NEXT:   discharged:unchecked-annotation{{ +}}2  credit 2.000
 // UNDEFINED-NEXT:   overflow                                        1.000  (1 unsafe)
 // UNDEFINED:      Trusted annotations
 // UNDEFINED-NEXT:   noescape ext at {{.*}}ext.h:1:6: unchecked (outside the link unit), 2.000 points (2 obligations)
 // UNDEFINED-NEXT:   nonnull make at {{.*}}ext.h:2:15: unchecked (outside the link unit), 1.000 points (1 obligation)
-// UNDEFINED-NEXT:   noescape fp at {{.*}}ext.h:3:15: unchecked (callee unknown), 1.000 points (1 obligation)
 // UNDEFINED-NEXT:   nonnull makeFp at {{.*}}ext.h:4:24: unchecked (callee unknown), 1.000 points (1 obligation)
 // UNDEFINED-NEXT:   noescape B::v at {{.*}}ext.h:5:25: unchecked (outside the link unit), 1.000 points (1 obligation)
-// UNDEFINED-NEXT:   noescape viaBlock::(parameter 0) at {{.*}}use.cpp:11:22: unchecked (callee unknown), 1.000 points (1 obligation)
 // UNDEFINED-NOT:  Untrusted annotations
 
 // Defined, `ext` is charged what it exports: with its annotation checked,
 // the escape of its parameter in its body (once); unchecked, at each call
 // (twice). What `make` returns is converted (and proven non-null) where it
 // returns it. Neither `ext` nor `make` is trusted unchecked any more.
-// ON:      escape                                          1.000  (1 unsafe)
-// ON-NEXT:   discharged:unchecked-annotation{{ +}}3  credit 3.000
+// ON:      escape                                          3.000  (3 unsafe)
+// ON-NEXT:   discharged:unchecked-annotation{{ +}}1  credit 1.000
 // ON:      null                                            0.000  (0 unsafe)
 // ON-NEXT:   discharged:known-non-null{{ +}}1  credit 1.000
 // ON-NEXT:   discharged:unchecked-annotation{{ +}}1  credit 1.000
 // ON-NEXT:   overflow                                        1.000  (1 unsafe)
 // ON:      Trusted annotations
 // ON-NEXT:   noescape ext param 0 (p) at {{.*}}defined.cpp:3:6: checked
-// ON-NEXT:   noescape fp at {{.*}}ext.h:3:15: unchecked (callee unknown), 1.000 points (1 obligation)
 // ON-NEXT:   nonnull makeFp at {{.*}}ext.h:4:24: unchecked (callee unknown), 1.000 points (1 obligation)
 // ON-NEXT:   noescape B::v at {{.*}}ext.h:5:25: unchecked (outside the link unit), 1.000 points (1 obligation)
-// ON-NEXT:   noescape viaBlock::(parameter 0) at {{.*}}use.cpp:11:22: unchecked (callee unknown), 1.000 points (1 obligation)
 // ON-NOT:  Untrusted annotations
 
-// OFF:      escape                                          2.000  (2 unsafe)
-// OFF-NEXT:   discharged:unchecked-annotation{{ +}}3  credit 3.000
+// OFF:      escape                                          4.000  (4 unsafe)
+// OFF-NEXT:   discharged:unchecked-annotation{{ +}}1  credit 1.000
 // OFF:      Trusted annotations
-// OFF-NEXT:   noescape fp at {{.*}}ext.h:3:15: unchecked (callee unknown), 1.000 points (1 obligation)
 // OFF-NEXT:   nonnull makeFp at {{.*}}ext.h:4:24: unchecked (callee unknown), 1.000 points (1 obligation)
 // OFF-NEXT:   noescape B::v at {{.*}}ext.h:5:25: unchecked (outside the link unit), 1.000 points (1 obligation)
-// OFF-NEXT:   noescape viaBlock::(parameter 0) at {{.*}}use.cpp:11:22: unchecked (callee unknown), 1.000 points (1 obligation)
 // OFF-EMPTY:
 // OFF-NEXT: Untrusted annotations (credit withdrawn)
 // OFF-NEXT:   noescape ext param 0 (p) at {{.*}}defined.cpp:3:6: disabled
@@ -119,7 +116,7 @@
 // JSON-NEXT:     "name": "make",
 // JSON-NEXT:     "obligations": "1"
 // JSON-NEXT:   },
-// JSON:      "unchecked_annotation": "7000"
+// JSON:      "unchecked_annotation": "5000"
 
 //--- ext.h
 void ext(__attribute__((noescape)) int *p);

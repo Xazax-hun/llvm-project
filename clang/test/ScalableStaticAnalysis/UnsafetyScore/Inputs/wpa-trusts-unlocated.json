@@ -36,7 +36,7 @@
             "by": "owner-invariant",
             "c": 22,
             "fi": 0,
-            "k": "null",
+            "k": "lifetime",
             "l": 3,
             "owners": 0,
             "trusts": {

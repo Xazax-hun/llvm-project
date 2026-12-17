@@ -177,7 +177,7 @@
 // caller's own, CallArgument::ForwardsLocal; "vw": true if the parameter it
 // forwards is a view, CallArgument::ForwardsView) and unknown
 // (CallArgument::IfUnknown, what it passes a callee that may not be known:
-// "pointer", "object" or "reference"; with it, noescape names the declaration
+// "pointer", "object" or "reference"; with it, noescape names the function
 // whose `noescape` is trusted, CallArgument::NoEscape). A lifetime of
 // "owner-invariant" comes with "lo", the owner class trusted
 // (CallArgument::Owner; in a charge of a call,
@@ -193,8 +193,7 @@
 // (UnsafetyScoreEntitySummary:: OwnerInvariant), is where the class is defined.
 // "trusted_declarations" (TrustedDeclarations, omitted when empty, in any
 // order, sorted when read) lists each declaration obligations trust unchecked
-// as "decl", with its "name" (omitted when empty: reports name it from its
-// entity), "internal" and "holder" (omitted when false) and
+// as "decl", with "internal" and "holder" (omitted when false) and
 // where the contributor sees it, located as an obligation is. Entity ids are
 // written as the JSON format writes them, so the linker can rewrite them.
 //
@@ -603,8 +602,6 @@ static Object serialize(const EntitySummary &S,
   Array Trusted;
   for (const TrustedDeclaration &D : Summary.TrustedDeclarations) {
     Object Obj{{"decl", ToJSON(D.Decl)}};
-    if (!D.Name.empty())
-      Obj["name"] = D.Name;
     if (D.Internal)
       Obj["internal"] = true;
     if (D.Holder)
@@ -865,11 +862,11 @@ static llvm::Error readOptionalParam(const Object &Obj, llvm::StringRef Key,
 /// Reads what an obligation (or body charge) of \p Category decided by \p By
 /// trusts, at key "trusts" of \p Obj, into
 /// \p Out: what trusting an annotation decides (trustsAnnotation) names what
-/// it trusts, and only that: an owner class, Null, Lifetime and Escape
+/// it trusts, and only that: an owner class, Lifetime and Escape
 /// obligations (an Escape one names none for a standard smart pointer);
-/// an unchecked annotation, Null, Escape and Lifetime (`NODELETE`) ones; an
-/// entry of the extraction configuration, Null ones (a class) and Escape
-/// ones (an allocator, Configured only).
+/// an unchecked annotation, Null ones; an entry of the extraction
+/// configuration, Null ones (a class) and Escape ones (an allocator,
+/// Configured only).
 static llvm::Error readTrusts(const Object &Obj, ObligationCategory Category,
                               Mechanism By,
                               JSONFormat::EntityIdFromJSONFn FromJSON,
@@ -892,22 +889,18 @@ static llvm::Error readTrusts(const Object &Obj, ObligationCategory Category,
   }
   if (!trustsAnnotation(By))
     return llvm::Error::success();
-  bool Unchecked = By == Mechanism::UncheckedAnnotation;
-  bool Configured =
-      By == Mechanism::Configured || By == Mechanism::ConfiguredTrap;
-  bool OwnedEscape =
-      By == Mechanism::OwnerInvariant && Category == ObligationCategory::Escape;
-  bool Allowed = Category == ObligationCategory::Null ||
-                 (!Configured && Category == ObligationCategory::Lifetime) ||
-                 ((Unchecked || By == Mechanism::Configured) &&
-                  Category == ObligationCategory::Escape) ||
-                 OwnedEscape;
+  bool Owner = By == Mechanism::OwnerInvariant;
+  bool OwnedEscape = Owner && Category == ObligationCategory::Escape;
+  bool Allowed = Owner ? Category == ObligationCategory::Lifetime || OwnedEscape
+                       : Category == ObligationCategory::Null ||
+                             (By == Mechanism::Configured &&
+                              Category == ObligationCategory::Escape);
   if ((!Out && !OwnedEscape) || !Allowed)
     return makeSawButExpectedError(
         Obj, "a %s obligation with a key 'trusts', with 'by' being '%s'",
-        By == Mechanism::Configured       ? "null or escape"
-        : By == Mechanism::ConfiguredTrap ? "null"
-                                          : "null, lifetime or escape",
+        Owner                         ? "lifetime or escape"
+        : By == Mechanism::Configured ? "null or escape"
+                                      : "null",
         toString(By).str().c_str());
   return llvm::Error::success();
 }
@@ -1407,13 +1400,6 @@ deserialize(const Object &Data, EntityIdTable &,
       if (!DeclObj)
         return makeSawButExpectedError(
             V, "an object with an entity id at key 'decl'");
-      std::optional<llvm::StringRef> Name = "";
-      if (const llvm::json::Value *NameValue = Obj->get("name")) {
-        Name = NameValue->getAsString();
-        if (!Name || Name->empty())
-          return makeSawButExpectedError(*NameValue,
-                                         "a non-empty string at key 'name'");
-      }
       llvm::Expected<EntityId> Id = FromJSON(*DeclObj);
       if (!Id)
         return Id.takeError();
@@ -1421,7 +1407,7 @@ deserialize(const Object &Data, EntityIdTable &,
           readLocation(*Obj, Summary->Files.size());
       if (!At)
         return At.takeError();
-      TrustedDeclaration D{*Id, Name->str(), false, *At};
+      TrustedDeclaration D{*Id, false, *At};
       for (auto [Key, Field] : {std::pair{"internal", &D.Internal},
                                 std::pair{"holder", &D.Holder}}) {
         const llvm::json::Value *Flag = Obj->get(Key);
@@ -1592,7 +1578,7 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 //    "counts": [{"lifetime": 2, "lifetime-opaque": 1}],
 //    "owners": [[<entity id>], [<entity id>, <entity id>]],
 //    "entities": [{"id": <entity id>, "fi": 0, "internal": true},
-//                 {"id": <entity id>, "name": "ext"}],
+//                 {"id": <entity id>}],
 //    "charges": [
 //      {"k": "null", "fi": 0, "l": 3, "c": 5, "by": "known-non-null",
 //       "owners": 0},
@@ -1625,9 +1611,8 @@ static EntitySummaryMergerRegistry::Add<UnsafetyScoreMerger>
 // "roots" ({"cast": 2}, omitted when none), also sets of "owners". "entities"
 // names the entities with a summary that the charges refer to, sorted by id
 // (file and "internal" omitted when unknown and false; the file is that of the
-// definition of a function or class, none without one; no "name", which reports
-// decode from the USR of the entity, but for a declaration trusted unchecked
-// that is not a contributor; an owner class that charges trust has where it is
+// definition of a function or class, none without one; reports decode names
+// from the USR of the entity; an owner class that charges trust has where it is
 // defined as "owner_invariant", and a declaration they trust unchecked where
 // it is declared as "trusted_at", located as declarations, with
 // "trusted_holder": true if it holds the pointer to a function or block
@@ -1721,8 +1706,6 @@ static Object serializeCharge(const ChargedObligation &C,
 static Object serializeEntity(const ChargedEntity &E,
                               JSONFormat::EntityIdToJSONFn ToJSON) {
   Object Obj{{"id", ToJSON(E.Id)}};
-  if (!E.Name.empty())
-    Obj["name"] = E.Name;
   if (E.File)
     Obj[keys::File] = *E.File;
   if (E.Internal)
@@ -2057,18 +2040,10 @@ deserializeResult(const Object &Obj, const JSONFormat::RawMembers &Raw,
     const Object *IdObj = E ? E->getObject("id") : nullptr;
     if (!IdObj)
       return makeSawButExpectedError(V, "an entity with an 'id'");
-    std::string Name;
-    if (const Value *NameValue = E->get("name")) {
-      std::optional<llvm::StringRef> N = NameValue->getAsString();
-      if (!N || N->empty())
-        return makeSawButExpectedError(*NameValue,
-                                       "a non-empty string at key 'name'");
-      Name = N->str();
-    }
     llvm::Expected<EntityId> Id = FromJSON(*IdObj);
     if (!Id)
       return Id.takeError();
-    ChargedEntity Entity{*Id, std::move(Name), std::nullopt, false};
+    ChargedEntity Entity{*Id, std::nullopt, false};
     if (llvm::Error Err = readOptionalUnsigned(*E, keys::File, Entity.File))
       return Err;
     if (Entity.File && *Entity.File >= Result->Files.size())

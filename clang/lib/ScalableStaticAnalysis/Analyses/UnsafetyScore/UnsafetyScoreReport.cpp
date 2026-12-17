@@ -34,9 +34,6 @@ using namespace ssaf;
 /// whose callee is not known.
 static constexpr llvm::StringLiteral OutsideLinkUnit = "outside-link-unit";
 static constexpr llvm::StringLiteral CalleeUnknown = "callee-unknown";
-/// Of `NODELETE`, trusted wherever the function is: WebKit's NoDelete checker
-/// does not run when compiling.
-static constexpr llvm::StringLiteral NotChecked = "not-checked";
 /// Of an entry of the extraction configuration (Mechanism::Configured,
 /// ConfiguredTrap), which nothing checks.
 static constexpr llvm::StringLiteral Configured = "configured";
@@ -48,8 +45,6 @@ static std::optional<llvm::StringRef> uncheckedLabel(llvm::StringRef Check) {
     return "unchecked (outside the link unit)";
   if (Check == CalleeUnknown)
     return "unchecked (callee unknown)";
-  if (Check == NotChecked)
-    return "unchecked (no checker runs)";
   if (Check == Configured)
     return "unchecked (extraction configuration)";
   return std::nullopt;
@@ -227,7 +222,7 @@ private:
   /// The name of \p E, one of R.Entities.
   llvm::StringRef nameOf(const ChargedEntity &E) const {
     size_t I = &E - R.Entities.data();
-    return I < Names.size() ? llvm::StringRef(Names[I]) : E.Name;
+    return I < Names.size() ? llvm::StringRef(Names[I]) : llvm::StringRef();
   }
 
   void matchAllowlist();
@@ -443,11 +438,8 @@ private:
       Key.Column = E->TrustedAt->Column;
     }
     Key.Trusted = true;
-    // `NODELETE` is trusted wherever the function is: no checker runs when
-    // compiling. Nothing checks the extraction configuration either.
-    if (Kind == "nodelete")
-      Key.Check = NotChecked.str();
-    else if (Kind == "never_null" || Kind == "trapped" || Kind == "allocator")
+    // Nothing checks the extraction configuration.
+    if (Kind == "never_null" || Kind == "trapped" || Kind == "allocator")
       Key.Check = Configured.str();
     else
       Key.Check =
@@ -677,9 +669,7 @@ void ReportBuilder::charge(const ChargedObligation &Ch) {
       if (M == Mechanism::UncheckedAnnotation && Ch.Trusts && !F.Excluded)
         creditUnchecked(*Ch.Trusts,
                         P.Category == ObligationCategory::Escape ? "noescape"
-                        : P.Category == ObligationCategory::Lifetime
-                            ? "nodelete"
-                            : "nonnull",
+                                                                 : "nonnull",
                         P.Count, WeightOf(P.Count));
       if ((M == Mechanism::Configured || M == Mechanism::ConfiguredTrap) &&
           Ch.Trusts && !F.Excluded)
