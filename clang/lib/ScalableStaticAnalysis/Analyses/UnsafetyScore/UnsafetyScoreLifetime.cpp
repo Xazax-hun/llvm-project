@@ -103,15 +103,10 @@ private:
 
 /// Finds, in the body of a function and its member initializers (not in the
 /// lambdas and blocks in it, which are analyzed on their own), what the
-/// analysis could report something about: a temporary; a variable of
-/// automatic storage (a parameter too) used other than by loading its value
-/// or assigning to it (its address taken, a reference bound to it, a member
-/// called on it, an array decaying, a capture by reference); or what the
-/// analysis takes to invalidate a borrow: a `delete`, a call of a mutating
-/// member of a standard container, of a destructor or `std::destroy_at`, or
-/// of a function (or constructor) freeing memory (FactsGenerator); default
-/// arguments included. Without any, nothing borrows storage that could end, so
-/// nothing is reported.
+/// analysis could report something about (UnsafetyScoreModel.md,
+/// Invalidation): a temporary, a local or parameter used other than by
+/// loading or assigning it, or what FactsGenerator takes to invalidate a
+/// borrow. Without any, nothing borrows storage that could end.
 class ReportableFinder : public ConstDynamicRecursiveASTVisitor {
 public:
   bool Found = false;

@@ -6,79 +6,30 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Tells which code is system code: the standard library, the SDK and the
-// compiler's own headers, which the unsafety score does not score but trusts
-// as a library, modeling it where it is used (its preconditions, what its
-// functions store, what its hardening checks, what it calls back).
+// Tells which code is system code, which the unsafety score does not score but
+// models as a library where it is used: code in a file whose real path is
+// under one of the system roots of the translation unit (SystemRoots). See
+// UnsafetyScoreModel.md, "System code".
 //
-// System code is code in a file whose real path is under one of the system
-// roots of the translation unit (SystemRoots): directories derived from the
-// compilation (getDefaultSystemRoots: the sysroot, the compiler's builtin
-// headers, the libc++ of its toolchain and the C system include directories
-// of the driver), and those the project adds with
-// `--ssaf-unsafety-system-root=<dir>` (a third-party SDK it trusts, say).
-// Root membership is the only thing that counts:
-//  - What clang calls a system header (SourceManager::isInSystemHeader) is
-//    not: `#pragma clang system_header`, `-isystem` (and `-isystem-after`,
-//    `-iwithsysroot`, `-cxx-isystem`, ...) naming a directory of the
-//    project, and line markers (`# 1 "foo.h" 3`) are all within the reach of
-//    the code being scored, so a file they make a system header outside the
-//    roots is scored as any other. Line markers do not even change the file
-//    tested: it is the file the source manager read (with its real path),
-//    not the presumed file a line marker names, so preprocessed source is
-//    scored as one user file.
-//  - A file under a root is system code even if it is not included as a
-//    system header (with `-I`, say): its path says which library it is, the
-//    flag only how it was found.
-//  - A file without a real path (a name a virtual file system overlay or
-//    `-remap-file` makes up) is scored. Contents a remapping, a module or a
-//    precompiled header substitutes for those of a file under a root are
-//    not told apart: the score is an estimate.
-// A declaration is tested at its location, as clang tests it: the expansion
-// location of where it is declared (the file containing the outermost macro
-// expansion), and an instantiation of a template at its pattern's location,
-// so that a template of the standard library instantiated with types of the
-// project stays system code, while one of the project instantiated with
-// standard types does not. A macro of the project expanded in a system file
-// (a configuration hook of the library, say) is therefore system code there:
-// only what the library chooses to expand is, as it is the library's code.
-// A function, class or variable is tested at its definition when the
-// translation unit has one (the pattern's, for an instantiation), whichever
-// declaration names it, so that it is system code or not the same way
-// everywhere in the translation unit: one a system header declares and the
-// project defines is the project's. One the translation unit has no
-// definition of is system code if a declaration of it is, and gets the model
-// of the library, even if another translation unit defines it.
-// A location in no file (the predefines, a declaration clang makes
-// implicitly) is not system code.
+// Only root membership counts, not clang's notion of a system header
+// (SourceManager::isInSystemHeader): `#pragma clang system_header`, `-isystem`
+// and line markers are within reach of the code being scored. The file tested
+// is the one the source manager read, not the presumed file of a line marker.
 //
-// Paths are compared as the file system resolves them (symbolic links
-// resolved, `.` and `..` removed), exactly, path component by path
-// component; a root that does not exist, whose path cannot be resolved, is
-// compared as written (made absolute, with native separators),
-// case-insensitively on macOS and Windows, whose file systems usually are.
-// Each translation unit records its roots (TranslationUnitFacts), so that
-// reports show them and warn if the translation units of a link unit used
-// different roots.
+// A declaration is tested at the expansion location of its definition when the
+// translation unit has one (an instantiation at its pattern's), otherwise at
+// any of its declarations, so it is system code or not the same way everywhere
+// in the translation unit.
 //
-// What clang's own analyses say about code clang calls a system header can
-// differ: they are upstream and keep clang's notion, so the extractor never
-// credits their silence about a file it scores:
-//  - DiagnosticsEngine::isIgnored, which gates every oracle (an obligation is
-//    only discharged by an analysis whose warning is enabled where it would
-//    be emitted), says most warnings are ignored in a system header (unless
-//    -Wsystem-headers) and in the expansion of a macro defined in one: the
-//    oracle then discharges nothing there;
-//  - Sema does not run the lifetime safety analysis on functions of system
-//    headers (LifetimeSafetyModel::semaAnalyzes mirrors that), so it
-//    discharges nothing there;
-//  - the WebKit checkers skip calls in system headers (shouldSkipCallArgs),
-//    so the conditional WebKit mechanisms decide nothing there;
-//  - the extractor runs UnsafeBufferUsage itself on what it scores, whatever
-//    clang calls it, so the operations it finds are charged everywhere.
-// Each of them only ever withholds a credit in a file clang calls a system
-// header and the score does not: such a file costs at least as much as it
-// would if clang did not call it one.
+// Paths are compared as the file system resolves them, component by
+// component; a root that does not exist is compared as written,
+// case-insensitively on macOS and Windows.
+//
+// clang's own analyses keep clang's notion of a system header and stay silent
+// there (DiagnosticsEngine::isIgnored, Sema skipping lifetime safety, the
+// WebKit checkers' shouldSkipCallArgs), so the extractor never credits their
+// silence: such a file costs at least as much as if clang did not call it a
+// system header. UnsafeBufferUsage is run by the extractor itself, everywhere.
 //
 //===----------------------------------------------------------------------===//
 
@@ -102,23 +53,11 @@ class SourceManager;
 namespace ssaf {
 
 /// \returns the system roots the compilation \p Opts implies, those that
-/// exist:
-///  - the sysroot (`-isysroot`, `--sysroot`; not `/`, which would make
-///    every file system code, so a compilation for the host without a
-///    sysroot has none of its own);
-///  - the builtin headers of the compiler (`<resource dir>/include`) and the
-///    libc++ of its toolchain (`include/c++/v1` beside the `lib` the
-///    resource dir is in, where the driver finds it);
-///  - the C system include directories of the driver
-///    (`-internal-externc-isystem`, which only the driver passes): on Linux,
-///    `/usr/include` and its multiarch directories, which trusts whatever
-///    the system has installed there, the headers of `-dev` packages
-///    included. libstdc++ is only trusted where it is under one of them (as
-///    `/usr/include/c++/<version>` is on Debian and its derivatives): the
-///    driver adds it with `-internal-isystem`, as it does the target
-///    specific directories of libc++ and `/usr/local/include`, which make
-///    the same entries as `-isystem` on a directory of the project, so they
-///    are not used.
+/// exist: the sysroot (but `/`), the compiler's builtin headers, the libc++
+/// of its toolchain and the driver's `-internal-externc-isystem` directories.
+/// The driver's `-internal-isystem` directories (libstdc++, target-specific
+/// libc++, `/usr/local/include`) are not used: they make the same entries as
+/// `-isystem` on a directory of the project.
 std::vector<SystemRoot> getDefaultSystemRoots(const HeaderSearchOptions &Opts,
                                               FileManager &FM);
 

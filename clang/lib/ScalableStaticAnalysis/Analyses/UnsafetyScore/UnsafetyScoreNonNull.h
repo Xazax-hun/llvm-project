@@ -48,28 +48,15 @@ struct NonNullResults {
 };
 
 /// Analyzes the body of \p FD, which may be null for code that is not in a
-/// function (e.g. the initializer of a global variable), to find:
-///  - the dereferences among \p Sites whose pointer is non-null on every
-///    path reaching them: it was compared against null (`p`, `p != nullptr`,
-///    `p.get()` for a smart pointer), assigned a non-null value (`new T`
-///    without `std::nothrow`, `std::make_unique<T>()`, `u.reset(new T)`), or
-///    dereferenced at an earlier site (where it being null would already
-///    have been undefined), and nothing since may have changed it. The
-///    pointer is a local variable or parameter, a global or static
-///    variable, or a field of one or of `this` (`this->m`, `p->a`, `r.a`);
-///    see UnsafetyScoreNonNull.cpp for what may change each;
-///  - the expressions among \p Values that are non-null wherever they are
-///    evaluated: such a pointer, or a value that is never null, as `&x`,
-///    `this`, an array or a function, or a non-placement `new`, or one
-///    \p IsDeclaredNonNull accepts (whose type says so). The body is only
-///    analyzed if a dereference or value depends on a pointer it tracks.
-/// A site that converts a variable to a pointer declared non-null makes it
-/// non-null after it, as a dereference does: had it been null, that
-/// obligation would have been violated.
-/// The smart pointers the extraction configuration \p Pointers says are
-/// nullable are followed as the standard ones are, and so are the pointers
-/// its guardians are given (`protect(p)->m` is as null as `p`); it records
-/// the entries that decide something.
+/// function (e.g. the initializer of a global variable), to find the
+/// dereferences among \p Sites whose pointer is non-null on every path
+/// reaching them, and the expressions among \p Values that are non-null
+/// wherever they are evaluated (or that \p IsDeclaredNonNull accepts). See
+/// UnsafetyScoreModel.md, `known-non-null`, and UnsafetyScoreNonNull.cpp for
+/// what may change each pointer. The body is only analyzed if a dereference or
+/// value depends on a pointer it tracks. A site converting a variable to a
+/// pointer declared non-null makes it non-null after it, as a dereference
+/// does.
 NonNullResults
 analyzeNonNull(const FunctionDecl *FD, const DereferenceSites &Sites,
                llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx,

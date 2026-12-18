@@ -159,20 +159,9 @@ static QualType getRepresentation(QualType T, const ASTContext &Ctx,
 
 /// \returns whether viewing an object of type \p From as one of type \p To,
 /// as a pointer cast does, is unchecked: unless the aliasing rules allow it
-/// (mayAlias), or both have the same representation. They do if each is an
-/// integer type other than `bool` (character types included), an
-/// enumeration whose every value is one of its underlying type
-/// (mayHaveTrapRepresentation), or a trivially copyable, standard-layout
-/// structure with no base and nothing but one such member (`struct { uint8_t
-/// value; }`), and both have the same size and alignment, so that every bit
-/// pattern of one is a value of the other. Under the aliasing rules, that
-/// view is still undefined unless one of the integer types is `char`,
-/// `unsigned char` or `std::byte`, or the signed or unsigned variant of the
-/// other (`char16_t` and `uint16_t` are distinct). A structure is accessed as
-/// itself (struct-path TBAA): never as another structure, and through a
-/// character member, only as a character type, not as `char8_t` or an
-/// enumeration. \p RelaxedAliasing is whether the translation unit drops
-/// those rules (-fno-strict-aliasing).
+/// (mayAlias), or both have the same representation and the aliasing rules
+/// (struct-path TBAA), or \p RelaxedAliasing (-fno-strict-aliasing), allow the
+/// access (UnsafetyScoreModel.md, Same representation).
 static bool isUncheckedPointeeConversion(QualType To, QualType From,
                                          const ASTContext &Ctx,
                                          bool RelaxedAliasing) {

@@ -58,23 +58,13 @@ struct ParameterOrigin {
     /// Nothing the caller provides.
     Independent,
     /// Every value the caller provides is that of one parameter, as the
-    /// caller passed it, possibly offset by pointer arithmetic, copied, or
-    /// chosen by a conditional: what the caller knows about the argument
-    /// (whether a pointer is null, whether it dangles) holds for the value,
-    /// but for the values of the function's own it may also be (Local). For a
-    /// reference parameter, which is never rebound, the object it
-    /// designates is the one the caller passed, as for a local reference
-    /// bound to exactly such an object (`Base &self = *this;`). In a method,
-    /// the implicit object parameter (`this`) is numbered after the others.
-    /// The value of a view (a class annotated `[[gsl::Pointer]]`) is what it
-    /// views: a view parameter that is only copied or given to const member
-    /// functions (of a class without mutable fields), a copy of it, and a
-    /// view of the library constructed from a pointer are that parameter's
-    /// (or pointer's). A field of a parameter (`b.p` for `Box b`), or of
-    /// `this`, is Derived, as is what a reference field designates. What a
-    /// call returns, taking it to borrow only from its arguments for
-    /// `lifetimebound` parameters (or its object, for a method so declared),
-    /// is the parameter those arguments all are.
+    /// caller passed it, possibly offset, copied, or chosen by a conditional:
+    /// what the caller knows about the argument holds for the value, but for
+    /// the values of the function's own it may also be (Local). For a
+    /// reference parameter, the object it designates. `this` is numbered
+    /// after the other parameters. The value of a view is what it views. A
+    /// field of a parameter or of `this` is Derived. What a call returns is
+    /// the parameter its `lifetimebound` arguments all are.
     Exact,
     /// Some value is computed from parameters (or, in a lambda, from its
     /// captures) in another way, e.g. loaded through them, or chosen among
@@ -89,14 +79,10 @@ struct ParameterOrigin {
   /// call operator of.
   bool Closure = false;
   /// For Exact and Derived, whether a value may also be one of the
-  /// function's own, which the caller does not provide: what `new` or a call
-  /// given none of the parameters returns (what a call given one returns is
-  /// taken to be reached through it, an approximation), the address of a
-  /// local. A Constant (a null pointer, static storage such as a string
-  /// literal or `"abc"_s`, which nothing ends) is no value of its own; but
-  /// what a call given only Constants returns (`get(n)` for `unsigned n =
-  /// 4;`, as `get(4)`) is: a variable given only Constants is not the
-  /// caller's.
+  /// function's own, which the caller does not provide: what `new` or a
+  /// call given none of the parameters returns, the address of a local.
+  /// A Constant is no value of its own, but what a call given only
+  /// Constants returns is.
   bool Local = false;
   /// For Exact, whether a value may be the address (or the object) of a
   /// part of what the parameter points to or designates rather than the

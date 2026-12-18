@@ -14,50 +14,27 @@
 //
 // How a charge is scored, for each part of it (one category, one verdict):
 //  1. Charges in an excluded file go to the excluded tally, not the score.
-//  2. api-fallback charges count only if the exported API is open (`open_api`
-//     says so for their file or function); otherwise they are "not counted".
+//  2. api-fallback charges count only if the exported API is open (`open_api`);
+//     otherwise they are "not counted".
 //  3. The verdict: that of the mechanism that decides it whatever the
 //     configuration, otherwise the most favorable of the conditional
-//     mechanisms in force for the file of the charge (a family is in force
-//     where it is configured and the file is neither one of its excluded
-//     files nor listed by one of its expectations files).
-//  4. An unsafe part is "allowlisted" by the first entry that
-//     lists its category and matches
-//      - every owner of the charge (its code is in trusted functions; for a
-//        fallback, the functions defined where it is charged), or
-//      - for a call, its callee (the function the call names), and for a
-//        fallback of a function without a definition, that function:
-//        all of it, what the callee forwards its parameters to included; or
-//      - for a Bounds, Cast or Union export, each of its roots (the
-//        functions whose own obligation it is, ChargedObligation::Roots),
-//        each by some entry; the first of those in the configuration is
-//        credited.
-//  5. An unsafe part costs the weight of its category; discharged, trapped,
-//     allowlisted and not counted parts cost nothing (their weight is
-//     reported as credit). An indirect call costs its `base` weight (the
-//     "indirect-call" row of the matrix); what its callee may do with its
-//     arguments is charged as Lifetime, Bounds and Escape obligations.
+//     mechanisms in force for the file of the charge.
+//  4. An unsafe part is "allowlisted" by the first entry that lists its
+//     category and matches every owner of the charge, its callee, or every
+//     root of a Bounds, Cast or Union export (see UnsafetyScore.md,
+//     Configuration).
+//  5. An unsafe part costs the weight of its category; the others cost
+//     nothing (their weight is reported as credit). An indirect call costs
+//     its `base` weight.
 //
 // A function (ChargedEntity::Defined, outside excluded files, those of one
-// name counted once) is unsafe in a category if a part of it that costs is
-// charged to a charge it owns (ChargedObligation::Owners) outside excluded
-// files, and unsafe if it is unsafe in some category or owns an indirect
-// call that costs.
-//
-// What is trusted is listed: the allowlist entries, the owner classes
-// (Mechanism::OwnerInvariant) with what they discharge, keyed by class
-// (ChargedObligation::Trusts), the trusted annotations of the link unit and
-// those of code outside it (Mechanism::UncheckedAnnotation) and the entries
-// of the extraction configuration (Mechanism::Configured, ConfiguredTrap)
-// with what they discharge. Annotations that are not trusted are counted
-// by kind and reason.
+// name counted once) is unsafe in a category if a part of a charge it owns
+// costs, and unsafe if it is unsafe in some category or owns an indirect call
+// that costs.
 //
 // Allowlist entries match the readable names of entities, decoded from their
-// USRs (getReadableNameFromUSR): an entry matches an entity whose name, or
-// one of its enclosing scopes, matches it, so `WTF::RefPtr` covers every
-// member of every specialization of `RefPtr`. An entity with internal
-// linkage only matches an entry whose `file` matches the file it is declared
-// in.
+// USRs (getReadableNameFromUSR); an entity with internal linkage only matches
+// an entry whose `file` matches the file it is declared in.
 //
 // TODO(FU-3): a small flat penalty per line of code for the undefined
 // behavior the obligations do not model would be a weight here, applied per

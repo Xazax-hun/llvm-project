@@ -7,49 +7,12 @@
 //===----------------------------------------------------------------------===//
 //
 // What a project tells the UnsafetyScore extractor about its own library
-// (`--ssaf-unsafety-config=<file>`): the smart pointers whose dereferences
-// cannot be null, or trap if null, or whose null checks known-non-null
-// follows, and the functions returning a guardian of their argument. The
-// knowledge of the standard library is built in; that of a project is not:
-//
-//   version: 1
-//   never_null_pointers: [ "WTF::Ref" ]     # what ->, * and the accessors
-//                                           # return is never null
-//   trapped_pointers: [ "WTF::CheckedPtr" ] # operator-> traps on null
-//   nullable_pointers: [ "WTF::RefPtr" ]    # followed like std::shared_ptr
-//   guardians: [ "WTF::protect" ]           # f(p) is as null as p, and
-//                                           # guards p (WebKit's rules)
-//   pointer_accessors: [ "get", "ptr" ]     # default: [ "get" ]
-//   static_storage_wrappers:                # f(x) points into what x does
-//     [ "WTF::unsafeSpan", "WTF::operator\"\"_s" ]
-//   allocators: [ "WTF::fastMalloc" ]       # f(...) returns a fresh
-//                                           # allocation
-//   boundary_functions: [ "bmalloc::*" ]    # exports nothing: charged in
-//                                           # its body, not at its calls
-//   extent_views: [ "WTF::StringView" ]     # a view that knows its extent,
-//                                           # as std::span does
-//   callable_wrappers: [ "WTF::Function" ]  # holds a closure, as
-//                                           # std::function does
-//   gc_managed_types: [ "JSC::JSCell" ]     # a tracing collector scanning
-//                                           # the stack keeps objects of
-//                                           # these classes (and derived
-//                                           # ones) alive
-//   static_storage_types:                   # what an object of these
-//     [ "WTF::ASCIILiteral" ]               # classes holds is static
-//                                           # storage
-//   owner_types: [ "WTF::RefPtr" ]          # keeps alive what its pointer
-//                                           # fields point to, as
-//                                           # `[[gsl::Owner]]` says
-//
-// Names are qualified, without template arguments, as clang prints them
-// (`WTF::Ref`, `(anonymous namespace)::Ptr` for a class of an anonymous
-// namespace, `Outer::Inner` for a nested class, `Alloc::alloc` for a member
-// of a class template). boundary_functions are llvm::GlobPattern patterns:
-// `*` matches `::` too, and `?`, `[`, `]`, `{`, `}` are metacharacters. Each
-// translation unit records the fingerprint of the file (TranslationUnitFacts);
-// the Null obligations a never-null or trapped pointer decides name its class
-// (Mechanism::Configured, ConfiguredTrap), which reports list with what each
-// decides.
+// (`--ssaf-unsafety-config=<file>`, a YAML file): its smart pointers,
+// guardians, static storage wrappers and types, allocators, boundary
+// functions, extent views, callable wrappers, garbage-collected and owner
+// classes. The keys and their meaning are described in UnsafetyScoreModel.md,
+// "The project's library". Each translation unit records the fingerprint of
+// the file (TranslationUnitFacts).
 //
 //===----------------------------------------------------------------------===//
 
@@ -209,20 +172,13 @@ public:
   bool isGuardian(const FunctionDecl *FD) const { return roleOf(FD).Guardian; }
 
   /// \returns whether \p E, its parentheses looked through, is a fresh
-  /// allocation: a `new` that is not given a pointer to construct in (as
-  /// placement `new` is; `new (std::nothrow)` allocates, and so does one
-  /// given an arena by reference) or only fresh allocations
-  /// (`new (malloc(n)) T`), a call of a replaceable global
-  /// `operator new`, of `__builtin_operator_new` or `__builtin_malloc`
-  /// (`calloc`, `realloc`), of a function of system
-  /// code declared `__attribute__((malloc))` or `alloc_size` (as clang
-  /// declares `malloc`, `calloc`, `realloc` and `aligned_alloc`) or `strdup`
-  /// (not `alloca`), of the `allocate` of a standard class
-  /// (`std::allocator`, `std::allocator_traits`), or of an allocator of the
-  /// configuration, which \p Configured is then set to. The attributes of
-  /// a function of the project are not trusted: nothing checks that it
-  /// allocates. The result is storage of the function's own: it does not
-  /// depend on what the callers provide, and storing it lets nothing escape.
+  /// allocation: a non-placement `new` (or one placed in fresh allocations),
+  /// a replaceable global `operator new`, `__builtin_operator_new`,
+  /// `__builtin_malloc`, a function of system code declared
+  /// `__attribute__((malloc))` or `alloc_size` or `strdup` (not `alloca`), the
+  /// `allocate` of a standard allocator, or an allocator of the configuration,
+  /// which \p Configured is then set to. The attributes of a function of the
+  /// project are not trusted: nothing checks that it allocates.
   bool isFreshAllocation(const Expr *E,
                          const FunctionDecl **Configured = nullptr) const;
 

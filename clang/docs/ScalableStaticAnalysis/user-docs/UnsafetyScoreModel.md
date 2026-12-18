@@ -1790,7 +1790,7 @@ baseline, which lists the configuration sections that changed (see
 | `open_api` closed or narrowed | `not-counted` cells, `exported API:` in the header, the changed section `open_api` |
 | `conditional` families added, or excluded files or expectations removed | `conditional mechanisms in force`, the `discharged:webkit-*` and `trapped:webkit-*` cells, the changed section `conditional` |
 | Weights lowered | The changed section `weights` |
-| Owner annotations added | "Owner invariants (trusted)" |
+| Owner annotations added (`[[gsl::Owner]]`, `import_owned`, `owner_types` of the extraction configuration) | "Owner invariants (trusted)" |
 | `noescape` annotations | "Trusted annotations", or counted in "Untrusted annotations (credit withdrawn)" |
 | `lifetimebound` annotations | "Trusted annotations" as `unchecked` |
 | Non-null results declared outside the link unit (`_Nonnull`, `returns_nonnull` on undefined functions, function pointer types) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit (kind `nonnull`); the `unchecked_annotation` credit in JSON |

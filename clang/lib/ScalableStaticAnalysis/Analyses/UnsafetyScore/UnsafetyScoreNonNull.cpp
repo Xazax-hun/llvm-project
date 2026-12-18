@@ -7,29 +7,17 @@
 //===----------------------------------------------------------------------===//
 //
 // A forward must-analysis over the CFG of one function: which pointers (and
-// standard smart pointers) are non-null at each point. It tracks places:
-//
-//  - Automatic variables that are only read or assigned (smart pointers:
-//    only observed or assigned), and only read in lambdas and blocks, so
-//    aliasing does not have to be considered. Only assignments change them.
-//
-//  - Values in memory: a variable whose address may be known elsewhere (a
-//    global, a static, an aliased local, what a reference designates), or a
-//    field of a variable or of `this` (`v.a`, `p->a`, `this->a`). They are all
-//    forgotten at any call (but builtins that write nothing, and the
-//    observers of standard smart pointers), destructor, inline assembly
-//    statement, and any store but one to a local variable (which forgets
-//    the places rooted at it): a store to a field, a global, or through a
-//    pointer or a reference. That is simple and close enough: an estimate
-//    that rewards checking a pointer right before using it. Assigning one a
-//    non-null value (a store, assigning or resetting a smart pointer) makes
-//    it known to be non-null. They are not tracked where automatic reference
-//    counting releases objects where the CFG does not show it.
+// standard smart pointers) are non-null at each point (UnsafetyScoreModel.md,
+// `known-non-null`). It tracks places: automatic variables that are only read
+// or assigned, so aliasing does not have to be considered, and values in
+// memory (globals, aliased locals, fields of a variable or of `this`), which
+// are all forgotten at any call or store but one to a local variable. That is
+// an estimate that rewards checking a pointer right before using it.
 //
 // The CFG has the member initializers of a constructor, and no exception
-// edges: catch handlers are not reachable from the
-// entry, so they are analyzed as if reached in any state, and what follows a
-// try block is joined with them.
+// edges: catch handlers are not reachable from the entry, so they are
+// analyzed as if reached in any state, and what follows a try block is joined
+// with them.
 //
 //===----------------------------------------------------------------------===//
 

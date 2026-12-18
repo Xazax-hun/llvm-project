@@ -174,7 +174,8 @@ enum class Verdict : uint8_t {
   Exported,
 };
 
-/// What decided the verdict of an obligation.
+/// What decided the verdict of an obligation (model: Verdicts and
+/// mechanisms).
 enum class Mechanism : uint8_t {
   /// Nothing did: the obligation is unsafe.
   None,
@@ -211,102 +212,51 @@ enum class Mechanism : uint8_t {
   /// those). Decides the Lifetime obligations of dereferences (`p->ivar`)
   /// and of arguments, as WebKitRefCounted does.
   WebKitRetained,
-  /// The pointer (or view) only holds loans, as the lifetime safety analysis
-  /// computes them where it is used, of a live `WTF::Borrow` of an object
-  /// implementing WebKit's CanBorrow protocol (a local variable, or a
-  /// temporary as in `use(borrow(x)->span())`): the object crashes
-  /// (`RELEASE_ASSERT`) rather than reallocating or freeing what it owns
-  /// while it is borrowed, so the violation is trapped. A check at run time,
-  /// not a checker: not conditional. Decides Lifetime obligations of
-  /// dereferences and of arguments, whatever the callee, in a function the
-  /// lifetime safety analysis reports nothing in (see
+  /// The pointer (or view) only holds loans of a live `WTF::Borrow`, whose
+  /// object crashes rather than reallocating or freeing what it owns while it
+  /// is borrowed: trapped. A check at run time, not conditional (see
   /// UnsafetyScoreLifetime.h).
   WebKitBorrow,
   /// Automatic reference counting (`-fobjc-arc`) keeps the Objective-C
-  /// object (or block) alive: the pointer is a value ARC retains (one in
-  /// `__strong` storage, the default, or `__autoreleasing`, or the result of
-  /// a call or message), or `__weak` storage, which becomes nil rather than
-  /// dangling. Decides the Lifetime obligations of dereferencing it
-  /// (`p->ivar`) and of passing it (CallArgument::Lifetime), and the Escape
-  /// obligation of storing an object pointer anywhere but in
-  /// `__unsafe_unretained` storage, which retains it. Not a pointer read from
-  /// `__unsafe_unretained` storage, nor one `__bridge` makes of a C pointer;
-  /// nor the escape of a block, whose captured C++ pointers ARC does not keep
-  /// alive. A rule of the language, not conditional.
+  /// object (or block) alive: decides the Lifetime obligations of a pointer
+  /// ARC retains (or `__weak`), and the Escape obligation of storing an object
+  /// pointer in retaining storage (model: Objective-C). Not conditional.
   ObjCArc,
-  /// A tracing garbage collector that scans the stack (and registers)
-  /// conservatively keeps the object alive: it is of a class the extraction
-  /// configuration names in `gc_managed_types`, or of a class derived from
-  /// one, by the type of the pointer (or the object a reference designates)
-  /// used, however the code got it (a cast included, which is charged on
-  /// its own). Decides the Lifetime obligations of dereferencing it, of
-  /// passing it (CallArgument::Lifetime), and of a use of it the lifetime
-  /// safety analysis reports (held by a variable of its own, not loaded from
-  /// storage the borrow may be of), so that none is exported. Not the Escape
-  /// obligation of storing it: storage the collector does not trace (the
-  /// heap of `malloc`) does not keep it alive. Nothing checks the
-  /// configuration.
+  /// A conservative tracing garbage collector keeps the object alive: it is,
+  /// by the type of the pointer used, of a class of `gc_managed_types` of the
+  /// extraction configuration (or derived from one). Decides Lifetime
+  /// obligations, not Escape ones: storage the collector does not trace does
+  /// not keep it alive. Nothing checks the configuration.
   GcManaged,
-  /// A class annotated as owning what its pointer fields point to
-  /// (`[[gsl::Owner]]`, Swift's `import_owned`, or a class of owner_types of
-  /// the extraction configuration) is trusted to keep them valid, as an
-  /// annotation is (the obligation names it, Obligation::Trusts), not
-  /// non-null (an empty owner may hold null; model: Owner invariants): the
-  /// Lifetime obligations of a pointer read out of an object of such a class
-  /// that is alive (a field of it, `this->p` included where `this` is alive,
-  /// or what a `lifetimebound` accessor returns), of dereferencing it, and
-  /// those a callee exports for it as an argument (CallArgument::Owner). So is
-  /// the Escape obligation of a store letting no pointer escape but what
-  /// owner classes own (PointerHolders::holdsEscaping), naming the outermost
-  /// owner class stored, or none for a standard smart pointer, which no
-  /// summary locates.
+  /// An owner class (`[[gsl::Owner]]`, Swift's `import_owned`, owner_types of
+  /// the extraction configuration) is trusted to keep its pointer fields
+  /// valid, not non-null: the Lifetime obligations of a pointer read out of a
+  /// live object of it, and the Escape obligation of a store letting nothing
+  /// but what owners own escape. The charge names the class
+  /// (Obligation::Trusts) (model: Owner invariants).
   OwnerInvariant,
-  /// The pointer only holds addresses of objects of static storage duration
-  /// (string literals, variables that are not thread-local, functions), or
-  /// is null: what it points to outlives anything it may be stored in, and
-  /// is alive whenever it is used. Decides Escape obligations, of the outer
-  /// level of a pointer (of every level of a null pointer constant, or of
-  /// what a constant initializer stores), and the Lifetime obligation of the
-  /// outer level of a pointer passed to a call.
+  /// The pointer only points to objects of static storage duration, or is
+  /// null: decides Escape obligations (of the outer level) and the Lifetime
+  /// obligation of the outer level of a pointer passed to a call.
   StaticStorage,
-  /// The object a call stores into (the object a member function is called
-  /// on, or a constructor constructs) is storage of the caller's own: a
-  /// local variable that is not a reference, or a temporary. What the callee
-  /// stores in it does not outlive the caller. (So is taken a variable whose
-  /// initializer is constant, which only stores what points to static
-  /// storage.) Decides Into exports at calls (ExportKind::Into), and Escape
-  /// obligations of storing what is only reached through `this` into the
-  /// object.
+  /// The object a call stores into is storage of the caller's own (a local
+  /// that is not a reference, or a temporary): decides Into exports at calls,
+  /// and the Escape obligations of storing what is only reached through
+  /// `this` into the object.
   OwnStorage,
-  /// What is stored is a fresh allocation (SmartPointerKnowledge::
-  /// isFreshAllocation: `new`, `malloc` and the allocation functions of
-  /// system code), or static storage: the function's own storage, which
-  /// lets nothing its callers provide escape. Decides Escape obligations.
-  /// A store of what an allocator of the extraction configuration returns
-  /// is Configured instead, trusting the allocator.
+  /// What is stored is a fresh allocation or static storage, which lets
+  /// nothing the callers provide escape (model: Escapes).
   FreshAllocation,
   /// An annotation of code outside the link unit, which nothing can check,
-  /// is trusted (model: Annotations, Outside the link unit): the Null
-  /// obligation of the result a function the link unit does not define, or
-  /// the type of a pointer to a function or block a named declaration holds,
-  /// declares non-null; the Escape obligation of an argument of a parameter
-  /// declared `noescape` at a call of a function (or constructor) the link
-  /// unit does not define (CallArgument::NoEscape; not through a pointer to
-  /// a function or block, whose type no declaration of a callee carries).
-  /// The charge names the declaration trusted
-  /// (Obligation::Trusts), which the summary locates
-  /// (UnsafetyScoreEntitySummary::TrustedDeclarations), so that reports list
-  /// what each is credited.
+  /// is trusted: a result declared non-null, or a `noescape` parameter at a
+  /// call of a function the link unit does not define (CallArgument::NoEscape).
+  /// The charge names the declaration (Obligation::Trusts) (model:
+  /// Annotations).
   UncheckedAnnotation,
-  /// The extraction configuration (`--ssaf-unsafety-config`) says the smart
-  /// pointer whose `operator->` (or `operator*`, or accessor) gives the
-  /// pointer dereferenced is never null: the Null obligation of the
-  /// dereference. Nothing checks the configuration, so the charge names the
-  /// class trusted (Obligation::Trusts, located as for UncheckedAnnotation)
-  /// and reports list what each entry decides. A null check of the pointer
-  /// wins (KnownNonNull). Also decides the Escape obligation of storing
-  /// what an allocator of the configuration returns (as FreshAllocation),
-  /// naming the allocator.
+  /// The extraction configuration says the smart pointer dereferenced is
+  /// never null, or an allocator of it returned what is stored. Nothing checks
+  /// the configuration, so the charge names what it trusts
+  /// (Obligation::Trusts).
   Configured,
   /// Likewise, but the configuration says the `operator->` of the smart
   /// pointer checks it and stops the program if it is null: trapped.
@@ -318,42 +268,25 @@ enum class Mechanism : uint8_t {
 };
 
 /// How an exported obligation is charged at the calls of the function. Only
-/// caller-only obligations (isCallerOnly) are exported.
+/// caller-only obligations (isCallerOnly) are exported (model: Export kinds).
 enum class ExportKind : uint8_t {
-  /// A Lifetime obligation of a dereference (`*p`, `p->m`, `p[i]`, `p->*m`),
-  /// a Bounds obligation of indexing or of arithmetic (`p[i]`, `p + i`), a
-  /// Cast obligation of a cast of a pointer (`static_cast<T *>(p)`), a
-  /// Union obligation of reading a member of a union it points to
-  /// (`p->m`), or an Escape obligation of storing it (`g = p`), of a
-  /// pointer whose every value is that of the parameter
-  /// Obligation::Param as the caller passed it (possibly copied, offset or
-  /// chosen by a conditional; see ParameterOrigin), or of accessing an
-  /// element through a view parameter (passed by value) so passed. A call is
-  /// charged it unless what the call knows about the argument decides it
-  /// (CallArgument; only Lifetime and Escape obligations can be decided so
-  /// far), or it forwards it to a parameter of the caller.
+  /// An obligation about a pointer (or an element accessed through a view
+  /// passed by value) whose every value is that of the parameter
+  /// Obligation::Param as the caller passed it (see ParameterOrigin). A call
+  /// is charged it unless what the call knows about the argument decides it
+  /// (CallArgument), or it forwards it to a parameter of the caller.
   Argument,
   /// Likewise, but what the call knows about the argument does not decide
   /// it: the operand is computed from the parameter in another way (loaded
-  /// through it, converted from an integer, a union passed by value, say),
-  /// or from several parameters or the captures of the lambda (exported
-  /// for the lowest, see Obligation::Param), or, for a Lifetime obligation, it
-  /// is about a
-  /// pointer field of a by-value parameter or
-  /// of the object a view's accessor is called on; an Escape
-  /// obligation of a level below the outer one of what escapes is always
-  /// one. A call is charged it unless it forwards that parameter.
+  /// through it, converted from an integer), or from several parameters or
+  /// the captures of a lambda (exported for the lowest, see Obligation::Param).
+  /// A call is charged it unless it forwards that parameter.
   Opaque,
   /// An Escape obligation of storing a value in the object a member function
-  /// is called on, or a constructor constructs (in a field of `this`, or in
-  /// what such a field holds by value: `this->p = q`, `m_vector.push_back(q)`,
-  /// a member initializer), whatever the value is. Its Param is always
-  /// ImplicitObjectParam. Whether it escapes depends on where the object is:
-  /// a call whose object is storage of the caller's own decides it
-  /// (CallArgument::Into, Mechanism::OwnStorage), one that forwards its own
-  /// `this` (or a parameter designating the object) exports it in turn, and
-  /// any other call is charged it, as `local.p = q` is no escape and
-  /// `global.p = q` is one.
+  /// is called on, or a constructor constructs (`this->p = q`,
+  /// `m_vector.push_back(q)`), whatever the value is. Its Param is always
+  /// ImplicitObjectParam. A call whose object is storage of the caller's own
+  /// decides it (CallArgument::Into, Mechanism::OwnStorage).
   Into,
 };
 
@@ -542,39 +475,18 @@ llvm::StringRef toString(UnknownArgument K);
 std::optional<UnknownArgument> unknownArgumentFromString(llvm::StringRef Name);
 
 /// What a call knows about one of its arguments, which decides the
-/// obligations the callee exports for the parameter it initializes. An
-/// exported obligation of category C for parameter k is, at a call:
-///  - for an Argument export, decided by what the argument for k decides
-///    about C (Lifetime and Conditional, Escape; nothing decides Bounds,
-///    Cast or Union), if anything; for an Into export, by Into;
-///  - otherwise, exported by the caller for its own parameter, if the
-///    argument forwards it (Forwards), as an Opaque export if it was one;
-///  - otherwise, charged at the call.
-/// An argument about which nothing is known is not recorded, nor one for a
-/// parameter for which a callee the translation unit defines (not virtual)
-/// carries nothing (see UnsafetyScoreEntitySummary::Calls). What is known
-/// is known where the call is made: once the callee runs, it is the callee's
-/// obligations that say what it does with the argument.
+/// obligations the callee exports for the parameter it initializes (model:
+/// Export kinds): an Argument export by what the argument decides about its
+/// category, an Into export by Into; otherwise the caller exports it in turn
+/// if the argument forwards its own parameter (Forwards), or the call is
+/// charged it. An argument about which nothing is known is not recorded, nor
+/// one for a parameter a callee the translation unit defines carries nothing
+/// for. For a parameter that is a reference to a pointer (`T *&`), what is
+/// known is about the pointer the argument designates.
 ///
-/// Whether the argument is null decides no exported obligation (the callee
-/// checks for null itself), so it is not recorded.
-///
-/// The arguments of a call whose callee may not be known (an indirect call,
-/// or one of a function the translation unit does not define) also record
-/// what they pass (IfUnknown), so that the whole-program step can charge
-/// what any callee may do with them if no definition is found (model:
-/// Virtual, indirect and unresolved calls), decided by the same facts.
-///
-/// A cast the callee exports is not decided at calls: that the argument's
-/// static type is already the target type, or that it is the address of an
-/// object of that type, would decide it, but an exported cast does not
-/// record its target type, and the argument may still be converted on the
-/// way (to `void *`, say). Likewise, nothing at a call tells which member of
-/// a union is active.
-///
-/// For a parameter that is a reference to a pointer (`T *&`, `T *&&`,
-/// `T *const &`, as forwarding functions take them), what is known is about
-/// the pointer the argument designates.
+/// Nullness is not recorded: the callee checks for null itself. Exported
+/// casts are not decided at calls: an exported cast does not record its target
+/// type, and the argument may still be converted on the way (to `void *`).
 struct CallArgument {
   /// The index of the parameter of the callee that the argument initializes,
   /// or ImplicitObjectParam for the object a method is called on (or the
@@ -1039,39 +951,22 @@ struct UnsafetyScoreEntitySummary final : public EntitySummary {
   std::map<unsigned, ExportCounts> ExportedFor;
 
   /// The calls the contributor makes, in traversal order: only those whose
-  /// callee may export obligations, that are virtual or indirect, or that
-  /// pass something to a callee that may not be known
-  /// (CallArgument::IfUnknown). A
-  /// callee may export obligations if it has a parameter that may carry
-  /// what a caller-only obligation depends on (a pointer of any kind, a
-  /// reference, a class or union, or an integer or enumeration as wide as a
-  /// pointer),
-  /// is a method or constructor (about the object, ImplicitObjectParam), or
-  /// is the call operator of a lambda. Not those of a function the
-  /// translation unit defines (not virtual) that carries nothing: that
-  /// exports no obligation and forwards no parameter to a call that does,
-  /// transitively; nor, for such a function, the arguments for parameters
-  /// it carries nothing for, nor what an argument forwarding nothing knows
-  /// about exports it does not carry.
+  /// callee may export obligations (it has a parameter that may carry what a
+  /// caller-only obligation depends on, is a method or constructor, or a
+  /// lambda's call operator), that are virtual or indirect, or that pass
+  /// something to a callee that may not be known (CallArgument::IfUnknown). Not
+  /// those of a function the translation unit defines (not virtual) that
+  /// carries nothing, transitively, nor arguments for parameters such a
+  /// function carries nothing for.
   std::vector<CallSite> Calls;
 
   /// The functions that may export obligations and that may be called where
-  /// no call of the contributor shows it, so that their callers cannot all
-  /// be known:
-  ///  - those it names other than to call them, e.g. to take their address
-  ///    (but as a template argument of a template of the scored code, whose
-  ///    specializations record what they do with it);
-  ///  - the call operators of the lambdas it creates other than to call them
-  ///    at once, and those of the objects (of classes outside system headers)
-  ///    it passes to code in system headers, as `std::sort` calls a
-  ///    comparator. The code of system headers is not looked into: what it
-  ///    calls without being given it (a specialization of `std::hash`, a
-  ///    function found by argument-dependent lookup) is not seen;
-  ///  - the contributor itself if it is `main`, which the startup of the
-  ///    program calls, or overrides a method declared in a system header,
-  ///    which system code may call.
-  /// The rule is conservative: a lambda stored in a variable and only called
-  /// through it is taken to escape. Sorted and unique.
+  /// no call of the contributor shows it, so that their callers cannot all be
+  /// known (model: Calls whose callers are not all known): those it names other
+  /// than to call them (but as a template argument of a scored template), the
+  /// call operators of lambdas it does not call at once or of objects it passes
+  /// to system code, and itself if it is `main` or overrides a method of a
+  /// system header. Sorted and unique.
   std::vector<EntityId> AddressTaken;
 
   /// For a contributor that is a class whose member functions trust it to
@@ -1171,24 +1066,15 @@ mergeTrusts(Mechanism By, Mechanism IntoBy, std::optional<EntityId> Into,
             llvm::function_ref<bool(EntityId, EntityId)> Less = nullptr);
 
 /// Merges \p From into \p Into, two summaries of one entity from different
-/// translation units: the union of their obligations and calls, keyed as
-/// for deduplication (calls also by callee, since the copies of a call of a
-/// function with internal linkage call different entities) and merged with
-/// mergeVerdict (calls keep what both copies know about their arguments),
-/// and of the functions whose address they take, the declarations they
-/// trust unchecked (TrustedDeclarations, each where each copy sees it), and
-/// the annotations of their definitions, trusted if any copy trusts them.
-/// What they export (ExportedFor), the same for copies of the same code, is
-/// the union of the slots.
-/// The result is sorted, so it does not depend on the
-/// order of the merges. Files are ordered by their entities, whose ids depend
-/// on the order of linking, so where the copies of an entity are located in
-/// different files (its definition, an owner class; only with an ODR
-/// violation), the merged summary keeps the first location in each file (by
-/// line, column and expansion) as a candidate (FunctionDefinition::Elsewhere,
-/// OwnerInvariantElsewhere), and the
-/// whole-program step, which knows the paths, takes the first by path, line,
-/// column and expansion. Summaries of a file entity must have the same path:
+/// translation units: the union of their obligations and calls, keyed as for
+/// deduplication (calls also by callee, since the copies of a call of an
+/// internal-linkage function call different entities) and merged with
+/// mergeVerdict; ExportedFor is the union of the slots. The result is sorted,
+/// so it does not depend on the order of the merges. File ids depend on the
+/// link order, so where copies are located in different files (an ODR
+/// violation), the first location in each file is kept as a candidate
+/// (FunctionDefinition::Elsewhere, OwnerInvariantElsewhere) and the
+/// whole-program step takes the first by path. Summaries of a file entity with
 /// different paths are a hash collision, a fatal error.
 void mergeSummaries(UnsafetyScoreEntitySummary &Into,
                     const UnsafetyScoreEntitySummary &From);

@@ -6,21 +6,14 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Nullability annotations as the score uses them. A pointer declared
-// `_Nonnull` (or a parameter declared `__attribute__((nonnull))`, a function
-// declared `returns_nonnull`) moves the Null obligation of dereferencing it to
-// where a value becomes non-null: passing an argument, initializing, assigning
-// or returning a value declared so, or casting to such a type. Clang's own
-// nullability machinery (Type::getNullability, which sees through typedefs,
-// and Sema's inference of `#pragma clang assume_nonnull`) decides what is
-// declared `_Nonnull`.
-//
-// The rule is local and an estimate: a value whose declaration says it is
-// non-null is trusted, whoever declares it (another translation unit may see
-// the declaration without `_Nonnull`), and however it got there (a pointer
-// read before it is initialized, an alias without `_Nonnull` storing null,
-// a function called through a pointer of another type). Only what is
-// converted in the code being scored is charged.
+// Nullability annotations as the score uses them (UnsafetyScoreModel.md,
+// Nullability): a pointer declared `_Nonnull` (or a parameter declared
+// `nonnull`, a function declared `returns_nonnull`) moves the Null obligation
+// of dereferencing it to where a value becomes non-null. Clang's own
+// nullability machinery (Type::getNullability, `#pragma clang assume_nonnull`)
+// decides what is declared `_Nonnull`. The rule is local and an estimate: a
+// value whose declaration says it is non-null is trusted, however it got
+// there.
 //
 //===----------------------------------------------------------------------===//
 

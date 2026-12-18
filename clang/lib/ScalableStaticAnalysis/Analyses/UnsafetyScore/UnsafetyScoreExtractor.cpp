@@ -101,15 +101,11 @@ bool isChargedArrow(const Expr *E) {
          !getLibraryPrecondition(Call).empty();
 }
 
-/// \returns whether \p RD says it owns what its pointer fields point to:
-/// `[[gsl::Owner]]` or Swift's (former) `SWIFT_SELF_CONTAINED`, which is
-/// `swift_attr("import_owned")`, or the extraction configuration says so
-/// (owner_types). Only \p RD itself is asked (as an instantiation of a
-/// template so annotated is, too), not the template it specializes as
-/// lifetimes::isGslOwnerType does: an explicit or partial specialization is
-/// a class of its own, which says nothing unless annotated. An owner is only
-/// trusted to keep them alive, not to keep them non-null (an empty
-/// container, a smart pointer, may hold null).
+/// \returns whether \p RD says it owns what its pointer fields point to
+/// (`[[gsl::Owner]]`, `swift_attr("import_owned")`, owner_types). Only \p RD
+/// itself is asked, not the template it specializes as
+/// lifetimes::isGslOwnerType does: an explicit or partial specialization is a
+/// class of its own, which says nothing unless annotated.
 bool isOwnerClass(const CXXRecordDecl *RD,
                   const SmartPointerKnowledge &Pointers) {
   if (RD->isUnion() || RD->isLambda())
@@ -276,14 +272,10 @@ const FunctionDecl *getInvokedFunction(const FunctionDecl *FD) {
 }
 
 /// \returns whether a parameter of type \p T may carry what a caller-only
-/// obligation of the function depends on (see isCallerOnly): a pointer (to an
-/// object, to a function, or a block pointer, which a cast may reinterpret),
-/// an object a reference designates, a class or union (which may hold
-/// pointers, or be a union whose active member the caller chose), a member
-/// pointer, or an integer wide enough to hold a pointer that may be
-/// converted to one. Obligations that only depend on other parameters (a
-/// `bool`, an `int`, a `double`) are charged in the body: converting such a
-/// value to a pointer is not something a caller can make safe.
+/// obligation of the function depends on (see isCallerOnly): a pointer, a
+/// reference, a class or union, a member pointer, or an integer wide enough to
+/// hold a pointer. Converting a narrower value to a pointer is not something a
+/// caller can make safe.
 bool mayCarry(QualType T, const ASTContext &Ctx) {
   if (T->isReferenceType())
     return true;
@@ -1633,11 +1625,8 @@ private:
   }
 
   /// Adds the Escape obligations of the coroutine \p FD keeping its
-  /// parameters in its frame: one for each that holds pointers
-  /// (PointerHolders), at the parameter, exported to the calls as an escape
-  /// of what they pass would be; and one for `this`, if it has one, charged
-  /// in its body as storing `this` is. One holding pointers only an owner
-  /// class owns is discharged by it (addOwnedEscape).
+  /// parameters in its frame: one for each that holds pointers, exported, and
+  /// one for `this`, charged in the body (UnsafetyScoreModel.md, Escapes).
   void addCoroutineEscapes(const FunctionDecl &FD) {
     for (const ParmVarDecl *P : FD.parameters()) {
       QualType T = P->getType();
@@ -1659,14 +1648,10 @@ private:
   }
 
   /// Adds an Escape obligation if the function may return \p Value, a lambda
-  /// capturing by reference a variable of automatic storage duration that is
-  /// not a reference (or binding an init-capture by reference to storage of
-  /// the contributor's own), converted by a constructor of a class that is
-  /// not a system one (a `WTF::Function`, any wrapper storing the callable):
-  /// the closure dangles whoever calls it. Only what is returned is looked
-  /// at, and the initializer of a local variable returned. The lifetime
-  /// safety analysis reports the lambda itself, and one a system wrapper
-  /// (`std::function`) converts, so those are not charged here again.
+  /// capturing local storage by reference converted by a constructor of a
+  /// class that is not a system one (a `WTF::Function`): the closure dangles
+  /// whoever calls it. The lifetime safety analysis reports the lambda itself
+  /// and one a system wrapper converts, so those are not charged here again.
   void addReturnedClosureEscape(const Expr *Value) {
     const Expr *E = Value;
     bool Followed = false, Wrapped = false;
@@ -2007,13 +1992,10 @@ private:
 
   /// Adds the Bounds obligation of \p E at \p Loc if the Safe Buffers model
   /// considers it unsafe and nothing else charges it, e.g. a call to
-  /// `memcpy`. Raw pointer arithmetic and the standard library operations
-  /// charged above are not charged again, nor is the call of a function of
-  /// the scored code annotated `[[clang::unsafe_buffer_usage]]`, which is
-  /// scored as any function (what it exports is charged at the call): the
-  /// annotation must not cost more than its absence. One of system code is,
-  /// as its body is not scored.
-  /// \returns whether it added it.
+  /// `memcpy`. A call of a scored function annotated
+  /// `[[clang::unsafe_buffer_usage]]` is not charged (what it exports is): the
+  /// annotation must not cost more than its absence (one of system code is
+  /// charged: its body is not scored). \returns whether it added it.
   bool addSafeBuffersObligation(const Expr *E, SourceLocation Loc) {
     const FunctionDecl *Callee = nullptr;
     if (const auto *Call = dyn_cast<CallExpr>(E))
@@ -2209,15 +2191,10 @@ private:
     }
   }
 
-  /// \returns what the argument \p Arg, for a parameter of type
-  /// \p ParamType, passes a callee that may not be known, if it may do
-  /// anything with it that only the caller can make safe
-  /// (UnsafetyScoreModel.md, Virtual, indirect and unresolved calls): the
-  /// object a reference designates,
-  /// or a pointer (through a conversion to `void *` or to an integer, also
-  /// one an integer local is initialized with), as
-  /// which a value holding pointers counts; nothing for a null pointer
-  /// constant.
+  /// \returns what the argument \p Arg, for a parameter of type \p ParamType,
+  /// passes a callee that may not be known, if it may do anything with it
+  /// that only the caller can make safe (UnsafetyScoreModel.md, Virtual,
+  /// indirect and unresolved calls); nothing for a null pointer constant.
   std::optional<UnknownArgument> getUnknownArgument(const Expr *Arg,
                                                     QualType ParamType) {
     if (Arg->isInstantiationDependent() || isNullPointer(Arg))
@@ -2433,12 +2410,10 @@ private:
 
   /// Adds the Escape obligation, at \p Loc, of storing \p Init where it
   /// outlives the function (into the object a member function is called on
-  /// if \p IntoThis, ExportKind::Into): one for the store, whatever it
-  /// stores (escapedValues: those holding pointers, storesPointer), or, if
-  /// \p Target, the type of what is initialized, is a reference, for the
-  /// reference bound to \p Init. It is about the outer level of a single
-  /// pointer stored, decided if that only points to static storage, or if
-  /// \p Constant (a constant initializer), as all it stores then does.
+  /// if \p IntoThis, ExportKind::Into): one for the store, whatever it stores
+  /// (escapedValues), or, if \p Target is a reference, for the reference bound
+  /// to \p Init. Decided if the single pointer stored only points to static
+  /// storage, or if \p Constant (a constant initializer).
   void addEscapes(const Expr *Init, QualType Target, SourceLocation Loc,
                   bool IntoThis = false, bool Constant = false) {
     if (!Target.isNull() && Target->isDependentType())
@@ -2463,15 +2438,10 @@ private:
 
   /// As above, for one store of all of \p Inits (the arguments a container
   /// is given to store, say): one Escape obligation for them all. Under ARC,
-  /// an Objective-C object pointer stored into storage of an Objective-C
-  /// object pointer type that is not `__unsafe_unretained` is retained
-  /// (Mechanism::ObjCArc): the storage's type, or, where it is not known
-  /// (an element of an aggregate, of a container), the type of what is
-  /// stored before conversions to `void *` or integers (ARC infers
-  /// `__strong` for it, also as a template argument). Each value decides on
-  /// its own: the obligation is about those ARC does not retain, if any.
-  /// If only what owner classes own would escape, the obligation is
-  /// discharged by the first of them (addOwnedEscape).
+  /// each value retained by retaining storage (by the storage's type, or the
+  /// type of what is stored where that is not known) decides on its own
+  /// (Mechanism::ObjCArc). If only what owner classes own would escape, the
+  /// obligation is discharged by the first of them (addOwnedEscape).
   void addEscapes(llvm::ArrayRef<Stored> Inits, SourceLocation Loc,
                   bool IntoThis = false, bool Constant = false) {
     llvm::SmallVector<const Expr *, 1> Values;
@@ -2559,24 +2529,16 @@ private:
   }
 
   /// \returns what initializing (or assigning) an object with \p E stores
-  /// in it: the value of \p E (as written: withoutErasure gives the pointer
-  /// it may erase), nothing for a null pointer
-  /// constant or a value-initialization (zero), the elements of a braced
-  /// list (or of a parenthesized aggregate initialization), what a default
-  /// member initializer or argument stores, or, for a construction, what it
-  /// copies (by a copy or move constructor that is not user-provided, or of
-  /// a system header), or the object it constructs (by another constructor
-  /// of a system header given arguments; for a type-erased callable, what
-  /// it wraps, whose levels its type does not show). Nothing for a
-  /// construction given nothing, nor for one in place by a user-provided
-  /// constructor, whose code stores what it is given in the object it
-  /// constructs, a field of its `this`: those are its Into exports, charged
-  /// at the construction unless the object is storage of the caller's own.
-  /// A temporary such a constructor constructs is the caller's own, and what
-  /// stores it copies what it was given, if its class holds pointers: its
-  /// arguments, as for a braced list (`G = Holder(&local)`). The elements of
-  /// an aggregate bound to its reference members are added to
-  /// \p References instead, if given.
+  /// in it: the value of \p E (withoutErasure gives the pointer it may
+  /// erase), nothing for a null pointer constant or zero-initialization, the
+  /// elements of a braced list or aggregate initialization, or for a
+  /// construction what it copies (by a copy or move constructor that is not
+  /// user-provided, or of a system header) or the object it constructs.
+  /// Nothing for a construction given nothing, nor for one in place by a
+  /// user-provided constructor, whose stores are its Into exports; a temporary
+  /// such a constructor constructs, if its class holds pointers, stores its
+  /// arguments (`G = Holder(&local)`). The elements of an aggregate bound to
+  /// its reference members are added to \p References instead, if given.
   llvm::SmallVector<const Expr *, 1> escapedValues(
       const Expr *E,
       llvm::SmallVectorImpl<const Expr *> *References = nullptr) const {
@@ -2715,13 +2677,10 @@ private:
   };
 
   /// \returns where a store into what the glvalue \p E designates lands:
-  /// storage of the contributor's own is a variable of automatic storage
-  /// duration of its own that is not a reference (a parameter passed by
-  /// value among them, a capture a lambda copies, a structured binding of
-  /// such a variable), or a temporary, or a member or element of one,
-  /// reached without a pointer; the object a member function is called on
-  /// is `this`, or a member or element of it, reached likewise, but not in
-  /// a block, which may run once the object is gone.
+  /// storage of the contributor's own (a local that is not a reference, a
+  /// temporary, or a part of one reached without a pointer), or the object a
+  /// member function is called on (but not in a block, which may run once the
+  /// object is gone).
   StoreTarget classifyStorage(const Expr *E) const {
     while (true) {
       E = ignoreSameObjectCasts(E);
@@ -2857,13 +2816,11 @@ private:
     });
   }
 
-  /// \returns the type of the object of static storage duration what the
-  /// level \p Level of \p E is about is (Mechanism::StaticStorage: it
-  /// outlives any storage), as it is before a conversion (to `void *`, to a
-  /// base class), or the type it is converted to if only that holds
-  /// pointers (`Box *` of static bytes): for a pointer, what it points to
-  /// (`void` for a null pointer); for a glvalue, the object it designates. A
-  /// null type if it may be anything else.
+  /// \returns the type of the object of static storage duration the level
+  /// \p Level of \p E is about (Mechanism::StaticStorage), before a
+  /// conversion, or the type it is converted to if only that holds pointers
+  /// (`Box *` of static bytes); `void` for a null pointer. A null type if it
+  /// may be anything else.
   QualType staticStorageOf(const Expr *E, ValueLevel Level) const {
     // Of a pointer a reference to one designates, too.
     E = E->IgnoreParens();
@@ -3016,23 +2973,11 @@ private:
   }
 
   /// Adds the Escape obligations of the call \p Call of \p Callee, a
-  /// function of a system header, which no summary says what it stores:
-  ///  - of the arguments it gives another thread (getKeptArguments);
-  ///  - of the arguments for its parameters declared `lifetime_capture_by`
-  ///    (as Sema declares those of the standard containers that store
-  ///    views) a target that is not storage of the contributor's own;
-  ///  - of a block it is given for a parameter not declared `noescape`,
-  ///    which it may call once it returns (as `dispatch_async` does);
-  ///  - of each other argument holding pointers (a pointer, or what holds
-  ///    one: a struct, a view, a closure) of a member function that is not
-  ///    `const` nor a lookup (isLookup) of a holder that may keep them
-  ///    (mayHoldPointers: `v.push_back(p)`, `u.reset(p)`, `f = ...`), if its
-  ///    object is not storage of the contributor's own (into the object a
-  ///    member function is called on if it is that): one per argument. An
-  ///    argument of class type passed by value (an iterator, an allocator)
-  ///    stores nothing but an initializer list.
-  /// What the free functions of the library (the algorithms, `std::swap`)
-  /// store is not looked for.
+  /// function of a system header, which no summary says what it stores
+  /// (UnsafetyScoreModel.md, Escapes, system function models): the arguments
+  /// it gives another thread, those for `lifetime_capture_by` parameters, a
+  /// block for a parameter not declared `noescape`, and each argument holding
+  /// pointers of a mutating member function of a holder that may keep them.
   void addSystemStoreEscapes(const CallExpr *Call, const FunctionDecl &Callee) {
     if (std::optional<llvm::SmallVector<unsigned, 2>> Kept =
             getKeptArguments(Callee)) {
@@ -3119,16 +3064,9 @@ private:
   }
 
   /// Adds the Escape obligations of the call \p Call that stores what it is
-  /// given where no code of the link unit is charged for it
-  /// (UnsafetyScoreModel.md, Escapes):
-  ///  - a byte copy (addByteCopyEscapes);
-  ///  - an assignment operator that is trivial, defaulted or of a system
-  ///    header, of what it assigns, if the object it assigns is not storage
-  ///    of the contributor's own (a user-provided one exports what it
-  ///    stores in its `this`, ExportKind::Into);
-  ///  - another function of a system header (addSystemStoreEscapes);
-  ///  - a function of the link unit given a callable wrapper it may keep
-  ///    (addKeptClosureEscapes).
+  /// given where no code of the link unit is charged for it: byte copies,
+  /// trivial, defaulted or system assignment operators, other system functions
+  /// and callable wrappers a callee may keep (UnsafetyScoreModel.md, Escapes).
   void addCallEscapes(const CallExpr *Call) {
     const FunctionDecl *Callee = Call->getDirectCallee();
     if (!Callee || Call->isInstantiationDependent())
@@ -3155,13 +3093,9 @@ private:
   }
 
   /// Adds the Escape obligation of the objects a closure captures by
-  /// reference, for each callable wrapper (`std::function`, or one of the
-  /// configuration: SmartPointerKnowledge::isCallableWrapper) the call \p
-  /// Call of \p Callee gives a parameter that takes it over (by value or by
-  /// rvalue reference, not `noescape`): the callee may keep the wrapper, and
-  /// the closure in it, past the call (`m_types.add([&validate] { ... })`),
-  /// as storing it would. One that only calls it takes it by const
-  /// reference.
+  /// reference, for each callable wrapper the call \p Call of \p Callee gives
+  /// a parameter that takes it over (by value or by rvalue reference, not
+  /// `noescape`): the callee may keep the wrapper past the call.
   void addKeptClosureEscapes(const CallExpr *Call, const FunctionDecl &Callee) {
     lifetimes::FunctionCallInfo Info(Call);
     for (auto [I, Arg] : llvm::enumerate(Info.Args)) {
@@ -3302,11 +3236,9 @@ private:
       if (O.Category == ObligationCategory::Cast &&
           (FD.isConsteval() || Pointers.isStaticStorageWrapper(&FD)))
         return;
-      // Only the parameters that may carry what the obligation is about. A
-      // parameter declared `noescape` promises the callers that it does not
-      // escape, but only a checked promise is kept: the whole-program step
-      // charges its escapes in the body if the annotation is trusted, which
-      // it is if any copy of the definition trusts it
+      // Only the parameters that may carry what the obligation is about. Only
+      // a checked `noescape` is kept: the whole-program step charges its
+      // escapes in the body if the annotation is trusted
       // (FunctionDefinition::Annotations).
       ParameterOrigin From = getCarriers(Origin, FD, O.Category);
       if (From.Params.none() && !From.Closure)
@@ -3323,14 +3255,11 @@ private:
                     ? unsigned(From.Params.find_first())
                     : ImplicitObjectParam;
       // What a call knows about its argument is about an address, or what a
-      // view refers to: a value passed by value (an integer, a union, a
-      // struct of pointers) is Opaque. So is what an accessor of a view
-      // exports about the object (isViewAccessor). Whether the function may
-      // end what it is given before using it is not looked for: the
-      // whole-program step only lets the lifetime safety analysis of a
-      // caller decide a Lifetime obligation if the analysis vouches for the
-      // function (FunctionDefinition::LifetimeVouched), which trusts it to
-      // see that.
+      // view refers to: a value passed by value, and what an accessor of a
+      // view exports about the object (isViewAccessor), are Opaque. Whether
+      // the function may end what it is given before using it is left to the
+      // lifetime safety analysis vouching for it
+      // (FunctionDefinition::LifetimeVouched).
       bool Decidable = false;
       if (!Several && *Param == ImplicitObjectParam) {
         Decidable = O.Category != ObligationCategory::Lifetime;
@@ -3507,13 +3436,11 @@ private:
 
   /// \returns \p Origin with only the parameters of \p FD (or `this`) that
   /// obligations of category \p C (any, if none) may be exported for; of
-  /// several, or for a value that may be one of the function's own too
-  /// (ParameterOrigin::Local), only those that may pass a pointer (not a
-  /// `Weight` of floats): a variable used with a parameter that holds no
-  /// pointer is not reached through it. A value that may be one that could
-  /// pass a pointer but takes no export (`this` for a Lifetime obligation,
-  /// a view knowing its extent for a Bounds one) is the function's to
-  /// decide, as it is alone: Local.
+  /// several, or for a value that may also be the function's own
+  /// (ParameterOrigin::Local), only those that may pass a pointer. A value
+  /// that could pass a pointer but takes no export (`this` for a Lifetime
+  /// obligation, a view knowing its extent for a Bounds one) is the
+  /// function's to decide: Local.
   ParameterOrigin getCarriers(const ParameterOrigin &Origin,
                               const FunctionDecl &FD,
                               std::optional<ObligationCategory> C) {
@@ -4060,13 +3987,9 @@ private:
   /// Records at the construction \p Outer the constructions the initializers
   /// of the implicit constructor \p Ctor make (of the bases and members of
   /// the object \p Outer constructs), but not those of default member
-  /// initializers, which are the class's. What they are given is not known
-  /// here, but for a copy (or move) constructor copying the bases and members
-  /// of \p Source (the object it copies) with theirs: each is given a part
-  /// of \p Source. They are one call, of one object and one argument: they
-  /// share the \p Ordinal of the first, so that the whole-program step
-  /// charges them as one (at most one obligation of a category for the
-  /// object, and for the argument, however many parts hold pointers).
+  /// initializers, which are the class's. For a copy (or move) constructor,
+  /// each is given a part of \p Source. They share the \p Ordinal of the first,
+  /// so the whole-program step charges them as one call.
   void addImplicitConstructorCalls(const CXXConstructorDecl *Ctor,
                                    const CXXConstructExpr *Outer,
                                    unsigned Depth, const Expr *Source,
@@ -4147,13 +4070,10 @@ private:
         Param = getParam(From, *FD);
       return Param;
     };
-    // Likewise, into \p A, also for a value computed from explicit
-    // parameters (a field of one, what it points to), which is only computed
-    // from them (CallArgument::ForwardsOpaque), from several
-    // (ForwardsAlso); or, for `this`, whether it is a part of the object
-    // (`&m_x`), which forwards only the escapes into it. A value that may
-    // also be one of the caller's own has the call charged too
-    // (ForwardsLocal).
+    // Likewise, into \p A, for a value only computed from explicit parameters
+    // (CallArgument::ForwardsOpaque, ForwardsAlso), or a part of `this`, which
+    // forwards only the escapes into it. A value that may also be one of the
+    // caller's own has the call charged too (ForwardsLocal).
     auto ForwardOpaquely = [&](const ParameterOrigin &From, const Expr *Arg,
                                CallArgument &A) {
       if (std::optional<unsigned> Param = Forwarded(From)) {
@@ -4430,13 +4350,9 @@ private:
   };
 
   /// \returns how much of what the value (or, for a glvalue, the object) of
-  /// \p E holds is static storage: null, a pointer to (or array of) static
-  /// storage, a view of the library constructed from one, the result of an
-  /// immediate invocation (a `consteval` function or literal operator, whose
-  /// result can only point to static storage), or what a static storage
-  /// wrapper of the extraction configuration (a literal operator,
-  /// `unsafeSpan`) makes of what its first argument (or object) points into;
-  /// seen through copies.
+  /// \p E holds is static storage (null, static storage, a view of it, an
+  /// immediate invocation, what a static storage wrapper makes of it), seen
+  /// through copies (UnsafetyScoreModel.md, `static-storage`).
   StaticReach staticReach(const Expr *E, unsigned Depth = 0) const {
     if (!E || Depth > 8)
       return StaticReach::None;
@@ -4742,13 +4658,10 @@ private:
 
   /// \returns the entity of the owner class whose invariant keeps alive what
   /// the pointer (or view) value \p E points to, or, if \p Object, the
-  /// object the glvalue \p E designates (Mechanism::OwnerInvariant). That is
-  /// a pointer field of an object of the class, or what an accessor of the
-  /// class whose object is `lifetimebound` returns (`s.impl()`, `r.get()`,
-  /// `*r`, `r->`), seen through functions only returning their argument
-  /// (`unwrap(o.m_ptr)`); the object must be alive (isAliveOwner). Not in
-  /// code emitted elsewhere (blocks) nor in a coroutine, which may run once
-  /// the object is gone.
+  /// object the glvalue \p E designates (Mechanism::OwnerInvariant): a
+  /// pointer field of a live object of the class (isAliveOwner), or what a
+  /// `lifetimebound` accessor of it returns. Not in code emitted elsewhere
+  /// (blocks) nor in a coroutine, which may run once the object is gone.
   std::optional<EntityId> trustOwnerOf(const Expr *E, bool Object = false) {
     if (EmittedElsewhere || InCoroutine)
       return std::nullopt;
@@ -4823,16 +4736,13 @@ private:
   }
 
   /// \returns whether \p Base, the object (or pointer to it) of a member
-  /// access or call of an owner class, is an object alive where it is used,
-  /// as far as its owner invariant is concerned: a parameter (by value, or a
-  /// reference, which designates an object alive during the call), a local
-  /// variable (not a reference, nor captured), a temporary, what a pointer
-  /// other than `this` points to (whose dereference has its own Lifetime
-  /// obligation), a field of such an object, or `this` where the object is
-  /// alive throughout the contributor (ThisAlive), its caller paying for it
-  /// as for a reference parameter. A global may be changed by any call, and
-  /// a reference from elsewhere (one a call returns, a local reference) may
-  /// be dangling, which nothing charges.
+  /// access or call of an owner class, is alive where it is used, as far as
+  /// its owner invariant is concerned: a parameter, a local that is not a
+  /// reference nor captured, a temporary, what a pointer other than `this`
+  /// points to (whose dereference has its own Lifetime obligation), a field of
+  /// such an object, or `this` where ThisAlive. A global may be changed by any
+  /// call, and a reference from elsewhere may dangle, which nothing charges
+  /// (UnsafetyScoreModel.md, Owner invariants).
   bool isAliveOwner(const Expr *Base) const {
     for (unsigned Depth = 0; Base && Depth < 8; ++Depth) {
       Base = Base->IgnoreParens();
@@ -5260,15 +5170,11 @@ private:
         Collector->collect(D);
       Collector->finish();
       // A definition is kept even if it records nothing: reports count the
-      // functions the link unit scores, charged or not, and it tells the
-      // whole-program step that the link unit defines the function. The calls
-      // of an empty one carry nothing, and are dropped below, unless other
-      // translation units may call it with arguments their unresolved calls
-      // are charged for (mayExport, or variadic arguments), or see its result
-      // declared non-null and list it as trusted (any object pointer: they
-      // may declare it so where this one does not). Those that have a copy of
-      // their own (inline functions, implicit instantiations) define it where
-      // they call it.
+      // functions the link unit scores, and it tells the whole-program step
+      // that the link unit defines the function. The calls of an empty one
+      // are dropped below, unless other translation units may call it with
+      // arguments their unresolved calls are charged for (mayExport, variadic
+      // arguments), or may list its non-null result as trusted.
       const auto *FD = dyn_cast<FunctionDecl>(Decls[0]);
       bool Empty = Summary->empty();
       if (Empty) {

@@ -8,189 +8,38 @@
 //
 // The whole-program step of the unsafety score: from the UnsafetyScore
 // summaries of a link unit, the obligations the link unit is charged, each
-// once. It does not depend on the configuration of a report (weights, which
-// conditional mechanisms are in force, whether the exported API of the link
-// unit may be called from outside, allowlists, components): a report applies
-// those to UnsafetyScoreResult.
+// once. It does not depend on the configuration of a report (weights,
+// conditional mechanisms, whether the exported API is open, allowlists,
+// components): a report applies those to UnsafetyScoreResult.
 //
-// Body obligations (those not exported) are deduplicated by their key
-// (location, expansion, ordinal, category) across entities and translation
-// units, keeping the worst copy (mergeVerdict).
+// The rules are described in UnsafetyScoreModel.md ("Where obligations are
+// charged", "Deduplication"). Body obligations are deduplicated by their key,
+// keeping the worst copy. Exported obligations are counted per parameter
+// (ExportCounts) and charged at each call with what its argument decides, and
+// as fallbacks at the definition for unknown callers.
 //
-// Exported obligations are charged where the callers provide what they depend
-// on. Only caller-only obligations (isCallerOnly: Lifetime, Bounds, Cast,
-// Union, Escape) are exported; the others (Null among them) are body
-// obligations of the function that can check them. They are counted per
-// parameter (ExportCounts): the exported obligations of F that depend on its
-// parameter k, plus, for every call of G in F whose argument for j forwards k,
-// those of (G, j) that the argument does not decide, at most one obligation
-// in each slot (an Argument and an Opaque export of a category are kept
-// apart, the callers deciding the one and not the other). Were every chain of
-// forwarding calls counted, as if every call were inlined, the counts would
-// multiply along the paths of the call graph; capped, a parameter costs each
-// call at most one obligation of each slot, as a parameter whose
-// callee-checkable obligations the function checks once does: `int g(int *p) {
-// return deref(p) + deref(p); }` costs each call one lifetime obligation, as
-// `*p + *p` does. (Of its own Bounds, Cast and Union obligations, which no call
-// decides, the extractor exports the first for each parameter and leaves the
-// others in the body.) A call still pays what the callee exports for each of
-// its arguments, so two calls of g with locals cost two. The counts are
-// computed over the parameter-level graph once per class of obligations that a
-// forwarding argument may decide (Lifetime Argument exports, Escape Argument
-// exports, Into exports, the rest), callees first, one strongly connected
-// component at a time: a component is treated as one inlined body, so each of
-// its parameters gets what every parameter of the component exports plus what
-// the edges leaving the component bring, capped. This is linear and needs no
-// fixpoint. What a forwarding argument conditionally knows (WebKit's rules) is
-// not used: the callers of F decide what they pass.
+// The counts are computed over the parameter-level graph once per class of
+// obligations a forwarding argument may decide (Lifetime Argument, Escape
+// Argument, Into, the rest), callees first, one strongly connected component
+// at a time: a component is treated as one inlined body, so each of its
+// parameters gets what every parameter of the component exports plus what the
+// edges leaving it bring, capped at one obligation per slot. This is linear
+// and needs no fixpoint. What a forwarding argument conditionally knows
+// (WebKit's rules) is not used: the callers decide what they pass. The node of
+// a parameter of a virtual method family joins those of its methods, so a
+// family costs the per-slot maximum of its methods, recursion through the
+// family included.
 //
-// Each call is charged, once per parameter of the callee, the counts of that
-// parameter (one shared row of UnsafetyScoreResult::Counts) with what its
-// argument knows: Lifetime Argument exports are decided by Lifetime
-// knowledge, or conditionally by WebKit's; what lifetime safety credits
-// (Mechanism::LifetimeSafety) only if the analysis vouches for the callee
-// and for every function the exports of the parameter come from through
-// forwarding calls (FunctionDefinition::LifetimeVouched; a callee that is
-// not known needs nothing), computed with the counts of the Lifetime
-// Argument exports; Escape Argument exports by what
-// the argument is (static storage); the other exports (Bounds, Cast, Union)
-// are not decided by the call. An argument that forwards a parameter of the
-// caller is charged only what it decides: the rest is the caller's. Into
-// exports (stores into the object a method is called on) are decided by whether
-// the object is storage of the caller's own (CallArgument::Into). The implicit
-// object parameter of a method (ImplicitObjectParam) only takes Cast and Into
-// exports (ExportCounts::isForObject): an argument forwarding `this`
-// (`helper(this)`) is charged the others at the call, but for the Lifetime
-// Argument exports of a parameter it initializes (the lifetime of `this`
-// itself, charged where the callers name the object).
+// The callee is not part of the key of a charge, so a call in a header to an
+// internal-linkage function seen in several translation units is charged once;
+// the callee is left out if the copies disagree, so the result does not depend
+// on the link order.
 //
-// The callers of a function may not all be known. Then the known calls are
-// charged as usual and, for the unknown callers, a copy of what a call with
-// nothing known would be charged (its caller-only exports) is charged at the
-// definition of the function:
-//  - BodyFallback, when its address is taken, it is `main`, it overrides a
-//    method of a system header, it is called by system code, or it is a
-//    lambda that is not called at once (UnsafetyScoreEntitySummary::
-//    AddressTaken), or it is a virtual method of an override family one of
-//    whose methods has its address taken (a member pointer);
-//  - ApiFallback, when code outside the link unit may call it
-//  (FunctionVisibility::
-//    External), so that a report can choose whether the exported API is
-//    open. A function with Discardable or Internal visibility that no call
-//    reaches from outside its strongly connected component of the call graph
-//    and whose address is not taken is dead: nothing is charged for what it
-//    exports.
-// A fallback is charged once per definition, as exports are charged per call
-// rather than per specialization: the specializations of a template (or of
-// a lambda in one), which share the location of its definition, and the
-// copies of a function local to its translation unit in a header, are
-// charged one fallback for each parameter, the per-slot maximum of theirs,
-// owned by all of them.
-//
-// Checked annotations (UnsafetyScoreModel.md, Annotations): for a parameter
-// declared `noescape` whose annotation is trusted
-// (FunctionDefinition::Annotations, CheckedAnnotation::Trusted), the Escape
-// obligations the function exports as the parameter's very value (Argument
-// exports for it) are charged in its body instead, before anything propagates,
-// and what a call forwarding the parameter brings in Escape Argument exports
-// does not propagate to it either: it is charged at that call (with what the
-// argument decides), as an escape in the body would be. So a callee the link
-// unit defines costs the same as one it does not define (whose escapes are
-// charged at the call, see below). What the parameter
-// points to, and Opaque exports, stay exported, as do the escapes of an
-// annotation that is not trusted. Every such annotation is listed
-// (UnsafetyScoreResult::Annotations) for reports.
-//
-// Virtual calls: a call that may reach the overriders of the method it names
-// charges, for each parameter, the per-slot maximum of what the methods of
-// its override family (VirtualMethodFamilyAnalysisResult::MethodFamilies)
-// with a summary export for it, each counted with its own calls (virtual
-// ones included), as if the worst of them for each slot were inlined. It is
-// computed with the other
-// counts: the node of a parameter of the family joins those of the methods.
-// Where that makes a cycle (a method calling its own family, a decorator, a
-// composite), the component is one inlined body, as for a direct
-// recursion: each of its nodes gets what its nodes export, once, what the
-// calls leaving it bring, and, for each family node in it, the per-slot
-// maximum of what the methods outside the component bring. So a method
-// that only delegates to its family costs what the family does, and a
-// method that discharges what others export does not lower what the call
-// is charged.
-// Obligations are counted, not weighed: the weights are a report's. An
-// allowlist covers a virtual call if it covers the method the call names.
-// This assumes the link unit has every overrider. A virtual call whose
-// callee has no family, or whose family has no definition, is charged as
-// an indirect call.
-//
-// Indirect calls charge an IndirectCall record, which the report weighs as
-// one call whose callee is not known.
-//
-// Calls of unknown callees (UnsafetyScoreModel.md, Virtual, indirect and
-// unresolved calls): a call that may reach no
-// function the link unit defines (an indirect call, a virtual call charged
-// as one, a direct call whose callee has no summary with a definition) is
-// charged, for each argument recording what it passes
-// (CallArgument::IfUnknown), what any callee may do with it: as a call of a
-// callee whose parameter exports one Lifetime, one Bounds and one Escape
-// Argument obligation (for a pointer), or one Escape
-// Argument obligation (for a reference), decided by what the argument knows
-// as for a known callee, its Escape also by the `noescape` of the function
-// the call names, trusted unchecked (CallArgument::NoEscape,
-// Mechanism::UncheckedAnnotation, naming the declaration in the charge's
-// Trusts, if a summary locates it). An argument
-// forwarding a parameter of the caller exports what it does not decide, as
-// for a known callee. The declaration such a call names, if it says the
-// result is non-null, is listed as trusted with a Null obligation of the
-// caller at the call, decided by Mechanism::UncheckedAnnotation, which the
-// extractor records; the obligation is dropped if the function has a
-// definition that charges its returns for it (FunctionDefinition::
-// NonNullReturn: where it is defined, it is declared to return non-null). A
-// call that reaches a definition is charged what that function exports
-// instead.
-//
-// An argument only computed from a parameter of the caller
-// (CallArgument::ForwardsOpaque: `s.p`, `*pp`) exports what the call does
-// not decide as Opaque exports of that parameter: the Argument exports of
-// the callee become Opaque ones of the caller, so that the helper costs its
-// callers what the call inline costs.
-//
-// Every charge is deduplicated by its key (origin, location, category,
-// parameter). The callee is not part of the key, so that a call in a header to
-// a function with internal linkage, seen in several translation units, is
-// charged once (the callee is then left out if the copies disagree, so the
-// result does not depend on the link order). A fallback is keyed by its
-// definition, not by its function (but for a function without a
-// definition, charged in a file without a location, keyed by the function).
-//
-// What a report needs to attribute charges to functions and to apply an
-// allowlist of trusted functions and classes:
-//  - The charges made in code (body obligations, calls, indirect calls)
-//    record the contributors whose copies of the code have them (Owners),
-//    the union over the copies merged; the fallbacks, the functions defined
-//    where they are charged. The charges of calls record their callee: a
-//    report trusting it trusts all they charge, what it forwards to other
-//    functions included. The charges of calls and the fallbacks also record,
-//    for their Bounds, Cast and Union exports, the functions whose own
-//    exports they are (Roots), so that trusting those covers them at every
-//    level of forwarding calls, not only at the call of the trusted
-//    function.
-//  - The readable names (and files) the summaries give for those entities
-//    (Entities), for reports to match allowlists against.
-//  - The functions the link unit defines, charged or not, with the file of
-//    their definitions (ChargedEntity::Defined), for reports to tell how many
-//    of them are charged something unsafe.
-//  - The owner class whose annotation a body charge decided by
-//    Mechanism::OwnerInvariant trusts (Trusts), and where it is defined, for
-//    reports to list what each such class is credited. Trusting a class no
-//    summary locates (UnsafetyScoreEntitySummary::OwnerInvariant) decides
-//    nothing: the charge is unsafe.
-//  - Likewise, the declaration outside the link unit whose annotation a
-//    charge decided by Mechanism::UncheckedAnnotation trusts, named and
-//    located by the summaries trusting it (UnsafetyScoreEntitySummary::
-//    TrustedDeclarations, the first by path). Such a charge of a call only
-//    exists if the call's callee is not known: a call reaching a definition
-//    is charged what it exports, and its
-//    annotations are checked ones.
+// For reports, the charges record the entities whose copies of the code have
+// them (Owners), the callee of calls, the functions whose Bounds, Cast and
+// Union exports they are (Roots, so trusting those covers every level of
+// forwarding), the readable names of entities, the defined functions, and the
+// owner classes and declarations whose annotations they trust (Trusts).
 //
 //===----------------------------------------------------------------------===//
 
