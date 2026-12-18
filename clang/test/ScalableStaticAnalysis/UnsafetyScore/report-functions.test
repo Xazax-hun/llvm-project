@@ -82,27 +82,6 @@
 // JSON-NEXT:   "unsafe_percent": "50.00"
 // JSON-NEXT: },
 
-// Against a baseline without the allowlist, trusted is safe now.
-// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config-noallow.yaml \
-// RUN:   -o %t/baseline.json 2> /dev/null
-// RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
-// RUN:   --baseline %t/baseline.json --format=text 2> /dev/null \
-// RUN:   | FileCheck %s --check-prefix=DELTA
-// DELTA:      unsafe functions (percentage points):
-// DELTA-NEXT:   null                           -12.50 (50.00% -> 37.50%)
-// DELTA-NEXT:   unsafe                         -12.50 (62.50% -> 50.00%)
-
-// A result of an analysis that did not list the functions defined: none are
-// counted.
-// RUN: sed 's/"lists_defined":true,//' %t/wpa.json > %t/old.wpa.json
-// RUN: clang-ssaf-unsafety-report %t/old.wpa.json --config %t/config.yaml \
-// RUN:   --format=text 2> /dev/null | FileCheck %s --check-prefix=OLD
-// RUN: clang-ssaf-unsafety-report %t/old.wpa.json --config %t/config.yaml \
-// RUN:   2> /dev/null | FileCheck %s --check-prefix=OLD
-// OLD-NOT: unsafe by category
-// OLD-NOT: "functions": {
-// OLD-NOT: functions:
-
 //--- src/lib/a.h
 template <typename T> T get(T *p) { return *p; }
 static inline int local(int *p) { return *p; }
@@ -142,11 +121,3 @@ allowlist:
     discharges: [ null ]
     justification: Its callers pass valid pointers.
     owner: lib
-
-//--- config-noallow.yaml
-version: 1
-root: src
-components:
-  - { name: lib, paths: [ "lib/**" ] }
-  - { name: app, paths: [ "app/**" ] }
-exclude: [ "third/**" ]

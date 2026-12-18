@@ -18,6 +18,7 @@
 #include "clang/ScalableStaticAnalysis/Core/WholeProgramAnalysis/WPASuite.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Testing/Support/Error.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include <memory>
 #include <set>
@@ -81,11 +82,10 @@ protected:
     Body.Conditional = {{Mechanism::WebKitRefCounted},
                         {Mechanism::WebKitChecked}};
     Body.Owners = 1;
-    ChargedObligation Reported;
-    Reported.At = {0, 8, 5, 0, 0};
-    Reported.Category = ObligationCategory::Lifetime;
-    Reported.Reported = ReportedUse::Dangling;
-    Reported.Owners = 1;
+    ChargedObligation Lifetime;
+    Lifetime.At = {0, 8, 5, 0, 0};
+    Lifetime.Category = ObligationCategory::Lifetime;
+    Lifetime.Owners = 1;
     ChargedObligation Call;
     Call.Origin = ChargeOrigin::Call;
     Call.At = {1, 4, 1, 0, 0};
@@ -108,7 +108,7 @@ protected:
     Indirect.Origin = ChargeOrigin::IndirectCall;
     Indirect.At = {0, 9, 2, 0, 0};
     Indirect.Owners = 0;
-    R.Charges = {Body, Reported, Call, Second, Fallback, Indirect};
+    R.Charges = {Body, Lifetime, Call, Second, Fallback, Indirect};
     return R;
   }
 };
@@ -172,10 +172,6 @@ TEST_F(UnsafetyScoreFormatTest, RoundTripsAnnotations) {
   EXPECT_EQ(Got->Annotations[0].Annotation, Checked);
   EXPECT_EQ(Got->Annotations[1].Annotation, Fired);
   EXPECT_EQ(Got->Annotations[2].Annotation, Bound);
-
-  // Sorted by function and key.
-  std::swap(R.Annotations[0], R.Annotations[1]);
-  EXPECT_THAT_EXPECTED(roundTrip(R), llvm::Failed());
 }
 
 TEST_F(UnsafetyScoreFormatTest, RoundTripsTrustedDeclarations) {
@@ -206,11 +202,9 @@ TEST_F(UnsafetyScoreFormatTest, RoundTripsDefinedFunctions) {
   ASSERT_THAT_EXPECTED(Old, llvm::Succeeded());
   auto GotOld = Old->get<UnsafetyScoreResult>();
   ASSERT_THAT_EXPECTED(GotOld, llvm::Succeeded());
-  EXPECT_FALSE(GotOld->ListsDefined);
   EXPECT_FALSE(GotOld->Entities[0].Defined);
 
   // roundTrip names f and g as it did.
-  R.ListsDefined = true;
   R.Entities = GotOld->Entities;
   R.Entities[0].Defined = true;
   ASSERT_FALSE(llvm::sys::fs::remove(makePath("wpa.json")));
@@ -218,21 +212,8 @@ TEST_F(UnsafetyScoreFormatTest, RoundTripsDefinedFunctions) {
   ASSERT_THAT_EXPECTED(Round, llvm::Succeeded());
   auto Got = Round->get<UnsafetyScoreResult>();
   ASSERT_THAT_EXPECTED(Got, llvm::Succeeded());
-  EXPECT_TRUE(Got->ListsDefined);
   EXPECT_TRUE(Got->Entities[0].Defined);
   EXPECT_FALSE(Got->Entities[1].Defined);
-
-  // A function defined has the file of its definition.
-  R.Entities[0].File.reset();
-  ASSERT_FALSE(llvm::sys::fs::remove(makePath("wpa.json")));
-  EXPECT_THAT_EXPECTED(roundTrip(R), llvm::Failed());
-}
-
-TEST_F(UnsafetyScoreFormatTest, RejectsUnsortedCharges) {
-  UnsafetyScoreResult R = sample();
-  std::swap(R.Charges[0], R.Charges[1]);
-  auto Round = roundTrip(R);
-  EXPECT_THAT_EXPECTED(Round, llvm::Failed());
 }
 
 TEST_F(UnsafetyScoreFormatTest, RejectsRowsOutOfRange) {
@@ -249,6 +230,16 @@ TEST_F(UnsafetyScoreFormatTest, RejectsOwnersOutOfRange) {
   EXPECT_THAT_EXPECTED(Round, llvm::Failed());
 }
 
+TEST_F(UnsafetyScoreFormatTest, RejectsEmptyOwners) {
+  // Reports take the first owner of a charge.
+  UnsafetyScoreResult R = sample();
+  R.Owners = {{}, {}, {}};
+  auto Round = roundTrip(R);
+  ASSERT_FALSE(Round);
+  EXPECT_THAT(llvm::toString(Round.takeError()),
+              testing::HasSubstr("expected a non-empty set of owners"));
+}
+
 TEST_F(UnsafetyScoreFormatTest, RejectsNonBooleanInternal) {
   ASSERT_THAT_EXPECTED(roundTrip(sample()), llvm::Succeeded());
   auto JSON = readJSONFromFile("wpa.json");
@@ -261,6 +252,32 @@ TEST_F(UnsafetyScoreFormatTest, RejectsNonBooleanInternal) {
   auto Bad = writeJSON(Text, "bad.json");
   ASSERT_THAT_EXPECTED(Bad, llvm::Succeeded());
   EXPECT_THAT_EXPECTED(JSONFormat().readWPASuite(*Bad), llvm::Failed());
+}
+
+TEST_F(UnsafetyScoreFormatTest, RejectsDuplicateEntities) {
+  // Reports look an entity up by id: two with the same id would make the
+  // one found depend on the sort.
+  UnsafetyScoreResult R = sample();
+  ASSERT_THAT_EXPECTED(roundTrip(R), llvm::Succeeded());
+  auto JSON = readJSONFromFile("wpa.json");
+  ASSERT_THAT_EXPECTED(JSON, llvm::Succeeded());
+  llvm::json::Object *Result = JSON->getAsObject()
+                                   ->getArray("results")
+                                   ->front()
+                                   .getAsObject()
+                                   ->getObject("result");
+  ASSERT_TRUE(Result);
+  llvm::json::Array *Entities = Result->getArray("entities");
+  ASSERT_TRUE(Entities && !Entities->empty());
+  Entities->push_back(llvm::json::Value(Entities->front()));
+  std::string Text;
+  llvm::raw_string_ostream(Text) << *JSON;
+  auto Bad = writeJSON(Text, "bad.json");
+  ASSERT_THAT_EXPECTED(Bad, llvm::Succeeded());
+  auto Read = JSONFormat().readWPASuite(*Bad);
+  ASSERT_FALSE(Read);
+  EXPECT_THAT(llvm::toString(Read.takeError()),
+              testing::HasSubstr("unique ids"));
 }
 
 /// The result of the only analysis in \p File, a WPASuite file, as JSON.
@@ -288,8 +305,7 @@ static void forEachEntityId(const llvm::json::Value &V,
 }
 
 // A result is written by the write hook and read by the read hook of its
-// codec, a piece at a time. Both must agree with the serializer and the
-// deserializer, which are used for a result held as one JSON value.
+// codec, a piece at a time, or, for a result held as one JSON value, whole.
 TEST_F(UnsafetyScoreFormatTest, StreamingAgreesWithTheCodec) {
   UnsafetyScoreResult R = sample();
   CheckedAnnotation Checked{AnnotationKind::NoEscape, 0};
@@ -314,8 +330,9 @@ TEST_F(UnsafetyScoreFormatTest, StreamingAgreesWithTheCodec) {
   auto Codec = JSONFormat::AnalysisResultRegistry::instantiate(
       UnsafetyScoreResult::analysisName());
   ASSERT_THAT_EXPECTED(Codec, llvm::Succeeded());
-  ASSERT_NE((*Codec)->hooks().Write, nullptr);
-  ASSERT_NE((*Codec)->hooks().Read, nullptr);
+  const JSONFormat::AnalysisResultStreamHooks &Hooks = (*Codec)->hooks();
+  ASSERT_NE(Hooks.Write, nullptr);
+  ASSERT_NE(Hooks.Read, nullptr);
   auto ToJSON = [](EntityId Id) {
     return llvm::json::Object{{"@", uint64_t(getIndex(Id))}};
   };
@@ -323,17 +340,21 @@ TEST_F(UnsafetyScoreFormatTest, StreamingAgreesWithTheCodec) {
     return makeEntityId(*O.getInteger("@"));
   };
 
-  // The deserializer reads what the write hook wrote.
-  auto Parsed = (*Codec)->deserialize(*Written, FromJSON);
+  // The read hook reads the result held whole.
+  auto Parsed = Hooks.Read(*Written, JSONFormat::RawMembers(), FromJSON);
   ASSERT_THAT_EXPECTED(Parsed, llvm::Succeeded());
 
-  // The serializer writes the same of both results, and the same as the
-  // write hook.
-  const AnalysisResult &FromHook =
-      *getData(*Streamed).at(UnsafetyScoreResult::analysisName());
-  llvm::json::Value ByHook = (*Codec)->serialize(FromHook, ToJSON);
-  llvm::json::Value ByDeserializer = (*Codec)->serialize(**Parsed, ToJSON);
-  EXPECT_EQ(ByHook, ByDeserializer);
+  // The write hook writes the same of both results, as they were written.
+  auto Write = [&](const AnalysisResult &Result) {
+    std::string Text;
+    llvm::raw_string_ostream OS(Text);
+    llvm::json::OStream J(OS);
+    Hooks.Write(Result, J, ToJSON);
+    return llvm::cantFail(llvm::json::parse(Text));
+  };
+  llvm::json::Value ByHook =
+      Write(*getData(*Streamed).at(UnsafetyScoreResult::analysisName()));
+  EXPECT_EQ(ByHook, Write(**Parsed));
   EXPECT_EQ(ByHook, llvm::json::Value(llvm::json::Object(*Written)));
   // Everything written is there.
   for (llvm::StringRef Key :

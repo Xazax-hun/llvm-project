@@ -24,12 +24,12 @@
 
 // CHECK:      "c": 43,
 // CHECK-NEXT: "k": "lifetime",
-// CHECK-NEXT: "l": 5,
-// CHECK-NEXT: "rp": "invalidated"
+// CHECK-NEXT: "l": 5
+// CHECK-NEXT: }
 // CHECK:      "c": 47,
 // CHECK-NEXT: "k": "lifetime",
-// CHECK-NEXT: "l": 8,
-// CHECK-NEXT: "rp": "dangling"
+// CHECK-NEXT: "l": 8
+// CHECK-NEXT: }
 
 //--- a.cpp
 struct FreeGuard {

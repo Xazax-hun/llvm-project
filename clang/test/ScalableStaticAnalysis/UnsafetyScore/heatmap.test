@@ -1,5 +1,5 @@
 // The heat map of the report (--heatmap): where the penalty is charged
-// ("paid"), as an LCOV tracefile, SARIF and a treemap.
+// ("paid"), in SARIF.
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -14,39 +14,21 @@
 // RUN: clang-ssaf-linker %t/use.summary.json %t/z.summary.json -o %t/lu.json
 // RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
 // RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
-// RUN:   --format=text -o %t/report.txt --heatmap=%t/heat
+// RUN:   --format=text -o %t/report.txt --heatmap=%t/heat.sarif
 // RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/report.txt
 // TEXT: Unsafety score: 13.100 points
 
 // The two calls of twice in use (use.cpp:3) are charged a Lifetime obligation
 // each (2 points each), at the call: it comes from the dereference in deref
 // (util.h:1), which twice exports once for its parameter however many times it
-// calls deref. The obligations of the bodies
-// are where they are: the two expansions of LOAD on line 4 add up, and the
-// indirect call costs 0.100 points on line 5. Hits are points, rounded up.
-// Nothing of the excluded file is shown, nor what is not counted (the
-// exported API is closed: no fallback costs, including that of what the
-// callee of the indirect call may do with `q`, which `call` exports).
-// RUN: FileCheck %s --check-prefix=PAID --input-file=%t/heat/paid.info
-// PAID:      TN:paid
-// PAID-NEXT: SF:WebCore/use.cpp
-// PAID-NEXT: DA:3,4
-// PAID-NEXT: DA:4,7
-// PAID-NEXT: DA:5,1
-// PAID-NEXT: LF:3
-// PAID-NEXT: LH:3
-// PAID-NEXT: end_of_record
-// PAID-NEXT: SF:WebCore/util.h
-// PAID-NEXT: DA:1,1
-// PAID-NEXT: DA:2,1
-// PAID-NEXT: LF:2
-// PAID-NEXT: LH:2
-// PAID-NEXT: end_of_record
-// PAID-NOT:  ThirdParty
-
-// In SARIF, one run, a result per line, its rule the category that costs
-// the most there, its level by penalty.
-// RUN: FileCheck %s --check-prefix=SARIF --input-file=%t/heat/heatmap.sarif
+// calls deref. The obligations of the bodies are where they are: the two
+// expansions of LOAD on line 4 add up, and the indirect call costs 0.100
+// points on line 5. Nothing of the excluded file is shown, nor what is not
+// counted (the exported API is closed: no fallback costs, including that of
+// what the callee of the indirect call may do with `q`, which `call`
+// exports). One run, a result per line, its rule the category that costs the
+// most there, its level by penalty.
+// RUN: FileCheck %s --check-prefix=SARIF --input-file=%t/heat.sarif
 // SARIF:      "$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/cos02/schemas/sarif-schema-2.1.0.json",
 // SARIF:      "id": "unsafety-heatmap/paid/"
 // %SRCROOT% is the root.
@@ -69,70 +51,47 @@
 // SARIF:      "text": "0.100 points of unsafety charged here: indirect-call x1"
 // SARIF:      "ruleId": "unsafety/indirect-call",
 // SARIF-NEXT: "ruleIndex": 11
+// SARIF:      "uri": "WebCore/util.h",
 // SARIF:      "name": "clang-ssaf-unsafety-report",
 // SARIF:      "id": "unsafety/null",
 // SARIF:      "version": "2.1.0"
-
-// The treemap: directories, files and functions (children first, as keys are
-// sorted), which add up to the score.
-// RUN: FileCheck %s --check-prefix=TREE --input-file=%t/heat/treemap.json
-// TREE:      "root": {
-// TREE:          "name": "use",
-// TREE-NEXT:   "paid": {
-// TREE-NEXT:     "counts": {
-// TREE-NEXT:       "lifetime": 2
-// TREE-NEXT:     },
-// TREE-NEXT:     "penalty": 4000,
-// TREE-NEXT:     "unsafe": 2
-// TREE-NEXT:   },
-// TREE-NEXT:   "path": "WebCore/use.cpp"
-// TREE:        "kind": "file",
-// TREE-NEXT:   "name": "use.cpp",
-// TREE:        "kind": "file",
-// TREE-NEXT:   "name": "util.h",
-// TREE:        "kind": "directory",
-// TREE-NEXT:   "name": "WebCore",
-// TREE:          "penalty": 13100,
-// TREE:        "kind": "directory",
-// TREE-NEXT:   "name": "",
-// TREE:          "penalty": 13100,
-// TREE:        "path": ""
-// TREE-NEXT: },
-// TREE-NEXT: "unit": "millipoints",
-// TREE-NEXT: "version": 1
+// SARIF-NOT:  ThirdParty
 
 // With the exported API open, the fallbacks of deref (util.h:1) and of
 // twice (util.h:2) cost, for unknown callers.
 // RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config-open.yaml \
-// RUN:   -o %t/open.json --heatmap=%t/open
-// RUN: FileCheck %s --check-prefix=OPEN-PAID --input-file=%t/open/paid.info
-// OPEN-PAID:      SF:WebCore/util.h
-// OPEN-PAID-NEXT: DA:1,3
-// OPEN-PAID-NEXT: DA:2,3
+// RUN:   -o %t/open.json --heatmap=%t/open.sarif
+// RUN: FileCheck %s --check-prefix=OPEN --input-file=%t/open.sarif
+// OPEN:      "uri": "WebCore/util.h",
+// OPEN:      "startLine": 1
+// OPEN:      "text": "3.000 points of unsafety charged here: {{.*}}"
+// OPEN:      "uri": "WebCore/util.h",
+// OPEN:      "startLine": 2
+// OPEN:      "text": "3.000 points of unsafety charged here: {{.*}}"
 
 // The output is the same twice.
 // RUN: clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
-// RUN:   -o %t/report.again.txt --heatmap=%t/again
-// RUN: diff -r %t/heat %t/again
+// RUN:   -o %t/report.again.txt --heatmap=%t/again.sarif
+// RUN: diff %t/heat.sarif %t/again.sarif
 
 // A heat map is not overwritten.
 // RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
-// RUN:   -o %t/report.third.txt --heatmap=%t/heat 2>&1 \
+// RUN:   -o %t/report.third.txt --heatmap=%t/heat.sarif 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=EXISTS
-// EXISTS: error: heat map file '{{.*}}paid.info' already exists
+// EXISTS: error: output file '{{.*}}heat.sarif' already exists
 // Nothing is written then, nor when the report exists.
 // RUN: not ls %t/report.third.txt
 // RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
-// RUN:   -o %t/report.txt --heatmap=%t/fresh 2>&1 \
+// RUN:   -o %t/report.txt --heatmap=%t/fresh.sarif 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=REPORT-EXISTS
 // REPORT-EXISTS: error: output file '{{.*}}report.txt' already exists
-// RUN: not ls %t/fresh
+// RUN: not ls %t/fresh.sarif
 // A heat map that cannot be written removes the report written before it.
 // RUN: touch %t/a-file
 // RUN: not clang-ssaf-unsafety-report %t/wpa.json --config %t/config.yaml \
-// RUN:   -o %t/report.fourth.txt --heatmap=%t/a-file/heat 2>&1 \
+// RUN:   -o %t/report.fourth.txt --heatmap=%t/a-file/heat.sarif 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=CANNOT
-// CANNOT: error: cannot create '{{.*}}a-file{{/|\\}}heat'
+// CANNOT: error: cannot write '{{.*}}a-file{{/|\\}}heat.sarif'
 // RUN: not ls %t/report.fourth.txt
 
 //--- src/WebCore/util.h

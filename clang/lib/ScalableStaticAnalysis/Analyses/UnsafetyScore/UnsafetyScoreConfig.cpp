@@ -217,90 +217,16 @@ template <> struct MappingTraits<RawConfig> {
 // Patterns
 //===----------------------------------------------------------------------===//
 
-llvm::Expected<ScorePattern> ScorePattern::create(llvm::StringRef Text,
-                                                  Kind K) {
+llvm::Expected<ScorePattern> ScorePattern::create(llvm::StringRef Text) {
   if (Text.empty())
     return llvm::createStringError("invalid pattern: it is empty");
-  ScorePattern P;
-  P.Text = Text.str();
-  P.Separator = K == Kind::Path ? '/' : ':';
-  std::string Literal;
-  bool Started = false;
-  auto FlushLiteral = [&] {
-    if (Literal.empty())
-      return;
-    if (!Started)
-      P.Prefix = Literal;
-    else
-      P.Tokens.push_back({Token::Literal, Literal});
-    Literal.clear();
-  };
-  for (size_t I = 0; I < Text.size(); ++I) {
-    char C = Text[I];
-    if (C == '\\') {
-      if (I + 1 == Text.size())
-        return llvm::createStringError(
-            "invalid pattern '%s': it ends with '\\'", Text.str().c_str());
-      Literal += Text[++I];
-      continue;
-    }
-    if (C != '*' && C != '?') {
-      Literal += C;
-      continue;
-    }
-    FlushLiteral();
-    Started = true;
-    if (C == '?') {
-      P.Tokens.push_back({Token::Question, ""});
-    } else if (I + 1 < Text.size() && Text[I + 1] == '*') {
-      ++I;
-      P.Tokens.push_back({Token::DoubleStar, ""});
-    } else {
-      P.Tokens.push_back({Token::Star, ""});
-    }
-  }
-  FlushLiteral();
-  return P;
-}
-
-bool ScorePattern::match(llvm::StringRef S) const {
-  if (!S.consume_front(Prefix))
-    return false;
-  if (Tokens.empty())
-    return S.empty();
-  // The positions of S the tokens so far may end at.
-  size_t N = S.size();
-  std::vector<char> Cur(N + 1, 0), Next(N + 1, 0);
-  Cur[0] = 1;
-  for (const Token &T : Tokens) {
-    std::fill(Next.begin(), Next.end(), 0);
-    bool Any = false;
-    switch (T.What) {
-    case Token::Literal:
-      for (size_t I = 0; I + T.Text.size() <= N; ++I)
-        if (Cur[I] && S.substr(I).starts_with(T.Text))
-          Any = Next[I + T.Text.size()] = 1;
-      break;
-    case Token::Question:
-      for (size_t I = 0; I < N; ++I)
-        if (Cur[I] && S[I] != Separator)
-          Any = Next[I + 1] = 1;
-      break;
-    case Token::Star:
-    case Token::DoubleStar:
-      for (size_t I = 0; I <= N; ++I) {
-        Next[I] =
-            Cur[I] || (I > 0 && Next[I - 1] &&
-                       (T.What == Token::DoubleStar || S[I - 1] != Separator));
-        Any |= Next[I];
-      }
-      break;
-    }
-    if (!Any)
-      return false;
-    std::swap(Cur, Next);
-  }
-  return Cur[N];
+  auto Owned = std::make_shared<const std::string>(Text.str());
+  llvm::Expected<llvm::GlobPattern> Glob = llvm::GlobPattern::create(*Owned);
+  if (!Glob)
+    return llvm::createStringError("invalid pattern '%s': %s",
+                                   Text.str().c_str(),
+                                   llvm::toString(Glob.takeError()).c_str());
+  return ScorePattern(std::move(Owned), std::move(*Glob));
 }
 
 //===----------------------------------------------------------------------===//
@@ -320,10 +246,9 @@ static std::string sha256(llvm::StringRef Data) {
 }
 
 static llvm::Error compile(const std::vector<std::string> &Texts,
-                           ScorePattern::Kind K,
                            std::vector<ScorePattern> &Out) {
   for (const std::string &T : Texts) {
-    llvm::Expected<ScorePattern> P = ScorePattern::create(T, K);
+    llvm::Expected<ScorePattern> P = ScorePattern::create(T);
     if (!P)
       return P.takeError();
     Out.push_back(std::move(*P));
@@ -414,8 +339,7 @@ UnsafetyScoreConfig::parse(llvm::StringRef Text, llvm::StringRef Path,
                                      RC.Name.c_str());
     Component &Comp = C.Components.emplace_back();
     Comp.Name = RC.Name;
-    if (llvm::Error Err =
-            compile(RC.Paths, ScorePattern::Kind::Path, Comp.Paths))
+    if (llvm::Error Err = compile(RC.Paths, Comp.Paths))
       return std::move(Err);
     OS << RC.Name << ":" << llvm::join(RC.Paths, ",") << ";";
   }
@@ -429,8 +353,7 @@ UnsafetyScoreConfig::parse(llvm::StringRef Text, llvm::StringRef Path,
           RF.Family.c_str());
     Family &F = C.Conditional.emplace_back();
     F.By = M;
-    if (llvm::Error Err = compile(RF.ExcludedFiles, ScorePattern::Kind::Path,
-                                  F.ExcludedFiles))
+    if (llvm::Error Err = compile(RF.ExcludedFiles, F.ExcludedFiles))
       return std::move(Err);
     OS << RF.Family << ":" << llvm::join(RF.ExcludedFiles, ",") << ":";
     for (const RawExpectations &E : RF.Expectations) {
@@ -477,19 +400,16 @@ UnsafetyScoreConfig::parse(llvm::StringRef Text, llvm::StringRef Path,
 
   if (Raw.OpenApi) {
     C.Api.All = Raw.OpenApi->All;
-    if (llvm::Error Err =
-            compile(Raw.OpenApi->Paths, ScorePattern::Kind::Path, C.Api.Paths))
+    if (llvm::Error Err = compile(Raw.OpenApi->Paths, C.Api.Paths))
       return std::move(Err);
-    if (llvm::Error Err = compile(Raw.OpenApi->Functions,
-                                  ScorePattern::Kind::Name, C.Api.Functions))
+    if (llvm::Error Err = compile(Raw.OpenApi->Functions, C.Api.Functions))
       return std::move(Err);
     OS << Raw.OpenApi->All << ":" << llvm::join(Raw.OpenApi->Paths, ",") << ":"
        << llvm::join(Raw.OpenApi->Functions, ",");
   }
   EndSection("open_api");
 
-  if (llvm::Error Err =
-          compile(Raw.Exclude, ScorePattern::Kind::Path, C.Exclude))
+  if (llvm::Error Err = compile(Raw.Exclude, C.Exclude))
     return std::move(Err);
   OS << llvm::join(Raw.Exclude, ",");
   EndSection("exclude");
@@ -497,28 +417,19 @@ UnsafetyScoreConfig::parse(llvm::StringRef Text, llvm::StringRef Path,
   // Justifications and owners do not change the score.
   std::set<std::string> Keys;
   for (const RawEntry &RE : Raw.Allowlist) {
+    llvm::Expected<ScorePattern> Name = ScorePattern::create(RE.Name);
+    if (!Name)
+      return Name.takeError();
     llvm::StringRef Leading = llvm::StringRef(RE.Name).split("::").first;
-    bool Literal = !Leading.empty();
-    for (size_t I = 0; Literal && I < Leading.size(); ++I) {
-      if (Leading[I] == '\\')
-        ++I;
-      else if (Leading[I] == '*' || Leading[I] == '?')
-        Literal = false;
-    }
-    if (!Literal)
+    if (Leading.empty() ||
+        (!Name->asLiteral() && Name->literalPrefix().size() < Leading.size()))
       return llvm::createStringError(
           "allowlist entry '%s' needs a literal leading scope (e.g. "
           "'WTF::*Ptr', not '*Ptr')",
           RE.Name.c_str());
-    llvm::Expected<ScorePattern> Name =
-        ScorePattern::create(RE.Name, ScorePattern::Kind::Name);
-    if (!Name)
-      return Name.takeError();
-    AllowlistEntry E;
-    E.Name = std::move(*Name);
+    AllowlistEntry E{std::move(*Name)};
     if (RE.File) {
-      llvm::Expected<ScorePattern> File =
-          ScorePattern::create(*RE.File, ScorePattern::Kind::Path);
+      llvm::Expected<ScorePattern> File = ScorePattern::create(*RE.File);
       if (!File)
         return File.takeError();
       E.File = std::move(*File);

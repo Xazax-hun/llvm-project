@@ -65,8 +65,8 @@ std::string describe(const ChargedObligation &C, const UnsafetyScoreResult &R) {
     bool First = true;
     for (unsigned I = 0; I < ExportCounts::NumSlots; ++I) {
       auto Slot = static_cast<ExportCounts::Slot>(I);
-      if (uint64_t N = R.Counts[C.Counts][Slot]) {
-        OS << (First ? "" : ",") << ExportCounts::getName(Slot) << "=" << N;
+      if (R.Counts[C.Counts][Slot]) {
+        OS << (First ? "" : ",") << ExportCounts::getName(Slot) << "=1";
         First = false;
       }
     }
@@ -236,7 +236,7 @@ protected:
       if (C.Origin == Origin)
         R.forEachPart(C, [&](const ChargePart &P) {
           if (P.Category == Cat && P.By == Mechanism::None)
-            Total += P.Count;
+            ++Total;
         });
     return Total;
   }
@@ -305,37 +305,6 @@ TEST_F(UnsafetyScoreAnalysisTest, BodyObligationsAreDeduplicated) {
   EXPECT_EQ(charges(), (Charges{"body:overflow@1", "body:null@2",
                                 "body:lifetime@3=lifetime-safety",
                                 "body:null@4?webkit-ref-counted"}));
-}
-
-TEST_F(UnsafetyScoreAnalysisTest, ReportedUsesSayWhichReport) {
-  // A use the lifetime safety analysis reports, in two instantiations, one
-  // of which sees it dangling: as within a function, dangling wins.
-  body("t<int>", Lifetime, 1).Reported = ReportedUse::Invalidated;
-  body("t<long>", Lifetime, 1).Reported = ReportedUse::Dangling;
-  body("t<int>", Lifetime, 2).Reported = ReportedUse::Dangling;
-  body("t<int>", Lifetime, 3);
-  // The copy whose verdict is kept says which report it is: an unsafe
-  // dangling use and an invalidation of a collected object, credited...
-  body("t<int>", Lifetime, 4).Reported = ReportedUse::Dangling;
-  body("t<long>", Lifetime, 4, Mechanism::GcManaged).Reported =
-      ReportedUse::Invalidated;
-  // ... an unsafe invalidated use and one credited where it dangles ...
-  body("t<int>", Lifetime, 5).Reported = ReportedUse::Invalidated;
-  body("t<long>", Lifetime, 5, Mechanism::GcManaged).Reported =
-      ReportedUse::Dangling;
-  // ... and an unsafe use not reported.
-  body("t<int>", Lifetime, 6);
-  body("t<long>", Lifetime, 6, Mechanism::GcManaged).Reported =
-      ReportedUse::Invalidated;
-  EXPECT_EQ(charges(),
-            (Charges{"body:lifetime@1", "body:lifetime@2", "body:lifetime@3",
-                     "body:lifetime@4", "body:lifetime@5", "body:lifetime@6"}));
-  EXPECT_EQ(R.Charges[0].Reported, ReportedUse::Dangling);
-  EXPECT_EQ(R.Charges[1].Reported, ReportedUse::Dangling);
-  EXPECT_EQ(R.Charges[2].Reported, ReportedUse::None);
-  EXPECT_EQ(R.Charges[3].Reported, ReportedUse::Dangling);
-  EXPECT_EQ(R.Charges[4].Reported, ReportedUse::Invalidated);
-  EXPECT_EQ(R.Charges[5].Reported, ReportedUse::None);
 }
 
 TEST_F(UnsafetyScoreAnalysisTest, LocationsColumnsOrdinalsAndExpansions) {

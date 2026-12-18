@@ -32,14 +32,6 @@
 // TEXT:      Owner invariants (trusted)
 // TEXT-NEXT:   Ptr                                             1.000  (1 discharged)
 
-// The readers check that the class comes with "owner-invariant", and that
-// "owner-invariant" names it.
-// RUN: sed -e 's/"lt":"owner-invariant"/"lt":"static-storage"/' \
-// RUN:   %t/a.summary.json > %t/bad.summary.json
-// RUN: not clang-ssaf-format %t/bad.summary.json -o %t/bad.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=BAD
-// BAD: an entity id at key 'lo', with 'lt' being 'owner-invariant'
-
 //--- a.cpp
 #define OWNED __attribute__((swift_attr("import_owned")))
 struct Impl { int x; void ref(); };

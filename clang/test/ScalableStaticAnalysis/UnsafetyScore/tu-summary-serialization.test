@@ -18,15 +18,6 @@
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-owner-invariant.json --pretty -o %t/tu-summary-owner-invariant.json
 // RUN: diff %S/Inputs/tu-summary-owner-invariant.json %t/tu-summary-owner-invariant.json
 
-// A function's only file is written as the file of its definition, neither
-// listed in its files nor in both.
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-files-listed.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-FILES-LISTED
-// CHECK-FILES-LISTED: but expected the only file of a function at key 'fi' of the definition, not at key 'fs'
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-files-twice.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-FILES-TWICE
-// CHECK-FILES-TWICE: but expected a file index at key 'fi' of the definition, with a key 'fs'
-
 // What a translation unit records once, in the summary of its marker: its
 // system roots and how it sees declarations.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit.json --pretty -o %t/tu-summary-translation-unit.json
@@ -136,191 +127,11 @@
 // ORDER-NEXT:   "system_roots": []
 // ORDER-NEXT: }
 
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-annotations-unsorted.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ANNOTATIONS-UNSORTED
-// CHECK-ANNOTATIONS-UNSORTED: but expected annotations sorted by kind and parameter, and unique
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-annotation-bad-trusted.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ANNOTATION-BAD-TRUSTED
-// CHECK-ANNOTATION-BAD-TRUSTED: but expected false at key 'trusted'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit-unsorted.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ROOTS-UNSORTED
-// CHECK-ROOTS-UNSORTED: but expected a non-empty 'path', the roots sorted by it and unique
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit-not-alone.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-MARKER-NOT-ALONE
-// CHECK-MARKER-NOT-ALONE: but expected a summary with nothing but 'translation_unit'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit-bad-kind.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ROOT-BAD-KIND
-// CHECK-ROOT-BAD-KIND: but expected a system root 'kind'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-owner-invariant-without-trusts.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-OWNER-WITHOUT-TRUSTS
-// CHECK-OWNER-WITHOUT-TRUSTS: but expected a lifetime or escape obligation with a key 'trusts', with 'by' being 'owner-invariant'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-trusts-without-owner-invariant.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-TRUSTS-WITHOUT-OWNER
-// CHECK-TRUSTS-WITHOUT-OWNER: but expected an entity id at key 'trusts', with 'by' being 'owner-invariant', 'unchecked-annotation', 'configured' or 'configured-trap'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-unchecked-annotation-bounds.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-UNCHECKED-BOUNDS
-// CHECK-UNCHECKED-BOUNDS: but expected a null obligation with a key 'trusts', with 'by' being 'unchecked-annotation'
-
 // No files and no obligations are written as no keys 'fs' and 'o'.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-no-files.json --pretty -o %t/tu-summary-no-files.json
 // RUN: diff %S/Inputs/tu-summary-no-files.json %t/tu-summary-no-files.json
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-no-obligations.json --pretty -o %t/tu-summary-no-obligations.json
 // RUN: diff %S/Inputs/tu-summary-no-obligations.json %t/tu-summary-no-obligations.json
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-file.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-BAD-FILE
-// CHECK-BAD-FILE: saw 7 but expected the entity id of a file
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-not-object.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-NOT-OBJECT
-// CHECK-NOT-OBJECT: saw 42 but expected an object
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-category.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-NO-CATEGORY
-// CHECK-NO-CATEGORY: but expected an object with a key 'k'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-category.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-BAD-CATEGORY
-// CHECK-BAD-CATEGORY: saw "nope" but expected an obligation category
-
-// Only a Lifetime obligation may be a reported use.
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-reported-not-lifetime.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-REPORTED
-// CHECK-REPORTED: saw "dangling" but expected 'dangling' or 'invalidated' at key 'rp' of a lifetime obligation
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-negative-line.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-NEGATIVE-LINE
-// CHECK-NEGATIVE-LINE: saw -3 but expected an unsigned integer at key 'l'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-ordinal.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-BAD-ORDINAL
-// CHECK-BAD-ORDINAL: saw "x" but expected an unsigned integer at key 'n'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-file-index.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-BAD-FILE-INDEX
-// CHECK-BAD-FILE-INDEX: saw 1 but expected a file index less than 1
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-mechanism.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-BAD-MECHANISM
-// CHECK-BAD-MECHANISM: saw "magic" but expected a mechanism
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-mechanism-not-string.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-MECHANISM-NOT-STRING
-// CHECK-MECHANISM-NOT-STRING: saw 1 but expected a mechanism
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-conditional-not-object.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-CONDITIONAL-NOT-OBJECT
-// CHECK-CONDITIONAL-NOT-OBJECT: but expected an object at key 'if'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-unconditional-in-if.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-UNCONDITIONAL-IN-IF
-// CHECK-UNCONDITIONAL-IN-IF: but expected a conditional mechanism, not 'sanitizer'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-conditional-bad-verdict.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-CONDITIONAL-BAD-VERDICT
-// CHECK-CONDITIONAL-BAD-VERDICT: saw "discharged" but expected 'trapped'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-conditional-in-by.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-CONDITIONAL-IN-BY
-// CHECK-CONDITIONAL-IN-BY: saw "webkit-checked" but expected a mechanism
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-conditional-with-by.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-CONDITIONAL-WITH-BY
-// CHECK-CONDITIONAL-WITH-BY: but expected no key 'if' with a key 'by'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-param-not-exported.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-PARAM-NOT-EXPORTED
-// CHECK-PARAM-NOT-EXPORTED: saw 0 but expected no key 'p' unless 'by' is 'exported'
-
-// What the function can check itself (here, null) is never exported.
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-exported-null.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-EXPORTED-NULL
-// CHECK-EXPORTED-NULL: expected an exported obligation of a category only the caller can guarantee, not 'null'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-calls-not-array.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-CALLS-NOT-ARRAY
-// CHECK-CALLS-NOT-ARRAY: saw 7 but expected an array at key 'x'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-call-bad-kind.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-CALL-BAD-KIND
-// CHECK-CALL-BAD-KIND: saw "sideways" but expected a call kind
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-call-no-callee.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-CALL-NO-CALLEE
-// CHECK-CALL-NO-CALLEE: but expected an object with a key 'f'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-indirect-callee.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-INDIRECT-CALLEE
-// CHECK-INDIRECT-CALLEE: but expected no key 'f' in an indirect call
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-call-bad-file.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-CALL-BAD-FILE
-// CHECK-CALL-BAD-FILE: saw 3 but expected a file index less than 1
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-bad-into.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-BAD-INTO
-// CHECK-ARG-BAD-INTO: saw "lifetime-safety" but expected a mechanism at key 'in'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-bad-code.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-BAD-CODE
-// CHECK-ARG-BAD-CODE: saw "mine" but expected an object, a parameter index, "this" or "own"
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-unsorted.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-UNSORTED
-// CHECK-ARG-UNSORTED: but expected an argument for a parameter after 2
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-bad-escape.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-BAD-ESCAPE
-// CHECK-ARG-BAD-ESCAPE: saw "lifetime-safety" but expected a mechanism at key 'es'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-if-with-lifetime.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-IF-WITH-LIFETIME
-// CHECK-ARG-IF-WITH-LIFETIME: but expected no key 'if' with a key 'lt'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-address-taken-not-id.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ADDRESS-TAKEN-NOT-ID
-// CHECK-ADDRESS-TAKEN-NOT-ID: saw 3 but expected an entity id
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-export-bad-kind.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-EXPORT-BAD-KIND
-// CHECK-EXPORT-BAD-KIND: saw "sideways" but expected an export kind, with 'by' being 'exported'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-argument-without-param.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ARGUMENT-WITHOUT-PARAM
-// CHECK-ARGUMENT-WITHOUT-PARAM: but expected an export with a parameter, or an escape into export with the implicit object parameter
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-into-not-this.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-INTO-NOT-THIS
-// CHECK-INTO-NOT-THIS: but expected an export with a parameter, or an escape into export with the implicit object parameter
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-opaque-without-params.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-OPAQUE-WITHOUT-PARAMS
-// CHECK-OPAQUE-WITHOUT-PARAMS: but expected an export with a parameter, or an escape into export with the implicit object parameter
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-noescape-not-unknown.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-NOESCAPE-NOT-UNKNOWN
-// CHECK-NOESCAPE-NOT-UNKNOWN: but expected an entity id at key 'ne', with a key 'u'
-
-// The summary of a file entity has nothing but a non-empty path; the other
-// summaries refer to file entities, once each (paths are an older format).
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-file-extra-key.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-FILE-SUMMARY
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-file-empty-path.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-FILE-SUMMARY
-// CHECK-FILE-SUMMARY: but expected a file summary with nothing but a non-empty string at key 'path'
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-files-duplicate.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-FILES-DUPLICATE
-// CHECK-FILES-DUPLICATE: but expected the entity ids of files, unique
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-files-paths.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-FILES-PATHS
-// CHECK-FILES-PATHS: saw "/src/a.cpp" but expected the entity id of a file
 
 // Two translation units whose file entities (named by the hash of the path)
 // have different paths: a hash collision, which linking reports.
@@ -329,63 +140,87 @@
 // RUN:   | FileCheck %s --check-prefix=CHECK-COLLISION
 // CHECK-COLLISION: UnsafetyScore: one file entity has the paths '/src/a.cpp' and '/src/other.cpp' (a hash collision)
 
-// An argument at key 'args' has its parameter only where it is not its
-// position, and never the implicit object, which is the argument at key
-// 'this' (without a parameter, and not in an indirect call); elsewhere the
-// implicit object parameter is "this".
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-param-at-position.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-PARAM -DSAW=0
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-param-implicit-object.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-PARAM -DSAW=4294967295
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-this-with-param.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-PARAM -DSAW=1
-// CHECK-ARG-PARAM: saw [[SAW]] but expected a parameter index other than the position of the argument at key 'p', in an argument at key 'a'
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-param-numeric-this.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-PARAM-NUMERIC-THIS
-// CHECK-PARAM-NUMERIC-THIS: saw 4294967295 but expected a parameter index or "this" at key 'p'
-
-// An argument that only forwards a parameter, or only has into
-// "own-storage", is written as its code, not as an object.
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-long-forwards.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-LONG
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-this-long-own.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ARG-LONG
-// CHECK-ARG-LONG: but expected the code of an argument that only has a key 'fw' or 'in'
-
-// A call records only the arguments it knows something about.
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-view-without-forwards.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-VIEW
-// CHECK-VIEW: but expected true at key 'vw', with a key 'fw'
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-local-without-forwards.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-LOCAL
-// CHECK-LOCAL: but expected true at key 'lc', with a key 'fw'
-
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-knows-nothing.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-KNOWS-NOTHING
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-this-knows-nothing.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-KNOWS-NOTHING
-// CHECK-KNOWS-NOTHING: saw {} but expected an argument with a key 'lt', 'if', 'es', 'oq', 'in', 'fw' or 'u'
-
 // Where merged copies of an entity are defined, declare an annotated
 // parameter or define an owner class in other files: the candidates the
 // whole-program step chooses from by path, one per other file.
 // RUN: clang-ssaf-format --type tu %S/Inputs/tu-summary-elsewhere.json --pretty -o %t/tu-summary-elsewhere.json
 // RUN: diff %S/Inputs/tu-summary-elsewhere.json %t/tu-summary-elsewhere.json
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-elsewhere-same-file.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-ELSEWHERE-SAME-FILE
-// CHECK-ELSEWHERE-SAME-FILE: but expected locations in other files than the first, one per file, sorted by file
 
-// A row of export counts is for one parameter, once, and counts what can be
-// exported.
+// The readers check what the analysis relies on: the types, the names of
+// enumerators, the indices of files and the entity ids.
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-annotation-bad-trusted.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR0
+// CHECK-ERR0: expected boolean at UnsafetyScore summary.d.annotations[0].trusted
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-translation-unit-bad-kind.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR1
+// CHECK-ERR1: expected a known name at UnsafetyScore summary.translation_unit.system_roots[2].kind
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-file.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR2
+// CHECK-ERR2: expected an entity id of the file at UnsafetyScore summary.fs[0]
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-not-object.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR3
+// CHECK-ERR3: expected object at UnsafetyScore summary.o[0]
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-no-category.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR4
+// CHECK-ERR4: missing value at UnsafetyScore summary.o[0].k
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-category.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR5
+// CHECK-ERR5: expected a known name at UnsafetyScore summary.o[0].k
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-ordinal.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR6
+// CHECK-ERR6: expected unsigned integer at UnsafetyScore summary.o[0].n
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-file-index.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR7
+// CHECK-ERR7: expected an index into its table at UnsafetyScore summary.o[0].fi
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-bad-mechanism.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR8
+// CHECK-ERR8: expected a known name at UnsafetyScore summary.o[0].by
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-mechanism-not-string.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR9
+// CHECK-ERR9: expected a known name at UnsafetyScore summary.o[0].by
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-conditional-not-object.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR10
+// CHECK-ERR10: expected an object at UnsafetyScore summary.o[0].if
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-unconditional-in-if.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR11
+// CHECK-ERR11: expected a conditional mechanism at UnsafetyScore summary.o[0].if.sanitizer
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-exported-null.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR12
+// CHECK-ERR12: expected an export of a caller-only category, with its parameter at UnsafetyScore summary.o[0]
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-calls-not-array.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR13
+// CHECK-ERR13: expected an array at UnsafetyScore summary.x
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-call-bad-kind.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR14
+// CHECK-ERR14: expected a known name at UnsafetyScore summary.x[0].kind
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-call-no-callee.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR15
+// CHECK-ERR15: expected the callee of the call at UnsafetyScore summary.x[1].f
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-call-bad-file.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR16
+// CHECK-ERR16: expected an index into its table at UnsafetyScore summary.x[0].fi
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-arg-bad-code.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR17
+// CHECK-ERR17: expected unsigned integer at UnsafetyScore summary.x[0].a[0]
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-address-taken-not-id.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR18
+// CHECK-ERR18: expected an entity id of the file at UnsafetyScore summary.address_taken[0]
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-export-bad-kind.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR19
+// CHECK-ERR19: expected a known name at UnsafetyScore summary.o[2].ex
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-argument-without-param.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR20
+// CHECK-ERR20: expected an export of a caller-only category, with its parameter at UnsafetyScore summary.o[0]
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-files-paths.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR21
+// CHECK-ERR21: expected an entity id of the file at UnsafetyScore summary.fs[0]
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-export-counts-no-param.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-EXPORT-COUNTS-NO-PARAM
-// CHECK-EXPORT-COUNTS-NO-PARAM: but expected a row of export counts with a key 'p'
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-export-counts-duplicate.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-EXPORT-COUNTS-DUPLICATE
-// CHECK-EXPORT-COUNTS-DUPLICATE: but expected rows of export counts for different parameters
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR22
+// CHECK-ERR22: missing value at UnsafetyScore summary.ec[0].p
 // RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-export-counts-bad-slot.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-EXPORT-COUNTS-BAD-SLOT
-// CHECK-EXPORT-COUNTS-BAD-SLOT: but expected a count of an export slot, not 'null'
-// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-export-counts-empty.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=CHECK-EXPORT-COUNTS-EMPTY
-// CHECK-EXPORT-COUNTS-EMPTY: but expected a row of export counts with a count
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR23
+// CHECK-ERR23: expected the count of an export slot at UnsafetyScore summary.ec[0].null
+// A negative integer is not truncated into an unsigned one.
+// RUN: not clang-ssaf-format --type tu %S/Inputs/tu-summary-negative-line.json 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ERR24
+// CHECK-ERR24: expected unsigned integer at UnsafetyScore summary.o[0].l

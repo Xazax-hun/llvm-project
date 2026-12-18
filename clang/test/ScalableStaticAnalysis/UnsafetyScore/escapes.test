@@ -41,6 +41,8 @@
 // SAME-NEXT:   escape                                          5.000  (5 unsafe)
 // SAME-NEXT:     discharged:{{own|static}}-storage{{ +}}1  credit 1.000
 // SAME:          unsafe                                  5
+// SAME-NEXT:   indirect-call                                   0.200  (2 unsafe)
+// SAME-NEXT:     unsafe                                  2
 // SAME-NEXT:   lifetime                                        3.000  (3 unsafe)
 // SAME-NEXT:     unsafe                                  3
 // SAME-NEXT:   null                                            1.000  (1 unsafe)

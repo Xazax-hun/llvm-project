@@ -14,12 +14,21 @@
 // RUN: clang-ssaf-analyzer %t/lu.json -o %t/wpa.json -a UnsafetyScoreResult
 // RUN: clang-ssaf-unsafety-report %t/wpa.json --text -o %t/report.txt
 // RUN: FileCheck %s --input-file=%t/report.txt
+// RUN: clang-ssaf-unsafety-report %t/wpa.json --text --config=%t/in-force.yaml \
+// RUN:   -o %t/in-force.txt
+// RUN: FileCheck %s --check-prefix=IN-FORCE --input-file=%t/in-force.txt
 
 // CHECK:      Total
 // CHECK:          bounds {{.*}}2.000  (2 unsafe)
 // CHECK:          lifetime {{.*}}2.000  (2 unsafe)
-// CHECK:        would no longer cost if in force everywhere:
-// CHECK-NEXT:     webkit-ref-counted {{.*}}1.000  (1 obligations)
+
+// IN-FORCE:          lifetime {{.*}}1.000  (1 unsafe)
+// IN-FORCE-NEXT:       discharged:webkit-ref-counted {{ *}}1
+
+//--- in-force.yaml
+version: 1
+conditional:
+  - family: webkit-ref-counted
 
 //--- a.cpp
 void sideEffect();

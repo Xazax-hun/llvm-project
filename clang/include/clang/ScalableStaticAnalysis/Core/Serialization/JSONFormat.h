@@ -129,7 +129,8 @@ public:
   /// Optional hooks of the codec of an analysis result, for results too large
   /// to hold as one JSON value, which takes many times the memory of its
   /// text. They are given to AnalysisResultRegistry::Add after the serializer
-  /// and the deserializer, which are used where a hook is missing.
+  /// and the deserializer, which are used where a hook is missing: a codec
+  /// with both hooks may give neither.
   struct AnalysisResultStreamHooks {
     /// Writes the result as exactly the JSON value the serializer returns,
     /// for instance one element at a time.

@@ -44,13 +44,7 @@
 // TEXT-NEXT:   Ref                                             1.000  (1 discharged)
 // TEXT-NEXT:     defined at {{.*}}a.cpp:3:27
 // TEXT-EMPTY:
-// TEXT-NEXT: Trusted annotations
-
-// RUN: sed -e 's/"by":"owner-invariant","c":43,"k":"escape"/"by":"owner-invariant","c":43,"k":"null"/' \
-// RUN:   %t/a.summary.json > %t/bad.summary.json
-// RUN: not clang-ssaf-format %t/bad.summary.json -o %t/bad.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=BAD
-// BAD: but expected a lifetime or escape obligation with a key 'trusts', with 'by' being 'owner-invariant'
+// TEXT-NEXT: Excluded
 
 //--- extract.yaml
 version: 1

@@ -12,7 +12,7 @@
 // DEFINE:     -o %t/%{lu}.wpa.json && \
 // DEFINE:   clang-ssaf-unsafety-report %t/%{lu}.wpa.json \
 // DEFINE:     --config %t/config.yaml --text -o %t/%{lu}.txt \
-// DEFINE:     --heatmap=%t/%{lu}.heat
+// DEFINE:     --heatmap=%t/%{lu}.sarif
 
 // RUN: rm -rf %t
 // RUN: split-file %s %t
@@ -32,10 +32,9 @@
 // REDEFINE: %{inputs} = %t/circle.json %t/square.json %t/shape.json %t/use.json
 // RUN: %{link}
 // RUN: diff %t/forward.txt %t/backward.txt
-// RUN: diff %t/forward.heat/paid.info %t/backward.heat/paid.info
+// RUN: diff %t/forward.sarif %t/backward.sarif
 // RUN: FileCheck %s --check-prefix=TEXT --input-file=%t/forward.txt
-// RUN: FileCheck %s --check-prefix=PAID \
-// RUN:   --input-file=%t/forward.heat/paid.info
+// RUN: FileCheck %s --check-prefix=PAID --input-file=%t/forward.sarif
 
 // The call of area is charged Circle::area's Lifetime and Bounds
 // obligations (one in each slot, though it has two of each), not those
@@ -45,9 +44,12 @@
 // TEXT:      Unsafety score: 10.000 points
 // TEXT:      by origin:
 // TEXT:        call 3.000 (3 obligations)
-// PAID:      SF:use.cpp
-// PAID-NEXT: DA:2,2
-// PAID-NEXT: DA:3,1
+// PAID:      "uri": "use.cpp",
+// PAID:      "startLine": 2
+// PAID:      "text": "2.000 points of unsafety charged here: {{.*}}"
+// PAID:      "uri": "use.cpp",
+// PAID:      "startLine": 3
+// PAID:      "text": "1.000 points of unsafety charged here: {{.*}}"
 
 // E::f's escape (one for its two) and N::f's index are charged, both when a
 // function forwards its parameter to the virtual call and when the code is inlined;

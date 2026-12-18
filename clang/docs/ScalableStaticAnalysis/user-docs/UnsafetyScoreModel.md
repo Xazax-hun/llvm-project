@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 30 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 31 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -466,12 +466,7 @@ one per use, and one per use however many borrows of it are reported
 (`p = c ? &x : &y;` used out of scope costs one). What it only suspects is
 not charged (nor credited): a borrow of something moved from (its warnings
 say it "could be a false positive"), and a local of `main` stored into a
-global (which dangles only after `main` returns). Each such obligation
-records whether it is a use of a dangling borrow (out of scope, returned,
-stored into a field or a global) or of an invalidated one (after an
-invalidating call, a destructor call, `delete`); reports show them apart
-under the `lifetime` outcome they have ("of which reported dangling N,
-reported invalidated M"; JSON `reported` in the matrix cell). An
+global (which dangles only after `main` returns). An
 invalidation by a call of a function declared WebKit's `NODELETE` is charged
 like any other.
 
@@ -1790,17 +1785,17 @@ baseline, which lists the configuration sections that changed (see
 
 | Change | Where it shows |
 |---|---|
-| Allowlist entries added or widened | The Allowlist section, the changed section `allowlist`, the allowlist credit, and its change per entry (also when a trusted wrapper or method covers more code) |
+| Allowlist entries added or widened | The Allowlist section (each entry's credit, also when a trusted wrapper or method covers more code), the changed section `allowlist`, the allowlist credit |
 | `exclude` patterns | The Excluded section, "excluded penalty", the changed section `exclude` |
 | `open_api` closed or narrowed | `not-counted` cells, `exported API:` in the header, the changed section `open_api` |
-| `conditional` families added, or excluded files or expectations removed | `conditional mechanisms in force`, counterfactuals, the changed section `conditional` |
+| `conditional` families added, or excluded files or expectations removed | `conditional mechanisms in force`, the `discharged:webkit-*` and `trapped:webkit-*` cells, the changed section `conditional` |
 | Weights lowered | The changed section `weights` |
-| Owner annotations added | "Owner invariants (trusted)", "Trusted annotations" |
-| `noescape` annotations | "Trusted annotations" or "Untrusted annotations (credit withdrawn)" |
+| Owner annotations added | "Owner invariants (trusted)" |
+| `noescape` annotations | "Trusted annotations", or counted in "Untrusted annotations (credit withdrawn)" |
 | `lifetimebound` annotations | "Trusted annotations" as `unchecked` |
 | Non-null results declared outside the link unit (`_Nonnull`, `returns_nonnull` on undefined functions, function pointer types) | "Trusted annotations" as `unchecked (outside the link unit)` (undefined functions) or `unchecked (callee unknown)` (pointer types) with their credit (kind `nonnull`); the `unchecked_annotation` credit in JSON |
 | `WTF::Borrow` of classes implementing CanBorrow | `trapped:webkit-borrow` in the category breakdown |
-| `webkit-retained` in force (RetainPtr protectors, `retainPtr(p)`, `adoptNS`, the files the Unretained checkers' expectations list) | `discharged:webkit-retained` in the category breakdown, its counterfactual, the changed section `conditional`; like the other families, the argument of a guardian is decided whatever it is |
+| `webkit-retained` in force (RetainPtr protectors, `retainPtr(p)`, `adoptNS`, the files the Unretained checkers' expectations list) | `discharged:webkit-retained` in the category breakdown, the changed section `conditional`; like the other families, the argument of a guardian is decided whatever it is |
 | Compiling with ARC (`-fobjc-arc`) | `discharged:objc-arc` in the category breakdown; each read of `__unsafe_unretained` storage and `__bridge` of a C pointer stays unsafe |
 | System roots | The `system roots` line, warnings |
 | The extraction configuration (`--ssaf-unsafety-config`): `never_null_pointers`, `trapped_pointers`, `nullable_pointers`, `guardians`, `static_storage_wrappers`, `allocators`, `extent_views`, `callable_wrappers` | `extraction configuration <fingerprint>` in the header, a warning if translation units differ, `extraction_config_changed` in a delta; what its entries decide as `configured` or `configured-trap` in "Trusted annotations" and the `unchecked_annotation` credit |
@@ -1824,7 +1819,7 @@ Notes:
 - **Conditional families.** The credit assumes that the WebKit checkers run
   and stay silent on those files.
 - **Owner annotations** (`[[gsl::Owner]]`, `SWIFT_SELF_CONTAINED`) appear in
-  "Trusted annotations" as `owner ... unchecked`. They are code, not
+  "Owner invariants (trusted)". They are code, not
   configuration: the delta lists no section for them. Adding one trusts the
   class to keep what its fields point to alive, including against obvious
   misuse such as dereferencing a field just freed (`delete p; return *p;`,

@@ -46,12 +46,12 @@ JSONFormat::analysisResultMapEntryFromJSON(const Object &Entry,
   // whole for the deserializer.
   std::optional<Value> Parsed;
   const Object *ResultObj = Entry.getObject("result");
+  const AnalysisResultStreamHooks &Hooks = (*ExpectedCodec)->hooks();
   auto RawIt = Raw.Members.find("result");
   if (RawIt != Raw.Members.end()) {
     llvm::StringRef Text = RawIt->second;
     if (!Text.starts_with("{"))
       return NotObject();
-    const AnalysisResultStreamHooks &Hooks = (*ExpectedCodec)->hooks();
     if (Hooks.Read) {
       Object Small;
       RawMembers ResultRaw;
@@ -74,8 +74,11 @@ JSONFormat::analysisResultMapEntryFromJSON(const Object &Entry,
   if (!ResultObj)
     return NotObject();
 
+  // A codec with a read hook may have no deserializer.
   auto ExpectedResult =
-      (*ExpectedCodec)->deserialize(*ResultObj, &entityIdFromJSONObject);
+      Hooks.Read
+          ? Hooks.Read(*ResultObj, RawMembers(), &entityIdFromJSONObject)
+          : (*ExpectedCodec)->deserialize(*ResultObj, &entityIdFromJSONObject);
   if (!ExpectedResult) {
     return ExpectedResult.takeError();
   }

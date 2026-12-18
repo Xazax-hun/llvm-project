@@ -23,27 +23,26 @@
 // obligations of the function that can check them. They are counted per
 // parameter (ExportCounts): the exported obligations of F that depend on its
 // parameter k, plus, for every call of G in F whose argument for j forwards k,
-// those of (G, j) that the argument does not decide, keeping at most one
-// obligation in each slot (ExportCounts::capPerSlot: an Argument and an Opaque
-// export of a category are kept apart, the callers deciding the one and not
-// the other). Were every chain of forwarding calls counted, as if every call
-// were inlined, the counts would multiply along the paths of the call graph;
-// capped, a parameter costs each call at most one obligation of each slot, as
-// a parameter whose callee-checkable obligations the function checks once
-// does: `int g(int *p) { return deref(p) + deref(p); }` costs each call one
-// lifetime obligation, as `*p + *p` does. (Of its own Bounds, Cast and Union
-// obligations, which no call decides, the extractor exports the first for each
-// parameter and leaves the others in the body.) A call still pays what the
-// callee exports for each of its arguments, so two calls of g with locals cost
-// two. The counts are computed over the
-// parameter-level graph once per class of obligations that a forwarding
-// argument may decide (Lifetime Argument exports, Escape Argument exports,
-// Into exports, the rest), callees first, one strongly connected component at a
-// time: a component is treated as one inlined body, so each of its parameters
-// gets what every parameter of the component exports plus what the edges
-// leaving the component bring, capped. This is linear and needs no fixpoint.
-// What a forwarding argument conditionally knows (WebKit's rules) is not used:
-// the callers of F decide what they pass.
+// those of (G, j) that the argument does not decide, at most one obligation
+// in each slot (an Argument and an Opaque export of a category are kept
+// apart, the callers deciding the one and not the other). Were every chain of
+// forwarding calls counted, as if every call were inlined, the counts would
+// multiply along the paths of the call graph; capped, a parameter costs each
+// call at most one obligation of each slot, as a parameter whose
+// callee-checkable obligations the function checks once does: `int g(int *p) {
+// return deref(p) + deref(p); }` costs each call one lifetime obligation, as
+// `*p + *p` does. (Of its own Bounds, Cast and Union obligations, which no call
+// decides, the extractor exports the first for each parameter and leaves the
+// others in the body.) A call still pays what the callee exports for each of
+// its arguments, so two calls of g with locals cost two. The counts are
+// computed over the parameter-level graph once per class of obligations that a
+// forwarding argument may decide (Lifetime Argument exports, Escape Argument
+// exports, Into exports, the rest), callees first, one strongly connected
+// component at a time: a component is treated as one inlined body, so each of
+// its parameters gets what every parameter of the component exports plus what
+// the edges leaving the component bring, capped. This is linear and needs no
+// fixpoint. What a forwarding argument conditionally knows (WebKit's rules) is
+// not used: the callers of F decide what they pass.
 //
 // Each call is charged, once per parameter of the callee, the counts of that
 // parameter (one shared row of UnsafetyScoreResult::Counts) with what its
@@ -284,9 +283,6 @@ struct ChargedObligation {
   ObligationCategory Category = ObligationCategory::Null;
   /// Body: what decides the obligation whatever the configuration.
   Mechanism By = Mechanism::None;
-  /// Body: which report of the lifetime safety analysis the obligation is a
-  /// use of, as Obligation::Reported.
-  ReportedUse Reported = ReportedUse::None;
   /// Body: what conditional mechanisms decide, as Obligation::Conditional.
   /// Call: what they decide about the Lifetime Argument exports.
   std::vector<ConditionalVerdict> Conditional;
@@ -354,27 +350,23 @@ struct ChargedObligation {
   }
 
   bool operator==(const ChargedObligation &O) const {
-    return std::tie(Origin, At, Category, By, Reported, Conditional, Trusts,
-                    Callee, Param, Counts, LifetimeBy, LifetimeTrusts, EscapeBy,
-                    IntoBy, OpaqueBy, Forwards, Owners, Roots) ==
-           std::tie(O.Origin, O.At, O.Category, O.By, O.Reported, O.Conditional,
-                    O.Trusts, O.Callee, O.Param, O.Counts, O.LifetimeBy,
-                    O.LifetimeTrusts, O.EscapeBy, O.IntoBy, O.OpaqueBy,
-                    O.Forwards, O.Owners, O.Roots);
+    return std::tie(Origin, At, Category, By, Conditional, Trusts, Callee,
+                    Param, Counts, LifetimeBy, LifetimeTrusts, EscapeBy, IntoBy,
+                    OpaqueBy, Forwards, Owners, Roots) ==
+           std::tie(O.Origin, O.At, O.Category, O.By, O.Conditional, O.Trusts,
+                    O.Callee, O.Param, O.Counts, O.LifetimeBy, O.LifetimeTrusts,
+                    O.EscapeBy, O.IntoBy, O.OpaqueBy, O.Forwards, O.Owners,
+                    O.Roots);
   }
 };
 
-/// One part of a charge: obligations of one category with one verdict.
+/// One part of a charge: an obligation of one category with one verdict.
 struct ChargePart {
-  uint64_t Count = 0;
   ObligationCategory Category = ObligationCategory::Null;
-  /// What decides them whatever the configuration and if conditional
+  /// What decides it whatever the configuration and if conditional
   /// mechanisms are in force, as Obligation::By and Obligation::Conditional.
   Mechanism By = Mechanism::None;
   llvm::ArrayRef<ConditionalVerdict> Conditional;
-  /// For a body charge, which report of the lifetime safety analysis it is a
-  /// use of, if any.
-  ReportedUse Reported = ReportedUse::None;
 };
 
 /// An entity the charges refer to, as its summary names it.
@@ -400,7 +392,7 @@ struct ChargedEntity {
   bool TrustedHolder = false;
   /// It is a function the scored code of the link unit defines (its summary
   /// has a FunctionDefinition, File its file), charged or not: reports count
-  /// those (UnsafetyScoreResult::ListsDefined).
+  /// those.
   bool Defined = false;
 
   bool operator==(const ChargedEntity &O) const {
@@ -460,10 +452,6 @@ struct UnsafetyScoreResult final : AnalysisResult {
   /// (ChargedEntity::Defined), sorted by id.
   std::vector<ChargedEntity> Entities;
 
-  /// Whether Entities has every function the link unit defines (analysis
-  /// version 22 and later), so that reports may count them.
-  bool ListsDefined = false;
-
   /// Every charge once, sorted by key.
   std::vector<ChargedObligation> Charges;
 
@@ -494,8 +482,8 @@ struct UnsafetyScoreResult final : AnalysisResult {
   /// have discharged is charged.
   std::vector<AnnotationRecord> Annotations;
 
-  /// Calls \p Fn for each part of \p C that counts in one category with one
-  /// verdict. Nothing for an IndirectCall.
+  /// Calls \p Fn for each part of \p C: one obligation of one category with
+  /// one verdict. Nothing for an IndirectCall.
   void forEachPart(const ChargedObligation &C,
                    llvm::function_ref<void(const ChargePart &)> Fn) const;
 
@@ -504,8 +492,8 @@ struct UnsafetyScoreResult final : AnalysisResult {
 
   bool operator==(const UnsafetyScoreResult &O) const {
     return Files == O.Files && Counts == O.Counts && Owners == O.Owners &&
-           Entities == O.Entities && ListsDefined == O.ListsDefined &&
-           Charges == O.Charges && SystemRoots == O.SystemRoots &&
+           Entities == O.Entities && Charges == O.Charges &&
+           SystemRoots == O.SystemRoots &&
            SignedOverflowDefined == O.SignedOverflowDefined &&
            RelaxedAliasing == O.RelaxedAliasing &&
            ExtractionConfigs == O.ExtractionConfigs &&

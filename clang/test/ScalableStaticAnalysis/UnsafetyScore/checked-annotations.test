@@ -108,9 +108,8 @@
 // CHECKED-NEXT:   noescape out param 0 (p) at {{.*}}one.cpp:5:6: checked
 // CHECKED-EMPTY:
 // CHECKED-NEXT: Untrusted annotations (credit withdrawn)
-// CHECKED-NEXT:   noescape stores param 0 (p) at {{.*}}one.cpp:4:6: fired
-// CHECKED-NEXT:   noescape ignored param 0 (p) at {{.*}}one.cpp:8:6: disabled
-// CHECKED-NEXT:   noescape sysLike param 0 (p) at {{.*}}sys_like.h:2:13: disabled
+// CHECKED-NEXT:   noescape (disabled): 2
+// CHECKED-NEXT:   noescape (fired): 1
 // CHECKED-EMPTY:
 
 // Nothing is trusted without the warning: every escape is charged at the
@@ -118,21 +117,13 @@
 // UNCHECKED:      escape 7.000 (7 unsafe)
 // UNCHECKED-NOT:  Trusted annotations
 // UNCHECKED:      Untrusted annotations (credit withdrawn)
-// UNCHECKED-NEXT:   noescape keepInline param 0 (p) at {{.*}}noescape.h:3:13: disabled
-// UNCHECKED-NEXT:   noescape passes param 0 (p) at {{.*}}one.cpp:3:6: disabled
-// UNCHECKED-NEXT:   noescape stores param 0 (p) at {{.*}}one.cpp:4:6: disabled
-// UNCHECKED-NEXT:   noescape out param 0 (p) at {{.*}}one.cpp:5:6: disabled
-// UNCHECKED-NEXT:   noescape ignored param 0 (p) at {{.*}}one.cpp:8:6: disabled
-// UNCHECKED-NEXT:   noescape sysLike param 0 (p) at {{.*}}sys_like.h:2:13: disabled
+// UNCHECKED-NEXT:   noescape (disabled): 6
+// UNCHECKED-EMPTY:
 
 // NOT-ANALYZED-NOT:  Trusted annotations
 // NOT-ANALYZED:      Untrusted annotations (credit withdrawn)
-// NOT-ANALYZED-NEXT:   noescape keepInline param 0 (p) at {{.*}}noescape.h:3:13: not analyzed
-// NOT-ANALYZED-NEXT:   noescape passes param 0 (p) at {{.*}}one.cpp:3:6: not analyzed
-// NOT-ANALYZED-NEXT:   noescape stores param 0 (p) at {{.*}}one.cpp:4:6: not analyzed
-// NOT-ANALYZED-NEXT:   noescape out param 0 (p) at {{.*}}one.cpp:5:6: not analyzed
-// NOT-ANALYZED-NEXT:   noescape ignored param 0 (p) at {{.*}}one.cpp:8:6: disabled
-// NOT-ANALYZED-NEXT:   noescape sysLike param 0 (p) at {{.*}}sys_like.h:2:13: disabled
+// NOT-ANALYZED-NEXT:   noescape (disabled): 2
+// NOT-ANALYZED-NEXT:   noescape (not analyzed): 4
 
 // Once, in `f`: at its call of `keep`, or for the call it may not reach.
 // CALLEE:      escape 1.000 (1 unsafe)

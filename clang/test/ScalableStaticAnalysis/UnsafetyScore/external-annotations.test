@@ -93,7 +93,7 @@
 // OFF-NEXT:   noescape B::v at {{.*}}ext.h:5:25: unchecked (outside the link unit), 1.000 points (1 obligation)
 // OFF-EMPTY:
 // OFF-NEXT: Untrusted annotations (credit withdrawn)
-// OFF-NEXT:   noescape ext param 0 (p) at {{.*}}defined.cpp:3:6: disabled
+// OFF-NEXT:   noescape (disabled): 1
 
 // JSON:      "trusted": [
 // JSON-NEXT:   {

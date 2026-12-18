@@ -287,11 +287,3 @@ int *unknown();
 #define FOR_EACH(M) M(a) M(b) M(c) M(d)
 #define DEFINE(n) int n() { return *unknown(); }
 FOR_EACH(DEFINE)
-
-// A result written before charges had owners and entities names is read as
-// having none.
-// RUN: clang-ssaf-format --type wpa %S/Inputs/wpa-without-owners.json \
-// RUN:   --pretty -o %t/old.roundtrip.json
-// RUN: FileCheck %s --check-prefix=OLD --input-file=%t/old.roundtrip.json
-// OLD:      "entities": [],
-// OLD:      "owners": []

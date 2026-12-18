@@ -27,9 +27,8 @@ namespace {
 // Patterns
 //===----------------------------------------------------------------------===//
 
-bool matches(llvm::StringRef Pattern, llvm::StringRef S,
-             ScorePattern::Kind K = ScorePattern::Kind::Name) {
-  llvm::Expected<ScorePattern> P = ScorePattern::create(Pattern, K);
+bool matches(llvm::StringRef Pattern, llvm::StringRef S) {
+  llvm::Expected<ScorePattern> P = ScorePattern::create(Pattern);
   if (!P) {
     ADD_FAILURE() << llvm::toString(P.takeError());
     return false;
@@ -37,30 +36,29 @@ bool matches(llvm::StringRef Pattern, llvm::StringRef S,
   return P->match(S);
 }
 
-TEST(ScorePatternTest, StarsStopAtSeparators) {
+TEST(ScorePatternTest, GlobPatterns) {
+  // As llvm::GlobPattern: `*` matches any characters.
   EXPECT_TRUE(matches("WTF::*", "WTF::RefPtr"));
-  EXPECT_FALSE(matches("WTF::*", "WTF::RefPtr::get"));
-  EXPECT_TRUE(matches("WTF::**", "WTF::RefPtr::get"));
+  EXPECT_TRUE(matches("WTF::*", "WTF::RefPtr::get"));
   EXPECT_TRUE(matches("WTF::*Ptr", "WTF::CheckedPtr"));
-  EXPECT_FALSE(matches("WTF::*Ptr", "WTF::Ref::Ptr"));
   EXPECT_TRUE(matches("WTF::Ref?tr", "WTF::RefPtr"));
-  // Nothing else is special.
-  EXPECT_TRUE(matches("V::operator[]", "V::operator[]"));
-  EXPECT_TRUE(matches("V::operator{}", "V::operator{}"));
+  EXPECT_FALSE(matches("WTF::Ref?tr", "WTF::Reftr"));
+  EXPECT_TRUE(matches("V::operator\\[\\]", "V::operator[]"));
   EXPECT_TRUE(matches("V::operator\\*", "V::operator*"));
   EXPECT_FALSE(matches("V::operator\\*", "V::operatorx"));
-  auto Path = ScorePattern::Kind::Path;
-  EXPECT_TRUE(matches("Source/WebCore/*", "Source/WebCore/a.cpp", Path));
-  EXPECT_FALSE(matches("Source/WebCore/*", "Source/WebCore/dom/a.cpp", Path));
-  EXPECT_TRUE(matches("Source/WebCore/**", "Source/WebCore/dom/a.cpp", Path));
-  EXPECT_TRUE(matches("**/a.cpp", "Source/WebCore/dom/a.cpp", Path));
-  EXPECT_TRUE(matches("*:*", "a:b", Path));
-  llvm::Expected<ScorePattern> P =
-      ScorePattern::create("Source/W*/x.cpp", Path);
+  EXPECT_TRUE(matches("Source/WebCore/*", "Source/WebCore/dom/a.cpp"));
+  EXPECT_TRUE(matches("Source/WebCore/**", "Source/WebCore/dom/a.cpp"));
+  EXPECT_TRUE(matches("**/a.cpp", "Source/WebCore/dom/a.cpp"));
+  llvm::Expected<ScorePattern> P = ScorePattern::create("Source/W*/x.cpp");
   ASSERT_THAT_EXPECTED(P, llvm::Succeeded());
   EXPECT_EQ(P->literalPrefix(), "Source/W");
-  EXPECT_FALSE(P->isLiteral());
-  EXPECT_THAT_EXPECTED(ScorePattern::create("a\\", Path), llvm::Failed());
+  EXPECT_EQ(P->asLiteral(), std::nullopt);
+  EXPECT_EQ(P->text(), "Source/W*/x.cpp");
+  llvm::Expected<ScorePattern> L = ScorePattern::create("WTF::RefPtr");
+  ASSERT_THAT_EXPECTED(L, llvm::Succeeded());
+  EXPECT_EQ(L->asLiteral(), "WTF::RefPtr");
+  EXPECT_THAT_EXPECTED(ScorePattern::create("a["), llvm::Failed());
+  EXPECT_THAT_EXPECTED(ScorePattern::create(""), llvm::Failed());
 }
 
 //===----------------------------------------------------------------------===//
@@ -469,8 +467,8 @@ weights:
   EXPECT_EQ(Rep.Total.Penalty, 2600u);
   EXPECT_EQ(Rep.Total.Obligations, 4u);
   EXPECT_EQ(Rep.Total.Unsafe, 2u);
-  EXPECT_EQ(Rep.Total.Indirect.Calls, 1u);
-  EXPECT_EQ(Rep.Total.Indirect.Penalty, 100u);
+  EXPECT_EQ(Rep.Total.indirectCalls(), 1u);
+  EXPECT_EQ(cell(Rep.Total, "indirect-call", "unsafe").Penalty, 100u);
   EXPECT_EQ(cell(Rep.Total, "null", "discharged:known-non-null").Credit, 1000u);
   EXPECT_EQ(cell(Rep.Total, "null", "trapped:sanitizer").Penalty, 0u);
   ASSERT_EQ(Rep.TopFunctions.size(), 1u);
@@ -514,8 +512,6 @@ conditional:
       cell(Rep.Total, "lifetime", "discharged:webkit-ref-counted").Obligations,
       1u);
   EXPECT_EQ(Rep.Total.Penalty, 5000u);
-  EXPECT_EQ(Rep.Total.Counterfactuals["webkit-ref-counted"].Obligations, 2u);
-  EXPECT_EQ(Rep.Total.Counterfactuals["webkit-checked"].Obligations, 2u);
   // The pattern that matches no file.
   EXPECT_TRUE(warns(Rep, "'excluded_files' pattern 'nothing/*'"));
   EXPECT_FALSE(warns(Rep, "'excluded/Glob*'"));
@@ -580,20 +576,20 @@ TEST_F(UnsafetyScoreReportFixture, CountsExportsAtCalls) {
   EntityId F = entity("f");
   EntityId G = entity("g");
   ExportCounts Row;
-  Row[ExportCounts::Cast] = 2;
+  Row[ExportCounts::Cast] = 1;
   Row[ExportCounts::Union] = 1;
-  Row[ExportCounts::LifetimeArgument] = 3;
+  Row[ExportCounts::LifetimeArgument] = 1;
   ChargedObligation &Call = charge(ChargeOrigin::Call, "/p/a.cpp", G, Row);
   Call.LifetimeBy = Mechanism::LifetimeSafety;
   Call.Owners = set({F});
   UnsafetyScoreReport Rep = report("version: 1\n");
-  EXPECT_EQ(Rep.Total.Penalty, 3000u);
+  EXPECT_EQ(Rep.Total.Penalty, 2000u);
   EXPECT_EQ(
       cell(Rep.Total, "lifetime", "discharged:lifetime-safety").Obligations,
-      3u);
-  EXPECT_EQ(cell(Rep.Total, "cast", "unsafe").Obligations, 2u);
+      1u);
+  EXPECT_EQ(cell(Rep.Total, "cast", "unsafe").Obligations, 1u);
   EXPECT_EQ(cell(Rep.Total, "union", "unsafe").Obligations, 1u);
-  EXPECT_EQ(Rep.Total.Origins["call"].Obligations, 3u);
+  EXPECT_EQ(Rep.Total.Origins["call"].Obligations, 2u);
 }
 
 TEST_F(UnsafetyScoreReportFixture, OpenApi) {
@@ -700,7 +696,7 @@ TEST_F(UnsafetyScoreReportFixture, AllowlistByCallee) {
   EntityId Leak = entity("WebCore::leak");
   EntityId Use = entity("use");
   ExportCounts Row;
-  Row[ExportCounts::Cast] = 2;
+  Row[ExportCounts::Cast] = 1;
   Row[ExportCounts::LifetimeArgument] = 1;
   // A trusted callee covers all its call charges, what it forwards to
   // other functions included.
@@ -720,10 +716,10 @@ allowlist:
     justification: Trusted.
     owner: me
 )");
-  EXPECT_EQ(Rep.Allowlist[0].Obligations, 3u + 3u);
-  EXPECT_EQ(Rep.Total.Penalty, 3u * 1000u);
+  EXPECT_EQ(Rep.Allowlist[0].Obligations, 2u + 2u);
+  EXPECT_EQ(Rep.Total.Penalty, 2u * 1000u);
   EXPECT_EQ(cell(Rep.Total, "lifetime", "unsafe").Obligations, 1u);
-  EXPECT_EQ(cell(Rep.Total, "cast", "unsafe").Obligations, 2u);
+  EXPECT_EQ(cell(Rep.Total, "cast", "unsafe").Obligations, 1u);
 }
 
 TEST_F(UnsafetyScoreReportFixture, AllowlistByRoots) {
@@ -858,9 +854,7 @@ TEST_F(UnsafetyScoreReportFixture, ComparesWithABaseline) {
   EXPECT_TRUE(Rep.Compared->ChangedSections.empty());
   EXPECT_EQ(Rep.Compared->Penalty.delta(), 1000);
   EXPECT_EQ(Rep.Compared->Categories["null"].delta(), 1000);
-  EXPECT_EQ(Rep.Compared->Files["/p/a.cpp"].delta(), 1000);
-  EXPECT_EQ(Rep.Compared->Files["/p/RefPtr.h"].delta(), 0);
-  EXPECT_EQ(Rep.Compared->Functions["use"].delta(), 1000);
+  EXPECT_EQ(Rep.Compared->Categories["lifetime"].delta(), 0);
   EXPECT_FALSE(warns(Rep, "link unit"));
 
   // An allowlist entry: the section that changed is listed.
@@ -876,10 +870,7 @@ allowlist:
             std::vector<std::string>{"allowlist"});
   EXPECT_EQ(Rep.Compared->Penalty.delta(), 0);
   EXPECT_EQ(Rep.Compared->AllowlistCredit.delta(), 1000);
-  // By entry.
-  EXPECT_EQ(Rep.Compared->Allowlist["WTF::RefPtr"].delta(), 1000);
-  // What a report no longer ranks, of all that cost, costs 0 there.
-  EXPECT_EQ(Rep.Compared->Functions["WTF::RefPtr::get"].delta(), -1000);
+  EXPECT_EQ(Rep.Compared->Categories["null"].delta(), 0);
   // Another link unit.
   EXPECT_TRUE(warns(Rep, "the baseline is a report of link unit 'lu'"));
 
@@ -898,37 +889,6 @@ allowlist:
 
   EXPECT_THAT_ERROR(compareWithBaseline(Rep, llvm::json::Object{}),
                     llvm::Failed());
-}
-
-TEST_F(UnsafetyScoreReportFixture, ComparesListsCutOffByTop) {
-  // b costs the most, then a; with one ranked, a is cut off the baseline.
-  body("/p/a.cpp", Null, {entity("a")});
-  body("/p/b.cpp", Null, {entity("b")});
-  body("/p/b.cpp", Null, {entity("b")});
-  Top = 1;
-  UnsafetyScoreReport BaseReport = report("version: 1\n");
-  EXPECT_TRUE(BaseReport.TopFilesTruncated);
-  EXPECT_TRUE(BaseReport.TopFunctionsTruncated);
-  llvm::json::Value Baseline = toJSON(BaseReport);
-  EXPECT_EQ(Baseline.getAsObject()->getBoolean("top_files_truncated"), true);
-
-  // a now costs the most: it is ranked, b is cut off. Neither has a known
-  // amount on both sides, so neither is compared.
-  body("/p/a.cpp", Null, {entity("a")});
-  body("/p/a.cpp", Null, {entity("a")});
-  UnsafetyScoreReport Rep = report("version: 1\n");
-  ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Succeeded());
-  EXPECT_TRUE(Rep.Compared->Files.empty());
-  EXPECT_TRUE(Rep.Compared->Functions.empty());
-
-  // Ranking all: a, cut off the baseline, is still not compared; b, ranked
-  // in both, is.
-  Top = 0;
-  Rep = report("version: 1\n");
-  EXPECT_FALSE(Rep.TopFilesTruncated);
-  ASSERT_THAT_ERROR(compareWithBaseline(Rep, Baseline), llvm::Succeeded());
-  EXPECT_EQ(Rep.Compared->Functions.size(), 1u);
-  EXPECT_EQ(Rep.Compared->Functions["b"].delta(), 0);
 }
 
 TEST_F(UnsafetyScoreReportFixture, ComparesWithABaselineOfAnOlderAnalysis) {
@@ -1021,50 +981,6 @@ TEST_F(UnsafetyScoreReportFixture, ShowsTheSystemRoots) {
   R.SystemRoots = {{{SDK, LibCxx}, 1}, {{SDK, LibCxx, Given}, 1}};
   UnsafetyScoreReport Same = report(Config);
   EXPECT_TRUE(warns(Same, "2 different sets of system roots"));
-}
-
-TEST_F(UnsafetyScoreReportFixture, ShowsReportedUsesApart) {
-  // The Lifetime obligations of uses the lifetime safety analysis reports,
-  // dangling or invalidated, unsafe or discharged (a use of an object the
-  // collector keeps alive), are shown apart under their outcome.
-  EntityId F = entity("f");
-  body("/p/a.cpp", Lifetime, {F}).Reported = ReportedUse::Dangling;
-  body("/p/a.cpp", Lifetime, {F}).Reported = ReportedUse::Invalidated;
-  body("/p/a.cpp", Lifetime, {F}).Reported = ReportedUse::Invalidated;
-  ChargedObligation &Collected =
-      body("/p/a.cpp", Lifetime, {F}, Mechanism::GcManaged);
-  Collected.Reported = ReportedUse::Invalidated;
-  body("/p/a.cpp", Lifetime, {F});
-  body("/p/a.cpp", Null, {F});
-  UnsafetyScoreReport Rep = report("version: 1\n");
-  EXPECT_EQ(cell(Rep.Total, "lifetime", "unsafe").Obligations, 4u);
-  EXPECT_EQ(Rep.Total.ReportedUses["unsafe"]["dangling"], 1u);
-  EXPECT_EQ(Rep.Total.ReportedUses["unsafe"]["invalidated"], 2u);
-  EXPECT_EQ(Rep.Total.ReportedUses["discharged:gc-managed"]["invalidated"], 1u);
-  std::string Text;
-  llvm::raw_string_ostream OS(Text);
-  printText(OS, Rep);
-  EXPECT_NE(Text.find("      unsafe                                  4\n"
-                      "        of which reported dangling 1, reported "
-                      "invalidated 2\n"),
-            std::string::npos)
-      << Text;
-  EXPECT_NE(Text.find("credit 1.000\n        of which reported invalidated "
-                      "1\n"),
-            std::string::npos)
-      << Text;
-  // Null has none.
-  EXPECT_EQ(Text.find("of which", Text.find("null")), std::string::npos);
-  llvm::json::Value V = toJSON(Rep);
-  const llvm::json::Object *Unsafe = V.getAsObject()
-                                         ->getObject("total")
-                                         ->getObject("matrix")
-                                         ->getObject("lifetime")
-                                         ->getObject("unsafe");
-  ASSERT_TRUE(Unsafe);
-  EXPECT_EQ(*Unsafe->get("reported"),
-            llvm::json::Value(
-                llvm::json::Object{{"dangling", "1"}, {"invalidated", "2"}}));
 }
 
 TEST_F(UnsafetyScoreReportFixture, NotesTranslationUnitsWithWrapv) {
@@ -1205,11 +1121,8 @@ weights: { categories: { lifetime: 2000 } }
   printText(OS, Rep);
   EXPECT_THAT(Text, HasSubstr("Owner invariants (trusted)\n"));
   EXPECT_THAT(Text, HasSubstr("defined at Vector.h:3:8\n"));
-  // The owner classes are trusted annotations nothing checks.
-  ASSERT_EQ(Rep.Annotations.size(), 2u);
-  EXPECT_EQ(Rep.Annotations[0].Kind, "owner");
-  EXPECT_EQ(Rep.Annotations[0].Check, "unchecked");
-  EXPECT_TRUE(Rep.Annotations[0].Trusted);
+  // Listed once, not again among the annotations.
+  EXPECT_TRUE(Rep.Annotations.empty());
 }
 
 TEST_F(UnsafetyScoreReportFixture, BoundaryWarningCountsWhatIsNotExcluded) {
@@ -1248,12 +1161,13 @@ version: 1
 root: /p
 exclude: [ "third_party/**" ]
 )");
-  ASSERT_EQ(Rep.Annotations.size(), 3u);
+  ASSERT_EQ(Rep.Annotations.size(), 1u);
   EXPECT_EQ(Rep.Annotations[0].Name, "keep");
   EXPECT_TRUE(Rep.Annotations[0].Trusted);
-  EXPECT_EQ(Rep.Annotations[1].Check, "fired");
-  EXPECT_FALSE(Rep.Annotations[1].Trusted);
-  EXPECT_EQ(Rep.Annotations[2].Param, 2u);
+  // The untrusted ones are counted by kind and reason.
+  using Counts = std::map<std::pair<std::string, std::string>, uint64_t>;
+  EXPECT_EQ(Rep.Untrusted, (Counts{{{"noescape", "disabled"}, 1},
+                                   {{"noescape", "fired"}, 1}}));
 
   llvm::json::Value J = toJSON(Rep);
   const llvm::json::Object *Annotations =
@@ -1264,8 +1178,9 @@ exclude: [ "third_party/**" ]
   ASSERT_TRUE(Trusted && Untrusted);
   EXPECT_EQ(Trusted->size(), 1u);
   ASSERT_EQ(Untrusted->size(), 2u);
-  EXPECT_EQ((*Untrusted)[0].getAsObject()->getString("check"), "fired");
+  EXPECT_EQ((*Untrusted)[0].getAsObject()->getString("check"), "disabled");
   EXPECT_EQ((*Untrusted)[0].getAsObject()->getString("kind"), "noescape");
+  EXPECT_EQ((*Untrusted)[0].getAsObject()->getString("count"), "1");
 
   std::string Text;
   llvm::raw_string_ostream OS(Text);
@@ -1274,10 +1189,8 @@ exclude: [ "third_party/**" ]
                               "  noescape keep param 0 at a.cpp:3:12: "
                               "checked\n"));
   EXPECT_THAT(Text, HasSubstr("Untrusted annotations (credit withdrawn)\n"
-                              "  noescape store param 1 at a.cpp:5:12: "
-                              "fired\n"
-                              "  noescape store param 2 at a.cpp:5:12: "
-                              "disabled\n"));
+                              "  noescape (disabled): 1\n"
+                              "  noescape (fired): 1\n"));
 }
 
 TEST_F(UnsafetyScoreReportFixture, ListsLifetimeBoundAnnotations) {
@@ -1450,12 +1363,6 @@ protected:
     return It == H.Lines.end() ? HeatCell() : It->second;
   }
 
-  static HeatCell function(const UnsafetyScoreHeatMap &H, llvm::StringRef File,
-                           llvm::StringRef Function) {
-    auto It = H.Functions.find({File.str(), Function.str()});
-    return It == H.Functions.end() ? HeatCell() : It->second;
-  }
-
   static constexpr llvm::StringLiteral Config = R"(
 version: 1
 root: /p
@@ -1473,7 +1380,7 @@ TEST_F(UnsafetyScoreHeatMapFixture, WhereItIsCharged) {
   EntityId Use = entity("use");
   at(body("/p/util.h", Null, {Deref}), 5);
   ExportCounts Row;
-  Row[ExportCounts::LifetimeArgument] = 4;
+  Row[ExportCounts::LifetimeArgument] = 1;
   Row[ExportCounts::Cast] = 1;
   ChargedObligation &Call =
       at(charge(ChargeOrigin::Call, "/p/a.cpp", Twice, Row), 10);
@@ -1482,14 +1389,12 @@ TEST_F(UnsafetyScoreHeatMapFixture, WhereItIsCharged) {
 
   // Where it is charged, weighted as in the score.
   HeatCell AtCall = line(H, "a.cpp", 10);
-  EXPECT_EQ(AtCall.Penalty, 4u * 2000u + 500u);
-  EXPECT_EQ(AtCall.Unsafe, 5u);
-  EXPECT_EQ(AtCall.Counts["lifetime"], 4u);
+  EXPECT_EQ(AtCall.Penalty, 2000u + 500u);
+  EXPECT_EQ(AtCall.Unsafe, 2u);
+  EXPECT_EQ(AtCall.Counts["lifetime"], 1u);
   EXPECT_EQ(AtCall.Counts["cast"], 1u);
   EXPECT_EQ(line(H, "util.h", 5).Penalty, 1000u);
   EXPECT_EQ(H.Lines.size(), 2u);
-  EXPECT_EQ(function(H, "a.cpp", "use").Penalty, 8500u);
-  EXPECT_EQ(function(H, "util.h", "deref").Penalty, 1000u);
 
   // It adds up to the score.
   UnsafetyScoreReport Rep = report(Config);
@@ -1531,10 +1436,8 @@ TEST_F(UnsafetyScoreHeatMapFixture, WhatCountsWhereItIs) {
   // Excluded files are not shown.
   at(body("/p/ThirdParty/z.h", Null, {G}), 6);
   // A call of a function of an excluded file is where it is.
-  ExportCounts Lifetime3;
-  Lifetime3[ExportCounts::LifetimeArgument] = 3;
   ChargedObligation &ToExcluded =
-      at(charge(ChargeOrigin::Call, "/p/a.cpp", G, Lifetime3), 7);
+      at(charge(ChargeOrigin::Call, "/p/a.cpp", G, Lifetime1), 7);
   ToExcluded.Owners = set({F});
   // Indirect calls are where they are.
   ChargedObligation &Ind = R.Charges.emplace_back();
@@ -1552,7 +1455,7 @@ TEST_F(UnsafetyScoreHeatMapFixture, WhatCountsWhereItIs) {
   HeatCell Indirect = line(H, "a.cpp", 11);
   EXPECT_EQ(Indirect.Counts["indirect-call"], 1u);
   EXPECT_EQ(Indirect.Penalty, 100u);
-  EXPECT_EQ(line(H, "a.cpp", 7).Penalty, 6000u);
+  EXPECT_EQ(line(H, "a.cpp", 7).Penalty, 2000u);
   EXPECT_EQ(H.Root, "/p");
 }
 
@@ -1563,21 +1466,8 @@ TEST_F(UnsafetyScoreHeatMapFixture, Formats) {
   H.Lines[{"src/a b.cpp", 7}].add("lifetime", 1, 250);
   H.Lines[{"src/a b.cpp", 0}].add("lifetime", 1, 500);
   H.Lines[{"/abs/c.cpp", 1}].add("cast", 10, 10000);
-  // A file with only line 0 has no LCOV record.
   H.Lines[{"src/zero.cpp", 0}].add("lifetime", 1, 500);
   H.Root = "/p q";
-  H.Functions[{"src/a b.cpp", "f"}].add("bounds", 2, 3000);
-  H.Functions[{"src/a b.cpp", "g"}].add("lifetime", 1, 250);
-  H.Functions[{"/abs/c.cpp", "h"}].add("cast", 10, 10000);
-
-  // LCOV: points rounded up, line 0 left out, files sorted.
-  std::string LCOV;
-  llvm::raw_string_ostream OS(LCOV);
-  writeLCOV(OS, H);
-  EXPECT_EQ(LCOV, "TN:paid\n"
-                  "SF:/abs/c.cpp\nDA:1,10\nLF:1\nLH:1\nend_of_record\n"
-                  "SF:src/a b.cpp\nDA:3,4\nDA:7,1\nLF:2\nLH:2\n"
-                  "end_of_record\n");
 
   // SARIF: the rule of the category that costs the most, the level by
   // penalty, relative URIs from %SRCROOT%.
@@ -1624,39 +1514,6 @@ TEST_F(UnsafetyScoreHeatMapFixture, Formats) {
   EXPECT_EQ(Location(2)->getObject("region")->getInteger("startLine"), 3);
   // Line 0 has no region.
   EXPECT_FALSE(Location(1)->getObject("region"));
-
-  // Treemap: directories, files, functions; each the sum of what is under.
-  llvm::json::Value Tree = heatMapToTreemap(H);
-  const llvm::json::Object *Root = Tree.getAsObject()->getObject("root");
-  ASSERT_TRUE(Root);
-  EXPECT_EQ(Root->getObject("paid")->getInteger("penalty"), 13250);
-  const llvm::json::Array *Top = Root->getArray("children");
-  ASSERT_EQ(Top->size(), 2u);
-  const llvm::json::Object *Abs = (*Top)[0].getAsObject();
-  EXPECT_EQ(Abs->getString("name"), "/");
-  EXPECT_EQ(Abs->getString("path"), "/");
-  EXPECT_EQ(Abs->getString("kind"), "directory");
-  const llvm::json::Object *AbsDir =
-      (*Abs->getArray("children"))[0].getAsObject();
-  EXPECT_EQ(AbsDir->getString("name"), "abs");
-  EXPECT_EQ(AbsDir->getString("path"), "/abs");
-  EXPECT_EQ((*AbsDir->getArray("children"))[0].getAsObject()->getString("path"),
-            "/abs/c.cpp");
-  const llvm::json::Object *Src = (*Top)[1].getAsObject();
-  EXPECT_EQ(Src->getString("path"), "src");
-  const llvm::json::Object *File =
-      (*Src->getArray("children"))[0].getAsObject();
-  EXPECT_EQ(File->getString("kind"), "file");
-  EXPECT_EQ(File->getString("path"), "src/a b.cpp");
-  EXPECT_EQ(File->getObject("paid")->getInteger("penalty"), 3250);
-  const llvm::json::Array *Functions = File->getArray("children");
-  ASSERT_EQ(Functions->size(), 2u);
-  const llvm::json::Object *Fn = (*Functions)[0].getAsObject();
-  EXPECT_EQ(Fn->getString("kind"), "function");
-  EXPECT_EQ(Fn->getString("name"), "f");
-  EXPECT_FALSE(Fn->getArray("children"));
-  EXPECT_EQ(Fn->getObject("paid")->getObject("counts")->getInteger("bounds"),
-            2);
 }
 
 } // namespace

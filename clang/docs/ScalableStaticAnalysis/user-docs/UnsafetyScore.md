@@ -2,7 +2,7 @@
 
 :::{WARNING}
 The analysis is experimental and changes often. This page describes analysis
-version 30 (`UnsafetyScoreAnalysisVersion`). The header comments of
+version 31 (`UnsafetyScoreAnalysisVersion`). The header comments of
 `clang/include/clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/` are the
 reference; if this page and the code disagree, the code is right.
 :::
@@ -45,7 +45,7 @@ clang-ssaf-analyzer lu.json -o wpa.json -a UnsafetyScoreResult
 # 4. Apply the project's configuration and write a report.
 clang-ssaf-unsafety-report wpa.json --config=score.yaml --text \
       [--baseline=old-report.json] \
-      [--link-unit=<name>] [--heatmap=<dir>] [--top=N] [-o report.txt]
+      [--link-unit=<name>] [--heatmap=<file.sarif>] [--top=N] [-o report.txt]
 ```
 
 Always extract `VirtualMethod` together with `UnsafetyScore`: the
@@ -73,7 +73,7 @@ The options of `clang-ssaf-unsafety-report` are:
 | `--format=json` (default), `--format=text`, `--text` | The report format. The JSON report is the source of truth; use it as the baseline of later runs. The text report is a view of it for people. |
 | `--baseline=<report.json>` | Compare with an earlier JSON report (see [Baselines](#baselines)). |
 | `--link-unit=<name>` | The name of the link unit in the report. The default is the stem of the input file name. |
-| `--heatmap=<dir>` | Also write a [heat map](#heat-map) to this directory. |
+| `--heatmap=<file>` | Also write a [heat map](#heat-map) to this file (SARIF). |
 | `--top=N` | How many files and functions to rank. The default is 10; 0 ranks all. |
 | `-o <file>` | The output file. The default is standard output. |
 
@@ -134,10 +134,13 @@ directory of the configuration file.
 | `exclude` | Moves charges in matching files to the Excluded section. |
 | `allowlist` | Credits unsafe parts in the listed categories (see below). |
 
-Patterns: `*` matches any characters except the separator (`/` in paths, `:`
-in names, so `mylib::*` matches `mylib::RefPtr` but not
-`mylib::RefPtr::get`), `**` matches any characters, `?` matches one character
-except the separator, and `\` escapes. Nothing else is special.
+Patterns are those of `llvm::GlobPattern`, as the `boundary_functions` of
+the extraction configuration: `*` matches any characters (`/` and `:`
+included, so `src/*` matches the files of subdirectories too), `?` one
+character, `[...]` one of a set, and `\` escapes (`operator\[\]`). An
+allowlist name matches an entity if it matches its name or an enclosing
+scope, so `mylib::RefPtr` covers `mylib::RefPtr::get`; its leading scope
+must be literal.
 
 An allowlist entry matches a charge if it matches every owner of the charge
 (for a fallback, every function defined where it is charged: the
@@ -190,10 +193,10 @@ the report fails: the `prefix` is probably wrong.
   `no_strict_aliasing_translation_units`), and the extraction configurations (JSON
   `extraction_configs`).
 - **Total**: the penalty, the category × outcome matrix (penalty and credit in
-  each cell; under `lifetime`, how many of each outcome are uses the lifetime
-  safety analysis reports dangling or invalidated), counterfactuals (what a family would save if it
-  were in force), and the cost by origin (`body`, `call`, `body-fallback`,
-  `api-fallback`, `indirect-call`).
+  each cell; the indirect calls are its `indirect-call` row, whose outcomes
+  are `unsafe` and `allowlisted`), and the cost by origin (`body`, `call`,
+  `body-fallback`, `api-fallback`, `indirect-call`). The penalty of a
+  category is that of its `unsafe` cell.
 - **Functions**: how many functions the link unit scores and how many are
   unsafe, in total and for each category (JSON `functions`: `scored`,
   `unsafe`, `safe`, `unsafe_percent` and `safe_percent`, and, for each
@@ -207,9 +210,7 @@ the report fails: the `prefix` is probably wrong.
   allowlisted or not counted) is charged in its code, at its calls or at
   its definition (fallbacks); unsafe if it is unsafe in some category or
   has an indirect call that costs; fully safe otherwise. Each component
-  gives its own counts, by the file of the definition. A report of the
-  result of an analysis before version 22, which does not list the
-  functions defined, counts none.
+  gives its own counts, by the file of the definition.
 - **Components**, **Top files** and **Top functions**: a charge is attributed
   to the functions whose code contains it. Fallbacks are attributed to the
   function itself (one charge for all its specializations and copies).
@@ -218,23 +219,24 @@ the report fails: the `prefix` is probably wrong.
   **Untrusted annotations (credit withdrawn)**: the review surface for trust.
   Annotations of code outside the link unit, trusted unchecked, and the
   never-null and trapped smart pointers and allocators of the extraction
-  configuration are listed among the trusted ones with what they discharge.
+  configuration are listed among the trusted ones with what they discharge;
+  the owner classes are listed once, under owner invariants. The untrusted
+  annotations, which credit nothing, are counted by kind and reason (JSON
+  `annotations.untrusted`: `kind`, `check`, `count`).
 - **Boundary functions**: how many definitions the `boundary_functions`
   patterns of the extraction configuration match, which patterns, and what
   is charged in them, then each charged something (overloads apart) with
   the pattern matching it and what is charged in it (the JSON's
   `boundaries`: `matched`, `patterns`, `obligations`, `penalty` and
   `functions`), as their callers are not charged it.
-- **Excluded**: what `exclude` removed.
+- **Excluded**: what `exclude` removed: the penalty and the unsafe
+  obligations (and indirect calls) of the excluded files.
 - **Warnings**: configuration patterns that match nothing, differing
   system root sets, files outside the root, a `boundary_functions` pattern
   that is `*` or matches more than a tenth of the functions charged or
   matched, and amounts saturated at 2^64-1.
 - **Change from the baseline**: the totals before and after, the changed
-  configuration sections, and the change of each category, component,
-  allowlist entry, and ranked file and function, and of the shares of
-  unsafe functions in percentage points (JSON `unsafe_function_percent`),
-  if both reports count functions.
+  configuration sections, and the change of each category and component.
 
 [Reductions to audit](UnsafetyScoreModel.md#reductions-to-audit) lists, for
 each change that lowers the score without changing code, where it shows in the
@@ -242,23 +244,19 @@ report.
 
 ### Heat map
 
-`--heatmap=<dir>` writes `paid.info` (LCOV, where hits are points rounded
-up), `heatmap.sarif`, and `treemap.json`. These contain exactly what costs in
-the score, where it is charged: a body obligation where it is, a call at the
-call, a fallback at the definition. Use it to find where to add checks or
-annotations.
+`--heatmap=<file>` writes a SARIF 2.1.0 document with one result per line
+that costs, whose rule is the category that costs the most there. It holds
+exactly what costs in the score, where it is charged: a body obligation
+where it is, a call at the call, a fallback at the definition. Use it in an
+editor or a code review tool to find where to add checks or annotations.
 
 ### Baselines
 
-Keep the JSON report of the main branch as a baseline. The delta compares
-the penalty, the excluded penalty and the allowlist credit, the penalty of
-each category and component, the credit of each allowlist entry (by its
-name and file), and the penalty of each file and function either report
-ranks. A file or function that a report does not rank costs 0 there if the
-report ranks all that cost; if `--top` cut its list off, the entry is left
-out of the delta, as its cost there is not known. Files and functions are
-compared by name: a renamed one shows as a drop of the old name and a rise
-of the new one. The delta lists the configuration sections whose canonical
+Keep the JSON report of the main branch as a baseline (of the same report
+version). The delta compares the penalty, the excluded penalty and the
+allowlist credit, and the penalty of each category and component. To
+compare files, functions or allowlist entries, compare two `--top=0` JSON
+reports. The delta lists the configuration sections whose canonical
 text changed, by name, and warns if the baseline is of another analysis
 version, whose changes are then mixed with those of the code, and notes if
 other extraction configurations were used (or some translation units used
@@ -285,7 +283,7 @@ mechanisms, kinds) and rare keys keep their names:
 | `c` | column | `ne` | noescape | `es` | escape |
 | `e` | expansion | `lv` | lifetime vouched (of a definition) | `in` | into |
 | `lc` | local (may also be a value of the caller's own: the call is charged too) | `fa` | forwards also (other parameters forwarded) | `oq` | what decides the Opaque exports |
-| `rp` | reported (which lifetime report a use is) | `vw` | forwards a view (its Bounds exports charged at the call) | | |
+| `vw` | forwards a view (its Bounds exports charged at the call) | | | | |
 
 A summary does not name its entity: the id table of the summary file has
 its USR, from which reports decode the name. What a function exports to its
@@ -304,11 +302,21 @@ a part of the object (`&m_x`): only what the callee stores in it. `fa`
 lists the other parameters an argument forwards (of the Lifetime and Escape
 exports, with `mx`). A function's summary that refers to
 one file only has no `fs`: the `fi` of its definition (`d`) is the entity
-of the file instead of an index. Keys whose value would be empty (`o`, `fs`) are
-omitted, and the readers reject the long forms of what has a short one (an
-object that has a code, a single file listed in `fs` of a function, a `p`
-equal to the argument's position).
+of the file instead of an index. Keys whose value would be empty (`o`, `fs`)
+or default (`n`, `by`, `fi` of the first file, `kind` of a direct call,
+`visibility` "discardable") are omitted; an expansion key (`e`) is 16
+hexadecimal digits. The readers also take the long forms, and check what
+the analysis relies on (types, names, indices, entity ids), not that a
+file is canonical.
 
-The whole-program result (`wpa.json`) uses the same short keys for
-locations, `f`, `p`, `k`, `fw`, `lt`, `es`, `in`, `oq` and `rp`. The format is
-described in full in `UnsafetyScoreFormat.cpp`.
+The whole-program result (`wpa.json`) has `files` (paths), `counts` (rows
+of export slots that charges share), `owners` (sets of entities that
+charges share), `entities` (with the file of their definition, `defined`,
+and where an owner class or a declaration trusted unchecked is), `charges`
+(sorted by key; a charge has its origin, location, category and verdict
+for a body obligation, or its `counts` row, parameter, callee, `roots` and
+what its argument knows for a call or a fallback, and its `owners`),
+`annotations`, `system_roots`, `extraction_configs` and the counts of
+translation units with `-fwrapv` and `-fno-strict-aliasing`. It uses the
+same short keys for locations, `f`, `p`, `k`, `fw`, `lt`, `es`, `in` and
+`oq`.

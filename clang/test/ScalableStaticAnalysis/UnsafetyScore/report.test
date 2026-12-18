@@ -63,6 +63,9 @@
 // TEXT-NEXT:     escape                                          0.000  (0 unsafe)
 // TEXT-NEXT:       discharged:own-storage                  3  credit 3.000
 // TEXT-NEXT:       not-counted                             1  credit 1.000
+// The indirect call itself costs its base weight.
+// TEXT-NEXT:     indirect-call                                   0.100  (1 unsafe)
+// TEXT-NEXT:       unsafe                                  1
 // TEXT-NEXT:     lifetime                                        2.000  (1 unsafe)
 // TEXT-NEXT:       allowlisted                             2  credit 4.000
 // TEXT-NEXT:       discharged:webkit-ref-counted           1  credit 2.000
@@ -74,14 +77,9 @@
 // TEXT-NEXT:     overflow                                        1.000  (1 unsafe)
 // TEXT-NEXT:       allowlisted                             1  credit 1.000
 // TEXT-NEXT:       unsafe                                  1
-// What webkit-ref-counted would discharge if Legacy.cpp were fixed.
-// TEXT-NEXT:   would no longer cost if in force everywhere:
-// TEXT-NEXT:     webkit-ref-counted                              2.000  (1 obligations)
 // TEXT-NEXT:   by origin:
 // TEXT-NEXT:     body                                            7.000  (6 obligations)
 // TEXT-NEXT:     indirect-call                                   0.100  (1 obligations)
-// The indirect call itself costs its base weight.
-// TEXT-NEXT:   indirect calls: 1 (0 allowlisted), penalty 0.100
 
 // Nested components roll up into their parents; a header counts where it is.
 // TEXT:      Components
@@ -115,8 +113,7 @@
 // TEXT-NEXT:   Gone::Away [nobody]                             0.000  (0 discharged)
 // TEXT-NEXT:     matches 0 entities in 0 files
 // The third-party file is excluded from the score, and reported.
-// TEXT:      Excluded
-// TEXT-NEXT:   penalty 3.000 points: 2 of 2 obligations cost, 0 indirect calls
+// TEXT:      Excluded: 3.000 points (2 unsafe)
 
 // The report in JSON, the source of truth: amounts are strings. It is the
 // same in another checkout, and the same twice.
@@ -147,7 +144,7 @@
 // JSON-NEXT: "open_api_scope": "closed",
 // JSON-NEXT: "root": "src",
 // JSON:      "link_unit": "wpa",
-// JSON:      "version": 3,
+// JSON:      "version": 4,
 
 // An output is not overwritten.
 // RUN: not clang-ssaf-unsafety-report %t/one/wpa.json \
@@ -184,20 +181,7 @@
 // DELTA-NEXT:     lifetime                       -4.000
 // DELTA-NEXT:     null                           -1.000
 // DELTA-NEXT:     overflow                       -1.000
-// What each allowlist entry credits: WTF's covers what the Reader
-// constructor forwards to WebCore::read.
-// DELTA-NEXT:   allowlist credit:
-// DELTA-NEXT:     WTF                            +5.000
-// DELTA-NEXT:     clamp @ WebCore/dom/Node.cpp   +1.000
-// The files and functions either report ranks (all of them: the lists are
-// not cut off by --top).
-// DELTA-NEXT:   files:
-// DELTA-NEXT:     WTF/RefPtr.h                   -3.000
-// DELTA-NEXT:     WebCore/dom/Node.cpp           -3.000
-// DELTA-NEXT:   functions:
-// DELTA-NEXT:     WTF::RefPtr::operator*         -3.000
-// DELTA-NEXT:     clamp (WebCore/dom/Node.cpp)   -1.000
-// DELTA-NEXT:     viaReader                      -2.000
+// DELTA-EMPTY:
 
 // Heavier Lifetime obligations as well: both sections are listed.
 // RUN: clang-ssaf-unsafety-report %t/one/wpa.json \

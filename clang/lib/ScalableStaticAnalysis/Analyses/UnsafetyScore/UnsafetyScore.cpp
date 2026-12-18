@@ -9,9 +9,7 @@
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScore.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
-#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ErrorHandling.h"
-#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SHA256.h"
 #include <algorithm>
 #include <cassert>
@@ -35,32 +33,142 @@ std::string ssaf::getFileEntityUSR(llvm::StringRef Path) {
   return hashedUSR(FileEntityUSRPrefix, Path);
 }
 
+static constexpr EnumNames<ObligationCategory> CategoryNames[] = {
+    {ObligationCategory::Null, "null"},
+    {ObligationCategory::Lifetime, "lifetime"},
+    {ObligationCategory::Bounds, "bounds"},
+    {ObligationCategory::Overflow, "overflow"},
+    {ObligationCategory::DivByZero, "div-by-zero"},
+    {ObligationCategory::Shift, "shift"},
+    {ObligationCategory::Cast, "cast"},
+    {ObligationCategory::Conversion, "conversion"},
+    {ObligationCategory::Precondition, "precondition"},
+    {ObligationCategory::Union, "union"},
+    {ObligationCategory::Escape, "escape"}};
+
+static constexpr EnumNames<Verdict> VerdictNames[] = {
+    {Verdict::Unsafe, "unsafe"},
+    {Verdict::Discharged, "discharged"},
+    {Verdict::Trapped, "trapped"},
+    {Verdict::Exported, "exported"}};
+
+static constexpr EnumNames<Mechanism> MechanismNames[] = {
+    {Mechanism::None, "none"},
+    {Mechanism::KnownNonNull, "known-non-null"},
+    {Mechanism::ConstantIndex, "constant-index"},
+    {Mechanism::Sanitizer, "sanitizer"},
+    {Mechanism::Trapv, "trapv"},
+    {Mechanism::Hardening, "hardening"},
+    {Mechanism::LifetimeSafety, "lifetime-safety"},
+    {Mechanism::WebKitRefCounted, "webkit-ref-counted"},
+    {Mechanism::WebKitChecked, "webkit-checked"},
+    {Mechanism::WebKitRetained, "webkit-retained"},
+    {Mechanism::WebKitBorrow, "webkit-borrow"},
+    {Mechanism::ObjCArc, "objc-arc"},
+    {Mechanism::GcManaged, "gc-managed"},
+    {Mechanism::OwnerInvariant, "owner-invariant"},
+    {Mechanism::StaticStorage, "static-storage"},
+    {Mechanism::OwnStorage, "own-storage"},
+    {Mechanism::FreshAllocation, "fresh-allocation"},
+    {Mechanism::UncheckedAnnotation, "unchecked-annotation"},
+    {Mechanism::Configured, "configured"},
+    {Mechanism::ConfiguredTrap, "configured-trap"},
+    {Mechanism::Exported, "exported"}};
+
+static constexpr EnumNames<ExportKind> ExportKindNames[] = {
+    {ExportKind::Argument, "argument"},
+    {ExportKind::Opaque, "opaque"},
+    {ExportKind::Into, "into"}};
+
+static constexpr EnumNames<UnknownArgument> UnknownArgumentNames[] = {
+    {UnknownArgument::Pointer, "pointer"},
+    {UnknownArgument::Object, "object"},
+    {UnknownArgument::Reference, "reference"}};
+
+static constexpr EnumNames<ReportedUse> ReportedUseNames[] = {
+    {ReportedUse::None, "none"},
+    {ReportedUse::Invalidated, "invalidated"},
+    {ReportedUse::Dangling, "dangling"}};
+
+static constexpr EnumNames<CallKind> CallKindNames[] = {
+    {CallKind::Direct, "direct"},
+    {CallKind::Virtual, "virtual"},
+    {CallKind::Indirect, "indirect"},
+    {CallKind::Message, "message"}};
+
+static constexpr EnumNames<FunctionVisibility> VisibilityNames[] = {
+    {FunctionVisibility::Internal, "internal"},
+    {FunctionVisibility::Discardable, "discardable"},
+    {FunctionVisibility::External, "external"}};
+
+static constexpr EnumNames<SystemRootKind> SystemRootKindNames[] = {
+    {SystemRootKind::Sysroot, "sysroot"},
+    {SystemRootKind::Builtin, "builtin"},
+    {SystemRootKind::ToolchainLibcxx, "toolchain-libcxx"},
+    {SystemRootKind::Driver, "driver"},
+    {SystemRootKind::Given, "given"}};
+
+static constexpr EnumNames<AnnotationKind> AnnotationKindNames[] = {
+    {AnnotationKind::NoEscape, "noescape"},
+    {AnnotationKind::LifetimeBound, "lifetimebound"},
+    {AnnotationKind::Boundary, "boundary"}};
+
 llvm::StringRef ssaf::toString(ObligationCategory C) {
-  switch (C) {
-  case ObligationCategory::Null:
-    return "null";
-  case ObligationCategory::Lifetime:
-    return "lifetime";
-  case ObligationCategory::Bounds:
-    return "bounds";
-  case ObligationCategory::Overflow:
-    return "overflow";
-  case ObligationCategory::DivByZero:
-    return "div-by-zero";
-  case ObligationCategory::Shift:
-    return "shift";
-  case ObligationCategory::Cast:
-    return "cast";
-  case ObligationCategory::Conversion:
-    return "conversion";
-  case ObligationCategory::Precondition:
-    return "precondition";
-  case ObligationCategory::Union:
-    return "union";
-  case ObligationCategory::Escape:
-    return "escape";
-  }
-  llvm_unreachable("unknown ObligationCategory");
+  return enumName(CategoryNames, C);
+}
+std::optional<ObligationCategory>
+ssaf::categoryFromString(llvm::StringRef Name) {
+  return enumFromName(CategoryNames, Name);
+}
+llvm::StringRef ssaf::toString(Verdict V) { return enumName(VerdictNames, V); }
+llvm::StringRef ssaf::toString(Mechanism M) {
+  return enumName(MechanismNames, M);
+}
+std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
+  return enumFromName(MechanismNames, Name);
+}
+llvm::StringRef ssaf::toString(ExportKind K) {
+  return enumName(ExportKindNames, K);
+}
+std::optional<ExportKind> ssaf::exportKindFromString(llvm::StringRef Name) {
+  return enumFromName(ExportKindNames, Name);
+}
+llvm::StringRef ssaf::toString(UnknownArgument K) {
+  return enumName(UnknownArgumentNames, K);
+}
+std::optional<UnknownArgument>
+ssaf::unknownArgumentFromString(llvm::StringRef Name) {
+  return enumFromName(UnknownArgumentNames, Name);
+}
+llvm::StringRef ssaf::toString(ReportedUse R) {
+  return enumName(ReportedUseNames, R);
+}
+llvm::StringRef ssaf::toString(CallKind K) {
+  return enumName(CallKindNames, K);
+}
+std::optional<CallKind> ssaf::callKindFromString(llvm::StringRef Name) {
+  return enumFromName(CallKindNames, Name);
+}
+llvm::StringRef ssaf::toString(FunctionVisibility V) {
+  return enumName(VisibilityNames, V);
+}
+std::optional<FunctionVisibility>
+ssaf::visibilityFromString(llvm::StringRef Name) {
+  return enumFromName(VisibilityNames, Name);
+}
+llvm::StringRef ssaf::toString(SystemRootKind K) {
+  return enumName(SystemRootKindNames, K);
+}
+std::optional<SystemRootKind>
+ssaf::systemRootKindFromString(llvm::StringRef Name) {
+  return enumFromName(SystemRootKindNames, Name);
+}
+llvm::StringRef ssaf::toString(AnnotationKind K) {
+  return enumName(AnnotationKindNames, K);
+}
+std::optional<AnnotationKind>
+ssaf::annotationKindFromString(llvm::StringRef Name) {
+  return enumFromName(AnnotationKindNames, Name);
 }
 
 bool ssaf::isCallerOnly(ObligationCategory C) {
@@ -139,263 +247,6 @@ void ssaf::addConditionalVerdict(std::vector<ConditionalVerdict> &Conditional,
   assert((It == Conditional.end() || It->By != M) &&
          "a mechanism decides an obligation once");
   Conditional.insert(It, ConditionalVerdict{M});
-}
-
-llvm::StringRef ssaf::toString(Verdict V) {
-  switch (V) {
-  case Verdict::Unsafe:
-    return "unsafe";
-  case Verdict::Discharged:
-    return "discharged";
-  case Verdict::Trapped:
-    return "trapped";
-  case Verdict::Exported:
-    return "exported";
-  }
-  llvm_unreachable("unknown Verdict");
-}
-
-llvm::StringRef ssaf::toString(Mechanism M) {
-  switch (M) {
-  case Mechanism::None:
-    return "none";
-  case Mechanism::KnownNonNull:
-    return "known-non-null";
-  case Mechanism::ConstantIndex:
-    return "constant-index";
-  case Mechanism::Sanitizer:
-    return "sanitizer";
-  case Mechanism::Trapv:
-    return "trapv";
-  case Mechanism::Hardening:
-    return "hardening";
-  case Mechanism::LifetimeSafety:
-    return "lifetime-safety";
-  case Mechanism::WebKitRefCounted:
-    return "webkit-ref-counted";
-  case Mechanism::WebKitChecked:
-    return "webkit-checked";
-  case Mechanism::WebKitRetained:
-    return "webkit-retained";
-  case Mechanism::WebKitBorrow:
-    return "webkit-borrow";
-  case Mechanism::ObjCArc:
-    return "objc-arc";
-  case Mechanism::GcManaged:
-    return "gc-managed";
-  case Mechanism::OwnerInvariant:
-    return "owner-invariant";
-  case Mechanism::StaticStorage:
-    return "static-storage";
-  case Mechanism::OwnStorage:
-    return "own-storage";
-  case Mechanism::FreshAllocation:
-    return "fresh-allocation";
-  case Mechanism::UncheckedAnnotation:
-    return "unchecked-annotation";
-  case Mechanism::Configured:
-    return "configured";
-  case Mechanism::ConfiguredTrap:
-    return "configured-trap";
-  case Mechanism::Exported:
-    return "exported";
-  }
-  llvm_unreachable("unknown Mechanism");
-}
-
-llvm::StringRef ssaf::toString(ExportKind K) {
-  switch (K) {
-  case ExportKind::Argument:
-    return "argument";
-  case ExportKind::Opaque:
-    return "opaque";
-  case ExportKind::Into:
-    return "into";
-  }
-  llvm_unreachable("unknown ExportKind");
-}
-
-std::optional<ExportKind> ssaf::exportKindFromString(llvm::StringRef Name) {
-  return llvm::StringSwitch<std::optional<ExportKind>>(Name)
-      .Case("argument", ExportKind::Argument)
-      .Case("opaque", ExportKind::Opaque)
-      .Case("into", ExportKind::Into)
-      .Default(std::nullopt);
-}
-
-llvm::StringRef ssaf::toString(UnknownArgument K) {
-  switch (K) {
-  case UnknownArgument::Pointer:
-    return "pointer";
-  case UnknownArgument::Object:
-    return "object";
-  case UnknownArgument::Reference:
-    return "reference";
-  }
-  llvm_unreachable("unknown UnknownArgument");
-}
-
-std::optional<UnknownArgument>
-ssaf::unknownArgumentFromString(llvm::StringRef Name) {
-  return llvm::StringSwitch<std::optional<UnknownArgument>>(Name)
-      .Case("pointer", UnknownArgument::Pointer)
-      .Case("object", UnknownArgument::Object)
-      .Case("reference", UnknownArgument::Reference)
-      .Default(std::nullopt);
-}
-
-llvm::StringRef ssaf::toString(ReportedUse R) {
-  switch (R) {
-  case ReportedUse::None:
-    return "none";
-  case ReportedUse::Dangling:
-    return "dangling";
-  case ReportedUse::Invalidated:
-    return "invalidated";
-  }
-  llvm_unreachable("unknown ReportedUse");
-}
-
-std::optional<ReportedUse> ssaf::reportedUseFromString(llvm::StringRef Name) {
-  return llvm::StringSwitch<std::optional<ReportedUse>>(Name)
-      .Case("dangling", ReportedUse::Dangling)
-      .Case("invalidated", ReportedUse::Invalidated)
-      .Default(std::nullopt);
-}
-
-llvm::StringRef ssaf::toString(CallKind K) {
-  switch (K) {
-  case CallKind::Direct:
-    return "direct";
-  case CallKind::Virtual:
-    return "virtual";
-  case CallKind::Indirect:
-    return "indirect";
-  case CallKind::Message:
-    return "message";
-  }
-  llvm_unreachable("unknown CallKind");
-}
-
-std::optional<CallKind> ssaf::callKindFromString(llvm::StringRef Name) {
-  return llvm::StringSwitch<std::optional<CallKind>>(Name)
-      .Case("direct", CallKind::Direct)
-      .Case("virtual", CallKind::Virtual)
-      .Case("indirect", CallKind::Indirect)
-      .Case("message", CallKind::Message)
-      .Default(std::nullopt);
-}
-
-std::optional<ObligationCategory>
-ssaf::categoryFromString(llvm::StringRef Name) {
-  return llvm::StringSwitch<std::optional<ObligationCategory>>(Name)
-      .Case("null", ObligationCategory::Null)
-      .Case("lifetime", ObligationCategory::Lifetime)
-      .Case("bounds", ObligationCategory::Bounds)
-      .Case("overflow", ObligationCategory::Overflow)
-      .Case("div-by-zero", ObligationCategory::DivByZero)
-      .Case("shift", ObligationCategory::Shift)
-      .Case("cast", ObligationCategory::Cast)
-      .Case("conversion", ObligationCategory::Conversion)
-      .Case("precondition", ObligationCategory::Precondition)
-      .Case("union", ObligationCategory::Union)
-      .Case("escape", ObligationCategory::Escape)
-      .Default(std::nullopt);
-}
-
-std::optional<Mechanism> ssaf::mechanismFromString(llvm::StringRef Name) {
-  return llvm::StringSwitch<std::optional<Mechanism>>(Name)
-      .Case("none", Mechanism::None)
-      .Case("known-non-null", Mechanism::KnownNonNull)
-      .Case("constant-index", Mechanism::ConstantIndex)
-      .Case("sanitizer", Mechanism::Sanitizer)
-      .Case("trapv", Mechanism::Trapv)
-      .Case("hardening", Mechanism::Hardening)
-      .Case("lifetime-safety", Mechanism::LifetimeSafety)
-      .Case("webkit-ref-counted", Mechanism::WebKitRefCounted)
-      .Case("webkit-checked", Mechanism::WebKitChecked)
-      .Case("webkit-retained", Mechanism::WebKitRetained)
-      .Case("webkit-borrow", Mechanism::WebKitBorrow)
-      .Case("objc-arc", Mechanism::ObjCArc)
-      .Case("gc-managed", Mechanism::GcManaged)
-      .Case("owner-invariant", Mechanism::OwnerInvariant)
-      .Case("static-storage", Mechanism::StaticStorage)
-      .Case("own-storage", Mechanism::OwnStorage)
-      .Case("fresh-allocation", Mechanism::FreshAllocation)
-      .Case("unchecked-annotation", Mechanism::UncheckedAnnotation)
-      .Case("configured", Mechanism::Configured)
-      .Case("configured-trap", Mechanism::ConfiguredTrap)
-      .Case("exported", Mechanism::Exported)
-      .Default(std::nullopt);
-}
-
-llvm::StringRef ssaf::toString(FunctionVisibility V) {
-  switch (V) {
-  case FunctionVisibility::Internal:
-    return "internal";
-  case FunctionVisibility::Discardable:
-    return "discardable";
-  case FunctionVisibility::External:
-    return "external";
-  }
-  llvm_unreachable("unknown FunctionVisibility");
-}
-
-std::optional<FunctionVisibility>
-ssaf::visibilityFromString(llvm::StringRef Name) {
-  return llvm::StringSwitch<std::optional<FunctionVisibility>>(Name)
-      .Case("internal", FunctionVisibility::Internal)
-      .Case("discardable", FunctionVisibility::Discardable)
-      .Case("external", FunctionVisibility::External)
-      .Default(std::nullopt);
-}
-
-llvm::StringRef ssaf::toString(SystemRootKind K) {
-  switch (K) {
-  case SystemRootKind::Sysroot:
-    return "sysroot";
-  case SystemRootKind::Builtin:
-    return "builtin";
-  case SystemRootKind::ToolchainLibcxx:
-    return "toolchain-libcxx";
-  case SystemRootKind::Driver:
-    return "driver";
-  case SystemRootKind::Given:
-    return "given";
-  }
-  llvm_unreachable("unknown SystemRootKind");
-}
-
-std::optional<SystemRootKind>
-ssaf::systemRootKindFromString(llvm::StringRef Name) {
-  return llvm::StringSwitch<std::optional<SystemRootKind>>(Name)
-      .Case("sysroot", SystemRootKind::Sysroot)
-      .Case("builtin", SystemRootKind::Builtin)
-      .Case("toolchain-libcxx", SystemRootKind::ToolchainLibcxx)
-      .Case("driver", SystemRootKind::Driver)
-      .Case("given", SystemRootKind::Given)
-      .Default(std::nullopt);
-}
-
-llvm::StringRef ssaf::toString(AnnotationKind K) {
-  switch (K) {
-  case AnnotationKind::NoEscape:
-    return "noescape";
-  case AnnotationKind::LifetimeBound:
-    return "lifetimebound";
-  case AnnotationKind::Boundary:
-    return "boundary";
-  }
-  llvm_unreachable("unknown AnnotationKind");
-}
-
-std::optional<AnnotationKind>
-ssaf::annotationKindFromString(llvm::StringRef Name) {
-  return llvm::StringSwitch<std::optional<AnnotationKind>>(Name)
-      .Case("noescape", AnnotationKind::NoEscape)
-      .Case("lifetimebound", AnnotationKind::LifetimeBound)
-      .Case("boundary", AnnotationKind::Boundary)
-      .Default(std::nullopt);
 }
 
 //===----------------------------------------------------------------------===//
@@ -495,28 +346,21 @@ std::optional<ExportCounts::Slot> ExportCounts::getSlot(ObligationCategory C,
   }
 }
 
-llvm::StringRef ExportCounts::getName(Slot S) {
-  switch (S) {
-  case LifetimeArgument:
-    return "lifetime";
-  case LifetimeOpaque:
-    return "lifetime-opaque";
-  case Bounds:
-    return "bounds";
-  case Cast:
-    return "cast";
-  case Union:
-    return "union";
-  case EscapeArgument:
-    return "escape";
-  case EscapeOpaque:
-    return "escape-opaque";
-  case EscapeInto:
-    return "escape-into";
-  case NumSlots:
-    break;
-  }
-  llvm_unreachable("unknown Slot");
+static constexpr EnumNames<ExportCounts::Slot> SlotNames[] = {
+    {ExportCounts::LifetimeArgument, "lifetime"},
+    {ExportCounts::LifetimeOpaque, "lifetime-opaque"},
+    {ExportCounts::Bounds, "bounds"},
+    {ExportCounts::Cast, "cast"},
+    {ExportCounts::Union, "union"},
+    {ExportCounts::EscapeArgument, "escape"},
+    {ExportCounts::EscapeOpaque, "escape-opaque"},
+    {ExportCounts::EscapeInto, "escape-into"}};
+
+llvm::StringRef ExportCounts::getName(Slot S) { return enumName(SlotNames, S); }
+
+std::optional<ExportCounts::Slot>
+ExportCounts::slotFromName(llvm::StringRef Name) {
+  return enumFromName(SlotNames, Name);
 }
 
 bool ExportCounts::isForObject(Slot S) {
@@ -544,25 +388,6 @@ ExportCounts::getForwardedSlot(Slot S, unsigned From, unsigned To, bool Opaque,
   return S;
 }
 
-bool ExportCounts::empty() const {
-  return llvm::all_of(Counts, [](uint64_t N) { return N == 0; });
-}
-
-void ExportCounts::add(const ExportCounts &Other) {
-  for (unsigned S = 0; S < NumSlots; ++S)
-    Counts[S] = llvm::SaturatingAdd(Counts[S], Other.Counts[S]);
-}
-
-void ExportCounts::max(const ExportCounts &Other) {
-  for (unsigned S = 0; S < NumSlots; ++S)
-    Counts[S] = std::max(Counts[S], Other.Counts[S]);
-}
-
-void ExportCounts::capPerSlot() {
-  for (uint64_t &N : Counts)
-    N = N != 0;
-}
-
 std::optional<EntityId>
 ssaf::mergeTrusts(Mechanism By, Mechanism IntoBy, std::optional<EntityId> Into,
                   Mechanism FromBy, std::optional<EntityId> From,
@@ -578,17 +403,6 @@ ssaf::mergeTrusts(Mechanism By, Mechanism IntoBy, std::optional<EntityId> Into,
   if (Less)
     return Less(*From, *Into) ? From : Into;
   return std::min(*Into, *From);
-}
-
-ReportedUse ssaf::mergeReported(
-    Mechanism IntoBy, const std::vector<ConditionalVerdict> &IntoConditional,
-    ReportedUse Into, Mechanism FromBy,
-    const std::vector<ConditionalVerdict> &FromConditional, ReportedUse From) {
-  unsigned IntoRank = getMergeRank(IntoBy, IntoConditional);
-  unsigned FromRank = getMergeRank(FromBy, FromConditional);
-  if (IntoRank != FromRank)
-    return IntoRank < FromRank ? Into : From;
-  return std::max(Into, From);
 }
 
 namespace {
@@ -666,8 +480,6 @@ void mergeObligation(Obligation &Into, const Obligation &From) {
   bool IntoExported = Into.By == Mechanism::Exported;
   bool FromExported = From.By == Mechanism::Exported;
   Mechanism IntoBy = Into.By;
-  Into.Reported = mergeReported(Into.By, Into.Conditional, Into.Reported,
-                                From.By, From.Conditional, From.Reported);
   mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
   Into.Trusts = mergeTrusts(Into.By, IntoBy, Into.Trusts, From.By, From.Trusts);
   if (Into.By != Mechanism::Exported) {
@@ -848,14 +660,10 @@ void ssaf::mergeSummaries(UnsafetyScoreEntitySummary &Into,
   }
 
   // The copies of a definition are the same code, which exports the same
-  // obligations: of copies that differ, the larger count of each slot, so
-  // that the result does not depend on the order of the merges, at most one
-  // per slot.
-  for (const auto &[Param, Row] : From.ExportedFor) {
-    ExportCounts &Merged = Into.ExportedFor[Param];
-    Merged.max(Row);
-    Merged.capPerSlot();
-  }
+  // obligations: of copies that differ, the union, so that the result does
+  // not depend on the order of the merges.
+  for (const auto &[Param, Row] : From.ExportedFor)
+    Into.ExportedFor[Param].add(Row);
   Into.Internal |= From.Internal;
   // TranslationUnit is that of a marker entity, which has internal linkage:
   // each translation unit's is its own, never merged. FilePath is the same

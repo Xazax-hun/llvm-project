@@ -23,7 +23,6 @@
 #include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <algorithm>
 #include <map>
@@ -36,30 +35,19 @@ using namespace ssaf;
 // Result
 //===----------------------------------------------------------------------===//
 
+static constexpr EnumNames<ChargeOrigin> ChargeOriginNames[] = {
+    {ChargeOrigin::Body, "body"},
+    {ChargeOrigin::Call, "call"},
+    {ChargeOrigin::BodyFallback, "body-fallback"},
+    {ChargeOrigin::ApiFallback, "api-fallback"},
+    {ChargeOrigin::IndirectCall, "indirect-call"}};
+
 llvm::StringRef ssaf::toString(ChargeOrigin O) {
-  switch (O) {
-  case ChargeOrigin::Body:
-    return "body";
-  case ChargeOrigin::Call:
-    return "call";
-  case ChargeOrigin::BodyFallback:
-    return "body-fallback";
-  case ChargeOrigin::ApiFallback:
-    return "api-fallback";
-  case ChargeOrigin::IndirectCall:
-    return "indirect-call";
-  }
-  llvm_unreachable("unknown ChargeOrigin");
+  return enumName(ChargeOriginNames, O);
 }
 
 std::optional<ChargeOrigin> ssaf::chargeOriginFromString(llvm::StringRef Name) {
-  return llvm::StringSwitch<std::optional<ChargeOrigin>>(Name)
-      .Case("body", ChargeOrigin::Body)
-      .Case("call", ChargeOrigin::Call)
-      .Case("body-fallback", ChargeOrigin::BodyFallback)
-      .Case("api-fallback", ChargeOrigin::ApiFallback)
-      .Case("indirect-call", ChargeOrigin::IndirectCall)
-      .Default(std::nullopt);
+  return enumFromName(ChargeOriginNames, Name);
 }
 
 std::optional<unsigned> ssaf::getRootedSlot(ExportCounts::Slot S) {
@@ -153,7 +141,7 @@ void UnsafetyScoreResult::forEachPart(
     llvm::function_ref<void(const ChargePart &)> Fn) const {
   switch (C.Origin) {
   case ChargeOrigin::Body:
-    Fn({1, C.Category, C.By, C.Conditional, C.Reported});
+    Fn({C.Category, C.By, C.Conditional});
     return;
   case ChargeOrigin::IndirectCall:
     return;
@@ -168,7 +156,7 @@ void UnsafetyScoreResult::forEachPart(
     if (!Row[S] || !paysSlot(C, S))
       continue;
     auto [By, Conditional] = getSlotVerdict(C, S);
-    Fn({Row[S], ExportCounts::getCategory(S), By, Conditional});
+    Fn({ExportCounts::getCategory(S), By, Conditional});
   }
 }
 
@@ -368,8 +356,6 @@ struct TrustOrder {
 void mergeBody(ChargedObligation &Into, const ChargedObligation &From,
                const TrustOrder &Order) {
   Mechanism IntoBy = Into.By;
-  Into.Reported = mergeReported(Into.By, Into.Conditional, Into.Reported,
-                                From.By, From.Conditional, From.Reported);
   mergeVerdict(Into.By, Into.Conditional, From.By, From.Conditional);
   Into.Trusts =
       mergeTrusts(Into.By, IntoBy, Into.Trusts, From.By, From.Trusts, Order);
@@ -564,7 +550,7 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
               ? ExportCounts::getSlot(O.Category, O.Export)
               : std::nullopt;
       if (Slot) {
-        ++F.Own[*O.Param][*Slot];
+        F.Own[*O.Param][*Slot] = true;
         continue;
       }
       ChargedObligation C;
@@ -575,7 +561,6 @@ llvm::Error UnsafetyScoreGraphAnalysis::finalize() {
       C.By = O.By;
       C.Conditional = O.Conditional;
       C.Trusts = O.Trusts;
-      C.Reported = O.Reported;
       C.Owners = Owner;
       R.Body.push_back(std::move(C));
     }
@@ -876,9 +861,8 @@ void Charger::mergeCharge(ChargedObligation &Into,
   // copies that do: what decides a slot without exports says nothing.
   ExportCounts Mine = Rows[Into.Counts];
   ExportCounts Theirs = Rows[From.Counts];
-  ExportCounts Row;
-  for (unsigned S = 0; S < ExportCounts::NumSlots; ++S)
-    Row.Counts[S] = std::max(Mine.Counts[S], Theirs.Counts[S]);
+  ExportCounts Row = Mine;
+  Row.add(Theirs);
   if (Into.Origin == ChargeOrigin::Call) {
     ChargedObligation Other = From;
     // Gives the copy without exports in \p Slots the verdict \p Fields of
@@ -1065,7 +1049,6 @@ void Charger::run(UnsafetyScoreResult &Out) {
   });
 
   Out.Files = Graph.Files;
-  Out.ListsDefined = true;
   Out.SystemRoots = Graph.SystemRoots;
   Out.SignedOverflowDefined = Graph.SignedOverflowDefined;
   Out.RelaxedAliasing = Graph.RelaxedAliasing;
@@ -1388,7 +1371,7 @@ void Charger::propagate() {
         }
       }
       for (unsigned N : Component) {
-        // At most one obligation in each slot (ExportCounts::capPerSlot).
+        // At most one obligation in each slot.
         Rows[N][T] = Total;
         if (LifetimeClass)
           Vouched[N] = AllVouched || !Total;
@@ -1440,7 +1423,7 @@ void Charger::chargeCalls() {
                                            ImplicitObjectParam,
                                            Charge.Param.value_or(0), Opaque,
                                            /*Also=*/false))
-          Row.Counts[I] = 0;
+          Row.Slots[I] = false;
       if (Charge.Param != ImplicitObjectParam)
         Row[ExportCounts::LifetimeArgument] = 0;
       Charge.Forwards = std::nullopt;

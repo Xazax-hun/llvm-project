@@ -81,7 +81,7 @@
 // TEXT-NEXT:     defined at vec.h:1:45
 // TEXT-NOT:    Plain
 
-// JSON:      "analysis_version": 30,
+// JSON:      "analysis_version": 31,
 // JSON:      "owner_invariant": "2000"
 // JSON:      "owner_invariants": [
 // JSON-NEXT:   {
@@ -117,16 +117,6 @@
 // RUN: clang-ssaf-analyzer %t/located.lu.json -o %t/located.wpa.json \
 // RUN:   -a UnsafetyScoreResult
 // RUN: grep -q '"owner-invariant"' %t/located.wpa.json
-
-// The reader of results checks body charges as that of summaries does, and
-// that the class they trust is located.
-// RUN: not clang-ssaf-format --type wpa %S/Inputs/wpa-trusts-unlocated.json \
-// RUN:   2>&1 | FileCheck %s --check-prefix=TRUSTS-UNLOCATED
-// TRUSTS-UNLOCATED: but expected a charge trusting one of 'entities' with a key 'owner_invariant'
-// RUN: not clang-ssaf-format --type wpa \
-// RUN:   %S/Inputs/wpa-owner-invariant-without-trusts.json 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=WITHOUT-TRUSTS
-// WITHOUT-TRUSTS: but expected a lifetime or escape obligation with a key 'trusts', with 'by' being 'owner-invariant'
 
 //--- sys/sysown.h
 struct [[gsl::Owner]] SysOwner {

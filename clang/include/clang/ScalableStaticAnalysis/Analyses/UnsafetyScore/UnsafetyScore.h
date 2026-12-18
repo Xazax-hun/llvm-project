@@ -25,7 +25,7 @@
 //    each call unless what the call knows about its argument (CallArgument)
 //    decides them; an argument forwarding a parameter of the caller exports
 //    them in turn. A function exports at most one obligation of each slot
-//    for a parameter (ExportCounts::capPerSlot), so `*p + *p` outlined costs
+//    for a parameter (ExportCounts), so `*p + *p` outlined costs
 //    one per call, as a callee-checkable obligation does, and a call pays at
 //    most one of the Argument and Opaque obligations of a category for an
 //    argument, unless it decides both; of its own Bounds,
@@ -61,9 +61,11 @@
 #include "clang/ScalableStaticAnalysis/Core/Model/EntityId.h"
 #include "clang/ScalableStaticAnalysis/Core/Model/SummaryName.h"
 #include "clang/ScalableStaticAnalysis/Core/TUSummary/EntitySummary.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include <array>
+#include <bitset>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -72,6 +74,27 @@
 #include <vector>
 
 namespace clang::ssaf {
+
+/// The names of the enumerators of an enumeration, as summaries, results and
+/// reports write them.
+template <typename E> using EnumNames = std::pair<E, llvm::StringLiteral>;
+
+template <typename E, size_t N>
+llvm::StringRef enumName(const EnumNames<E> (&Names)[N], E Value) {
+  return llvm::find_if(Names,
+                       [&](const EnumNames<E> &P) { return P.first == Value; })
+      ->second;
+}
+
+/// \returns the enumerator named \p Name, if any.
+template <typename E, size_t N>
+std::optional<E> enumFromName(const EnumNames<E> (&Names)[N],
+                              llvm::StringRef Name) {
+  for (const EnumNames<E> &P : Names)
+    if (P.second == Name)
+      return P.first;
+  return std::nullopt;
+}
 
 /// A way an operation may have undefined behavior.
 enum class ObligationCategory : uint8_t {
@@ -389,10 +412,8 @@ void addConditionalVerdict(std::vector<ConditionalVerdict> &Conditional,
                            Mechanism M);
 
 /// For a Lifetime obligation of a use of a borrow the lifetime safety
-/// analysis reports (model: Invalidation), which report it is, for reports
-/// to show apart. Ordered so that the larger wins where several borrows are
-/// reported used at one location, or copies are merged (mergeReported): a
-/// use is invalidated only if no borrow it uses dangles.
+/// analysis reports (model: Invalidation), which report it is. Only the
+/// extractor sets it: summaries do not record it.
 enum class ReportedUse : uint8_t {
   /// Not a reported use.
   None,
@@ -405,7 +426,6 @@ enum class ReportedUse : uint8_t {
 };
 
 llvm::StringRef toString(ReportedUse R);
-std::optional<ReportedUse> reportedUseFromString(llvm::StringRef Name);
 
 /// One obligation: a category at the location of an operation.
 struct Obligation {
@@ -452,8 +472,7 @@ struct Obligation {
   /// entity is credited, for reviewers to audit.
   std::optional<EntityId> Trusts = std::nullopt;
   /// For a Lifetime obligation of a use the lifetime safety analysis
-  /// reports, which report it is. Copies keep that of the copy whose verdict
-  /// is kept, at equal rank the larger (Dangling; mergeReported).
+  /// reports, which report it is (not serialized).
   ReportedUse Reported = ReportedUse::None;
 
   /// \returns the verdict when no conditional mechanism is in force.
@@ -461,10 +480,10 @@ struct Obligation {
 
   bool operator==(const Obligation &Other) const {
     return std::tie(Category, File, Line, Column, Ordinal, By, Conditional,
-                    Export, Param, Expansion, Trusts, Reported) ==
+                    Export, Param, Expansion, Trusts) ==
            std::tie(Other.Category, Other.File, Other.Line, Other.Column,
                     Other.Ordinal, Other.By, Other.Conditional, Other.Export,
-                    Other.Param, Other.Expansion, Other.Trusts, Other.Reported);
+                    Other.Param, Other.Expansion, Other.Trusts);
   }
 };
 
@@ -677,11 +696,14 @@ struct CallSite {
   }
 };
 
-/// How many exported obligations there are, by category and, where a call
+/// Which exported obligations there are, by category and, where a call
 /// may decide them (Lifetime and Escape), by how they are exported: those a
 /// function exports for a parameter, and those a charge of the whole-program
 /// step stands for (UnsafetyScoreAnalysis.h). Only caller-only categories
-/// (isCallerOnly) are exported.
+/// (isCallerOnly) are exported. A slot holds at most one obligation, so that
+/// counts do not multiply along chains of calls (model: Where obligations are
+/// charged); the slots of a category are kept apart, as a call decides them
+/// differently, and a call pays at most one of the Argument and Opaque ones.
 struct ExportCounts {
   enum Slot : unsigned {
     LifetimeArgument,
@@ -700,13 +722,15 @@ struct ExportCounts {
     NumSlots
   };
 
-  std::array<uint64_t, NumSlots> Counts = {};
+  /// Whether each slot has its obligation.
+  std::bitset<NumSlots> Slots;
 
   static ObligationCategory getCategory(Slot S);
   /// \returns the slot of obligations of category \p C exported as \p K,
   /// none if they cannot be exported (see isCallerOnly).
   static std::optional<Slot> getSlot(ObligationCategory C, ExportKind K);
   static llvm::StringRef getName(Slot S);
+  static std::optional<Slot> slotFromName(llvm::StringRef Name);
   /// \returns whether the exports in slot \p S that a call forwarding its
   /// caller's `this` brings are the caller's (exported for its implicit
   /// object parameter): Cast exports (isExportedForObject), and escapes
@@ -728,22 +752,22 @@ struct ExportCounts {
   static std::optional<Slot>
   getForwardedSlot(Slot S, unsigned From, unsigned To, bool Opaque, bool Also);
 
-  uint64_t &operator[](Slot S) { return Counts[S]; }
-  uint64_t operator[](Slot S) const { return Counts[S]; }
-  bool empty() const;
-  /// Adds \p Other, saturating.
-  void add(const ExportCounts &Other);
-  /// Keeps the larger count of each slot of this and \p Other.
-  void max(const ExportCounts &Other);
-  /// Keeps at most one obligation in each slot: what a function exports for
-  /// a parameter, its calls' included, so that counts do not multiply along
-  /// chains of calls (model: Where obligations are charged). The slots of a
-  /// category are kept apart, as a call decides them differently; a call
-  /// pays at most one of the Argument and Opaque ones.
-  void capPerSlot();
+  std::bitset<NumSlots>::reference operator[](Slot S) { return Slots[S]; }
+  bool operator[](Slot S) const { return Slots[S]; }
+  bool empty() const { return Slots.none(); }
+  /// Adds the obligations of \p Other.
+  void add(const ExportCounts &Other) { Slots |= Other.Slots; }
+  /// Nothing to do: a slot holds at most one obligation.
+  void capPerSlot() {}
 
-  bool operator==(const ExportCounts &O) const { return Counts == O.Counts; }
-  bool operator<(const ExportCounts &O) const { return Counts < O.Counts; }
+  bool operator==(const ExportCounts &O) const { return Slots == O.Slots; }
+  /// Ordered by the first slot, then by the next, and so on.
+  bool operator<(const ExportCounts &O) const {
+    for (unsigned S = 0; S < NumSlots; ++S)
+      if (Slots[S] != O.Slots[S])
+        return O.Slots[S];
+    return false;
+  }
 };
 
 /// Who may call a function, as far as its linkage says.
@@ -1146,17 +1170,6 @@ mergeTrusts(Mechanism By, Mechanism IntoBy, std::optional<EntityId> Into,
             Mechanism FromBy, std::optional<EntityId> From,
             llvm::function_ref<bool(EntityId, EntityId)> Less = nullptr);
 
-/// \returns which report the merge of two copies of an obligation is a use
-/// of (Obligation::Reported), given those of the copies before mergeVerdict,
-/// \p Into decided by \p IntoBy, \p IntoConditional and \p From by \p FromBy,
-/// \p FromConditional: that of the copy whose verdict the merge keeps (the
-/// worse, getMergeRank); at equal rank the larger, so a dangling use wins
-/// over an invalidated one as it does within a function.
-ReportedUse mergeReported(
-    Mechanism IntoBy, const std::vector<ConditionalVerdict> &IntoConditional,
-    ReportedUse Into, Mechanism FromBy,
-    const std::vector<ConditionalVerdict> &FromConditional, ReportedUse From);
-
 /// Merges \p From into \p Into, two summaries of one entity from different
 /// translation units: the union of their obligations and calls, keyed as
 /// for deduplication (calls also by callee, since the copies of a call of a
@@ -1165,8 +1178,8 @@ ReportedUse mergeReported(
 /// and of the functions whose address they take, the declarations they
 /// trust unchecked (TrustedDeclarations, each where each copy sees it), and
 /// the annotations of their definitions, trusted if any copy trusts them.
-/// The counts of what they export (ExportedFor), the
-/// same for copies of the same code, keep the larger of each slot.
+/// What they export (ExportedFor), the same for copies of the same code, is
+/// the union of the slots.
 /// The result is sorted, so it does not depend on the
 /// order of the merges. Files are ordered by their entities, whose ids depend
 /// on the order of linking, so where the copies of an entity are located in

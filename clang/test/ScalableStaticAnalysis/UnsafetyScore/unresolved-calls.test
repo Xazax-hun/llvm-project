@@ -63,6 +63,8 @@
 // SAME-NEXT:     discharged:static-storage               1  credit 1.000
 // SAME-NEXT:     not-counted                             1  credit 1.000
 // SAME-NEXT:     unsafe                                  2
+// SAME-NEXT:   indirect-call                                   0.100  (1 unsafe)
+// SAME-NEXT:     unsafe                                  1
 // SAME-NEXT:   lifetime                                        2.000  (2 unsafe)
 // SAME-NEXT:     discharged:static-storage               1  credit 1.000
 // SAME-NEXT:     unsafe                                  2

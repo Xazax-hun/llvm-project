@@ -16,12 +16,8 @@
 #include "clang/ScalableStaticAnalysis/Analyses/UnsafetyScore/UnsafetyScoreReport.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
-#include "llvm/Support/FileSystem.h"
-#include "llvm/Support/Format.h"
 #include "llvm/Support/FormatVariadic.h"
-#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Path.h"
-#include <functional>
 #include <vector>
 
 using namespace clang;
@@ -35,44 +31,6 @@ void HeatCell::add(llvm::StringRef Category, uint64_t N, uint64_t P) {
   addTo(Unsafe, N);
   addTo(Counts[Category.str()], N);
   addTo(Penalties[Category.str()], P);
-}
-
-void HeatCell::add(const HeatCell &O) {
-  addTo(Penalty, O.Penalty);
-  addTo(Unsafe, O.Unsafe);
-  for (const auto &[K, N] : O.Counts)
-    addTo(Counts[K], N);
-  for (const auto &[K, P] : O.Penalties)
-    addTo(Penalties[K], P);
-}
-
-//===----------------------------------------------------------------------===//
-// LCOV
-//===----------------------------------------------------------------------===//
-
-void ssaf::writeLCOV(llvm::raw_ostream &OS, const UnsafetyScoreHeatMap &H) {
-  OS << "TN:paid\n";
-  const auto &Lines = H.Lines;
-  for (auto It = Lines.begin(); It != Lines.end();) {
-    const std::string &File = It->first.first;
-    std::string Record;
-    llvm::raw_string_ostream RS(Record);
-    unsigned Found = 0, Hit = 0;
-    for (; It != Lines.end() && It->first.first == File; ++It) {
-      unsigned Line = It->first.second;
-      if (!Line)
-        continue;
-      // Points, rounded up.
-      uint64_t Hits =
-          It->second.Penalty / 1000 + (It->second.Penalty % 1000 != 0);
-      RS << "DA:" << Line << "," << Hits << "\n";
-      ++Found;
-      Hit += Hits != 0;
-    }
-    if (Found)
-      OS << "SF:" << File << "\n"
-         << Record << "LF:" << Found << "\nLH:" << Hit << "\nend_of_record\n";
-  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -187,143 +145,4 @@ llvm::json::Value ssaf::heatMapToSARIF(const UnsafetyScoreHeatMap &H) {
                             "cos02/schemas/sarif-schema-2.1.0.json"},
                 {"version", "2.1.0"},
                 {"runs", Array{std::move(Run)}}};
-}
-
-//===----------------------------------------------------------------------===//
-// Treemap
-//===----------------------------------------------------------------------===//
-
-namespace {
-
-struct TreeNode {
-  llvm::StringRef Kind;
-  std::string Path;
-  HeatCell Cell;
-  std::map<std::string, TreeNode> Children;
-
-  TreeNode &child(llvm::StringRef Name, llvm::StringRef ChildKind,
-                  std::string ChildPath) {
-    TreeNode &C = Children[Name.str()];
-    if (C.Kind.empty()) {
-      C.Kind = ChildKind;
-      C.Path = std::move(ChildPath);
-    }
-    return C;
-  }
-
-  Value toJSON(llvm::StringRef Name) const {
-    Object Obj{{"name", Name.str()}, {"path", Path}, {"kind", Kind}};
-    Obj["paid"] = Object{{"penalty", Cell.Penalty},
-                         {"unsafe", Cell.Unsafe},
-                         {"counts", countsToJSON(Cell)}};
-    if (Kind != "function") {
-      Array A;
-      for (const auto &[ChildName, C] : Children)
-        A.push_back(C.toJSON(ChildName));
-      Obj["children"] = std::move(A);
-    }
-    return Obj;
-  }
-};
-
-} // namespace
-
-llvm::json::Value ssaf::heatMapToTreemap(const UnsafetyScoreHeatMap &H) {
-  TreeNode Root;
-  Root.Kind = "directory";
-  for (const auto &[Key, Cell] : H.Functions) {
-    const auto &[File, Function] = Key;
-    llvm::SmallVector<llvm::StringRef, 8> Components;
-    llvm::StringRef(File).split(Components, '/', -1, /*KeepEmpty=*/false);
-    TreeNode *Node = &Root;
-    Node->Cell.add(Cell);
-    std::string Path;
-    // Absolute paths are under "/", relative ones under the root.
-    if (llvm::StringRef(File).starts_with("/")) {
-      Path = "/";
-      Node = &Node->child("/", "directory", Path);
-      Node->Cell.add(Cell);
-    }
-    for (auto [I, Component] : llvm::enumerate(Components)) {
-      if (!Path.empty() && Path.back() != '/')
-        Path += '/';
-      Path += Component;
-      bool IsFile = I + 1 == Components.size();
-      Node = &Node->child(Component, IsFile ? "file" : "directory", Path);
-      Node->Cell.add(Cell);
-    }
-    Node->child(Function, "function", Path).Cell.add(Cell);
-  }
-  return Object{
-      {"version", 1}, {"unit", "millipoints"}, {"root", Root.toJSON("")}};
-}
-
-//===----------------------------------------------------------------------===//
-// Files
-//===----------------------------------------------------------------------===//
-
-/// The files of the heat map, in the order they are written.
-static constexpr llvm::StringLiteral HeatMapFiles[] = {
-    "paid.info", "heatmap.sarif", "treemap.json"};
-
-static std::string heatMapPath(llvm::StringRef Dir, llvm::StringRef Name) {
-  llvm::SmallString<256> Path(Dir);
-  llvm::sys::path::append(Path, Name);
-  return Path.str().str();
-}
-
-llvm::Error ssaf::checkHeatMapOutputs(llvm::StringRef Dir) {
-  if (llvm::sys::fs::exists(Dir) && !llvm::sys::fs::is_directory(Dir))
-    return llvm::createStringError("heat map directory '%s' is not a directory",
-                                   Dir.str().c_str());
-  for (llvm::StringRef Name : HeatMapFiles) {
-    std::string Path = heatMapPath(Dir, Name);
-    if (llvm::sys::fs::exists(Path))
-      return llvm::createStringError("heat map file '%s' already exists",
-                                     Path.c_str());
-  }
-  return llvm::Error::success();
-}
-
-llvm::Error ssaf::writeHeatMap(const UnsafetyScoreHeatMap &H,
-                               llvm::StringRef Dir) {
-  if (llvm::Error Err = checkHeatMapOutputs(Dir))
-    return Err;
-  if (std::error_code EC = llvm::sys::fs::create_directories(Dir))
-    return llvm::createStringError(EC, "cannot create '%s': %s",
-                                   Dir.str().c_str(), EC.message().c_str());
-  using Writer = std::function<void(llvm::raw_ostream &)>;
-  Writer Writers[] = {
-      [&](llvm::raw_ostream &OS) { writeLCOV(OS, H); },
-      [&](llvm::raw_ostream &OS) {
-        OS << llvm::formatv("{0:2}", heatMapToSARIF(H)) << "\n";
-      },
-      [&](llvm::raw_ostream &OS) {
-        OS << llvm::formatv("{0:2}", heatMapToTreemap(H)) << "\n";
-      },
-  };
-  // On failure, none of the files is left behind.
-  std::vector<std::string> Written;
-  auto Fail = [&](const std::string &Path, std::error_code EC) {
-    for (const std::string &W : Written)
-      llvm::sys::fs::remove(W);
-    return llvm::createStringError(EC, "cannot write '%s': %s", Path.c_str(),
-                                   EC.message().c_str());
-  };
-  for (auto [Name, Write] : llvm::zip_equal(HeatMapFiles, Writers)) {
-    std::string Path = heatMapPath(Dir, Name);
-    std::error_code EC;
-    llvm::raw_fd_ostream OS(Path, EC, llvm::sys::fs::OF_Text);
-    if (EC)
-      return Fail(Path, EC);
-    Written.push_back(Path);
-    Write(OS);
-    OS.close();
-    if (OS.has_error()) {
-      EC = OS.error();
-      OS.clear_error();
-      return Fail(Path, EC);
-    }
-  }
-  return llvm::Error::success();
 }

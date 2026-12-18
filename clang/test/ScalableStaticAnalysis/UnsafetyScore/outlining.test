@@ -35,6 +35,8 @@
 // CHECK-NEXT:   by category (penalty, and obligations by outcome):
 // CHECK-NEXT:     cast                                            6.000  (6 unsafe)
 // CHECK-NEXT:       unsafe                                  6
+// CHECK-NEXT:     indirect-call                                   0.100  (1 unsafe)
+// CHECK-NEXT:       unsafe                                  1
 // CHECK-NEXT:     lifetime                                        6.000  (6 unsafe)
 // CHECK-NEXT:       unsafe                                  6
 // CHECK-NEXT:     null                                            6.000  (6 unsafe)
