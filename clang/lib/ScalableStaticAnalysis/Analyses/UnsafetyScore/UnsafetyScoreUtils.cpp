@@ -11,65 +11,104 @@
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/AST/IgnoreExpr.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 
 using namespace clang;
 using namespace ssaf;
 
+static bool isImplicitCastOf(const Expr *E,
+                             std::initializer_list<CastKind> Kinds) {
+  const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
+  return ICE && llvm::is_contained(Kinds, ICE->getCastKind());
+}
+
+static Expr *ignoreFullExprSingleStep(Expr *E) {
+  if (auto *FE = dyn_cast<FullExpr>(E))
+    return FE->getSubExpr();
+  return E;
+}
+
 const Expr *ssaf::ignoreParensAndFullExprs(const Expr *E) {
-  while (true) {
-    E = E->IgnoreParens();
-    const auto *FE = dyn_cast<FullExpr>(E);
-    if (!FE)
-      return E;
-    E = FE->getSubExpr();
-  }
+  return IgnoreExprNodes(E, IgnoreParensSingleStep, ignoreFullExprSingleStep);
 }
 
 const Expr *ssaf::ignoreParenNoOpCasts(const Expr *E) {
-  while (true) {
-    E = E->IgnoreParens();
-    const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
-    if (!ICE || ICE->getCastKind() != CK_NoOp)
-      return E;
-    E = ICE->getSubExpr();
-  }
+  return IgnoreExprNodes(E, IgnoreParensSingleStep, [](Expr *E) {
+    return isImplicitCastOf(E, {CK_NoOp}) ? cast<CastExpr>(E)->getSubExpr() : E;
+  });
+}
+
+Expr *ssaf::ignoreTemporarySingleStep(Expr *E) {
+  if (auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
+    return MTE->getSubExpr();
+  if (auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E))
+    return BTE->getSubExpr();
+  if (isImplicitCastOf(E, {CK_NoOp, CK_ConstructorConversion}))
+    return cast<CastExpr>(E)->getSubExpr();
+  return ignoreFullExprSingleStep(E);
+}
+
+Expr *ssaf::ignoreCopySingleStep(Expr *E) {
+  if (isImplicitCastOf(E, {CK_UserDefinedConversion}))
+    return cast<CastExpr>(E)->getSubExpr();
+  if (auto *Copy = dyn_cast<CXXConstructExpr>(E);
+      Copy && Copy->getNumArgs() >= 1 &&
+      Copy->getConstructor()->isCopyOrMoveConstructor())
+    return Copy->getArg(0);
+  return ignoreTemporarySingleStep(E);
 }
 
 const Expr *ssaf::ignoreTemporaries(const Expr *E) {
+  return IgnoreExprNodes(E, IgnoreParensSingleStep, ignoreTemporarySingleStep);
+}
+
+const Expr *ssaf::ignoreSameObjectCasts(const Expr *E, bool SamePointer) {
+  return IgnoreExprNodes(E, IgnoreParensSingleStep, [&](Expr *E) {
+    if (isImplicitCastOf(
+            E, {CK_NoOp, CK_DerivedToBase, CK_UncheckedDerivedToBase}) ||
+        (SamePointer && isImplicitCastOf(E, {CK_LValueToRValue, CK_BitCast})))
+      return cast<CastExpr>(E)->getSubExpr();
+    return E;
+  });
+}
+
+const ValueDecl *ssaf::getRootDecl(const Expr *E) {
   while (true) {
-    E = E->IgnoreParens();
-    if (const auto *FE = dyn_cast<FullExpr>(E))
-      E = FE->getSubExpr();
-    else if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
-      E = MTE->getSubExpr();
-    else if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E))
-      E = BTE->getSubExpr();
-    else if (const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
-             ICE && (ICE->getCastKind() == CK_NoOp ||
-                     ICE->getCastKind() == CK_ConstructorConversion))
-      E = ICE->getSubExpr();
+    E = E->IgnoreParenImpCasts();
+    if (const auto *ME = dyn_cast<MemberExpr>(E); ME && !ME->isArrow())
+      E = ME->getBase();
+    else if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E);
+             ASE &&
+             ASE->getBase()->IgnoreParenImpCasts()->getType()->isArrayType())
+      E = ASE->getBase();
+    else if (const auto *DRE = dyn_cast<DeclRefExpr>(E))
+      return DRE->getDecl();
     else
-      return E;
+      return nullptr;
   }
 }
 
-const VarDecl *ssaf::getRootVariable(const Expr *E) {
-  while (true) {
-    E = E->IgnoreParenImpCasts();
-    if (const auto *ME = dyn_cast<MemberExpr>(E); ME && !ME->isArrow()) {
-      E = ME->getBase();
-      continue;
-    }
-    if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E);
-        ASE &&
-        ASE->getBase()->IgnoreParenImpCasts()->getType()->isArrayType()) {
-      E = ASE->getBase();
-      continue;
-    }
-    const auto *DRE = dyn_cast<DeclRefExpr>(E);
-    return DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
-  }
+const Expr *ssaf::getObjectArgument(const CallExpr *Call) {
+  if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(Call))
+    return MCE->getImplicitObjectArgument();
+  if (isa<CXXOperatorCallExpr>(Call) && Call->getNumArgs())
+    return Call->getArg(0);
+  return nullptr;
+}
+
+bool ssaf::anyOverridden(const CXXMethodDecl *MD,
+                         llvm::function_ref<bool(const CXXMethodDecl *)> Pred) {
+  llvm::SmallVector<const CXXMethodDecl *, 4> Worklist{MD};
+  llvm::SmallPtrSet<const CXXMethodDecl *, 4> Visited{MD};
+  while (!Worklist.empty())
+    for (const CXXMethodDecl *O : Worklist.pop_back_val()->overridden_methods())
+      if (Visited.insert(O).second) {
+        if (Pred(O))
+          return true;
+        Worklist.push_back(O);
+      }
+  return false;
 }
 
 bool ssaf::isPointerLike(QualType T) {

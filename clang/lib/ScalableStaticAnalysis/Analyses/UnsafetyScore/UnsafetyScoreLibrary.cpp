@@ -23,15 +23,6 @@
 using namespace clang;
 using namespace ssaf;
 
-/// \returns whether \p D is declared in namespace `std`, possibly in a
-/// namespace or class nested in it (`std::__1::ranges`, `std::__fs`).
-static bool isNestedInStd(const Decl *D) {
-  for (const DeclContext *DC = D->getDeclContext(); DC; DC = DC->getParent())
-    if (DC->isStdNamespace())
-      return true;
-  return false;
-}
-
 /// \returns whether the iterator class \p RD is an output iterator, as an
 /// inserter is, whose operators only write through a container's interface:
 /// its `iterator_category`, possibly inherited (from the deprecated
@@ -46,7 +37,8 @@ static bool isOutputIterator(const CXXRecordDecl *RD) {
     if (const auto *TD = dyn_cast<TypedefNameDecl>(ND)) {
       const CXXRecordDecl *Tag = TD->getUnderlyingType()->getAsCXXRecordDecl();
       return Tag && Tag->getIdentifier() &&
-             Tag->getName() == "output_iterator_tag" && isNestedInStd(Tag);
+             Tag->getName() == "output_iterator_tag" &&
+             lifetimes::isInStlNamespace(Tag);
     }
   return llvm::any_of(RD->bases(), [](const CXXBaseSpecifier &Base) {
     return isOutputIterator(Base.getType()->getAsCXXRecordDecl());
@@ -63,9 +55,9 @@ static bool isOutputIterator(const CXXRecordDecl *RD) {
 static bool isLibraryIterator(const CXXRecordDecl *RD) {
   if (!RD || !RD->getIdentifier())
     return false;
-  const auto *NS = dyn_cast<NamespaceDecl>(RD->getEnclosingNamespaceContext());
-  if (!isNestedInStd(RD) &&
-      !(NS && NS->getIdentifier() && NS->getName() == "__gnu_cxx"))
+  if (!lifetimes::isInStlNamespace(RD) ||
+      !RD->getASTContext().getSourceManager().isInSystemHeader(
+          RD->getLocation()))
     return false;
   StringRef Name = RD->getName();
   return (Name.ends_with_insensitive("iterator") || Name.ends_with("_iter")) &&
@@ -199,11 +191,7 @@ const Expr *ssaf::getAccessedView(const CallExpr *Call) {
   if (!MD || !MD->isImplicitObjectMemberFunction() ||
       !lifetimes::isGslPointerType(MD->getFunctionObjectParameterType()))
     return nullptr;
-  const Expr *Object = nullptr;
-  if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(Call))
-    Object = MCE->getImplicitObjectArgument();
-  else if (isa<CXXOperatorCallExpr>(Call) && Call->getNumArgs())
-    Object = Call->getArg(0);
+  const Expr *Object = getObjectArgument(Call);
   if (!Object)
     return nullptr;
   switch (MD->getOverloadedOperator()) {

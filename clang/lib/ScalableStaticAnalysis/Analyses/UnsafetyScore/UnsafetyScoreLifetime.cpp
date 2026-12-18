@@ -22,6 +22,7 @@
 #include "clang/AST/DynamicRecursiveASTVisitor.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/AST/IgnoreExpr.h"
 #include "clang/AST/StmtCXX.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/Facts.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
@@ -326,16 +327,12 @@ public:
 
 private:
   bool holdsOnly(const Expr *E, llvm::function_ref<bool(const Loan &)> Pred) {
-    while (true) {
-      E = E->IgnoreParens();
-      if (const auto *EWC = dyn_cast<ExprWithCleanups>(E))
-        E = EWC->getSubExpr();
-      else if (const auto *OVE = dyn_cast<OpaqueValueExpr>(E);
-               OVE && OVE->getSourceExpr())
-        E = OVE->getSourceExpr();
-      else
-        break;
-    }
+    E = IgnoreExprNodes(E, IgnoreParensSingleStep, [](Expr *E) -> Expr * {
+      if (auto *EWC = dyn_cast<ExprWithCleanups>(E))
+        return EWC->getSubExpr();
+      auto *OVE = dyn_cast<OpaqueValueExpr>(E);
+      return OVE && OVE->getSourceExpr() ? OVE->getSourceExpr() : E;
+    });
     // Creating origins the analysis did not would add ones it knows nothing
     // about.
     if (!ExprsWithOrigins.contains(E))
@@ -431,16 +428,10 @@ void setSemaCFGBuildOptions(CFG::BuildOptions &Options, bool TUMode) {
   if (!TUMode) {
     // Keep in sync with AnalysisBasedWarnings::IssueWarnings in
     // clang/lib/Sema/AnalysisBasedWarnings.cpp, which builds one CFG for all
-    // of its analyses with these options, and adds those the lifetime safety
-    // analysis needs.
-    Options.PruneTriviallyFalseEdges = true;
-    Options.AddEHEdges = false;
-    Options.AddInitializers = true;
+    // of its analyses with these options (its others are the defaults or
+    // those the lifetime safety analysis needs).
     Options.AddImplicitDtors = true;
-    Options.AddParameterLifetimes = true;
     Options.AddTemporaryDtors = true;
-    Options.AddCXXNewAllocator = false;
-    Options.AddCXXDefaultInitExprInCtors = true;
   }
   setLifetimeSafetyCFGBuildOptions(Options);
 }

@@ -9385,4 +9385,64 @@ void obj() { Foo *f = make(); sink(f); }
   EXPECT_THAT(unresolvedOf("obj"), ElementsAre("sink:0=object,live:objc-arc"));
 }
 
+TEST_F(UnsafetyScoreExtractorTest, AssignmentsInInitStatementsOnlyAssign) {
+  extract(R"cpp(
+struct S { int m; };
+S *get();
+void call();
+int inIf() { S *p; if (p = get(); p) { call(); return p->m; } return 0; }
+int inSwitch(int k) {
+  S *p;
+  switch (p = get(); k) {
+  case 0:
+    if (p) { call(); return p->m; }
+  }
+  return 0;
+}
+int inRange(S *(&a)[2]) {
+  S *p;
+  for (p = get(); S *q : a)
+    if (p) { call(); return p->m; }
+  return 0;
+}
+struct V {
+  int *m;
+  void fresh(bool c) {
+    int *p = nullptr;
+    if (p = new int; c)
+      m = p;
+  }
+  void discarded() {
+    int *p = new int;
+    (void)p;
+    m = p;
+  }
+};
+)cpp");
+  // The result of an init statement is discarded: assigning a local there
+  // leaves it tracked (a call cannot change it), as an expression statement
+  // does.
+  for (const char *Name : {"inIf", "inSwitch", "inRange"})
+    EXPECT_THAT(ofCategory(obligationsOf(Name), "null"),
+                ElementsAre(testing::HasSubstr("=known-non-null")))
+        << Name;
+  // Nor do the assignment there, or discarding the local, keep a local
+  // given only fresh allocations from holding one.
+  for (const char *Name : {"V::fresh", "V::discarded"})
+    EXPECT_THAT(ofCategory(obligationsOf(Name), "escape"),
+                ElementsAre(testing::HasSubstr("=fresh-allocation")))
+        << Name;
+}
+
+TEST_F(UnsafetyScoreExtractorTest, ByteCopiesWithoutBuiltins) {
+  // Under -fno-builtin, `memcpy` is no builtin: it is recognized by name.
+  extract(R"cpp(
+extern "C" void *memcpy(void *, const void *, unsigned long);
+void bytes(int **d, const long *s) { memcpy(d, s, 8); }
+)cpp",
+          {"-std=c++20", "-fno-builtin"});
+  EXPECT_THAT(ofCategory(obligationsOf("bytes"), "cast"),
+              ElementsAre("cast@3:38=exported:1"));
+}
+
 } // namespace

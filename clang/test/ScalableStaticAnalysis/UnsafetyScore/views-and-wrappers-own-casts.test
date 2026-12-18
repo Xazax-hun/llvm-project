@@ -17,7 +17,7 @@
 // RUN: clang-ssaf-analyzer %t/a-lu.json -o %t/a-wpa.json -a UnsafetyScoreResult
 // RUN: clang-ssaf-unsafety-report %t/a-wpa.json --text --top=0 -o %t/a.txt
 // RUN: FileCheck %s --input-file=%t/a.txt
-// RUN: %clang_cc1 -fsyntax-only -std=c++20 %t/b.cpp \
+// RUN: %clang_cc1 -fsyntax-only -std=c++20 -isystem %t/sys %t/b.cpp \
 // RUN:   --ssaf-extract-summaries=UnsafetyScore,VirtualMethod \
 // RUN:   --ssaf-compilation-unit-id=b --ssaf-tu-summary-file=%t/b.json
 // RUN: clang-ssaf-linker %t/b.json -o %t/b-lu.json
@@ -90,7 +90,8 @@ bool callerVia() {
          equalVia(get(), "ef"_viaHelper);
 }
 
-//--- b.cpp
+//--- sys/std.h
+#pragma clang system_header
 namespace std {
 template <class T> struct [[gsl::Pointer]] span {
   T *p;
@@ -104,6 +105,9 @@ template <class T> struct vector {
   };
 };
 } // namespace std
+
+//--- b.cpp
+#include <std.h>
 struct [[gsl::Pointer]] Ptr {
   int *p;
 };

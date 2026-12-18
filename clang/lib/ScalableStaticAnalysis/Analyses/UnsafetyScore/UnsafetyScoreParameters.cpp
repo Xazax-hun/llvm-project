@@ -30,6 +30,7 @@
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/ExprObjC.h"
+#include "clang/AST/IgnoreExpr.h"
 #include "clang/AST/StmtCXX.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/Basic/TargetInfo.h"
@@ -39,10 +40,6 @@
 
 using namespace clang;
 using namespace ssaf;
-
-bool ssaf::isReferenceCast(const FunctionDecl *FD) {
-  return FD && (lifetimes::isStdReferenceCast(FD) || isStdOrWTFMove(FD));
-}
 
 void ssaf::noteUnaliasedResults(const Stmt *S,
                                 llvm::DenseSet<const Expr *> &Unaliased) {
@@ -74,8 +71,12 @@ void ssaf::noteUnaliasedResults(const Stmt *S,
     for (const Stmt *Child : CS->body())
       Add(Child);
   else if (const auto *If = dyn_cast<IfStmt>(S)) {
+    Add(If->getInit());
     Add(If->getThen());
     Add(If->getElse());
+  } else if (const auto *Switch = dyn_cast<SwitchStmt>(S)) {
+    Add(Switch->getInit());
+    Add(Switch->getBody());
   } else if (const auto *For = dyn_cast<ForStmt>(S)) {
     Add(For->getInit());
     Add(For->getInc());
@@ -84,9 +85,10 @@ void ssaf::noteUnaliasedResults(const Stmt *S,
     Add(While->getBody());
   else if (const auto *Do = dyn_cast<DoStmt>(S))
     Add(Do->getBody());
-  else if (const auto *Range = dyn_cast<CXXForRangeStmt>(S))
+  else if (const auto *Range = dyn_cast<CXXForRangeStmt>(S)) {
+    Add(Range->getInit());
     Add(Range->getBody());
-  else if (const auto *Label = dyn_cast<LabelStmt>(S))
+  } else if (const auto *Label = dyn_cast<LabelStmt>(S))
     Add(Label->getSubStmt());
   else if (const auto *Case = dyn_cast<SwitchCase>(S))
     Add(Case->getSubStmt());
@@ -198,58 +200,44 @@ const DeclContext *getOwner(const VarDecl *V) {
   return DC;
 }
 
+/// \returns whether \p FD is `std::move`, `std::forward` or a function like
+/// them (`WTF::move`), which return a reference to their argument.
+bool isReferenceCast(const FunctionDecl *FD) {
+  return FD && (lifetimes::isStdReferenceCast(FD) || isStdOrWTFMove(FD));
+}
+
 /// \returns \p E without parentheses and the conversions that keep the
 /// value of a pointer (or the object a glvalue designates).
 const Expr *stripValuePreserving(const Expr *E) {
-  while (true) {
-    E = E->IgnoreParens();
-    if (const auto *EWC = dyn_cast<ExprWithCleanups>(E)) {
-      E = EWC->getSubExpr();
-      continue;
-    }
-    if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E)) {
-      E = MTE->getSubExpr();
-      continue;
-    }
-    if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E)) {
-      E = BTE->getSubExpr();
-      continue;
-    }
-    if (const auto *OVE = dyn_cast<OpaqueValueExpr>(E);
-        OVE && OVE->getSourceExpr()) {
-      E = OVE->getSourceExpr();
-      continue;
-    }
-    if (const auto *Call = dyn_cast<CallExpr>(E);
+  return IgnoreExprNodes(E, IgnoreParensSingleStep, [](Expr *E) -> Expr * {
+    if (auto *EWC = dyn_cast<ExprWithCleanups>(E))
+      return EWC->getSubExpr();
+    if (auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
+      return MTE->getSubExpr();
+    if (auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E))
+      return BTE->getSubExpr();
+    if (auto *OVE = dyn_cast<OpaqueValueExpr>(E); OVE && OVE->getSourceExpr())
+      return OVE->getSourceExpr();
+    if (auto *Call = dyn_cast<CallExpr>(E);
         Call && Call->getNumArgs() == 1 &&
-        isReferenceCast(Call->getDirectCallee())) {
-      E = Call->getArg(0);
-      continue;
-    }
-    if (const auto *Cast = dyn_cast<CastExpr>(E)) {
-      switch (Cast->getCastKind()) {
-      case CK_NoOp:
-      case CK_LValueToRValue:
-      case CK_BitCast:
-      case CK_DerivedToBase:
-      case CK_UncheckedDerivedToBase:
-      case CK_BaseToDerived:
-      case CK_AddressSpaceConversion:
-        E = Cast->getSubExpr();
-        continue;
-      default:
-        break;
-      }
-    }
+        isReferenceCast(Call->getDirectCallee()))
+      return Call->getArg(0);
+    if (auto *Cast = dyn_cast<CastExpr>(E);
+        Cast &&
+        llvm::is_contained({CK_NoOp, CK_LValueToRValue, CK_BitCast,
+                            CK_DerivedToBase, CK_UncheckedDerivedToBase,
+                            CK_BaseToDerived, CK_AddressSpaceConversion},
+                           Cast->getCastKind()))
+      return Cast->getSubExpr();
     return E;
-  }
+  });
 }
 
 } // namespace
 
 class ParameterOrigins::Impl {
 public:
-  Impl(const FunctionDecl *FD, const SmartPointerKnowledge *Config)
+  Impl(const FunctionDecl *FD, const SmartPointerKnowledge &Config)
       : FD(FD), Config(Config) {
     if (!FD)
       return;
@@ -868,11 +856,7 @@ private:
               dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee());
           MD && MD->isConst() && MD->isImplicitObjectMemberFunction() &&
           !hasMutableFields(MD->getParent(), I.MutableFields)) {
-        const Expr *Object = nullptr;
-        if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(Call))
-          Object = MCE->getImplicitObjectArgument();
-        else if (isa<CXXOperatorCallExpr>(Call) && Call->getNumArgs())
-          Object = Call->getArg(0);
+        const Expr *Object = getObjectArgument(Call);
         if (Object && !Object->getType()->isPointerType())
           allow(Object);
       }
@@ -1003,8 +987,8 @@ private:
     if (isa<StringLiteral>(S))
       return true;
     if (const auto *E = dyn_cast<Expr>(S);
-        E && Config && !isa<DeclRefExpr>(E->IgnoreParenImpCasts()) &&
-        Config->isFromStaticStorageType(E))
+        E && !isa<DeclRefExpr>(E->IgnoreParenImpCasts()) &&
+        Config.isFromStaticStorageType(E))
       return true;
     const auto *Call = dyn_cast<CallExpr>(S);
     const FunctionDecl *Callee = Call ? Call->getDirectCallee() : nullptr;
@@ -1012,7 +996,7 @@ private:
       return false;
     if (Callee->isConsteval())
       return !mentionsCaller(Call);
-    if (!Config || !Config->isStaticStorageWrapper(Callee))
+    if (!Config.isStaticStorageWrapper(Callee))
       return false;
     if (isa<UserDefinedLiteral>(Call))
       return true;
@@ -1026,7 +1010,7 @@ private:
 
   bool isFreshAllocation(const Stmt *S) const {
     const auto *E = dyn_cast<Expr>(S);
-    return E && (Config ? *Config : NoConfig).isFreshAllocation(E);
+    return E && Config.isFreshAllocation(E);
   }
 
   /// \returns whether a value of type \p T cannot hold a pointer: a `bool`,
@@ -1047,8 +1031,7 @@ private:
   }
 
   const FunctionDecl *FD;
-  const SmartPointerKnowledge *Config;
-  SmartPointerKnowledge NoConfig;
+  const SmartPointerKnowledge &Config;
   unsigned NumParams = 0;
   bool IsLambda = false;
   /// Whether the function has an implicit object parameter, whose origin
@@ -1070,7 +1053,7 @@ private:
 };
 
 ParameterOrigins::ParameterOrigins(const FunctionDecl *FD,
-                                   const SmartPointerKnowledge *Config)
+                                   const SmartPointerKnowledge &Config)
     : I(std::make_unique<Impl>(FD, Config)) {}
 ParameterOrigins::~ParameterOrigins() = default;
 ParameterOrigins::ParameterOrigins(ParameterOrigins &&) = default;

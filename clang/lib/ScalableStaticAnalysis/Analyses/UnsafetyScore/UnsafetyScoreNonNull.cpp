@@ -36,6 +36,7 @@
 #include "UnsafetyScoreNonNull.h"
 #include "UnsafetyScoreExtractionConfig.h"
 #include "UnsafetyScoreLibrary.h"
+#include "UnsafetyScoreParameters.h"
 #include "UnsafetyScoreUtils.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/CXXInheritance.h"
@@ -101,33 +102,31 @@ bool isFollowedSmartPointer(QualType T, const SmartPointerKnowledge *K) {
   return isTrackedSmartPointer(T) || (K && K->isFollowed(T));
 }
 
-/// Finds the automatic variables of the types \p IsCandidate accepts (object
-/// pointers and standard smart pointers) whose every reference reads them or
-/// is the left-hand side of an assignment whose result is only read, if used;
-/// for a standard smart pointer, observes or assigns it. Any other reference
-/// (taking the address, binding a reference, incrementing, calling `reset`),
-/// or assigning it in a lambda or block, disqualifies the variable.
+/// Finds the LocalVariableUses of a function or block.
 class TrackableVariableFinder : public ConstDynamicRecursiveASTVisitor {
 public:
-  TrackableVariableFinder(llvm::function_ref<bool(QualType)> IsCandidate,
-                          const SmartPointerKnowledge *K)
-      : IsCandidate(IsCandidate), K(K) {}
+  TrackableVariableFinder(const SmartPointerKnowledge &K, bool All) : K(K) {
+    ShouldVisitTemplateInstantiations = All;
+    ShouldVisitImplicitCode = All;
+  }
 
-  /// The candidate variables, mapped to whether they can be tracked.
-  llvm::MapVector<const VarDecl *, bool> Variables;
+  LocalVariableUses Result;
 
   bool VisitDeclRefExpr(const DeclRefExpr *DRE) override {
     const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
-    if (!VD || !VD->hasLocalStorage() || !IsCandidate(VD->getType()) ||
-        VD->getType().isVolatileQualified())
+    if (!VD || !isCandidate(VD))
       return true;
-    bool &Trackable = Variables.try_emplace(VD, true).first->second;
+    LocalVariableUses::Uses &U = Result.Variables[VD];
     // A lambda or block body may run whenever it is called: one that only
     // reads the variable (it captured by reference) does not change it, any
     // other use may, behind our back.
-    if (!Allowed.contains(DRE) ||
-        (DRE->refersToEnclosingVariableOrCapture() && Assigned.contains(DRE)))
-      Trackable = false;
+    if (!Allowed.contains(DRE)) {
+      U.Trackable = false;
+      U.OnlyAssigned = U.OnlyAssigned && ByReference.contains(DRE);
+    } else if (DRE->refersToEnclosingVariableOrCapture() &&
+               Assigned.contains(DRE)) {
+      U.Trackable = false;
+    }
     return true;
   }
 
@@ -135,22 +134,7 @@ public:
   // is used other than by reading it (`int *&r = (p = q)`,
   // `(u = f()).reset()`) does not assign it only.
   bool VisitStmt(const Stmt *S) override {
-    const auto *Cast = dyn_cast<CastExpr>(S);
-    const auto *BO = dyn_cast<BinaryOperator>(S);
-    if (!isa<Expr>(S) || isa<ParenExpr, FullExpr>(S) ||
-        (Cast && llvm::is_contained({CK_LValueToRValue, CK_ToVoid},
-                                    Cast->getCastKind())) ||
-        (BO && BO->getOpcode() == BO_Comma))
-      return true;
-    for (const Stmt *Child : S->children())
-      if (const auto *Operand = dyn_cast_or_null<Expr>(Child))
-        useResult(Operand);
-    return true;
-  }
-
-  bool VisitVarDecl(const VarDecl *VD) override {
-    if (VD->getType()->isReferenceType() && VD->getInit())
-      useResult(VD->getInit());
+    noteUnaliasedResults(S, Unaliased);
     return true;
   }
 
@@ -168,13 +152,16 @@ public:
   }
 
   bool VisitBinaryOperator(const BinaryOperator *BO) override {
-    if (BO->getOpcode() == BO_Assign && !ResultUsed.contains(BO))
-      allow(BO->getLHS(), /*Assigns=*/true);
+    if (BO->getOpcode() == BO_Assign && onlyAssigns(BO))
+      if (const DeclRefExpr *DRE = allow(BO->getLHS(), /*Assigns=*/true))
+        if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+            VD && isCandidate(VD))
+          Result.Variables[VD].Values.push_back(BO->getRHS());
     return true;
   }
 
   bool VisitCXXMemberCallExpr(const CXXMemberCallExpr *Call) override {
-    if (isSmartPointerObserver(Call->getMethodDecl(), K))
+    if (isSmartPointerObserver(Call->getMethodDecl(), &K))
       allowObject(Call->getImplicitObjectArgument());
     return true;
   }
@@ -183,14 +170,13 @@ public:
     const auto *MD = dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee());
     if (Call->getNumArgs() == 0)
       return true;
-    if (isSmartPointerObserver(MD, K))
+    if (isSmartPointerObserver(MD, &K))
       allowObject(Call->getArg(0));
-    else if (Call->getOperator() == OO_Equal && MD &&
-             !ResultUsed.contains(Call) &&
+    else if (Call->getOperator() == OO_Equal && MD && onlyAssigns(Call) &&
              (isTrackedSmartPointer(MD->getParent()) ||
-              (K && K->isFollowed(MD->getParent()))))
+              K.isFollowed(MD->getParent())))
       allowObject(Call->getArg(0), /*Assigns=*/true);
-    else if (isSmartPointerComparison(Call, K))
+    else if (isSmartPointerComparison(Call, &K))
       llvm::for_each(Call->arguments(),
                      [this](const Expr *Arg) { allowObject(Arg); });
     return true;
@@ -201,51 +187,52 @@ public:
   // first here, so its operands are allowed).
   bool VisitCXXRewrittenBinaryOperator(
       const CXXRewrittenBinaryOperator *Op) override {
-    return TraverseStmt(Op->getSemanticForm());
+    return ShouldVisitImplicitCode || TraverseStmt(Op->getSemanticForm());
+  }
+
+  bool TraverseLambdaExpr(const LambdaExpr *L) override {
+    for (auto [C, Init] : llvm::zip(L->captures(), L->capture_inits()))
+      if (const auto *DRE =
+              Init ? dyn_cast<DeclRefExpr>(Init->IgnoreParens()) : nullptr;
+          DRE && C.capturesVariable() && C.getCaptureKind() == LCK_ByRef)
+        ByReference.insert(DRE);
+    return ConstDynamicRecursiveASTVisitor::TraverseLambdaExpr(L);
   }
 
 private:
-  void allow(const Expr *E, bool Assigns = false) {
-    if (const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParens())) {
+  bool isCandidate(const VarDecl *VD) const {
+    QualType T = VD->getType();
+    return VD->hasLocalStorage() && !T.isVolatileQualified() &&
+           (isDataPointerType(T) || isFollowedSmartPointer(T, &K));
+  }
+
+  /// \returns whether the result of the assignment \p E is only read, if
+  /// used (in C, it is a value).
+  bool onlyAssigns(const Expr *E) const {
+    return !E->isGLValue() || Unaliased.contains(E);
+  }
+
+  const DeclRefExpr *allow(const Expr *E, bool Assigns = false) {
+    const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParens());
+    if (DRE) {
       Allowed.insert(DRE);
       if (Assigns)
         Assigned.insert(DRE);
     }
+    return DRE;
   }
 
   void allowObject(const Expr *E, bool Assigns = false) {
     allow(ignoreParenNoOpCasts(E), Assigns);
   }
 
-  /// Records that the result of \p E is used, if it is an assignment's
-  /// lvalue (in C, it is a value), maybe as the right operand of a comma.
-  void useResult(const Expr *E) {
-    while (true) {
-      E = E->IgnoreParens();
-      if (const auto *Full = dyn_cast<FullExpr>(E))
-        E = Full->getSubExpr();
-      else if (const auto *Comma = dyn_cast<BinaryOperator>(E);
-               Comma && Comma->getOpcode() == BO_Comma)
-        E = Comma->getRHS();
-      else
-        break;
-    }
-    if (!E->isGLValue())
-      return;
-    const auto *BO = dyn_cast<BinaryOperator>(E);
-    const auto *Op = dyn_cast<CXXOperatorCallExpr>(E);
-    if ((BO && BO->getOpcode() == BO_Assign) ||
-        (Op && Op->getOperator() == OO_Equal))
-      ResultUsed.insert(E);
-  }
-
-  llvm::function_ref<bool(QualType)> IsCandidate;
-  const SmartPointerKnowledge *K;
+  const SmartPointerKnowledge &K;
   llvm::DenseSet<const DeclRefExpr *> Allowed;
   /// Those of Allowed that assign the variable.
   llvm::DenseSet<const DeclRefExpr *> Assigned;
-  /// The assignments whose result is used other than by reading it.
-  llvm::DenseSet<const Expr *> ResultUsed;
+  /// The variables lambdas capture by reference.
+  llvm::DenseSet<const DeclRefExpr *> ByReference;
+  llvm::DenseSet<const Expr *> Unaliased;
 };
 
 /// \returns the condition \p Cond branches on once what does not change
@@ -296,55 +283,6 @@ const Expr *getBranchCondition(const CFGBlock &B) {
   return B.getLastCondition();
 }
 
-/// Solves a forward must-analysis of \p NumBits facts over \p Graph, from
-/// nothing known at the entry and where an exception is caught: \p Transfer
-/// applies an element to the state, \p Refine what taking the true (first)
-/// or false successor of a block tells. Then applies each reachable block
-/// to its fixed-point state, with Record set.
-void solveMustDataflow(
-    const CFG &Graph, unsigned NumBits,
-    llvm::function_ref<void(llvm::BitVector &, const CFGElement &, bool)>
-        Transfer,
-    llvm::function_ref<void(llvm::BitVector &, const CFGBlock &, bool)>
-        Refine) {
-  std::vector<std::optional<llvm::BitVector>> In(Graph.getNumBlockIDs());
-  In[Graph.getEntry().getBlockID()] = llvm::BitVector(NumBits);
-  PostOrderCFGView PostOrder(&Graph);
-  ForwardDataflowWorklist Worklist(Graph, &PostOrder);
-  Worklist.enqueueBlock(&Graph.getEntry());
-  // Nothing is known where an exception is caught.
-  for (const CFGBlock *Try : Graph.try_blocks()) {
-    In[Try->getBlockID()] = llvm::BitVector(NumBits);
-    Worklist.enqueueBlock(Try);
-  }
-  while (const CFGBlock *B = Worklist.dequeue()) {
-    llvm::BitVector State = *In[B->getBlockID()];
-    for (const CFGElement &Elem : *B)
-      Transfer(State, Elem, /*Record=*/false);
-    for (auto [I, Succ] : llvm::enumerate(B->succs())) {
-      if (!Succ)
-        continue;
-      llvm::BitVector Out = State;
-      Refine(Out, *B, /*TrueBranch=*/I == 0);
-      std::optional<llvm::BitVector> &SuccIn = In[Succ->getBlockID()];
-      if (!SuccIn) {
-        SuccIn = std::move(Out);
-        Worklist.enqueueBlock(Succ);
-      } else if (!SuccIn->subsetOf(Out)) {
-        *SuccIn &= Out;
-        Worklist.enqueueBlock(Succ);
-      }
-    }
-  }
-  for (const CFGBlock *B : Graph) {
-    if (!In[B->getBlockID()])
-      continue;
-    llvm::BitVector State = *In[B->getBlockID()];
-    for (const CFGElement &Elem : *B)
-      Transfer(State, Elem, /*Record=*/true);
-  }
-}
-
 /// A pointer or smart pointer the analysis tracks: a variable (Root, no
 /// Field), or a field of the object a variable, or `this`, designates or
 /// points to.
@@ -370,13 +308,8 @@ public:
 
   NonNullResults run() {
     if (FD && FD->doesThisDeclarationHaveABody()) {
-      auto IsCandidate = [this](QualType T) {
-        return isDataPointerType(T) || isFollowedSmartPointer(T, &K);
-      };
-      TrackableVariableFinder Finder(IsCandidate, &K);
-      Finder.TraverseDecl(FD);
-      for (auto [VD, Trackable] : Finder.Variables)
-        if (Trackable)
+      for (auto &[VD, Uses] : findLocalVariableUses(*FD, K).Variables)
+        if (Uses.Trackable)
           PrivateVariables.insert(VD);
       for (const VarDecl *VD : PrivateVariables) {
         Place P;
@@ -515,9 +448,49 @@ private:
     if (!Graph)
       return;
 
-    solveMustDataflow(
-        *Graph, Places.size(), [this](auto &&...A) { transfer(A...); },
-        [this](auto &&...A) { refine(A...); });
+    solve(*Graph);
+  }
+
+  /// Solves the analysis over \p Graph, from nothing known at the entry and
+  /// where an exception is caught; then applies each reachable block to its
+  /// fixed-point state, recording.
+  void solve(const CFG &Graph) {
+    std::vector<std::optional<llvm::BitVector>> In(Graph.getNumBlockIDs());
+    In[Graph.getEntry().getBlockID()] = llvm::BitVector(Places.size());
+    PostOrderCFGView PostOrder(&Graph);
+    ForwardDataflowWorklist Worklist(Graph, &PostOrder);
+    Worklist.enqueueBlock(&Graph.getEntry());
+    // Nothing is known where an exception is caught.
+    for (const CFGBlock *Try : Graph.try_blocks()) {
+      In[Try->getBlockID()] = llvm::BitVector(Places.size());
+      Worklist.enqueueBlock(Try);
+    }
+    while (const CFGBlock *B = Worklist.dequeue()) {
+      llvm::BitVector State = *In[B->getBlockID()];
+      for (const CFGElement &Elem : *B)
+        transfer(State, Elem, /*Record=*/false);
+      for (auto [I, Succ] : llvm::enumerate(B->succs())) {
+        if (!Succ)
+          continue;
+        llvm::BitVector Out = State;
+        refine(Out, *B, /*TrueBranch=*/I == 0);
+        std::optional<llvm::BitVector> &SuccIn = In[Succ->getBlockID()];
+        if (!SuccIn) {
+          SuccIn = std::move(Out);
+          Worklist.enqueueBlock(Succ);
+        } else if (!SuccIn->subsetOf(Out)) {
+          *SuccIn &= Out;
+          Worklist.enqueueBlock(Succ);
+        }
+      }
+    }
+    for (const CFGBlock *B : Graph) {
+      if (!In[B->getBlockID()])
+        continue;
+      llvm::BitVector State = *In[B->getBlockID()];
+      for (const CFGElement &Elem : *B)
+        transfer(State, Elem, /*Record=*/true);
+    }
   }
 
   /// \returns whether whether \p E is non-null may depend on the state: it
@@ -627,26 +600,11 @@ private:
   bool isNonNull(const Expr *E, const llvm::BitVector &State) const {
     if (IsDeclaredNonNull(E))
       return true;
-    while (true) {
-      E = E->IgnoreParens();
-      const auto *Cast = dyn_cast<ImplicitCastExpr>(E);
-      if (!Cast)
-        break;
-      switch (Cast->getCastKind()) {
-      case CK_ArrayToPointerDecay:
-      case CK_FunctionToPointerDecay:
-        return !refersToWeak(Cast->getSubExpr());
-      case CK_NoOp:
-      case CK_LValueToRValue:
-      case CK_BitCast:
-      case CK_DerivedToBase:
-      case CK_UncheckedDerivedToBase:
-        E = Cast->getSubExpr();
-        continue;
-      default:
-        return false;
-      }
-    }
+    E = ignoreSameObjectCasts(E, /*SamePointer=*/true);
+    if (const auto *Cast = dyn_cast<ImplicitCastExpr>(E))
+      return (Cast->getCastKind() == CK_ArrayToPointerDecay ||
+              Cast->getCastKind() == CK_FunctionToPointerDecay) &&
+             !refersToWeak(Cast->getSubExpr());
     // Placement new returns its argument, which may be null.
     if (const auto *New = dyn_cast<CXXNewExpr>(E))
       return New->getNumPlacementArgs() == 0 &&
@@ -1045,24 +1003,6 @@ bool ssaf::isTrackedSmartPointer(QualType T) {
   return isTrackedSmartPointer(T->getAsCXXRecordDecl());
 }
 
-bool ssaf::refersToWeak(const Expr *E) {
-  while (true) {
-    E = E->IgnoreParenImpCasts();
-    if (const auto *ME = dyn_cast<MemberExpr>(E); ME && !ME->isArrow()) {
-      E = ME->getBase();
-      continue;
-    }
-    if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E);
-        ASE &&
-        ASE->getBase()->IgnoreParenImpCasts()->getType()->isArrayType()) {
-      E = ASE->getBase();
-      continue;
-    }
-    const auto *DRE = dyn_cast<DeclRefExpr>(E);
-    return DRE && DRE->getDecl()->isWeak();
-  }
-}
-
 NonNullResults
 ssaf::analyzeNonNull(const FunctionDecl *FD, const DereferenceSites &Sites,
                      llvm::ArrayRef<const Expr *> Values, ASTContext &Ctx,
@@ -1070,4 +1010,12 @@ ssaf::analyzeNonNull(const FunctionDecl *FD, const DereferenceSites &Sites,
                      const SmartPointerKnowledge &Pointers) {
   return NonNullAnalysis(FD, Sites, Values, Ctx, IsDeclaredNonNull, Pointers)
       .run();
+}
+
+LocalVariableUses
+ssaf::findLocalVariableUses(const Decl &D,
+                            const SmartPointerKnowledge &Pointers, bool All) {
+  TrackableVariableFinder Finder(Pointers, All);
+  Finder.TraverseDecl(&D);
+  return std::move(Finder.Result);
 }

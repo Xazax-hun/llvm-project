@@ -13,6 +13,7 @@
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/AST/IgnoreExpr.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
 #include "clang/Basic/Builtins.h"
 #include "llvm/ADT/STLExtras.h"
@@ -160,27 +161,13 @@ bool SmartPointerKnowledge::isFromStaticStorageType(const Expr *E) const {
     return kindOf(T.getNonReferenceType()->getAsCXXRecordDecl()).StaticStorage;
   };
   // Through copies (a copy holds what the original does) and temporaries.
-  while (true) {
-    E = E->IgnoreParens();
-    if (const auto *FE = dyn_cast<FullExpr>(E))
-      E = FE->getSubExpr();
-    else if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
-      E = MTE->getSubExpr();
-    else if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E))
-      E = BTE->getSubExpr();
-    else if (const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
-             ICE && llvm::is_contained({CK_NoOp, CK_LValueToRValue,
-                                        CK_ConstructorConversion,
-                                        CK_UserDefinedConversion},
-                                       ICE->getCastKind()))
-      E = ICE->getSubExpr();
-    else if (const auto *Copy = dyn_cast<CXXConstructExpr>(E);
-             Copy && Copy->getNumArgs() >= 1 &&
-             Copy->getConstructor()->isCopyOrMoveConstructor())
-      E = Copy->getArg(0);
-    else
-      break;
-  }
+  E = IgnoreExprNodes(E, IgnoreParensSingleStep, ignoreCopySingleStep,
+                      [](Expr *E) {
+                        auto *ICE = dyn_cast<ImplicitCastExpr>(E);
+                        return ICE && ICE->getCastKind() == CK_LValueToRValue
+                                   ? ICE->getSubExpr()
+                                   : E;
+                      });
   QualType T = E->getType();
   // An expression of a template that has no type (a ParenListExpr: the
   // initializer of a capture of a lambda in a generic lambda) is of none.

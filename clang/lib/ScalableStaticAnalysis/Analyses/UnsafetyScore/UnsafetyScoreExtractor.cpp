@@ -34,6 +34,7 @@
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/ExprConcepts.h"
 #include "clang/AST/ExprObjC.h"
+#include "clang/AST/IgnoreExpr.h"
 #include "clang/AST/StmtCXX.h"
 #include "clang/AST/TypeLoc.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeAnnotations.h"
@@ -139,10 +140,6 @@ bool containsLabel(const Stmt *S, bool IgnoreCases = false) {
 const Expr *getCalleeReference(const Expr *Callee) {
   while (true) {
     Callee = Callee->IgnoreParenImpCasts();
-    if (const auto *Subst = dyn_cast<SubstNonTypeTemplateParmExpr>(Callee)) {
-      Callee = Subst->getReplacement();
-      continue;
-    }
     if (const auto *UO = dyn_cast<UnaryOperator>(Callee);
         UO && (UO->getOpcode() == UO_AddrOf || UO->getOpcode() == UO_Deref)) {
       Callee = UO->getSubExpr();
@@ -234,68 +231,6 @@ private:
 
   llvm::function_ref<void(const FunctionDecl *)> Found;
   llvm::DenseSet<const Expr *> Callees;
-};
-
-/// Finds, in one scan of the whole body of a function or block (lambdas and
-/// blocks in it included), the values each local pointer variable is
-/// assigned, and the variables that may change otherwise (isFreshLocal):
-/// every use of a variable must load its value, or be the left-hand side of
-/// an assignment whose result is only loaded or discarded
-/// (noteUnaliasedResults), or capture it by reference in a lambda, whose
-/// body is scanned too. Anything else, taking its address, binding a
-/// reference to it, passing it by reference, incrementing it, means the
-/// variable may hold something else.
-class FreshLocalFinder : public ConstDynamicRecursiveASTVisitor {
-public:
-  FreshLocalFinder() {
-    ShouldVisitTemplateInstantiations = true;
-    ShouldVisitImplicitCode = true;
-  }
-
-  bool VisitStmt(const Stmt *S) override {
-    noteUnaliasedResults(S, Unaliased);
-    return true;
-  }
-  bool VisitImplicitCastExpr(const ImplicitCastExpr *ICE) override {
-    if (ICE->getCastKind() == CK_LValueToRValue)
-      Allowed.insert(ICE->getSubExpr()->IgnoreParens());
-    return true;
-  }
-  bool VisitBinaryOperator(const BinaryOperator *BO) override {
-    const auto *DRE = dyn_cast<DeclRefExpr>(BO->getLHS()->IgnoreParens());
-    const auto *V = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
-    if (BO->getOpcode() != BO_Assign || !V || !isCandidate(V) ||
-        (BO->isGLValue() && !Unaliased.contains(BO)))
-      return true;
-    Assigned[V].push_back(BO->getRHS());
-    Allowed.insert(DRE);
-    return true;
-  }
-  bool TraverseLambdaExpr(const LambdaExpr *L) override {
-    for (auto [C, Init] : llvm::zip(L->captures(), L->capture_inits()))
-      if (Init && C.capturesVariable() && C.getCaptureKind() == LCK_ByRef)
-        Allowed.insert(Init->IgnoreParens());
-    return ConstDynamicRecursiveASTVisitor::TraverseLambdaExpr(L);
-  }
-  bool VisitDeclRefExpr(const DeclRefExpr *DRE) override {
-    const auto *V = dyn_cast<VarDecl>(DRE->getDecl());
-    if (V && isCandidate(V) && !Allowed.contains(DRE))
-      Changed.insert(V);
-    return true;
-  }
-
-  /// The values each variable is assigned.
-  llvm::DenseMap<const VarDecl *, llvm::SmallVector<const Expr *, 1>> Assigned;
-  /// The variables that may change other than by those assignments.
-  llvm::DenseSet<const VarDecl *> Changed;
-
-private:
-  static bool isCandidate(const VarDecl *V) {
-    return V->hasLocalStorage() && V->getType()->isPointerType();
-  }
-
-  llvm::DenseSet<const Expr *> Allowed;
-  llvm::DenseSet<const Expr *> Unaliased;
 };
 
 /// \returns whether \p FD is the call operator of a type-erased callable,
@@ -544,8 +479,8 @@ class ObligationCollector : public ConstDynamicRecursiveASTVisitor {
     ValueLevel Level;
     /// Its index in Out.Obligations.
     size_t Index;
-    /// For an Escape obligation, whether it stores into the object a member
-    /// function is called on (ExportKind::Into).
+    /// Whether it stores into the object a member function is called on
+    /// (ExportKind::Into).
     bool IntoThis = false;
   };
 
@@ -649,8 +584,7 @@ public:
     // A coroutine's frame keeps its parameters, and the object it is called
     // on, until it is destroyed, which may be once the caller's objects are
     // gone.
-    if (FD && FD->doesThisDeclarationHaveABody() &&
-        isa<CoroutineBodyStmt>(FD->getBody()))
+    if (InCoroutine)
       addCoroutineEscapes(*FD);
     // The initializers Sema adds (of bases and members a constructor does
     // not initialize itself) make calls too. Those of default member
@@ -706,7 +640,7 @@ public:
         O.Trusts.reset();
       }
     }
-    ParameterOrigins Origins(FD, &Pointers);
+    ParameterOrigins Origins(FD, Pointers);
     if (!FD) {
       finishCalls(nullptr, nullptr, Origins);
       return;
@@ -1450,16 +1384,18 @@ public:
     // An explicit cast may be represented as a chain of implicit casts below
     // the one that is written, e.g. a C-style cast that also removes const.
     bool Unchecked = !Requalified.contains(CE) && castsAwayQualifiers(CE, Ctx);
+    bool Downcast = false;
     for (const Expr *E = CE; E != Written;) {
       const auto *Step = dyn_cast<CastExpr>(E);
       if (!Step)
         break;
       ExplicitCastSteps.insert(Step);
       Unchecked = Unchecked || isUncheckedCastKind(Step, Ctx, RelaxedAliasing);
+      Downcast = Downcast || Step->getCastKind() == CK_BaseToDerived;
       E = Step->getSubExpr();
     }
     if (Unchecked)
-      addCast(CE);
+      addCast(CE, Downcast);
     // No sanitizer checks a cast to a pointer declared non-null.
     addStoreConversions(Written, CE->getTypeAsWritten(),
                         isNonNullPointer(CE->getType()),
@@ -1574,13 +1510,15 @@ private:
     return Value;
   }
 
-  void addCast(const CastExpr *CE) {
+  /// \p Downcast if it converts to a derived class, as
+  /// `static_cast<Derived &>(*this)` does in a CRTP base.
+  void addCast(const CastExpr *CE, bool Downcast = false) {
     const auto *Explicit = dyn_cast<ExplicitCastExpr>(CE);
     const Expr *Operand =
         Explicit ? Explicit->getSubExprAsWritten() : CE->getSubExpr();
     if (isSpelledInSystem(CE, Operand))
       return;
-    addCast(Operand, CE->isGLValue(), CE->getExprLoc(), isDowncast(CE));
+    addCast(Operand, CE->isGLValue(), CE->getExprLoc(), Downcast);
   }
 
   /// \returns whether a system macro spells the cast \p CE and what it
@@ -2052,12 +1990,8 @@ private:
       if (Pre.Category != ObligationCategory::Bounds) {
         // The smart pointer is the first argument of `*u`, or the object of
         // `u.operator*()`.
-        const Expr *Object = nullptr;
-        if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(E);
-            Op && Op->getNumArgs() >= 1)
-          Object = Op->getArg(0);
-        else if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(E))
-          Object = MCE->getImplicitObjectArgument();
+        const auto *Call = dyn_cast<CallExpr>(E);
+        const Expr *Object = Call ? getObjectArgument(Call) : nullptr;
         // A null check of a smart pointer discharges the Null obligation of
         // its dereference, as one of a raw pointer does.
         if (add(Pre.Category, Loc, By) &&
@@ -2176,16 +2110,14 @@ private:
       BoundsObligations.push_back({Buffer, Out.Obligations.size() - 1});
   }
 
-  /// Adds an obligation of category \p C at \p Loc about one level \p Level
-  /// of indirection of \p Value (see ValueObligation), decided by \p By; for
-  /// an Escape obligation, of storing it into the object a member function
-  /// is called on if \p IntoThis (ExportKind::Into). \returns whether it was
-  /// added.
-  bool addValueObligation(ObligationCategory C, SourceLocation Loc,
-                          llvm::ArrayRef<const Expr *> Values, ValueLevel Level,
-                          Mechanism By = Mechanism::None,
-                          bool IntoThis = false) {
-    if (!add(C, Loc, By))
+  /// Adds an Escape obligation at \p Loc about one level \p Level of
+  /// indirection of \p Values (see ValueObligation), decided by \p By, of
+  /// storing it into the object a member function is called on if
+  /// \p IntoThis (ExportKind::Into). \returns whether it was added.
+  bool addEscape(SourceLocation Loc, llvm::ArrayRef<const Expr *> Values,
+                 ValueLevel Level, Mechanism By = Mechanism::None,
+                 bool IntoThis = false) {
+    if (!add(ObligationCategory::Escape, Loc, By))
       return false;
     ValueObligations.push_back({{Values.begin(), Values.end()},
                                 Values.size() == 1 ? Level : ValueLevel::Inner,
@@ -2343,23 +2275,7 @@ private:
   /// function or block that the indirect call \p Call calls, if the call
   /// names it (through `*` and `.*`): a variable, a parameter or a field.
   static const DeclaratorDecl *getCalleeHolder(const CallExpr *Call) {
-    const Expr *E = Call->getCallee();
-    while (true) {
-      E = E->IgnoreParenImpCasts();
-      if (const auto *UO = dyn_cast<UnaryOperator>(E);
-          UO && UO->getOpcode() == UO_Deref)
-        E = UO->getSubExpr();
-      else if (const auto *BO = dyn_cast<BinaryOperator>(E);
-               BO && BO->isPtrMemOp())
-        E = BO->getRHS();
-      else
-        break;
-    }
-    const ValueDecl *D = nullptr;
-    if (const auto *DRE = dyn_cast<DeclRefExpr>(E))
-      D = DRE->getDecl();
-    else if (const auto *ME = dyn_cast<MemberExpr>(E))
-      D = ME->getMemberDecl();
+    const Decl *D = Call->getCalleeDecl();
     return isa_and_nonnull<VarDecl, FieldDecl>(D) ? cast<DeclaratorDecl>(D)
                                                   : nullptr;
   }
@@ -2414,25 +2330,21 @@ private:
            });
   }
 
-  /// \returns whether storing the value of \p E lets no pointer escape only
-  /// because an owner class owns what it holds (storesPointer with and
-  /// without Escaping disagree); \p Owner is set to that class
-  /// (PointerHolders::findOwner), if found.
-  bool storesOwned(const Expr *E, const CXXRecordDecl *&Owner) {
-    if (storesPointer(E, /*Escaping=*/true) || !storesPointer(E))
-      return false;
-    if (const auto *Block = dyn_cast<BlockExpr>(E->IgnoreParenImpCasts())) {
-      for (const BlockDecl::Capture &C : Block->getBlockDecl()->captures())
-        if ((Owner = Holders.findOwner(C.getVariable()->getType())))
-          break;
-    } else {
-      Owner = Holders.findOwner(E->getType());
-    }
-    return true;
+  /// \returns the owner class (PointerHolders::findOwner) that owns what
+  /// storing the value of \p E would let escape, if found.
+  const CXXRecordDecl *findOwner(const Expr *E) {
+    const auto *Block = dyn_cast<BlockExpr>(E->IgnoreParenImpCasts());
+    if (!Block)
+      return Holders.findOwner(E->getType());
+    for (const BlockDecl::Capture &C : Block->getBlockDecl()->captures())
+      if (const CXXRecordDecl *Owner =
+              Holders.findOwner(C.getVariable()->getType()))
+        return Owner;
+    return nullptr;
   }
 
   /// Adds the Escape obligation, at \p Loc, of a store that lets no pointer
-  /// escape only because the owner class \p Owner (if found; storesOwned)
+  /// escape only because the owner class \p Owner (if found; findOwner)
   /// owns what is stored, discharged by it (Mechanism::OwnerInvariant) and
   /// naming it, so that the report shows what it is trusted for. A standard
   /// smart pointer, which no summary locates, is named by none.
@@ -2464,8 +2376,9 @@ private:
   /// \returns whether \p V is a local pointer variable (not a parameter,
   /// not static, not `__block`, not a reference) that is given only fresh
   /// allocations or null (isFreshValue), at least one fresh allocation, and
-  /// whose value nothing else changes (FreshLocalFinder), so that any value
-  /// it has where it is read is one of those. It is decided once, a
+  /// whose value nothing else changes (LocalVariableUses::OnlyAssigned; one
+  /// scan of the whole function or block, in implicit code too), so that any
+  /// value it has where it is read is one of those. It is decided once, a
   /// variable whose decision is being made (`p = q; q = p;`) is not one.
   bool isFreshLocal(const VarDecl *V, const FunctionDecl **Allocator) {
     auto [It, Inserted] = FreshLocals.try_emplace(V, false, nullptr);
@@ -2477,11 +2390,11 @@ private:
     QualType T = V->getType();
     if (isa<ParmVarDecl>(V) || !V->hasLocalStorage() || V->isInitCapture() ||
         V->isExceptionVariable() || V->hasAttr<BlocksAttr>() ||
-        !T->isPointerType() || T->isDependentType() || T.isVolatileQualified())
+        !T->isObjectPointerType() || T->isDependentType() ||
+        T.isVolatileQualified())
       return false;
     const auto *Owner = dyn_cast_or_null<Decl>(V->getParentFunctionOrMethod());
-    const Stmt *Body = Owner ? Owner->getBody() : nullptr;
-    if (!Body)
+    if (!Owner || !Owner->getBody())
       return false;
     bool AnyFresh = false;
     const FunctionDecl *Configured = nullptr;
@@ -2499,14 +2412,16 @@ private:
       return false;
     // One scan per body, for all its variables: a scan per variable would
     // be quadratic in generated functions with thousands of locals.
-    std::unique_ptr<FreshLocalFinder> &Finder = FreshLocalFinders[Body];
-    if (!Finder) {
-      Finder = std::make_unique<FreshLocalFinder>();
-      Finder->TraverseStmt(Body);
-    }
-    // IsFresh may scan other bodies, which leaves *Finder where it is.
-    const FreshLocalFinder &F = *Finder;
-    if (F.Changed.contains(V) || !llvm::all_of(F.Assigned.lookup(V), IsFresh) ||
+    std::unique_ptr<LocalVariableUses> &Scan = LocalUses[Owner];
+    if (!Scan)
+      Scan = std::make_unique<LocalVariableUses>(
+          findLocalVariableUses(*Owner, Pointers, /*All=*/true));
+    // IsFresh may scan other bodies, which leaves *Scan where it is.
+    const LocalVariableUses &Uses = *Scan;
+    if (auto It = Uses.Variables.find(V);
+        (It != Uses.Variables.end() &&
+         (!It->second.OnlyAssigned ||
+          !llvm::all_of(It->second.Values, IsFresh))) ||
         !AnyFresh)
       return false;
     // isFreshValue may have grown the map.
@@ -2570,7 +2485,8 @@ private:
     bool StaticOrFresh = true;
     const FunctionDecl *Allocator = nullptr;
     // Whether a value lets no pointer escape only as an owner class owns
-    // what it holds (storesOwned), and the first such class.
+    // what it holds (storesPointer with and without Escaping disagree), and
+    // the first such class.
     bool Owned = false;
     const CXXRecordDecl *Owner = nullptr;
     for (const Stored &S : Inits) {
@@ -2597,10 +2513,9 @@ private:
       for (const Expr *Kept : Escaped) {
         const Expr *Value = withoutErasure(Kept);
         if (!storesPointer(Value, /*Escaping=*/true)) {
-          const CXXRecordDecl *ValueOwner = nullptr;
-          if (storesOwned(Value, ValueOwner)) {
+          if (storesPointer(Value)) {
+            Owner = Owner ? Owner : findOwner(Value);
             Owned = true;
-            Owner = Owner ? Owner : ValueOwner;
           }
           continue;
         }
@@ -2625,8 +2540,8 @@ private:
     }
     if (Values.empty()) {
       if (!Retained.empty())
-        addValueObligation(ObligationCategory::Escape, Loc, Retained,
-                           ValueLevel::Pointer, Mechanism::ObjCArc, IntoThis);
+        addEscape(Loc, Retained, ValueLevel::Pointer, Mechanism::ObjCArc,
+                  IntoThis);
       else if (Owned)
         addOwnedEscape(Loc, Owner);
       return;
@@ -2635,8 +2550,7 @@ private:
                    : !StaticOrFresh   ? Mechanism::None
                    : Allocator        ? Mechanism::Configured
                                       : Mechanism::FreshAllocation;
-    if (addValueObligation(ObligationCategory::Escape, Loc, Values, Level, By,
-                           IntoThis) &&
+    if (addEscape(Loc, Values, Level, By, IntoThis) &&
         By == Mechanism::Configured) {
       Obligation &O = Out.Obligations.back();
       if (!(O.Trusts = trustUnchecked(Allocator, /*Holder=*/false)))
@@ -2667,28 +2581,20 @@ private:
       const Expr *E,
       llvm::SmallVectorImpl<const Expr *> *References = nullptr) const {
     bool Temporary = false;
-    while (true) {
-      E = E->IgnoreParens();
+    E = IgnoreExprNodes(E, IgnoreParensSingleStep, [&](Expr *E) -> Expr * {
       Temporary |= isa<MaterializeTemporaryExpr, CXXBindTemporaryExpr>(E);
-      if (const auto *FE = dyn_cast<FullExpr>(E))
-        E = FE->getSubExpr();
-      else if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
-        E = MTE->getSubExpr();
-      else if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E))
-        E = BTE->getSubExpr();
-      else if (const auto *DIE = dyn_cast<CXXDefaultInitExpr>(E))
-        E = DIE->getExpr();
-      else if (const auto *DAE = dyn_cast<CXXDefaultArgExpr>(E))
-        E = DAE->getExpr();
-      else if (const auto *IL = dyn_cast<CXXStdInitializerListExpr>(E))
-        E = IL->getSubExpr();
-      else if (const auto *CE = dyn_cast<CastExpr>(E);
-               CE && (CE->getCastKind() == CK_NoOp ||
-                      CE->getCastKind() == CK_ConstructorConversion))
-        E = CE->getSubExpr();
-      else
-        break;
-    }
+      if (auto *DIE = dyn_cast<CXXDefaultInitExpr>(E))
+        return DIE->getExpr();
+      if (auto *DAE = dyn_cast<CXXDefaultArgExpr>(E))
+        return DAE->getExpr();
+      if (auto *IL = dyn_cast<CXXStdInitializerListExpr>(E))
+        return IL->getSubExpr();
+      if (auto *CE = dyn_cast<ExplicitCastExpr>(E);
+          CE && (CE->getCastKind() == CK_NoOp ||
+                 CE->getCastKind() == CK_ConstructorConversion))
+        return CE->getSubExpr();
+      return ignoreTemporarySingleStep(E);
+    });
     if (isa<ImplicitValueInitExpr>(E) || isNullPointer(E))
       return {};
     auto Elements = [&](llvm::ArrayRef<const Expr *> Inits, const Expr *Filler,
@@ -2818,14 +2724,7 @@ private:
   /// a block, which may run once the object is gone.
   StoreTarget classifyStorage(const Expr *E) const {
     while (true) {
-      E = E->IgnoreParens();
-      if (const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
-          ICE && (ICE->getCastKind() == CK_NoOp ||
-                  ICE->getCastKind() == CK_DerivedToBase ||
-                  ICE->getCastKind() == CK_UncheckedDerivedToBase)) {
-        E = ICE->getSubExpr();
-        continue;
-      }
+      E = ignoreSameObjectCasts(E);
       if (const auto *ME = dyn_cast<MemberExpr>(E);
           ME && isa<FieldDecl, IndirectFieldDecl>(ME->getMemberDecl())) {
         if (ME->isArrow())
@@ -2930,17 +2829,12 @@ private:
   }
 
   /// \returns whether an object of type \p T refers to objects it does not
-  /// own: a view (a `gsl::Pointer` type, `std::span`, `std::basic_string_view`,
-  /// `std::reference_wrapper`), or one that holds references
-  /// (holdsReferences).
+  /// own: a view (a `gsl::Pointer` type, as Sema declares `std::span`,
+  /// `std::basic_string_view` and `std::reference_wrapper`), or one that holds
+  /// references (holdsReferences).
   static bool isView(QualType T) {
     T = T.getNonReferenceType();
-    if (lifetimes::isGslPointerType(T))
-      return true;
-    if (llvm::is_contained({"span", "basic_string_view", "reference_wrapper"},
-                           getStdClassName(T->getAsCXXRecordDecl())))
-      return true;
-    return holdsReferences(T);
+    return lifetimes::isGslPointerType(T) || holdsReferences(T);
   }
 
   /// \returns whether an object of type \p T holds references, through
@@ -3073,8 +2967,7 @@ private:
       return true;
     const auto *Spec = dyn_cast<ClassTemplateSpecializationDecl>(RD);
     if (!Spec || !(lifetimes::isGslOwnerType(RD) ||
-                   llvm::is_contained({"optional", "variant", "pair", "tuple"},
-                                      getStdClassName(RD))))
+                   llvm::is_contained({"pair", "tuple"}, getStdClassName(RD))))
       return false;
     bool Holds = false;
     forEachTypeArgument(
@@ -3221,9 +3114,8 @@ private:
     QualType Pointee = withoutErasure(Source)->getType()->getPointeeType();
     if (Pointee.isNull() || Pointee->isVoidType() || !Holders.holds(Pointee))
       return;
-    addValueObligation(ObligationCategory::Escape, Source->getExprLoc(), Source,
-                       ValueLevel::Inner, Mechanism::None,
-                       Target == StoreTarget::This);
+    addEscape(Source->getExprLoc(), Source, ValueLevel::Inner, Mechanism::None,
+              Target == StoreTarget::This);
   }
 
   /// Adds the Escape obligations of the call \p Call that stores what it is
@@ -3833,17 +3725,9 @@ private:
   /// \returns whether \p MD overrides, directly or not, a method declared in
   /// a system header.
   bool overridesSystemMethod(const CXXMethodDecl *MD) const {
-    llvm::SmallVector<const CXXMethodDecl *, 4> Worklist{MD};
-    llvm::SmallPtrSet<const CXXMethodDecl *, 4> Visited{MD};
-    while (!Worklist.empty())
-      for (const CXXMethodDecl *Overridden :
-           Worklist.pop_back_val()->overridden_methods()) {
-        if (System.isSystem(Overridden))
-          return true;
-        if (Visited.insert(Overridden).second)
-          Worklist.push_back(Overridden);
-      }
-    return false;
+    return anyOverridden(MD, [&](const CXXMethodDecl *Overridden) {
+      return System.isSystem(Overridden);
+    });
   }
 
   /// Notes that \p Fn may be called where no call shows it.
@@ -4556,31 +4440,17 @@ private:
   StaticReach staticReach(const Expr *E, unsigned Depth = 0) const {
     if (!E || Depth > 8)
       return StaticReach::None;
-    while (true) {
-      E = E->IgnoreParens();
-      if (const auto *CE = dyn_cast<ConstantExpr>(E);
-          CE && CE->isImmediateInvocation())
-        return immediateReach(CE->getType());
-      if (const auto *Default = dyn_cast<CXXDefaultArgExpr>(E))
-        E = Default->getExpr();
-      else if (const auto *FE = dyn_cast<FullExpr>(E))
-        E = FE->getSubExpr();
-      else if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(E))
-        E = MTE->getSubExpr();
-      else if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(E))
-        E = BTE->getSubExpr();
-      else if (const auto *ICE = dyn_cast<ImplicitCastExpr>(E);
-               ICE && (ICE->getCastKind() == CK_NoOp ||
-                       ICE->getCastKind() == CK_ConstructorConversion ||
-                       ICE->getCastKind() == CK_UserDefinedConversion))
-        E = ICE->getSubExpr();
-      else if (const auto *Copy = dyn_cast<CXXConstructExpr>(E);
-               Copy && Copy->getNumArgs() >= 1 &&
-               Copy->getConstructor()->isCopyOrMoveConstructor())
-        E = Copy->getArg(0);
-      else
-        break;
-    }
+    auto IsImmediate = [](const Expr *E) {
+      const auto *CE = dyn_cast<ConstantExpr>(E);
+      return CE && CE->isImmediateInvocation();
+    };
+    E = IgnoreExprNodes(E, IgnoreParensSingleStep, [&](Expr *E) -> Expr * {
+      if (auto *Default = dyn_cast<CXXDefaultArgExpr>(E))
+        return Default->getExpr();
+      return IsImmediate(E) ? E : ignoreCopySingleStep(E);
+    });
+    if (IsImmediate(E))
+      return immediateReach(E->getType());
     // What it points to (or is), if that is static storage: the object
     // before it is viewed as bytes or as a base (`&g` given for a `void *`).
     QualType T = E->getType();
@@ -4934,12 +4804,7 @@ private:
       if (!MD || !MD->isImplicitObjectMemberFunction() ||
           !lifetimes::getImplicitObjectParamLifetimeBoundAttr(MD))
         return std::nullopt;
-      const Expr *Of = nullptr;
-      if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(Call))
-        Of = MCE->getImplicitObjectArgument();
-      else if (const auto *Op = dyn_cast<CXXOperatorCallExpr>(Call);
-               Op && Op->getNumArgs() >= 1)
-        Of = Op->getArg(0);
+      const Expr *Of = getObjectArgument(Call);
       if (!Of || !isAliveOwner(Of))
         return std::nullopt;
       return trustOwner(MD->getParent());
@@ -5220,9 +5085,9 @@ private:
   /// configuration it trusts.
   llvm::DenseMap<const VarDecl *, std::pair<bool, const FunctionDecl *>>
       FreshLocals;
-  /// The scan of each body a variable of isFreshLocal is a local of.
-  llvm::DenseMap<const Stmt *, std::unique_ptr<FreshLocalFinder>>
-      FreshLocalFinders;
+  /// The scan of each function or block a variable of isFreshLocal is a
+  /// local of.
+  llvm::DenseMap<const Decl *, std::unique_ptr<LocalVariableUses>> LocalUses;
   /// The constructions of the bases and members of the object the current
   /// contributor, a constructor, constructs (and of the object itself, by a
   /// delegating constructor).

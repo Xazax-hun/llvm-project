@@ -24,8 +24,10 @@
 using namespace clang;
 using namespace ssaf;
 
-bool ssaf::removesQualifiers(QualType From, QualType To,
-                             const ASTContext &Ctx) {
+/// \returns whether converting a value of type \p From to type \p To removes
+/// a qualifier at any level of indirection, as `const_cast<T *>(cp)` does.
+static bool removesQualifiers(QualType From, QualType To,
+                              const ASTContext &Ctx) {
   From = Ctx.getCanonicalType(From);
   To = Ctx.getCanonicalType(To);
   // The qualifiers of an array are those of its elements.
@@ -66,14 +68,21 @@ bool ssaf::castsAwayQualifiers(const ExplicitCastExpr *CE,
                              Ctx);
 }
 
-bool ssaf::accessesAnyObject(QualType To, const ASTContext &Ctx) {
+/// \returns whether a glvalue of type \p To may access an object of any type:
+/// \p To is `void`, `char`, `unsigned char` or `std::byte` (in C, any
+/// character type).
+static bool accessesAnyObject(QualType To, const ASTContext &Ctx) {
   To = Ctx.getCanonicalType(To).getUnqualifiedType();
   return To->isVoidType() || To->isStdByteType() ||
          (To->isCharType() && (!Ctx.getLangOpts().CPlusPlus ||
                                !To->isSpecificBuiltinType(BuiltinType::SChar)));
 }
 
-bool ssaf::mayAlias(QualType To, QualType From, const ASTContext &Ctx) {
+/// \returns whether accessing an object of type \p From through a glvalue of
+/// type \p To is allowed by the aliasing rules: through `char`, `unsigned
+/// char` and `std::byte` (in C, any character type), or as the signed or
+/// unsigned variant of its type.
+static bool mayAlias(QualType To, QualType From, const ASTContext &Ctx) {
   if (accessesAnyObject(To, Ctx))
     return true;
   To = Ctx.getCanonicalType(To).getUnqualifiedType();
@@ -148,9 +157,25 @@ static QualType getRepresentation(QualType T, const ASTContext &Ctx,
   return getRepresentation(Field->getType(), Ctx, Depth + 1);
 }
 
-bool ssaf::isUncheckedPointeeConversion(QualType To, QualType From,
-                                        const ASTContext &Ctx,
-                                        bool RelaxedAliasing) {
+/// \returns whether viewing an object of type \p From as one of type \p To,
+/// as a pointer cast does, is unchecked: unless the aliasing rules allow it
+/// (mayAlias), or both have the same representation. They do if each is an
+/// integer type other than `bool` (character types included), an
+/// enumeration whose every value is one of its underlying type
+/// (mayHaveTrapRepresentation), or a trivially copyable, standard-layout
+/// structure with no base and nothing but one such member (`struct { uint8_t
+/// value; }`), and both have the same size and alignment, so that every bit
+/// pattern of one is a value of the other. Under the aliasing rules, that
+/// view is still undefined unless one of the integer types is `char`,
+/// `unsigned char` or `std::byte`, or the signed or unsigned variant of the
+/// other (`char16_t` and `uint16_t` are distinct). A structure is accessed as
+/// itself (struct-path TBAA): never as another structure, and through a
+/// character member, only as a character type, not as `char8_t` or an
+/// enumeration. \p RelaxedAliasing is whether the translation unit drops
+/// those rules (-fno-strict-aliasing).
+static bool isUncheckedPointeeConversion(QualType To, QualType From,
+                                         const ASTContext &Ctx,
+                                         bool RelaxedAliasing) {
   if (mayAlias(To, From, Ctx))
     return false;
   QualType ToValues = getRepresentation(To, Ctx);
@@ -182,8 +207,13 @@ bool ssaf::isUncheckedPointeeConversion(QualType To, QualType From,
   return !mayAlias(ToValues, FromValues, Ctx);
 }
 
-bool ssaf::isUncheckedBitCast(QualType To, QualType From, const ASTContext &Ctx,
-                              bool RelaxedAliasing) {
+/// \returns whether reinterpreting the bits of a value of type \p From as
+/// type \p To (`__builtin_bit_cast`, `std::bit_cast`) is unchecked: never to
+/// the same type; from a pointer to another, as a pointer cast
+/// (isUncheckedPointeeConversion) or if it removes a qualifier; otherwise,
+/// if \p To has values its bits may not be (mayHaveTrapRepresentation).
+static bool isUncheckedBitCast(QualType To, QualType From,
+                               const ASTContext &Ctx, bool RelaxedAliasing) {
   if (Ctx.hasSameUnqualifiedType(To, From))
     return false;
   if (To->isPointerType() && From->isPointerType())
@@ -222,22 +252,11 @@ bool ssaf::isUncheckedCastKind(const CastExpr *CE, const ASTContext &Ctx,
   }
 }
 
-bool ssaf::isDowncast(const CastExpr *CE) {
-  const auto *Explicit = dyn_cast<ExplicitCastExpr>(CE);
-  const Expr *Operand =
-      Explicit ? Explicit->getSubExprAsWritten() : CE->getSubExpr();
-  for (const Expr *E = CE; E != Operand;) {
-    const auto *Step = dyn_cast<CastExpr>(E);
-    if (!Step)
-      break;
-    if (Step->getCastKind() == CK_BaseToDerived)
-      return true;
-    E = Step->getSubExpr();
-  }
-  return false;
-}
-
-const Expr *ssaf::withoutByteViews(const Expr *E, const ASTContext &Ctx) {
+/// \returns \p E without the conversions that only view the object it
+/// points to as bytes: to `void *`, `char *`, `unsigned char *` or
+/// `std::byte *` (accessesAnyObject), implicit or explicit, and those that
+/// only add qualifiers.
+static const Expr *withoutByteViews(const Expr *E, const ASTContext &Ctx) {
   while (true) {
     E = E->IgnoreParens();
     const auto *CE = dyn_cast<CastExpr>(E);
@@ -250,7 +269,9 @@ const Expr *ssaf::withoutByteViews(const Expr *E, const ASTContext &Ctx) {
   }
 }
 
-QualType ssaf::getSharedPointerElementType(QualType T, const ASTContext &Ctx) {
+/// \returns the type of the elements of the standard `shared_ptr` type \p T
+/// (of an array, its elements), if \p T is one.
+static QualType getSharedPointerElementType(QualType T, const ASTContext &Ctx) {
   const auto *Spec = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
       T.getNonReferenceType()->getAsCXXRecordDecl());
   if (!Spec || getStdClassName(Spec) != "shared_ptr" ||
@@ -264,51 +285,37 @@ QualType ssaf::getSharedPointerElementType(QualType T, const ASTContext &Ctx) {
 }
 
 std::optional<ByteCopy> ssaf::getByteCopy(const FunctionDecl &FD) {
-  switch (FD.getBuiltinID()) {
+  switch (FD.getMemoryFunctionKind()) {
   case Builtin::BImemcpy:
   case Builtin::BImemmove:
   case Builtin::BImempcpy:
-  case Builtin::BImemccpy:
-  case Builtin::BI__builtin_memcpy:
-  case Builtin::BI__builtin_memcpy_inline:
-  case Builtin::BI__builtin_memmove:
-  case Builtin::BI__builtin_mempcpy:
-  case Builtin::BI__builtin___memcpy_chk:
-  case Builtin::BI__builtin___memmove_chk:
-  case Builtin::BI__builtin___mempcpy_chk:
-  case Builtin::BI__builtin___memccpy_chk:
     return ByteCopy{0, 1};
   case Builtin::BIbcopy:
-  case Builtin::BI__builtin_bcopy:
     return ByteCopy{1, 0};
   default:
     break;
   }
-  // The functions of POSIX are builtins only with the GNU extensions; the
-  // C library declares them anyway.
-  if (!FD.isExternC() || !FD.getIdentifier() ||
-      !FD.getDeclContext()->getRedeclContext()->isTranslationUnit())
-    return std::nullopt;
-  if (llvm::is_contained({"mempcpy", "memccpy"}, FD.getName()))
+  // What getMemoryFunctionKind does not know (`memccpy` is a builtin only
+  // with the GNU extensions; the C library declares it anyway).
+  if (llvm::is_contained({Builtin::BI__builtin_memcpy_inline,
+                          Builtin::BI__builtin___memccpy_chk},
+                         FD.getBuiltinID()) ||
+      (FD.isExternC() && FD.getIdentifier() && FD.getName() == "memccpy"))
     return ByteCopy{0, 1};
-  if (FD.getName() == "bcopy")
-    return ByteCopy{1, 0};
   return std::nullopt;
 }
 
-bool ssaf::isByteSet(const FunctionDecl &FD) {
-  switch (FD.getBuiltinID()) {
-  case Builtin::BImemset:
-  case Builtin::BI__builtin_memset:
-  case Builtin::BI__builtin_memset_inline:
-  case Builtin::BI__builtin___memset_chk:
-    return true;
-  default:
-    return false;
-  }
+/// \returns whether \p FD sets bytes to a value, as `memset` does (`bzero`
+/// only sets them to zero).
+static bool isByteSet(const FunctionDecl &FD) {
+  return FD.getMemoryFunctionKind() == Builtin::BImemset ||
+         FD.getBuiltinID() == Builtin::BI__builtin_memset_inline;
 }
 
-QualType ssaf::getTrapDestination(const Expr *Dest, const ASTContext &Ctx) {
+/// \returns the type of the objects the pointer \p Dest points to before it
+/// is viewed as bytes (of an array, its elements), if bytes written there
+/// may make a trap representation (mayHaveTrapRepresentation).
+static QualType getTrapDestination(const Expr *Dest, const ASTContext &Ctx) {
   QualType T = withoutByteViews(Dest, Ctx)->getType();
   if (!T->isPointerType())
     return QualType();
@@ -319,8 +326,12 @@ QualType ssaf::getTrapDestination(const Expr *Dest, const ASTContext &Ctx) {
   return To;
 }
 
-const Expr *ssaf::getByteCopyCastSource(const Expr *Dest, const Expr *Source,
-                                        const ASTContext &Ctx) {
+/// \returns the source of copying the bytes \p Source points to into the
+/// objects \p Dest points to, if that is a bit cast: those objects may have a
+/// trap representation, and the source points to another type (bytes of no
+/// known type are another type).
+static const Expr *getByteCopyCastSource(const Expr *Dest, const Expr *Source,
+                                         const ASTContext &Ctx) {
   QualType To = getTrapDestination(Dest, Ctx);
   if (To.isNull())
     return nullptr;

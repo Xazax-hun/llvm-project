@@ -17,14 +17,18 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/SmallVector.h"
 
 namespace clang {
 class ASTContext;
 class CXXRecordDecl;
+class Decl;
 class Expr;
 class FunctionDecl;
 class QualType;
+class VarDecl;
 
 namespace ssaf {
 class SmartPointerKnowledge;
@@ -78,9 +82,32 @@ analyzeNonNull(const FunctionDecl *FD, const DereferenceSites &Sites,
 bool isTrackedSmartPointer(QualType T);
 bool isTrackedSmartPointer(const CXXRecordDecl *RD);
 
-/// \returns whether \p E designates (part of) a weak declaration, whose
-/// address may be null: `w`, `w.m`, `w.a[i]`.
-bool refersToWeak(const Expr *E);
+/// What a scan of a function or block (the lambdas and blocks in it
+/// included) finds of its automatic variables that are object pointers, or
+/// smart pointers whose null checks are followed (isTrackedSmartPointer, or
+/// nullable ones of \p Pointers), none of them volatile.
+struct LocalVariableUses {
+  struct Uses {
+    /// Every use reads it, or is the left-hand side of an assignment whose
+    /// result is only read or discarded (noteUnaliasedResults), or captures
+    /// it by reference in a lambda; for a smart pointer, observes or assigns
+    /// it. Anything else (taking its address, binding a reference to it,
+    /// incrementing it, calling `reset`) may make it hold something else.
+    bool OnlyAssigned = true;
+    /// Further, no lambda or block assigns it, nor captures it explicitly
+    /// by reference: nothing may change it behind the function's back.
+    bool Trackable = true;
+    /// The values the assignments of a pointer give it.
+    llvm::SmallVector<const Expr *, 1> Values;
+  };
+  llvm::MapVector<const VarDecl *, Uses> Variables;
+};
+
+/// Scans \p D (a function or block, which a contributor may own). \p All:
+/// in template instantiations and implicit code too.
+LocalVariableUses findLocalVariableUses(const Decl &D,
+                                        const SmartPointerKnowledge &Pointers,
+                                        bool All = false);
 
 } // namespace ssaf
 } // namespace clang

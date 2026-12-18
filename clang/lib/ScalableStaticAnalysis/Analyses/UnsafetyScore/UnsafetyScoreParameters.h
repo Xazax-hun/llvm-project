@@ -132,8 +132,7 @@ class ParameterOrigins {
 public:
   /// Analyzes \p FD, which may be null for code that is not in a function.
   /// \p Config tells the allocators of the project (isFreshAllocation).
-  explicit ParameterOrigins(const FunctionDecl *FD,
-                            const SmartPointerKnowledge *Config = nullptr);
+  ParameterOrigins(const FunctionDecl *FD, const SmartPointerKnowledge &Config);
   ~ParameterOrigins();
   ParameterOrigins(ParameterOrigins &&);
 
@@ -148,10 +147,6 @@ private:
   class Impl;
   std::unique_ptr<Impl> I;
 };
-
-/// \returns whether \p FD is `std::move`, `std::forward` or a function like
-/// them (`WTF::move`), which return a reference to their argument.
-bool isReferenceCast(const FunctionDecl *FD);
 
 /// Notes in \p Unaliased the children of \p S whose result, if it is a
 /// glvalue, is only loaded or discarded, so it is not made to designate

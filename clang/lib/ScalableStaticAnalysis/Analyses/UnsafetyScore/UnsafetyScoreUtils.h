@@ -27,6 +27,7 @@
 #include <memory>
 
 namespace clang {
+class CXXMethodDecl;
 class CXXRecordDecl;
 class ClassTemplateSpecializationDecl;
 class Expr;
@@ -46,6 +47,19 @@ const Expr *ignoreParenNoOpCasts(const Expr *E);
 /// that keep the object (qualification and constructor conversions).
 const Expr *ignoreTemporaries(const Expr *E);
 
+/// A step of ignoreTemporaries, for IgnoreExprNodes: one wrapper but
+/// parentheses.
+Expr *ignoreTemporarySingleStep(Expr *E);
+
+/// As ignoreTemporarySingleStep, or a copy, which holds what the original
+/// does: a user-defined conversion, a copy or move construction.
+Expr *ignoreCopySingleStep(Expr *E);
+
+/// \returns \p E without parentheses and the implicit conversions that keep
+/// the object it designates (qualification and derived-to-base ones) and,
+/// if \p SamePointer, the pointer it is (loads and bit casts).
+const Expr *ignoreSameObjectCasts(const Expr *E, bool SamePointer = false);
+
 /// \returns whether a value of type \p T is a pointer to an object (also an
 /// Objective-C object pointer), or a reference to one.
 bool isPointerLike(QualType T);
@@ -55,9 +69,30 @@ bool isPointerLike(QualType T);
 /// without ARC manages by hand as a raw pointer.
 bool isDataPointerType(QualType T);
 
-/// \returns the variable whose storage \p E designates (a part of: a member,
-/// an element of an array), reached without a pointer or reference.
-const VarDecl *getRootVariable(const Expr *E);
+/// \returns the declaration whose storage \p E designates (a part of: a
+/// member, an element of an array), reached without a pointer or reference.
+const ValueDecl *getRootDecl(const Expr *E);
+
+/// \returns the variable getRootDecl gives, if it is one.
+inline const VarDecl *getRootVariable(const Expr *E) {
+  return dyn_cast_or_null<VarDecl>(getRootDecl(E));
+}
+
+/// \returns whether \p E designates (part of) a weak declaration, whose
+/// address may be null: `w`, `w.m`, `w.a[i]`.
+inline bool refersToWeak(const Expr *E) {
+  const ValueDecl *D = getRootDecl(E);
+  return D && D->isWeak();
+}
+
+/// \returns the object the member function call \p Call calls it on: the
+/// implicit object argument, or the first argument of an operator call.
+const Expr *getObjectArgument(const CallExpr *Call);
+
+/// \returns whether \p Pred holds for a method \p MD overrides, directly or
+/// not.
+bool anyOverridden(const CXXMethodDecl *MD,
+                   llvm::function_ref<bool(const CXXMethodDecl *)> Pred);
 
 /// \returns the name of the standard library class \p RD, or an empty string
 /// if it is not one.

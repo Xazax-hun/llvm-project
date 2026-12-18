@@ -13,7 +13,6 @@
 #include "clang/AST/DeclObjC.h"
 #include "clang/AST/Expr.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 
 using namespace clang;
@@ -94,39 +93,25 @@ static bool isNonNullParameter(const ParmVarDecl &P, const FunctionDecl &FD) {
         return R == &FD || declaresNonNull(*R, I);
       }))
     return false;
-  if (const auto *MD = dyn_cast<CXXMethodDecl>(&FD)) {
-    llvm::SmallVector<const CXXMethodDecl *, 4> Worklist(
-        MD->overridden_methods());
-    llvm::SmallPtrSet<const CXXMethodDecl *, 4> Visited;
-    while (!Worklist.empty()) {
-      const CXXMethodDecl *O = Worklist.pop_back_val();
-      if (!Visited.insert(O).second)
-        continue;
-      if (!llvm::all_of(O->redecls(), [&](const FunctionDecl *R) {
-            return declaresNonNull(*R, I);
-          }))
-        return false;
-      llvm::append_range(Worklist, O->overridden_methods());
-    }
-  }
+  if (const auto *MD = dyn_cast<CXXMethodDecl>(&FD);
+      MD && anyOverridden(MD, [&](const CXXMethodDecl *O) {
+        return llvm::any_of(O->redecls(), [&](const FunctionDecl *R) {
+          return !declaresNonNull(*R, I);
+        });
+      }))
+    return false;
   return isNonNullPointer(P.getType()) || !mayChange(P, FD.getBody());
 }
 
 bool ssaf::isDeclaredNonNull(const Expr *E) {
   while (true) {
     E = ignoreParensAndFullExprs(E);
-    if (const auto *ICE = dyn_cast<ImplicitCastExpr>(E)) {
-      switch (ICE->getCastKind()) {
-      case CK_LValueToRValue:
-      case CK_NoOp:
-      case CK_BitCast:
-      case CK_DerivedToBase:
-      case CK_UncheckedDerivedToBase:
-        E = ICE->getSubExpr();
-        continue;
-      default:
+    if (isa<ImplicitCastExpr>(E)) {
+      const Expr *Uncast = ignoreSameObjectCasts(E, /*SamePointer=*/true);
+      if (Uncast == E)
         return false;
-      }
+      E = Uncast;
+      continue;
     }
     if (const auto *CO = dyn_cast<ConditionalOperator>(E))
       return isDeclaredNonNull(CO->getTrueExpr()) &&
@@ -198,19 +183,9 @@ bool ssaf::requiresNonNullReturn(const FunctionDecl &FD) {
              R->hasAttr<ReturnsNonNullAttr>();
     });
   };
-  const auto *MD = dyn_cast<CXXMethodDecl>(&FD);
-  if (!MD)
-    return Declares(FD);
   // A call through a method it overrides relies on what that declares.
-  llvm::SmallVector<const CXXMethodDecl *, 4> Worklist{MD};
-  llvm::SmallPtrSet<const CXXMethodDecl *, 4> Visited{MD};
-  while (!Worklist.empty()) {
-    const CXXMethodDecl *M = Worklist.pop_back_val();
-    if (Declares(*M))
-      return true;
-    for (const CXXMethodDecl *O : M->overridden_methods())
-      if (Visited.insert(O).second)
-        Worklist.push_back(O);
-  }
-  return false;
+  const auto *MD = dyn_cast<CXXMethodDecl>(&FD);
+  return Declares(FD) || (MD && anyOverridden(MD, [&](const CXXMethodDecl *O) {
+                            return Declares(*O);
+                          }));
 }
